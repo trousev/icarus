@@ -40,7 +40,7 @@ import {
   type TelegramPhotoSize,
   type TelegramUpdate,
 } from '../src/telegram/api.ts';
-import { MESSAGE_LIMIT, splitPoint } from '../src/telegram/reply.ts';
+import { BUSY_PLACEHOLDER, MESSAGE_LIMIT, splitPoint } from '../src/telegram/reply.ts';
 import { userPaths } from '../src/config.ts';
 import { languageOf, profilePath, readProfile, writeProfile } from '../src/profile.ts';
 import { ensureChat, findChatRecord, readChats, recordTurn, renameChat, workspaceForConversation } from '../src/sessions/chats.ts';
@@ -134,6 +134,24 @@ test('Bot API: "message is not modified" is not an error', async () => {
   await api.editMessageText(1, 2, 'то же самое');
 });
 
+test('Bot API: a silent message says so in the request', async () => {
+  const { calls, fetch } = fakeFetch([{ ok: true, result: { message_id: 1 } }]);
+  const api = new TelegramApi('TOKEN', { fetch, baseUrl: 'https://tg.test' });
+
+  await api.sendMessage(1, '…', null, undefined, { disableNotification: true });
+
+  assert.equal(calls[0]?.body.disable_notification, true, 'заглушка «занят» не должна звонить');
+});
+
+test('Bot API: deleting a message that is already gone is not an error', async () => {
+  const { fetch } = fakeFetch([
+    { ok: false, error_code: 400, description: 'Bad Request: message to delete not found' },
+  ]);
+  const api = new TelegramApi('TOKEN', { fetch, baseUrl: 'https://tg.test' });
+
+  await api.deleteMessage(1, 2);
+});
+
 test('Bot API: it is visible when a message did not land in the topic', () => {
   // In a private chat with topics Telegram can reply ok and put the message into the general feed:
   // the response reveals it — it has no topic id and no topic flag.
@@ -209,8 +227,12 @@ function fakeApi(files: Record<string, Buffer> = {}) {
       threadId: number | null;
       /** With what markup the message landed in Telegram: null — as plain text. */
       parseMode: string | null;
+      /** Whether the message went silently (the busy bubble must not ring). */
+      disableNotification: boolean;
     }>,
     nextId: 1,
+    /** Messages the bot removed: the busy bubble lives here after the turn. */
+    deleted: [] as Array<{ chatId: number; id: number; text: string; disableNotification: boolean }>,
     /** Telegram actions in order: how the bot showed it was busy. */
     actions: [] as Array<{ action: string; threadId: number | null }>,
     files: new Map(Object.entries(files)),
@@ -240,13 +262,20 @@ function fakeApi(files: Record<string, Buffer> = {}) {
       text: string,
       threadId: number | null = null,
       _anchor?: number,
-      options: { parseMode?: string } = {},
+      options: { parseMode?: string; disableNotification?: boolean } = {},
     ) {
       if (state.failTopics && threadId !== null) {
         throw new TelegramError('Bad Request: message thread not found', 400);
       }
       rejectMarkup(options.parseMode);
-      const message = { chatId, id: state.nextId, text, threadId, parseMode: options.parseMode ?? null };
+      const message = {
+        chatId,
+        id: state.nextId,
+        text,
+        threadId,
+        parseMode: options.parseMode ?? null,
+        disableNotification: options.disableNotification ?? false,
+      };
       state.nextId += 1;
       state.messages.push(message);
       return { message_id: message.id };
@@ -260,6 +289,12 @@ function fakeApi(files: Record<string, Buffer> = {}) {
     },
     async sendChatAction(_chatId: number, action = 'typing', threadId: number | null = null) {
       state.actions.push({ action, threadId });
+    },
+    async deleteMessage(chatId: number, messageId: number) {
+      const index = state.messages.findIndex((item) => item.id === messageId && item.chatId === chatId);
+      if (index === -1) throw new TelegramError('Bad Request: message to delete not found', 400);
+      state.deleted.push(state.messages[index]!);
+      state.messages.splice(index, 1);
     },
     async setMyCommands() {},
     async getMe() {
@@ -1241,6 +1276,24 @@ test('what the turn is busy with is visible as a Telegram action, not a line in 
     'каждая фаза хода получила своё действие из списка Bot API',
   );
   assert.equal(chatText(state, 42), 'Смета на месте', 'служебных строк в ответе нет');
+});
+
+test('while the model thinks, the topic gets a silent busy bubble that leaves with the answer', async () => {
+  const { bot, state } = makeBot({
+    steps: [
+      { type: 'tool_execution_start', toolName: 'bash', args: { command: 'ls' } },
+      { type: 'tool_execution_end', toolName: 'bash', isError: false },
+      { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Готово' } },
+      { type: 'agent_settled' },
+    ],
+  });
+
+  await bot.handleUpdate(messageUpdate('привет'));
+
+  const bubble = state.deleted.find((message) => message.text === BUSY_PLACEHOLDER);
+  assert.ok(bubble, 'пока модель молчит, в разговоре висит пузырь «занят» — иначе в топике не видно ничего');
+  assert.equal(bubble.disableNotification, true, 'подсказка о жизни не должна звонить в телефон');
+  assert.equal(chatText(state, 42), 'Готово', 'в конце в разговоре остаётся только ответ');
 });
 
 test('a turn failure is shown to the person as a reply, not silence', async () => {

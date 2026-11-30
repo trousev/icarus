@@ -134,8 +134,8 @@ export function landedInThread(sent: SentMessage, asked: number): boolean {
  */
 export type ParseMode = 'HTML';
 
-/** How to send the text: with markup or as-is. */
-export type SendOptions = { parseMode?: ParseMode };
+/** How to send the text: with markup or as-is, and whether to ring about it. */
+export type SendOptions = { parseMode?: ParseMode; disableNotification?: boolean };
 
 export const TELEGRAM_API_BASE = 'https://api.telegram.org';
 /** How long we wait for the Bot API response if the call didn't say otherwise. */
@@ -345,6 +345,8 @@ export class TelegramApi {
   ): Promise<SentMessage> {
     const params: Record<string, unknown> = { chat_id: chatId, text, ...parseModeParam(options) };
     if (threadId) params.message_thread_id = threadId;
+    // A silent message: the busy bubble must not ring the phone — the answer will.
+    if (options.disableNotification) params.disable_notification = true;
 
     try {
       const sent = await this.call<SentMessage>('sendMessage', params);
@@ -364,6 +366,7 @@ export class TelegramApi {
         chat_id: chatId,
         text,
         ...parseModeParam(options),
+        ...(options.disableNotification ? { disable_notification: true } : {}),
         reply_parameters: { message_id: anchorMessageId },
       });
     }
@@ -449,6 +452,20 @@ export class TelegramApi {
       action,
       ...(threadId ? { message_thread_id: threadId } : {}),
     });
+  }
+
+  /**
+   * Deleting a message. “Message to delete not found” is not an error: it means someone already
+   * removed it (Telegram forgets old messages, a person deletes their own), and the goal — the
+   * message is not in the chat — is reached either way.
+   */
+  async deleteMessage(chatId: number, messageId: number): Promise<void> {
+    try {
+      await this.call('deleteMessage', { chat_id: chatId, message_id: messageId });
+    } catch (error) {
+      if (error instanceof TelegramError && /message to delete not found/i.test(error.message)) return;
+      throw error;
+    }
   }
 
   /** Renaming a topic: the number is taken from the message, the name is human. */

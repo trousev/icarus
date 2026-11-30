@@ -31,6 +31,18 @@ export const MESSAGE_LIMIT = 4096;
 export const SAFE_LIMIT = 3800;
 
 /**
+ * The busy bubble: one ellipsis that appears in the conversation while the model works and
+ * leaves with the answer.
+ *
+ * Why a bubble and not just the Telegram action: in a private chat with topics the client
+ * shows the action in the main view (“All Messages”), not in the topic where the person reads,
+ * and no parameter fixes that — the Bot API accepts the topic id and the client ignores it.
+ * So in the topic itself there is nothing to see while the model thinks. The bubble is sent
+ * silently (`disable_notification`) and is removed at the first line of the answer.
+ */
+export const BUSY_PLACEHOLDER = '…';
+
+/**
  * Where to cut long text: at an empty line, then at a line, then at a space.
  * The boundary is looked for only in the second half of the chunk — otherwise a short paragraph at the start
  * would cut off almost the whole message.
@@ -84,6 +96,8 @@ export class TelegramReply {
   private actionGapMs: number;
   private actionIntervalMs: number;
   private messageId: number | null = null;
+  /** The busy bubble in the conversation: null — there is none (the answer has already started). */
+  private placeholderId: number | null = null;
   private lastEdit = 0;
   private timer: NodeJS.Timeout | null = null;
   private actionTimer: NodeJS.Timeout | null = null;
@@ -118,8 +132,14 @@ export class TelegramReply {
    * transcription starts before the model enters the turn, and promising thought at that
    * moment would be dishonest.
    */
+  /**
+   * The turn started. A silent busy bubble goes into the topic right away — the person must see
+   * that they were heard, and in a DM topic the Telegram action is not visible (see BUSY_PLACEHOLDER).
+   * It is placed through the edit chain so that the first line of the answer cannot overtake it.
+   */
   start(action: ChatAction = THINKING_ACTION): void {
     this.setAction(action);
+    void this.enqueue(() => this.placePlaceholder());
   }
 
   /** A piece of the model's visible answer. */
@@ -178,6 +198,45 @@ export class TelegramReply {
   }
 
   /**
+   * The busy bubble: until the end of the turn a single ellipsis lives in the conversation.
+   * It goes silently — this is a hint of life, not a message, and it must not ring the phone.
+   */
+  private async placePlaceholder(): Promise<void> {
+    if (this.finished || this.placeholderId !== null) return;
+    try {
+      const sent = await this.api.sendMessage(this.chatId, BUSY_PLACEHOLDER, this.threadId, this.anchorMessageId, {
+        disableNotification: true,
+      });
+      // The turn may end while the bubble is on its way: then it is already unnecessary and must
+      // not land in the chat after the answer.
+      if (this.finished) {
+        await this.deletePlaceholder(sent.message_id);
+        return;
+      }
+      this.placeholderId = sent.message_id;
+    } catch (error) {
+      // The bubble is a nicety: without it the turn goes on as before.
+      log.debug('телеграм: заглушка «занят» не ушла', { error: describeTelegramError(error) });
+    }
+  }
+
+  /** Removes the busy bubble if it is still there. Idempotent: repeated calls do nothing. */
+  private async removePlaceholder(): Promise<void> {
+    const id = this.placeholderId;
+    if (id === null) return;
+    this.placeholderId = null;
+    await this.deletePlaceholder(id);
+  }
+
+  private async deletePlaceholder(messageId: number): Promise<void> {
+    try {
+      await this.api.deleteMessage(this.chatId, messageId);
+    } catch (error) {
+      log.debug('телеграм: заглушка «занят» не удалилась', { error: describeTelegramError(error) });
+    }
+  }
+
+  /**
    * Brings the messages in line with what has already accumulated. While the tail doesn't
    * fit into one message, we cut it: we append the active one up to the boundary, the remainder
    * goes as the next message, and then we edit that one.
@@ -206,6 +265,8 @@ export class TelegramReply {
    */
   private async write(messageId: number | null, text: string): Promise<void> {
     if (!text) return;
+    // The answer has started: the busy bubble has served its purpose and leaves.
+    await this.removePlaceholder();
     const html = renderHtml(text);
     try {
       await this.deliver(messageId, html, { parseMode: 'HTML' });
