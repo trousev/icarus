@@ -451,6 +451,21 @@ export class TelegramApi {
     });
   }
 
+  /**
+   * A reaction on a message: the only emoji the Bot API can put into the chat without a line of
+   * text. It is visible right in the topic and doesn't produce a notification. `null` removes it.
+   *
+   * Telegram accepts only emoji from its own set — a stranger's emoji comes back as
+   * `REACTION_INVALID`, which the caller treats as a nicety that didn't work out, not a failure.
+   */
+  async setMessageReaction(chatId: number, messageId: number, emoji: string | null): Promise<void> {
+    await this.call('setMessageReaction', {
+      chat_id: chatId,
+      message_id: messageId,
+      reaction: emoji === null ? [] : [{ type: 'emoji', emoji }],
+    });
+  }
+
   /** Renaming a topic: the number is taken from the message, the name is human. */
   async editForumTopic(chatId: number, threadId: number, name: string): Promise<void> {
     await this.call('editForumTopic', {

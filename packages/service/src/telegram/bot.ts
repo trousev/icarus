@@ -20,6 +20,7 @@ import { buildPrompt } from '../prompt.ts';
 import { changeReplyLanguage, languageOf } from '../profile.ts';
 import { subagentStatus } from '../reasoning.ts';
 import { actionForTool, THINKING_ACTION } from './chat-action.ts';
+import { GIVE_UP_REPLY, retryReaction } from './retry-notice.ts';
 import { mcpReauthNotice } from '../mcp/reauth.ts';
 import { speechTranscriber, type Transcriber } from '../speech.ts';
 import type { SessionRegistry } from '../sessions/registry.ts';
@@ -767,6 +768,18 @@ export class TelegramBot {
     return voicePrompt(spoken, voice.duration);
   }
 
+  /**
+   * A reaction on a person's message: a silent “I'm on it” that is visible right in the topic.
+   * A failed reaction is a nicety that didn't work out — the turn must go on without it.
+   */
+  private async react(chatId: number, messageId: number, emoji: string | null): Promise<void> {
+    try {
+      await this.api.setMessageReaction(chatId, messageId, emoji);
+    } catch (error) {
+      log.debug('телеграм: реакция не поставилась', { emoji, error: describeTelegramError(error) });
+    }
+  }
+
   /** Turn: a Telegram action, voice transcription, a reply into pi, the event stream — into message edits. */
   private async runTurn(message: TelegramMessage, user: UserConfig, incoming: Incoming, route: Route): Promise<void> {
     const conversationId = route.conversationId;
@@ -860,6 +873,16 @@ export class TelegramBot {
     const toolArgs = new Map<string, Record<string, unknown>>();
     const reauth = new Map<string, { name: string; url: string }>();
 
+    // Retry visibility: attempts put a growing reaction on the person's message, and the first
+    // answer (or the give-up) takes it off. Push the same bell only while it is actually ringing.
+    const reactionTarget = message.message_id;
+    let reactOnce = false;
+    const clearReaction = (): void => {
+      if (!reactOnce) return;
+      reactOnce = false;
+      void this.react(message.chat.id, reactionTarget, null);
+    };
+
     // The answer accumulates in full: from it you can see which files the agent referenced,
     // while from the delta parts you can't — the path arrives in pieces.
     let answer = '';
@@ -887,6 +910,20 @@ export class TelegramBot {
           // are still running. Which ones exactly and in what order — that's the panel, not Telegram.
           const partial = event.partialResult as { details?: unknown } | undefined;
           if (subagentStatus(partial?.details)) reply.setAction(actionForTool('subagent'));
+          break;
+        }
+        case 'auto_retry_start': {
+          // The provider hiccupped and pi is repeating the request: the chat action is invisible in
+          // a topic, while the reaction sits right on the person's message and grows with each try.
+          reactOnce = true;
+          void this.react(message.chat.id, reactionTarget, retryReaction(Number(event.attempt ?? 1)));
+          break;
+        }
+        case 'auto_retry_end': {
+          // The retry worked — the reaction has nothing more to say; the tries ran out — the person
+          // must hear it in words, otherwise the silence reads as “Icarus died”.
+          clearReaction();
+          if (event.success !== true) reply.push(GIVE_UP_REPLY);
           break;
         }
         case 'tool_execution_end': {
@@ -935,6 +972,8 @@ export class TelegramBot {
       log.error('телеграм: ход сорвался', { user: user.id, error: redact(String(error)) });
       reply.push(`⚠️ Ход сорвался: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
+      // The turn is over — a leftover reaction on the person's message would read as “still busy”.
+      clearReaction();
       // We give the re-entry link after the model's answer: it must not look like part of its
       // text, but must be in the same message.
       for (const item of reauth.values()) {
