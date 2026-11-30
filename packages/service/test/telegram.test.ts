@@ -41,6 +41,7 @@ import {
   type TelegramUpdate,
 } from '../src/telegram/api.ts';
 import { MESSAGE_LIMIT, splitPoint } from '../src/telegram/reply.ts';
+import { retryReaction } from '../src/telegram/retry-notice.ts';
 import { userPaths } from '../src/config.ts';
 import { languageOf, profilePath, readProfile, writeProfile } from '../src/profile.ts';
 import { ensureChat, findChatRecord, readChats, recordTurn, renameChat, workspaceForConversation } from '../src/sessions/chats.ts';
@@ -213,6 +214,8 @@ function fakeApi(files: Record<string, Buffer> = {}) {
     nextId: 1,
     /** Telegram actions in order: how the bot showed it was busy. */
     actions: [] as Array<{ action: string; threadId: number | null }>,
+    /** Reactions on messages: retry visibility. `null` emoji — the reaction was taken off. */
+    reactions: [] as Array<{ chatId: number; messageId: number; emoji: string | null }>,
     files: new Map(Object.entries(files)),
     downloaded: [] as string[],
     /** Threaded Mode: in production these are getMe flags, in tests a toggle. */
@@ -260,6 +263,9 @@ function fakeApi(files: Record<string, Buffer> = {}) {
     },
     async sendChatAction(_chatId: number, action = 'typing', threadId: number | null = null) {
       state.actions.push({ action, threadId });
+    },
+    async setMessageReaction(chatId: number, messageId: number, emoji: string | null) {
+      state.reactions.push({ chatId, messageId, emoji });
     },
     async setMyCommands() {},
     async getMe() {
@@ -1241,6 +1247,53 @@ test('what the turn is busy with is visible as a Telegram action, not a line in 
     'каждая фаза хода получила своё действие из списка Bot API',
   );
   assert.equal(chatText(state, 42), 'Смета на месте', 'служебных строк в ответе нет');
+});
+
+test('retry emoji: one per attempt, the last one repeats', () => {
+  assert.equal(retryReaction(1), '🤔');
+  assert.equal(retryReaction(2), '🙈');
+  assert.equal(retryReaction(3), '🙏');
+  assert.equal(retryReaction(9), '🙏', 'дальше ряда эмодзи не растёт');
+});
+
+test('provider retries show as a growing reaction on the person’s message', async () => {
+  const { bot, state } = makeBot({
+    steps: [
+      { type: 'auto_retry_start', attempt: 1, maxAttempts: 3, errorMessage: 'engine_overloaded' },
+      { type: 'auto_retry_start', attempt: 2, maxAttempts: 3, errorMessage: 'engine_overloaded' },
+      { type: 'auto_retry_end', success: true, attempt: 2 },
+      { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Дошло' } },
+      { type: 'agent_settled' },
+    ],
+  });
+
+  await bot.handleUpdate(messageUpdate('привет'));
+
+  assert.deepEqual(
+    state.reactions,
+    [
+      { chatId: 42, messageId: 10, emoji: '🤔' },
+      { chatId: 42, messageId: 10, emoji: '🙈' },
+      { chatId: 42, messageId: 10, emoji: null },
+    ],
+    'каждая попытка — свой эмодзи, после успеха реакция снимается',
+  );
+  assert.equal(chatText(state, 42), 'Дошло', 'реакция не занимает строку в ответе');
+});
+
+test('when the retries run out, the person hears it in words, not in silence', async () => {
+  const { bot, state } = makeBot({
+    steps: [
+      { type: 'auto_retry_start', attempt: 3, maxAttempts: 3, errorMessage: 'engine_overloaded' },
+      { type: 'auto_retry_end', success: false, attempt: 3, finalError: 'engine_overloaded' },
+      { type: 'agent_settled' },
+    ],
+  });
+
+  await bot.handleUpdate(messageUpdate('привет'));
+
+  assert.match(chatText(state, 42), /Пытался, но не смог/, 'сдача сказана вслух, а не молчанием');
+  assert.equal(state.reactions.at(-1)?.emoji, null, 'висящая реакция после сдачи не остаётся');
 });
 
 test('a turn failure is shown to the person as a reply, not silence', async () => {
