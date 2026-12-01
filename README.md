@@ -61,8 +61,10 @@ Telegram / web chat ──► icarus ──docker exec + JSONL──► pi in th
   git, but doesn't make it into pi's catalog; a skill can be shared — for the others it arrives disabled;
 - Telegram: the bot answers to acquaintances from `telegram.mapping`, understands text, photos, voice messages and locations (an image
   goes to the model natively, a voice message is transcribed by Whisper, a location becomes text with coordinates) — the answer arrives via live message edits;
-  the commands `/compact`, `/stop`, `/stats`, `/clear`, `/rename`, `/archive`, `/workspace`, `/language`, and `/skills` the bot
-  handles itself, without sending them as a reply to the model. `/language` is the same setting as «Язык» in the panel
+  the commands `/compact`, `/stop`, `/ping`, `/stats`, `/clear`, `/rename`, `/archive`, `/workspace`, `/language`, and `/skills` the bot
+  handles itself, without sending them as a reply to the model. `/ping` answers what the turn is doing right now (how long it has
+  been going, how long pi has been silent and with what, whether the provider is retrying) — it goes past the queue, doesn't
+  interrupt the turn and doesn't even tell the model it was asked. `/language` is the same setting as «Язык» in the panel
   profile (reply language, not interface): it frees a person from opening the panel just to switch — `/language` shows the
   current one and the codes, `/language en` switches (by code, label or name). `/archive` is the same as the archive button in the panel: the conversation goes
   to the archive and in Telegram, where the topic is deleted together with the messages (Telegram can't bring it back —
