@@ -60,6 +60,19 @@ test('model tiers and identity go into the environment, while panel keys are not
   assert.equal(containerEnv(own, probe()).ICARUS_MODEL_FAST, 'своё', 'явное окружение важнее');
 });
 
+test('the verifier tier reaches the container under its own variable', () => {
+  const withVerifier = makeConfig({
+    dataDir: config.dataDir,
+    models: [
+      ...config.models,
+      { provider: 'deepinfra', id: 'zai-org/GLM-5.3-Flash', thinking: 'low', tier: 'check' },
+    ],
+  });
+  const env = containerEnv(withVerifier, probe());
+  assert.equal(env.ICARUS_MODEL_CHECK, 'deepinfra/zai-org/GLM-5.3-Flash:low');
+  assert.equal(env.ICARUS_MODEL_FAST, 'deepinfra/deepseek-ai/DeepSeek-V4.1-Flash:low', 'остальные тиры на месте');
+});
+
 test('without thinking in the config, reasoning is not disabled: fast and vision go to low', () => {
   const bare = makeConfig({
     dataDir: '/data',

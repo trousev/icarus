@@ -138,9 +138,10 @@ export const ALL_TOOLS = [
 ];
 
 /**
- * Three roles are not "few roles", but exactly as many as Icarus has work for. The scout looks
- * through files, the researcher goes to the internet, the worker edits. A new role is added right
- * here; there is no point in building a registry of markdown files while there are three roles.
+ * Four roles: as many as Icarus has work for — and not one more. The scout looks through files,
+ * the researcher goes to the internet, the worker edits, and the checker looks for a mistake in
+ * someone else's answer. A new role is added right here; there is no point in building a registry
+ * of markdown files while there are four roles.
  */
 export const AGENTS: Readonly<Record<string, SubagentSpec>> = {
   scout: {
@@ -243,6 +244,11 @@ export type SubagentState = {
    * something if it is visible that the verifier was someone else.
    */
   model?: string;
+  /**
+   * A remark about the task itself, not about its result: right now there is exactly one —
+   * a verifier from the same family as the one who wrote the answer.
+   */
+  warning?: string;
   startedAt?: number;
   ms?: number;
   output?: string;
@@ -284,6 +290,23 @@ export function taskModelOf(raw: string | undefined): { tier?: SubagentTier; mod
 export function shortModel(model: string | undefined): string {
   if (!model) return "";
   return ` · ${model.split("/").pop() || model}`;
+}
+
+/**
+ * The family of a model: "deepinfra/zai-org/GLM-5.3-Flash:low" → "zai-org".
+ *
+ * The check is deliberately rough and it is the whole point: the judge and the author must not be
+ * one family, otherwise the judge marks its own work higher and is blind to exactly the mistakes
+ * it shares with the author. The config refuses the exact same model id (packages/service/src/config.ts),
+ * but only here are both sides known — the tier is only the intention, the model is the fact.
+ * A single-segment id ("local-model") has no family: we return null and promise nothing.
+ */
+export function modelFamily(model: string | undefined): string | null {
+  if (!model) return null;
+  const withoutLevel = (model.split(":")[0] ?? "").trim();
+  const parts = withoutLevel.split("/").filter(Boolean);
+  if (parts.length < 2) return null;
+  return parts[parts.length - 2] ?? null;
 }
 
 /**
@@ -625,7 +648,8 @@ export function renderProgress(states: SubagentState[], limits: Limits, elapsedM
   const lines = states.map((state) => {
     const where = state.status === "running" && state.activity ? ` · ${state.activity}` : "";
     const ms = state.ms === undefined ? "" : ` · ${formatSeconds(state.ms)}`;
-    return `${state.index + 1}. ${state.agent}${shortModel(state.model)} · ${STATUS_WORD[state.status]}${ms}${where}`;
+    const warn = state.warning ? `\n   ⚠ ${state.warning}` : "";
+    return `${state.index + 1}. ${state.agent}${shortModel(state.model)} · ${STATUS_WORD[state.status]}${ms}${where}${warn}`;
   });
   return [`${head}${tail ? ` ${tail[0].toUpperCase()}${tail.slice(1)}` : ""}`, ...lines].join("\n");
 }
@@ -650,7 +674,8 @@ export function renderReport(states: SubagentState[], limits: Limits, elapsedMs:
     const heading = `${state.index + 1}. ${state.agent}${shortModel(state.model)} · ${STATUS_WORD[state.status]}${state.ms === undefined ? "" : ` · ${formatSeconds(state.ms)}`}`;
     const text = state.status === "ok" ? (state.output ?? "") : (state.error ?? state.output ?? "");
     const clipped = text.length > OUTPUT_LIMIT ? `${text.slice(0, OUTPUT_HEAD)}${CLIPPED_HINT}` : text;
-    return `### ${heading}\n${clipped || "(пусто)"}`;
+    const warning = state.warning ? `\n> ⚠ ${state.warning}` : "";
+    return `### ${heading}${warning}\n${clipped || "(пусто)"}`;
   });
   return [head, ...body].join("\n\n");
 }
@@ -697,7 +722,8 @@ export default function (pi: ExtensionAPI) {
       "Отдельно про checker: это ревизор на модели другой семьи, его дело — искать ошибку в чужом выводе, а не пересказывать его.",
       "Используй его, когда ответ дорогой или ошибиться нельзя: перескажи ему проверяемое утверждение целиком (он не видит ваш разговор).",
       "Модель можно переопределить у отдельной задачи полем model: имя тира (fast, strong, check)",
-      `или явный provider/id. По умолчанию check идёт на ${DEFAULT_CHECK_MODEL} (ICARUS_MODEL_CHECK).`,
+      `или явный provider/id. Модель тира check: ${DEFAULT_CHECK_MODEL}, если ICARUS_MODEL_CHECK не задан.`,
+      "Если проверщик окажется из той же семьи, что и сам автор ответа, в отчёте будет предупреждение об этом.",
       "Субагент не может запустить субагента: вложенности нет.",
       "Каждая задача должна быть самодостаточной: ребёнок не видит ваш разговор и не знает",
       "контекста, поэтому пиши в task всё, что ему нужно (что искать, где, в каком виде вернуть).",
@@ -801,14 +827,26 @@ export default function (pi: ExtensionAPI) {
 
       // What each task will actually run: the tier may be overridden by the task itself,
       // and the model is resolved here, once, so the report and the child see the same thing.
+      /** The family of the one who answers here — that is, the author whose work gets checked. */
+      const authorFamily = modelFamily(ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined);
       const plan = requested.map((task) => {
         const base = AGENTS[agentNameOf(task.agent) ?? ""];
         const choice = taskModelOf(task.model);
         const spec = choice.tier ? { ...base, tier: choice.tier } : base;
-        return { spec, model: modelFor(spec, choice.model) };
+        const model = modelFor(spec, choice.model);
+        // The tier is the intention, the model is the fact: we warn about what actually happens.
+        // The config refuses the exactly same model id, but the same family under a different id
+        // can only be caught here, where both sides are known.
+        const verifierFamily = modelFamily(model);
+        const warning =
+          spec.tier === "check" && verifierFamily !== null && verifierFamily === authorFamily
+            ? `проверщик из той же семьи, что и автор ответа (${verifierFamily}) — это не независимая проверка`
+            : undefined;
+        return { spec, model, warning };
       });
       plan.forEach((entry, index) => {
         states[index].model = entry.model;
+        states[index].warning = entry.warning;
       });
 
       pushProgress(true);
