@@ -69,6 +69,11 @@ docker:
 # lives in packages/service/src/providers.ts and goes into the container's models.json. Here
 # only the provider name and the model id matter. V4.1-Flash is multimodal, so the same
 # model works both for working with hands and for images.
+#
+# The `check` tier is not about price but about family: it is the model that verifies someone
+# else's answer. A judge from the same family as the author rates its own work higher and misses
+# exactly the mistakes it shares with the author, so writing DeepSeek and verifying with DeepSeek
+# is a second opinion from the same person. Take another vendor: GLM, Qwen, Kimi.
 models:
   - provider: deepinfra
     id: deepseek-ai/DeepSeek-V4.1-Flash
@@ -82,6 +87,12 @@ models:
     id: deepseek-ai/DeepSeek-V4.1-Flash
     thinking: low
     tier: vision
+  # The verifier for the `check` tier of subagents. Without it the check tier falls back to
+  # zai-org/GLM-5.3-Flash (see DEFAULT_CHECK_MODEL in packages/extensions/subagent.ts).
+  - provider: deepinfra
+    id: zai-org/GLM-5.3-Flash
+    thinking: low
+    tier: check
 
 # Provider keys live in .env in the root (sample .env.example): a provider from models
 # for which a key was found there goes into auth.json inside the container by itself. Here — only
