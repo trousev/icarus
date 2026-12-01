@@ -21,6 +21,7 @@ import { changeReplyLanguage, languageOf } from '../profile.ts';
 import { subagentStatus } from '../reasoning.ts';
 import { actionForTool, THINKING_ACTION } from './chat-action.ts';
 import { GIVE_UP_REPLY, retryReaction } from './retry-notice.ts';
+import { newTurnState, pingText, retryState, type TurnState } from './turn-state.ts';
 import { mcpReauthNotice } from '../mcp/reauth.ts';
 import { speechTranscriber, type Transcriber } from '../speech.ts';
 import type { SessionRegistry } from '../sessions/registry.ts';
@@ -113,6 +114,7 @@ export const COMMANDS = [
   { command: 'help', description: 'что я умею' },
   { command: 'compact', description: 'подвести итог разговора' },
   { command: 'stop', description: 'остановить ответ' },
+  { command: 'ping', description: 'что сейчас делаю' },
   { command: 'stats', description: 'токены, деньги, контекст' },
   { command: 'clear', description: 'начать разговор с чистого листа' },
   { command: 'rename', description: 'переименовать текущий чат' },
@@ -132,6 +134,7 @@ export const BOT_COMMANDS = new Set([
   'help',
   'compact',
   'stop',
+  'ping',
   'stats',
   'clear',
   'rename',
@@ -157,6 +160,7 @@ export const HELP = [
   '/compact — подвести итог разговора, если он разросся',
   '/compact <пожелание> — то же, но с оговоркой, что важно сохранить',
   '/stop — остановиться, если я ушёл не туда',
+  '/ping — что я делаю прямо сейчас: жив ли ход и чего он ждёт',
   '/stats — сколько токенов и денег ушло и сколько занято в контексте',
   '/clear — начать разговор с чистого листа (память остаётся при мне)',
   '/rename <имя> — переименовать текущий чат',
@@ -353,6 +357,17 @@ export type TelegramBotOptions = {
 };
 
 /**
+ * Commands that go past the queue.
+ *
+ * `/stop` cancels the turn running right now — to queue behind it is to cancel nothing. `/ping`
+ * only looks at it: to wait for the turn to end is the same as not asking at all.
+ */
+export const URGENT_COMMANDS = new Set(['stop', 'ping']);
+
+/** A turn in flight: it can be interrupted, and its state is what `/ping` answers with. */
+type Turn = { interrupt: () => Promise<void>; state: TurnState };
+
+/**
  * A queue by key: messages of one chat are processed strictly in order (there's one turn at a
  * time in a pi session), while other chats don't wait for each other. A failure of one task
  * doesn't break the queue — the next one will still go after it.
@@ -395,8 +410,11 @@ export class TelegramBot {
    * Ongoing turns by chat and topic. Needed so a new message can interrupt the current turn
    * right away rather than wait its turn: in Telegram nobody stops the person from writing
    * on top, and they won't wait five minutes for subagents to answer.
+   *
+   * The same entries answer `/ping`: the state of a turn is collected here, next to the bot, and
+   * the model never learns that someone asked (see turn-state.ts).
    */
-  private turns = new Map<string, { interrupt: () => Promise<void> }>();
+  private turns = new Map<string, Turn>();
   /**
    * A topic the person just created from the general feed: the client creates the topic, and
    * the message itself arrives as a root message — see resolveThread.
@@ -574,7 +592,7 @@ export class TelegramBot {
       }
     }
 
-    const settled = command?.name === 'stop' ? task() : this.queue.add(key, task);
+    const settled = command !== null && URGENT_COMMANDS.has(command.name) ? task() : this.queue.add(key, task);
     void settled.catch((error) => log.error('телеграм: сообщение сорвалось', { error: describeTelegramError(error) }));
     return settled;
   }
@@ -705,6 +723,10 @@ export class TelegramBot {
         return say(compactText(await this.registry.compact(user, conversationId, command.args || undefined)));
       case 'stop':
         return say(stopText(await this.registry.abort(user, conversationId)));
+      case 'ping':
+        // The bot answers itself: the model doesn't learn about the question, and the turn — if it
+        // is running — doesn't even notice it (see turn-state.ts).
+        return say(pingText(this.turns.get(`${chatId}:${threadId ?? 0}`)?.state ?? null, Date.now()));
       case 'stats':
         return say(statsText(await this.registry.stats(user, conversationId)));
       case 'clear':
@@ -792,28 +814,35 @@ export class TelegramBot {
     // “choosing a sticker” during that would be a lie.
     reply.start(incoming.voice && this.transcribe ? 'record_voice' : THINKING_ACTION);
 
-    let text = incoming.text;
-    if (incoming.voice) {
-      const spoken = await this.listen(incoming.voice, reply);
-      if (spoken === null) return;
-      text = spoken;
-    }
-
     // We mark the turn before bringing up the session: the container and pi take seconds to
     // start, and a message that arrives during this must interrupt a turn that hasn't even
-    // begun yet, not queue up behind it for five minutes.
+    // begun yet, not queue up behind it for five minutes. The same entry is what `/ping` finds —
+    // including while a voice message is still being transcribed.
     const turnKey = `${message.chat.id}:${route.threadId ?? 0}`;
-    const turn = {
+    let session: PiSession | null = null;
+    const turn: Turn = {
       interrupt: async (): Promise<void> => {
-        await this.registry.interrupt(user, conversationId);
+        // Nothing has been brought up yet — there is nothing to interrupt: the new message will
+        // queue behind this turn and start right after it (see enqueue).
+        if (session) await this.registry.interrupt(user, conversationId);
       },
+      state: newTurnState(Date.now()),
     };
     this.turns.set(turnKey, turn);
     const dropTurn = (): void => {
       if (this.turns.get(turnKey) === turn) this.turns.delete(turnKey);
     };
 
-    let session: PiSession;
+    let text = incoming.text;
+    if (incoming.voice) {
+      const spoken = await this.listen(incoming.voice, reply);
+      if (spoken === null) {
+        dropTurn();
+        return;
+      }
+      text = spoken;
+    }
+
     try {
       session = await this.registry.acquire(user, conversationId);
     } catch (error) {
@@ -875,11 +904,15 @@ export class TelegramBot {
     let answer = '';
 
     const unsubscribe = session.onEvent((event) => {
+      // Whatever happened, pi just said something: from this the person sees that the turn is
+      // not scratched (see `/ping` in turn-state.ts).
+      turn.state.lastEventAt = Date.now();
       switch (event.type) {
         case 'message_update': {
           const delta = event.assistantMessageEvent as { type?: string; delta?: string } | undefined;
           if (delta?.type === 'text_delta' && delta.delta) {
             answer += delta.delta;
+            turn.state.lastEvent = 'печатает ответ';
             reply.push(delta.delta);
             // The text has gone to the person — and the indicator honestly becomes “typing”.
             reply.setAction('typing');
@@ -888,8 +921,11 @@ export class TelegramBot {
         }
         case 'tool_execution_start': {
           const args = (event.args ?? {}) as Record<string, unknown>;
+          const tool = String(event.toolName);
           toolArgs.set(String(event.toolCallId ?? ''), args);
-          reply.setAction(actionForTool(String(event.toolName)));
+          turn.state.lastEvent = `вызов ${tool}`;
+          if (tool === 'subagent') turn.state.subagents += 1;
+          reply.setAction(actionForTool(tool));
           break;
         }
         case 'tool_execution_update': {
@@ -902,6 +938,12 @@ export class TelegramBot {
         case 'auto_retry_start': {
           // The provider hiccupped and pi is repeating the request: the chat action is invisible in
           // a topic, while the reaction sits right on the person's message and grows with each try.
+          turn.state.lastEvent = 'ждёт провайдера';
+          turn.state.retry = retryState(
+            Number(event.attempt ?? 1),
+            Number(event.maxAttempts ?? 1),
+            String(event.errorMessage ?? ''),
+          );
           reactOnce = true;
           void this.react(message.chat.id, reactionTarget, retryReaction(Number(event.attempt ?? 1)));
           break;
@@ -909,6 +951,7 @@ export class TelegramBot {
         case 'auto_retry_end': {
           // The retry worked — the reaction has nothing more to say; the tries ran out — the person
           // must hear it in words, otherwise the silence reads as “Icarus died”.
+          turn.state.retry = null;
           clearReaction();
           if (event.success !== true) reply.push(GIVE_UP_REPLY);
           break;
@@ -916,6 +959,8 @@ export class TelegramBot {
         case 'tool_execution_end': {
           const tool = String(event.toolName);
           const id = String(event.toolCallId ?? '');
+          turn.state.lastEvent = `${tool} ответил`;
+          if (tool === 'subagent') turn.state.subagents = Math.max(0, turn.state.subagents - 1);
           const notice = mcpReauthNotice({
             config: this.config,
             userId: user.id,

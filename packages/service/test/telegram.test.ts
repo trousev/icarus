@@ -42,6 +42,7 @@ import {
 } from '../src/telegram/api.ts';
 import { MESSAGE_LIMIT, splitPoint } from '../src/telegram/reply.ts';
 import { retryReaction } from '../src/telegram/retry-notice.ts';
+import { QUIET, humanDuration, newTurnState, pingText, retryState } from '../src/telegram/turn-state.ts';
 import { userPaths } from '../src/config.ts';
 import { languageOf, profilePath, readProfile, writeProfile } from '../src/profile.ts';
 import { ensureChat, findChatRecord, readChats, recordTurn, renameChat, workspaceForConversation } from '../src/sessions/chats.ts';
@@ -1294,6 +1295,96 @@ test('when the retries run out, the person hears it in words, not in silence', a
 
   assert.match(chatText(state, 42), /Пытался, но не смог/, 'сдача сказана вслух, а не молчанием');
   assert.equal(state.reactions.at(-1)?.emoji, null, 'висящая реакция после сдачи не остаётся');
+});
+
+test('ping says how long the turn has been going and whose fault the silence is', () => {
+  const state = newTurnState(0);
+  state.lastEventAt = 1_000;
+  const text = pingText(state, 2 * 60_000 + 14_000);
+
+  assert.match(text, /Ход идёт 2 мин 14 с/, 'сначала — сколько всего идёт');
+  assert.match(text, /Последнее событие от pi: 2 мин 13 с назад — ход начался/);
+  assert.match(text, /Тишина идёт 2 мин 13 с/, 'долгое молчание называем честно');
+});
+
+test('ping names the provider when pi is repeating the request', () => {
+  const state = newTurnState(0);
+  state.lastEventAt = 60_000;
+  state.lastEvent = 'ждёт провайдера';
+  state.retry = retryState(2, 3, '429: Model busy, retry later');
+  state.subagents = 2;
+
+  const text = pingText(state, 75_000);
+
+  assert.match(text, /Последнее событие от pi: 15 с назад — ждёт провайдера/);
+  assert.match(text, /Провайдер тормозит: попытка 2 из 3 — 429: Model busy, retry later/);
+  assert.match(text, /Субагентов в работе: 2/);
+  assert.doesNotMatch(text, /Тишина идёт/, 'во время ретрая тишина — это не загадка, а провайдер');
+});
+
+test('a long provider error is cut down to something readable', () => {
+  const text = pingText({ ...newTurnState(0), retry: retryState(1, 3, 'x'.repeat(400)) }, 0);
+  const line = text.split('\n').find((item) => item.startsWith('🔁')) ?? '';
+  assert.ok(line.length < 200, 'в ответе не должно быть всего JSON целиком');
+  assert.match(line, /…/);
+});
+
+test('durations read like a person says them', () => {
+  assert.equal(humanDuration(0), '0 с');
+  assert.equal(humanDuration(47_000), '47 с');
+  assert.equal(humanDuration(60_000), '1 мин');
+  assert.equal(humanDuration(134_000), '2 мин 14 с');
+});
+
+test('/ping with nothing running says it is quiet', async () => {
+  const { bot, state } = makeBot();
+
+  await bot.handleUpdate(messageUpdate('/ping'));
+
+  assert.equal(chatText(state, 42), QUIET);
+  assert.doesNotMatch(chatText(state, 42), /Ход идёт/, 'нет хода — нечего и рассказывать');
+});
+
+test('/ping tells about the running turn — without waiting for it, without touching the model', async () => {
+  const listeners = new Set<(event: Record<string, unknown>) => void>();
+  let release: () => void = () => {};
+
+  const session = fakeSession([]);
+  session.onEvent = (listener) => {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  };
+  // The turn hangs like a real one with subagents in flight: exactly what `/ping` is for.
+  session.prompt = async (text) => {
+    session.prompts.push(text);
+    session.busy = true;
+    for (const listener of listeners) {
+      listener({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'bash', args: { command: 'ls' } });
+    }
+    await new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    session.busy = false;
+    for (const listener of listeners) listener({ type: 'agent_settled' });
+  };
+
+  const { bot, calls, state } = makeBot({ session });
+  const turn = bot.enqueue(messageUpdate('привет'));
+  for (let i = 0; i < 100 && session.prompts.length === 0; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.deepEqual(session.prompts, ['привет'], 'ход должен начаться');
+
+  await bot.handleUpdate(messageUpdate('/ping'));
+
+  const text = chatText(state, 42);
+  assert.match(text, /Ход идёт/, 'ход виден, хотя он ещё не закончился');
+  assert.match(text, /вызов bash/, 'видно, на чём ход стоит');
+  assert.deepEqual(session.prompts, ['привет'], 'команда не тратит ход модели');
+  assert.equal(calls.filter((call) => call.command === 'interrupt').length, 0, '/ping не прерывает ход');
+
+  release();
+  await turn;
 });
 
 test('a turn failure is shown to the person as a reply, not silence', async () => {
