@@ -73,7 +73,9 @@ docker:
 # The `check` tier is not about price but about family: it is the model that verifies someone
 # else's answer. A judge from the same family as the author rates its own work higher and misses
 # exactly the mistakes it shares with the author, so writing DeepSeek and verifying with DeepSeek
-# is a second opinion from the same person. Take another vendor: GLM, Qwen, Kimi.
+# is a second opinion from the same person. Take another vendor: GLM, Qwen, Kimi. A tier is one
+# model: two models on the same tier will not be accepted — in the container a tier is a single
+# variable, and the second model would silently overwrite the first.
 models:
   - provider: deepinfra
     id: deepseek-ai/DeepSeek-V4.1-Flash

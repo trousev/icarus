@@ -22,6 +22,7 @@ import register, {
   buildChildArgs,
   extensionFilesOf,
   isSubagentProcess,
+  modelFamily,
   rememberAction,
   renderProgress,
   renderReport,
@@ -101,6 +102,16 @@ function peakFromLog(file: string): number {
     }
   }
   return peak;
+}
+
+/**
+ * The model a child was launched with. Not `args[args.indexOf('--model') + 1]`: when the flag is
+ * missing, the index of -1 quietly turns into args[0] and the check compares with `--mode`.
+ */
+function modelOf(args: string[] | undefined): string {
+  const index = (args ?? []).indexOf('--model');
+  assert.ok(index !== -1, `в аргументах ребёнка нет --model: ${(args ?? []).join(' ')}`);
+  return (args ?? [])[index + 1] ?? '';
 }
 
 function readLog(file: string): Array<{ event: string; args?: string[]; depth?: string | null }> {
@@ -202,7 +213,7 @@ test('the checker does not fall back onto the family that wrote the answer', asy
       );
 
       const log = readLog(fake.log).filter((entry) => entry.event === 'start');
-      const model = (log[0]?.args ?? [])[(log[0]?.args?.indexOf('--model') ?? -2) + 1];
+      const model = modelOf(log[0]?.args);
       assert.equal(model, DEFAULT_CHECK_MODEL, 'у тира проверки своя переменная и свой дефолт');
       assert.ok(!model?.includes('eepSeek'), 'проверка своей же моделью — не проверка');
       assert.match(result.content[0].text, /GLM-5\.3-Flash/, 'в отчёте видно, кто проверял');
@@ -231,7 +242,7 @@ test('ICARUS_MODEL_CHECK beats the built-in verifier', async () => {
         { cwd: os.tmpdir(), model: { provider: 'p', id: 'm' } },
       );
       const log = readLog(fake.log).filter((entry) => entry.event === 'start');
-      assert.equal((log[0]?.args ?? [])[(log[0]?.args?.indexOf('--model') ?? -2) + 1], 'deepinfra/Qwen/Qwen3.5-397B-A17B:low');
+      assert.equal(modelOf(log[0]?.args), 'deepinfra/Qwen/Qwen3.5-397B-A17B:low');
     },
   );
 });
@@ -264,7 +275,7 @@ test('a task can be sent to another model: by the name of a tier or by an explic
 
       const models = readLog(fake.log)
         .filter((entry) => entry.event === 'start')
-        .map((entry) => (entry.args ?? [])[(entry.args?.indexOf('--model') ?? -2) + 1]);
+        .map((entry) => modelOf(entry.args));
       assert.deepEqual(models, [
         'deepinfra/deepseek-ai/DeepSeek-V4.1-Flash:low',
         DEFAULT_CHECK_MODEL,
@@ -284,6 +295,53 @@ test('an unparsable model is a refusal: nobody is launched on a guess', async ()
     { cwd: os.tmpdir(), model: { provider: 'p', id: 'm' } },
   );
   assert.match(result.content[0].text, /модель «гпт-5»/);
+});
+
+test('the family of a model is read off the id: the provider prefix is not part of it', () => {
+  assert.equal(modelFamily('deepinfra/zai-org/GLM-5.3-Flash:low'), 'zai-org');
+  assert.equal(modelFamily('deepinfra/deepseek-ai/DeepSeek-V4.1-Flash:medium'), 'deepseek-ai');
+  assert.equal(modelFamily('zai-org/GLM-5.3-Flash'), 'zai-org', 'без провайдера id тоже разбирается');
+  assert.equal(modelFamily('local-model'), null, 'у односегментного id семьи нет — и не выдумываем');
+  assert.equal(modelFamily(undefined), null);
+});
+
+test('a verifier from the author’s own family is named out loud in the report', async () => {
+  const fake = fakePi();
+  await withEnv(
+    {
+      ICARUS_SUBAGENT_PI: fake.file,
+      FAKE_PI_LOG: fake.log,
+      // A DeepSeek verifier for a DeepSeek author: the config may allow the id, but it is not a check.
+      ICARUS_MODEL_CHECK: 'deepinfra/deepseek-ai/DeepSeek-V4.1-Flash:high',
+    },
+    async () => {
+      const tool = loadTool();
+      const result = await tool.execute(
+        'call-family',
+        { tasks: [{ agent: 'checker', task: 'проверь утверждение' }] },
+        undefined,
+        undefined,
+        { cwd: os.tmpdir(), model: { provider: 'deepinfra', id: 'deepseek-ai/DeepSeek-V4.1-Flash' } },
+      );
+      assert.match(result.content[0].text, /из той же семьи/);
+      assert.match(result.content[0].text, /deepseek-ai/);
+    },
+  );
+});
+
+test('a verifier from another family is not warned about: GLM reads after DeepSeek calmly', async () => {
+  const fake = fakePi();
+  await withEnv({ ICARUS_SUBAGENT_PI: fake.file, FAKE_PI_LOG: fake.log }, async () => {
+    const tool = loadTool();
+    const result = await tool.execute(
+      'call-family-ok',
+      { tasks: [{ agent: 'checker', task: 'проверь утверждение' }] },
+      undefined,
+      undefined,
+      { cwd: os.tmpdir(), model: { provider: 'deepinfra', id: 'deepseek-ai/DeepSeek-V4.1-Flash' } },
+    );
+    assert.ok(!/той же семьи/.test(result.content[0].text), 'предупреждение не должно быть дежурным');
+  });
 });
 
 test('the worker gets everything: built-in tools, search, time and the panel', () => {

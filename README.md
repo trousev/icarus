@@ -708,8 +708,8 @@ itself and returns only the conclusion. The parent pays for the result, not for 
   deliberately not given to the worker: their names
   come from servers dynamically, and a subagent with access to the home is someone else's buttons, not "another pair of hands".
   The model for a child is taken by level:
-  `ICARUS_MODEL_FAST` / `ICARUS_MODEL_STRONG` — the service puts them into the container itself from `models`, so
-  the levels do not have to be duplicated in `env`.
+  `ICARUS_MODEL_FAST` / `ICARUS_MODEL_STRONG` / `ICARUS_MODEL_CHECK` — the service puts them into
+  the container itself from `models`, so the levels do not have to be duplicated in `env`.
 - **Verification is a different family.** The `check` tier is not a third price tag but a third vendor:
   a judge from the generator's family rates its own answers higher and — worse — is blind to exactly
   the mistakes it shares with the author. So the check tier has its own variable
@@ -717,6 +717,11 @@ itself and returns only the conclusion. The parent pays for the result, not for 
   DeepSeek and verifying on DeepSeek is a second opinion from the same person. The tier is set in
   `config.yaml` like the others (`tier: check`), and in the report the model is visible next to the
   role — a verification is worth something only when it is clear that the verifier was someone else.
+  The rule is a mechanism, not a wish: the config refuses the same model id on both sides (the
+  author is `fast`/`strong`) and refuses two models on one tier — the second would silently
+  overwrite the first in `ICARUS_MODEL_<TIER>`. A family match under different ids is caught at
+  run time, where both models are known: the report then says outright that the verifier is of the
+  author's family.
 - **The model can be chosen per task.** Any task may carry `model`: a tier by name
   (`fast`, `strong`, `check`) or an explicit `provider/id`. Tiers are what is wanted in practice —
   ids change, and a hardcoded id in a task text is a way to get a long-forgotten id in six months;
