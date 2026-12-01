@@ -63,6 +63,16 @@ const DEEPINFRA_CATALOG: Record<string, Partial<ModelMeta>> = {
     maxTokens: 65536,
     cost: { input: 0.75, output: 2.4, cacheRead: 0.14, cacheWrite: 0.75 },
   },
+  // The verifier for the `check` tier: another family, so that the judge is not the author.
+  // Prices are the list ones: pi shows costs from them, and the discount is temporary.
+  'zai-org/GLM-5.3-Flash': {
+    name: 'GLM 5.3 Flash',
+    input: ['text', 'image'],
+    reasoning: true,
+    contextWindow: 1048576,
+    maxTokens: 65536,
+    cost: { input: 0.15, output: 0.5, cacheRead: 0.03, cacheWrite: 0.15 },
+  },
 };
 
 /**

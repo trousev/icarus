@@ -703,11 +703,25 @@ itself and returns only the conclusion. The parent pays for the result, not for 
 - **Roles.** `scout` — fast, reads files and looks at directories; `researcher` — web search, reading
   pages and files (`read`, `find`, `ls`); `worker` — everything Icarus has: eight built-in
   pi tools (including `grep`/`find`/`ls`, which are not in pi's default set),
-  web search, time and the panel link. MCP tools are deliberately not given to the worker: their names
+  web search, time and the panel link; `checker` — the independent verifier: it is given someone else's
+  claim, fragment or plan and looks for the mistake in it rather than agreeing with it. MCP tools are
+  deliberately not given to the worker: their names
   come from servers dynamically, and a subagent with access to the home is someone else's buttons, not "another pair of hands".
   The model for a child is taken by level:
   `ICARUS_MODEL_FAST` / `ICARUS_MODEL_STRONG` — the service puts them into the container itself from `models`, so
   the levels do not have to be duplicated in `env`.
+- **Verification is a different family.** The `check` tier is not a third price tag but a third vendor:
+  a judge from the generator's family rates its own answers higher and — worse — is blind to exactly
+  the mistakes it shares with the author. So the check tier has its own variable
+  `ICARUS_MODEL_CHECK` and its own default (`zai-org/GLM-5.3-Flash` on DeepInfra): writing on
+  DeepSeek and verifying on DeepSeek is a second opinion from the same person. The tier is set in
+  `config.yaml` like the others (`tier: check`), and in the report the model is visible next to the
+  role — a verification is worth something only when it is clear that the verifier was someone else.
+- **The model can be chosen per task.** Any task may carry `model`: a tier by name
+  (`fast`, `strong`, `check`) or an explicit `provider/id`. Tiers are what is wanted in practice —
+  ids change, and a hardcoded id in a task text is a way to get a long-forgotten id in six months;
+  the explicit one remains for one-off comparisons. The escalation extension is not touched by this:
+  it lives with its own three levels (see `packages/extensions/escalation.ts`).
 - **Everything is visible.** In the web chat, under the `SUBAGENTS` step is a live list of children: who is working, what they are doing, who is
   queued, who crashed and why; after the turn it remains in the history. In Telegram the status line shows
   "⚙ agents 2/5 · researcher: web_search: amazon.ie".
@@ -730,6 +744,9 @@ env:
   ICARUS_SUBAGENT_TASK_TIMEOUT_MS: '300000'  # one task: longer — timeout
   ICARUS_SUBAGENT_BUDGET_MS: '900000'     # whole call: longer — the rest of the queue is skipped
 ```
+
+The model of the `check` tier can also be overridden in `env:` — `ICARUS_MODEL_CHECK` beats both
+`models` in `config.yaml` and the built-in default.
 
 The default command for launching a child is `pi` from `PATH`; `ICARUS_SUBAGENT_PI` overrides it if in
 the image the binary is named differently. The extension code is `packages/extensions/subagent.ts`; the service copies

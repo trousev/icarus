@@ -13,6 +13,7 @@ import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import register, {
   AGENTS,
   ALL_TOOLS,
+  DEFAULT_CHECK_MODEL,
   DEFAULT_CONCURRENCY,
   DEFAULT_MAX_TASKS,
   DEPTH_ENV,
@@ -27,6 +28,7 @@ import register, {
   resolveLimits,
   runPool,
   snapshot,
+  taskModelOf,
   type SubagentState,
 } from '../../extensions/subagent.ts';
 
@@ -35,7 +37,7 @@ type ToolDefinition = {
   name: string;
   execute: (
     toolCallId: string,
-    params: { tasks?: Array<{ agent: string; task: string }>; concurrency?: number },
+    params: { tasks?: Array<{ agent: string; task: string; model?: string }>; concurrency?: number },
     signal: AbortSignal | undefined,
     onUpdate: ((partial: ToolResult) => void) | undefined,
     ctx: { cwd: string; model?: { provider: string; id: string } },
@@ -141,7 +143,7 @@ test('the agent name is case-insensitive, a foreign name does not pass', () => {
   assert.equal(agentNameOf('Scout'), 'scout');
   assert.equal(agentNameOf(' RESEARCHER '), 'researcher');
   assert.equal(agentNameOf('хакер'), null);
-  assert.deepEqual(Object.keys(AGENTS).sort(), ['researcher', 'scout', 'worker']);
+  assert.deepEqual(Object.keys(AGENTS).sort(), ['checker', 'researcher', 'scout', 'worker']);
 });
 
 test('the tool does not appear inside a subagent', () => {
@@ -171,6 +173,117 @@ test("the child's arguments: its own tools, no foreign extensions and no nesting
   assert.equal(at('--append-system-prompt'), '/tmp/system.md');
   assert.ok(args.includes('--no-session'), 'своей сессии ребёнку не надо');
   assert.ok(!args.includes('--no-skills'), 'скиллами ребёнок пользуется: ими и работают задачи');
+});
+
+test('the model of a task: a tier by name or an explicit provider/id', () => {
+  assert.deepEqual(taskModelOf(undefined), {}, 'без поля модель берётся по тиру роли');
+  assert.deepEqual(taskModelOf('  '), {});
+  assert.deepEqual(taskModelOf(' check '), { tier: 'check' });
+  assert.deepEqual(taskModelOf('Strong'), { tier: 'strong' }, 'имя тира — регистронезависимо');
+  assert.deepEqual(taskModelOf('deepinfra/zai-org/GLM-5.3-Flash:low'), {
+    model: 'deepinfra/zai-org/GLM-5.3-Flash:low',
+  });
+  assert.match(taskModelOf('гпт-5').error ?? '', /тир/, 'чужое значение — отказ, а не догадка');
+});
+
+test('the checker does not fall back onto the family that wrote the answer', async () => {
+  const fake = fakePi();
+  const saved = process.env.ICARUS_MODEL_CHECK;
+  delete process.env.ICARUS_MODEL_CHECK;
+  try {
+    await withEnv({ ICARUS_SUBAGENT_PI: fake.file, FAKE_PI_LOG: fake.log, FAKE_PI_TEXT: 'ошибок нет' }, async () => {
+      const tool = loadTool();
+      const result = await tool.execute(
+        'call-check',
+        { tasks: [{ agent: 'checker', task: 'проверь утверждение' }] },
+        undefined,
+        undefined,
+        { cwd: os.tmpdir(), model: { provider: 'deepinfra', id: 'deepseek-ai/DeepSeek-V4.1-Flash' } },
+      );
+
+      const log = readLog(fake.log).filter((entry) => entry.event === 'start');
+      const model = (log[0]?.args ?? [])[(log[0]?.args?.indexOf('--model') ?? -2) + 1];
+      assert.equal(model, DEFAULT_CHECK_MODEL, 'у тира проверки своя переменная и свой дефолт');
+      assert.ok(!model?.includes('eepSeek'), 'проверка своей же моделью — не проверка');
+      assert.match(result.content[0].text, /GLM-5\.3-Flash/, 'в отчёте видно, кто проверял');
+    });
+  } finally {
+    if (saved === undefined) delete process.env.ICARUS_MODEL_CHECK;
+    else process.env.ICARUS_MODEL_CHECK = saved;
+  }
+});
+
+test('ICARUS_MODEL_CHECK beats the built-in verifier', async () => {
+  const fake = fakePi();
+  await withEnv(
+    {
+      ICARUS_SUBAGENT_PI: fake.file,
+      FAKE_PI_LOG: fake.log,
+      ICARUS_MODEL_CHECK: 'deepinfra/Qwen/Qwen3.5-397B-A17B:low',
+    },
+    async () => {
+      const tool = loadTool();
+      await tool.execute(
+        'call-check-env',
+        { tasks: [{ agent: 'checker', task: 'проверь' }] },
+        undefined,
+        undefined,
+        { cwd: os.tmpdir(), model: { provider: 'p', id: 'm' } },
+      );
+      const log = readLog(fake.log).filter((entry) => entry.event === 'start');
+      assert.equal((log[0]?.args ?? [])[(log[0]?.args?.indexOf('--model') ?? -2) + 1], 'deepinfra/Qwen/Qwen3.5-397B-A17B:low');
+    },
+  );
+});
+
+test('a task can be sent to another model: by the name of a tier or by an explicit id', async () => {
+  const fake = fakePi();
+  await withEnv(
+    {
+      ICARUS_SUBAGENT_PI: fake.file,
+      FAKE_PI_LOG: fake.log,
+      ICARUS_MODEL_FAST: 'deepinfra/deepseek-ai/DeepSeek-V4.1-Flash:low',
+    },
+    async () => {
+      const tool = loadTool();
+      await tool.execute(
+        'call-model',
+        {
+          // One lane: the order of the children in the log then equals the order of the tasks.
+          concurrency: 1,
+          tasks: [
+            { agent: 'scout', task: 'по тиру роли' },
+            { agent: 'scout', task: 'на проверщика', model: 'check' },
+            { agent: 'scout', task: 'на явную модель', model: 'deepinfra/zai-org/GLM-5.3-Flash:high' },
+          ],
+        },
+        undefined,
+        undefined,
+        { cwd: os.tmpdir(), model: { provider: 'p', id: 'm' } },
+      );
+
+      const models = readLog(fake.log)
+        .filter((entry) => entry.event === 'start')
+        .map((entry) => (entry.args ?? [])[(entry.args?.indexOf('--model') ?? -2) + 1]);
+      assert.deepEqual(models, [
+        'deepinfra/deepseek-ai/DeepSeek-V4.1-Flash:low',
+        DEFAULT_CHECK_MODEL,
+        'deepinfra/zai-org/GLM-5.3-Flash:high',
+      ]);
+    },
+  );
+});
+
+test('an unparsable model is a refusal: nobody is launched on a guess', async () => {
+  const tool = loadTool();
+  const result = await tool.execute(
+    'id',
+    { tasks: [{ agent: 'scout', task: 'смотреть', model: 'гпт-5' }] },
+    undefined,
+    undefined,
+    { cwd: os.tmpdir(), model: { provider: 'p', id: 'm' } },
+  );
+  assert.match(result.content[0].text, /модель «гпт-5»/);
 });
 
 test('the worker gets everything: built-in tools, search, time and the panel', () => {

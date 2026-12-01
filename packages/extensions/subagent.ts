@@ -68,8 +68,33 @@ const ACTION_LIMIT = 10;
 /** A long query or URL in an action line must not stretch the details. */
 const ACTION_CHARS = 160;
 
-/** Model for a task: the cheap one or the better one. The service hands out the tiers. */
-export type SubagentTier = "fast" | "strong";
+/**
+ * Model for a task: the cheap one, the better one, or the foreign one.
+ *
+ * "check" is not a third price tag but a third family. A judge from the generator's family
+ * rates its own answers higher and — worse — is blind to exactly the mistakes it shares with
+ * the author. So the check tier must not be a DeepSeek model as long as DeepSeek writes;
+ * hence both its own variable and its own default below.
+ */
+export type SubagentTier = "fast" | "strong" | "check";
+
+/**
+ * Which variable holds the model of a tier (`env:` in the container config).
+ * The check tier is deliberately a separate variable: escalation and independent verification
+ * are different jobs, and swapping one model for both at once is a crude way to do it.
+ */
+const TIER_ENV: Record<SubagentTier, string> = {
+  fast: "ICARUS_MODEL_FAST",
+  strong: "ICARUS_MODEL_STRONG",
+  check: "ICARUS_MODEL_CHECK",
+};
+
+/**
+ * The verifier to use when nobody set ICARUS_MODEL_CHECK. A default is warranted here:
+ * verification with the parent's own model is not verification, it is a second opinion from the
+ * same person, so a silent fallback onto DeepSeek would quietly undo the whole point.
+ */
+export const DEFAULT_CHECK_MODEL = "deepinfra/zai-org/GLM-5.3-Flash";
 
 export type SubagentSpec = {
   /** Name by which the model calls the agent. */
@@ -151,6 +176,25 @@ export const AGENTS: Readonly<Record<string, SubagentSpec>> = {
     ].join(" "),
     tier: "fast",
   },
+  checker: {
+    name: "checker",
+    label: "независимо проверяет чужой вывод — идёт на модели другой семьи",
+    tools: ["read", "grep", "find", "ls", "web_search", "web_fetch"],
+    extensions: ["web-search.ts"],
+    systemPrompt: [
+      "Ты — ревизор Икара. Тебе дают чужое утверждение, фрагмент текста, план или код,",
+      "и твоя работа — не согласиться с автором, а найти, где он неправ.",
+      "Проверяй по существу: числа, факты, имена, даты, логические выводы, пропущенные условия.",
+      "Что можешь проверить внешне — проверь (поиск, страницы), но не выдумывай подтверждений:",
+      "если источник не открывал, так и скажи.",
+      "Не переписывай работу за автором и не хвали его: сначала вердикт одной строкой",
+      "(подтверждаю / есть ошибки / не могу проверить), потом список конкретных замечаний",
+      "с местом и причиной. Если ошибок не нашёл — скажи об этом прямо, не изобретай их ради важности.",
+      "Если проверяешь файл или код — смотри файл целиком, а не только присланный кусок.",
+      "Пиши сжато и по-русски: вердикт и замечания, без пересказа проверяемого текста.",
+    ].join(" "),
+    tier: "check",
+  },
   worker: {
     name: "worker",
     label: "всё: файлы, правки, команды, веб-поиск, время",
@@ -194,6 +238,11 @@ export type SubagentState = {
    * number the panel would say "10 actions" even if the child went out fifty times.
    */
   actionsTotal?: number;
+  /**
+   * The model this task actually went to. Shown in the report: a verification is only worth
+   * something if it is visible that the verifier was someone else.
+   */
+  model?: string;
   startedAt?: number;
   ms?: number;
   output?: string;
@@ -215,6 +264,26 @@ function numberFrom(value: string | undefined, fallback: number): number {
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max);
+}
+
+/**
+ * The model asked for in a task: a tier by name (fast/strong/check) or an explicit provider/id.
+ * Tiers are what we want in practice — ids change, and hardcoding them in task text is a way to
+ * get a long-forgotten model id in six months. The explicit id is left for one-off comparisons.
+ */
+export function taskModelOf(raw: string | undefined): { tier?: SubagentTier; model?: string; error?: string } {
+  const value = (raw ?? "").trim();
+  if (!value) return {};
+  const lower = value.toLowerCase();
+  if (lower === "fast" || lower === "strong" || lower === "check") return { tier: lower };
+  if (/^[a-z0-9._-]+\/.+/i.test(value)) return { model: value };
+  return { error: `модель «${value}» не понимаю: нужно либо имя тира (fast, strong, check), либо явный provider/id` };
+}
+
+/** The tail of a model id for the report: "zai-org/GLM-5.3-Flash" is just noise there. */
+export function shortModel(model: string | undefined): string {
+  if (!model) return "";
+  return ` · ${model.split("/").pop() || model}`;
 }
 
 /**
@@ -556,7 +625,7 @@ export function renderProgress(states: SubagentState[], limits: Limits, elapsedM
   const lines = states.map((state) => {
     const where = state.status === "running" && state.activity ? ` · ${state.activity}` : "";
     const ms = state.ms === undefined ? "" : ` · ${formatSeconds(state.ms)}`;
-    return `${state.index + 1}. ${state.agent} · ${STATUS_WORD[state.status]}${ms}${where}`;
+    return `${state.index + 1}. ${state.agent}${shortModel(state.model)} · ${STATUS_WORD[state.status]}${ms}${where}`;
   });
   return [`${head}${tail ? ` ${tail[0].toUpperCase()}${tail.slice(1)}` : ""}`, ...lines].join("\n");
 }
@@ -578,7 +647,7 @@ export function renderReport(states: SubagentState[], limits: Limits, elapsedMs:
     ok === states.length ? "Все дошли." : `Готово ${ok}, без результата ${failed}.`,
   ].join(" ");
   const body = states.map((state) => {
-    const heading = `${state.index + 1}. ${state.agent} · ${STATUS_WORD[state.status]}${state.ms === undefined ? "" : ` · ${formatSeconds(state.ms)}`}`;
+    const heading = `${state.index + 1}. ${state.agent}${shortModel(state.model)} · ${STATUS_WORD[state.status]}${state.ms === undefined ? "" : ` · ${formatSeconds(state.ms)}`}`;
     const text = state.status === "ok" ? (state.output ?? "") : (state.error ?? state.output ?? "");
     const clipped = text.length > OUTPUT_LIMIT ? `${text.slice(0, OUTPUT_HEAD)}${CLIPPED_HINT}` : text;
     return `### ${heading}\n${clipped || "(пусто)"}`;
@@ -625,6 +694,10 @@ export default function (pi: ExtensionAPI) {
       `Задачи выполняются очередью, одновременно не больше ${limits.concurrency}` +
         " (настраивается ICARUS_SUBAGENT_CONCURRENCY, потолок 8).",
       `Агенты: ${agentsLine()}.`,
+      "Отдельно про checker: это ревизор на модели другой семьи, его дело — искать ошибку в чужом выводе, а не пересказывать его.",
+      "Используй его, когда ответ дорогой или ошибиться нельзя: перескажи ему проверяемое утверждение целиком (он не видит ваш разговор).",
+      "Модель можно переопределить у отдельной задачи полем model: имя тира (fast, strong, check)",
+      `или явный provider/id. По умолчанию check идёт на ${DEFAULT_CHECK_MODEL} (ICARUS_MODEL_CHECK).`,
       "Субагент не может запустить субагента: вложенности нет.",
       "Каждая задача должна быть самодостаточной: ребёнок не видит ваш разговор и не знает",
       "контекста, поэтому пиши в task всё, что ему нужно (что искать, где, в каком виде вернуть).",
@@ -641,6 +714,12 @@ export default function (pi: ExtensionAPI) {
           task: Type.String({
             description: "Самодостаточное задание: что сделать и в каком виде вернуть результат",
           }),
+          model: Type.Optional(
+            Type.String({
+              description:
+                "Модель этой задачи: тир (fast, strong, check) или явный provider/id. По умолчанию — тир роли",
+            }),
+          ),
         }),
         { description: `Задачи (до ${limits.maxTasks}); порядок сохраняется, лишние ждут в очереди` },
       ),
@@ -654,7 +733,12 @@ export default function (pi: ExtensionAPI) {
       const requested = (params.tasks ?? []).map((task) => ({
         agent: String(task.agent ?? ""),
         task: String(task.task ?? "").trim(),
+        model: task.model === undefined ? undefined : String(task.model),
       }));
+
+      // The model is parsed before anything is launched: an unparsable one is a typo in the
+      // call, and a typo must fail the call, not a child in the middle of the queue.
+      const choices = requested.map((task) => taskModelOf(task.model));
 
       const problems: string[] = [];
       if (requested.length === 0) problems.push("не передано ни одной задачи");
@@ -664,6 +748,7 @@ export default function (pi: ExtensionAPI) {
       requested.forEach((task, index) => {
         if (!agentNameOf(task.agent)) problems.push(`задача ${index + 1}: нет агента «${task.agent}»`);
         if (!task.task) problems.push(`задача ${index + 1}: пустое задание`);
+        if (choices[index].error) problems.push(`задача ${index + 1}: ${choices[index].error}`);
       });
       if (problems.length > 0) {
         return {
@@ -704,18 +789,32 @@ export default function (pi: ExtensionAPI) {
         });
       };
 
-      const modelFor = (spec: SubagentSpec): string | undefined => {
-        const key = spec.tier === "strong" ? "ICARUS_MODEL_STRONG" : "ICARUS_MODEL_FAST";
-        const fromEnv = process.env[key]?.trim();
+      const modelFor = (spec: SubagentSpec, override?: string): string | undefined => {
+        if (override) return override;
+        const fromEnv = process.env[TIER_ENV[spec.tier]]?.trim();
         if (fromEnv) return fromEnv;
+        // A verifier must not silently become the same family as the author.
+        if (spec.tier === "check") return DEFAULT_CHECK_MODEL;
         // Not set in the container — we take the parent's model, it works for sure.
         return ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
       };
 
+      // What each task will actually run: the tier may be overridden by the task itself,
+      // and the model is resolved here, once, so the report and the child see the same thing.
+      const plan = requested.map((task) => {
+        const base = AGENTS[agentNameOf(task.agent) ?? ""];
+        const choice = taskModelOf(task.model);
+        const spec = choice.tier ? { ...base, tier: choice.tier } : base;
+        return { spec, model: modelFor(spec, choice.model) };
+      });
+      plan.forEach((entry, index) => {
+        states[index].model = entry.model;
+      });
+
       pushProgress(true);
       await runPool(states.length, effective.concurrency, async (index) => {
         const state = states[index];
-        const spec = AGENTS[state.agent];
+        const spec = plan[index].spec;
         if (controller.signal.aborted) {
           state.status = "aborted";
           return;
@@ -742,7 +841,7 @@ export default function (pi: ExtensionAPI) {
           result = await runChild({
             spec,
             task: state.task,
-            model: modelFor(spec),
+            model: plan[index].model,
             cwd: ctx.cwd,
             signal: controller.signal,
             timeoutMs: limits.taskTimeoutMs,

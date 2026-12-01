@@ -456,6 +456,14 @@ test('an unknown tier on a model is an error', () => {
   assert.throws(() => loadConfig(file, {}), /tier/);
 });
 
+test('the check tier is a legitimate tier: the verifier is chosen by config like the rest', () => {
+  const file = writeConfig(
+    'apiKey: token\nmodels: [{ provider: deepinfra, id: zai-org/GLM-5.3-Flash, tier: check }]\nusers: [probe]\n',
+  );
+  const config = loadConfig(file, {});
+  assert.equal(config.models[0]?.tier, 'check');
+});
+
 
 
 test('broken YAML explains that the file cannot be parsed', () => {

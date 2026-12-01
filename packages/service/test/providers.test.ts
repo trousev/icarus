@@ -100,6 +100,16 @@ test('an unfamiliar DeepInfra model gets cautious defaults, not invented prices'
   assert.equal(model?.cost, undefined);
 });
 
+test('the verifier of the check tier is described for real: seeing, thinking and priced', () => {
+  const { providers } = parse([{ provider: PROVIDER, id: 'zai-org/GLM-5.3-Flash', thinking: 'low', tier: 'check' }]);
+  const model = providers[PROVIDER].models?.[0];
+
+  assert.equal(model?.id, 'zai-org/GLM-5.3-Flash');
+  assert.deepEqual(model?.input, ['text', 'image']);
+  assert.equal(model?.reasoning, true, 'без reasoning thinking из config.yaml ничего не делает');
+  assert.ok((model?.cost?.input ?? 0) > 0, 'цены проверщика нужны: он тратит деньги как все');
+});
+
 test('we do not rewrite pi built-in providers', () => {
   const { providers } = parse([
     { provider: 'google', id: 'gemini-flash', tier: 'fast' },

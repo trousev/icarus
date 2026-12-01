@@ -25,7 +25,11 @@ export type ModelConfig = {
   provider: string;
   id: string;
   thinking?: string;
-  tier?: 'fast' | 'strong' | 'vision';
+  /**
+   * Which job the model is for. `check` is not a price tag but another family: a verifier must
+   * not be the same model that wrote the answer (see packages/extensions/subagent.ts).
+   */
+  tier?: 'fast' | 'strong' | 'vision' | 'check';
 };
 
 /** MCP server description: the same format that pi-mcp-extension reads. */
@@ -442,7 +446,7 @@ function parseAuth(value: unknown, env: NodeJS.ProcessEnv, models: ModelConfig[]
   return { ...detectAuth(models, env), ...explicit };
 }
 
-const TIERS: Array<NonNullable<ModelConfig['tier']>> = ['fast', 'strong', 'vision'];/**
+const TIERS: Array<NonNullable<ModelConfig['tier']>> = ['fast', 'strong', 'vision', 'check'];/**
  * Maple directory: it's mounted by itself, it's no longer set with a separate mount in the config.
  * Empty or relative — an error: the path must be the same inside and outside.
  */

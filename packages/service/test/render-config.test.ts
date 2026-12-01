@@ -52,7 +52,11 @@ test('people, port and key come from the environment, the rest — from the exam
     config.users.map((user) => user.id),
     ['trousev', 'vita', 'julia'],
   );
-  assert.equal(config.models.length, 3, 'модели из примера не потерялись');
+  assert.equal(config.models.length, 4, 'модели из примера не потерялись');
+  assert.ok(
+    config.models.some((model) => model.tier === 'check'),
+    'в примере есть проверщик: без него тир check поедет на встроенный дефолт',
+  );
   assert.deepEqual(config.env, {
     ICARUS_EXTRACT_AFTER_MS: '20000',
     ICARUS_EXTRACT_MODEL: 'deepinfra/deepseek-ai/DeepSeek-V4.1-Flash',
