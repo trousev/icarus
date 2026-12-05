@@ -1,0 +1,32 @@
+# Стек для локальной разработки. Инсталляция добавляет к нему контейнеры pi —
+# соберём их, когда до service дойдёт очередь.
+#
+#   ./script/update
+#   ./script/server
+#
+# Порт базы — нарочно не 5432 (см. ниже); меняется ICARUS_PG_PORT в обоих файлах.
+
+services:
+  postgres:
+    # pgvector в образе: CREATE EXTENSION vector из миграции работает из коробки.
+    image: pgvector/pgvector:pg18
+    environment:
+      POSTGRES_USER: icarus
+      POSTGRES_PASSWORD: icarus
+      POSTGRES_DB: icarus
+    ports:
+      # Только localhost и нарочно не 5432: на стандартном порту может оказаться
+      # PostgreSQL из пакета, и тогда непонятно, к какой базе мы подключились.
+      - "127.0.0.1:${ICARUS_PG_PORT:-55432}:5432"
+    volumes:
+      # С 18-й версии образ кладёт данные в подкаталог, поэтому монтируется
+      # родительский /var/lib/postgresql (см. docker-library/postgres#1259).
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U icarus -d icarus"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  pgdata:

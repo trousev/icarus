@@ -1,0 +1,4 @@
+# Куда ts-rs пишет типы для панели. `relative = true` — от корня воркспейса,
+# поэтому путь одинаков и в CI, и локально.
+[env]
+TS_RS_EXPORT_DIR = { value = "web/src/bindings", relative = true }

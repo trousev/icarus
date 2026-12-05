@@ -1,0 +1,18 @@
+[package]
+name = "icarus"
+description = "Self-hosted shared AI harness: сервис"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1"
+axum = "0.8.9"
+icarus-core = { path = "../icarus-core" }
+mime_guess = "2"
+rust-embed = "8.14"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros"] }
+tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "net", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

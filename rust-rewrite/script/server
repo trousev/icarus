@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# Dev-окружение: PostgreSQL в контейнере, сервис на Rust и Vite с панелью.
+#
+#   ./script/server
+#
+# Ctrl+C гасит всё: Vite, сервис и контейнер с базой. Данные остаются в томе.
+# Повторный запуск начинается с уборки хвостов прошлого (контейнер и наши процессы на портах).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+# Порт базы — нарочно не 5432: на стандартном может оказаться PostgreSQL из пакета,
+# и тогда непонятно, к какой базе мы вообще подключились. Меняется и здесь, и в compose.yaml
+# одной переменной.
+PG_PORT="${ICARUS_PG_PORT:-55432}"
+API_PORT=8080
+WEB_PORT=5173
+DATABASE_URL="postgres://icarus:icarus@127.0.0.1:${PG_PORT}/icarus"
+
+say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
+warn() { printf '\033[33m[!]\033[0m %s\n' "$*" >&2; }
+die() { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
+
+API_PID=''
+WEB_PID=''
+cleanup() {
+  trap - EXIT INT TERM
+  [ -z "$WEB_PID" ] || kill "$WEB_PID" 2>/dev/null || true
+  [ -z "$API_PID" ] || kill "$API_PID" 2>/dev/null || true
+  wait 2>/dev/null || true
+  say 'гашу базу'
+  docker compose down --remove-orphans --timeout 5 >/dev/null 2>&1 || true
+  say 'остановлено'
+}
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap cleanup EXIT
+
+# --- что нужно ----------------------------------------------------------------
+command -v docker >/dev/null 2>&1 || die 'не нашёл docker'
+docker compose version >/dev/null 2>&1 || die 'не нашёл docker compose v2'
+docker info >/dev/null 2>&1 || die 'docker не отвечает — запусти демон'
+command -v cargo >/dev/null 2>&1 || die 'не нашёл cargo: ./script/update'
+command -v ss >/dev/null 2>&1 || die 'не нашёл ss (iproute2)'
+command -v curl >/dev/null 2>&1 || die 'не нашёл curl'
+[ -d web/node_modules ] || die 'нет web/node_modules — сначала ./script/update'
+[ -x web/node_modules/.bin/vite ] || die 'нет vite в node_modules — сначала ./script/update'
+
+pid_on_port() { ss -ltnpH "sport = :$1" 2>/dev/null | grep -oP 'pid=\K[0-9]+' | head -n1 || true; }
+port_busy() { [ -n "$(ss -ltnH "sport = :$1" 2>/dev/null)" ]; }
+
+# Свой ли это процесс: работает из папки проекта (сервис — из корня, Vite — из web/)
+# или в командной строке стоит путь к проекту. Чужое не трогаем: на чужой порт честнее
+# пожаловаться, чем убить незнакомое.
+our_process() {
+  local cwd
+  cwd="$(readlink -f "/proc/$1/cwd" 2>/dev/null || true)"
+  case "$cwd" in
+  "$ROOT" | "$ROOT"/*) return 0 ;;
+  esac
+  tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null | grep -q "$ROOT"
+}
+
+free_port() {
+  local port="$1" pid
+  pid="$(pid_on_port "$port")"
+  [ -n "$pid" ] || return 0
+  if ! our_process "$pid"; then
+    die "порт $port занят чужим процессом (pid $pid): $(tr '\0' ' ' <"/proc/$pid/cmdline")"
+  fi
+  say "прибиваю хвост прошлого запуска на порту $port (pid $pid)"
+  kill "$pid" 2>/dev/null || true
+  for _ in $(seq 1 20); do
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 0.1
+  done
+  kill -9 "$pid" 2>/dev/null || true
+}
+
+# --- уборка прошлого запуска ---------------------------------------------------
+say 'убираю контейнер прошлого запуска'
+docker compose down --remove-orphans --timeout 5 >/dev/null 2>&1 || true
+
+# Порт освобождается не мгновенно после down — даём ему секунду-две.
+for _ in $(seq 1 20); do
+  port_busy "$PG_PORT" || break
+  sleep 0.1
+done
+if port_busy "$PG_PORT"; then
+  die "порт $PG_PORT занят: похоже, остался чужой PostgreSQL.
+     Посмотри: docker ps --filter publish=$PG_PORT
+     Если порт занят хост-базой — запусти с другим: ICARUS_PG_PORT=55433 ./script/server"
+fi
+
+free_port "$API_PORT"
+free_port "$WEB_PORT"
+
+# --- база ----------------------------------------------------------------------
+say "поднимаю PostgreSQL на 127.0.0.1:$PG_PORT"
+if ! docker compose up -d --wait --wait-timeout 90 postgres; then
+  docker compose logs --tail 40 postgres || true
+  die 'база не поднялась'
+fi
+
+# --- сервис --------------------------------------------------------------------
+say 'собираю сервис'
+cargo build --package icarus
+
+say 'запускаю сервис'
+DATABASE_URL="$DATABASE_URL" ICARUS_ADDR="127.0.0.1:$API_PORT" ./target/debug/icarus &
+API_PID=$!
+
+deadline=$((SECONDS + 300))
+until curl -fsS -m 1 "http://127.0.0.1:$API_PORT/api/health" >/dev/null 2>&1; do
+  kill -0 "$API_PID" 2>/dev/null || die 'сервис завершился до первого ответа (смотри логи выше)'
+  [ "$SECONDS" -lt "$deadline" ] || die 'сервис не ответил за 300 секунд'
+  printf '.'
+  sleep 0.5
+done
+printf '\n'
+
+# --- панель ---------------------------------------------------------------------
+say 'запускаю Vite'
+( cd web && exec ./node_modules/.bin/vite ) &
+WEB_PID=$!
+
+echo
+say "панель:  http://127.0.0.1:$WEB_PORT"
+say "API:     http://127.0.0.1:$API_PORT/api/health"
+say "база:    postgres://icarus@127.0.0.1:$PG_PORT/icarus"
+say 'Ctrl+C — остановить всё'
+echo
+
+if ! wait -n "$API_PID" "$WEB_PID"; then
+  warn 'один из процессов завершился с ошибкой — гашу остальные'
+fi
