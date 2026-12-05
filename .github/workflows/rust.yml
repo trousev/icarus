@@ -35,6 +35,12 @@ jobs:
           cache-dependency-path: rust-rewrite/web/pnpm-lock.yaml
       - name: Зависимости
         run: pnpm -C web install --frozen-lockfile
+      - name: Линтер
+        run: pnpm -C web lint
+      - name: Типы
+        run: pnpm -C web typecheck
+      - name: Тесты
+        run: pnpm -C web test
       - name: Сборка
         run: pnpm -C web build
 

@@ -15,6 +15,9 @@ export default tseslint.config(
       // collects several candidates for tsconfigRootDir — and crashes the parsing of all
       // files in a row, including our own. In CI there are no copies, so it is green there.
       '.dsh-worktrees/**',
+      // rust-rewrite — отдельное приложение: свой eslint.config.js, свой pnpm-корень
+      // и свои правила. Root-установка его зависимости не ставит, так что лезть туда нельзя.
+      'rust-rewrite/**',
       'runtime/**',
       'data/**',
       'docker/**/node_modules/**',

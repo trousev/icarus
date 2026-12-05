@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Проверки без тестов: формат и clippy для Rust, eslint и типы для панели.
+#
+#   ./script/lint
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
+die() { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
+
+command -v cargo >/dev/null 2>&1 || die 'не нашёл cargo: ./script/update'
+[ -d web/node_modules ] || die 'нет web/node_modules — сначала ./script/update'
+
+say 'cargo fmt --check'
+cargo fmt --all --check
+
+say 'cargo clippy'
+cargo clippy --workspace --all-targets -- -D warnings
+
+say 'eslint'
+pnpm -C web lint
+
+say 'tsc --noEmit'
+pnpm -C web typecheck
+
+say 'чисто'
