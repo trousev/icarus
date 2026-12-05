@@ -19,6 +19,33 @@ defaults:
     working-directory: rust-rewrite
 
 jobs:
+  # Обязательная проверка ветки: формат, clippy, eslint и типы.
+  # Всё остальное (тесты, сборка) — отдельными job'ами, они пока не обязательны.
+  lint:
+    name: линтер
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: rust-rewrite/web/pnpm-lock.yaml
+      - name: Зависимости
+        run: pnpm -C web install --frozen-lockfile
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-rewrite
+      - name: Проверки
+        run: ./script/lint
+
   web:
     name: панель
     runs-on: ubuntu-latest
@@ -35,10 +62,6 @@ jobs:
           cache-dependency-path: rust-rewrite/web/pnpm-lock.yaml
       - name: Зависимости
         run: pnpm -C web install --frozen-lockfile
-      - name: Линтер
-        run: pnpm -C web lint
-      - name: Типы
-        run: pnpm -C web typecheck
       - name: Тесты
         run: pnpm -C web test
       - name: Сборка
@@ -78,15 +101,9 @@ jobs:
       - run: pnpm -C web install --frozen-lockfile
       - run: pnpm -C web build
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust-rewrite
-      - name: Формат
-        run: cargo fmt --check
-      - name: Линтер
-        run: cargo clippy --all-targets -- -D warnings
       - name: Тесты
         run: cargo test --workspace
       - name: ts-типы не разъехались
