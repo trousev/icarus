@@ -1,0 +1,11 @@
+[package]
+name = "icarus-core"
+description = "Типы контракта: сервер и панель видят один и тот же Rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+ts-rs = "12"

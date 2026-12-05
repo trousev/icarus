@@ -1,0 +1,89 @@
+name: Rust
+
+# Проверки переписывания из rust-rewrite. Старый CI на TypeScript живёт отдельно,
+# пока packages/* не удалены.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: rust-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: rust-rewrite
+
+jobs:
+  web:
+    name: панель
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: rust-rewrite/web/pnpm-lock.yaml
+      - name: Зависимости
+        run: pnpm -C web install --frozen-lockfile
+      - name: Сборка
+        run: pnpm -C web build
+
+  rust:
+    name: сервис
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_USER: icarus
+          POSTGRES_PASSWORD: icarus
+          POSTGRES_DB: icarus
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U icarus"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgres://icarus:icarus@localhost:5432/icarus
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Панель нужна до cargo: её dist вшивается в бинарник.
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: rust-rewrite/web/pnpm-lock.yaml
+      - run: pnpm -C web install --frozen-lockfile
+      - run: pnpm -C web build
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-rewrite
+      - name: Формат
+        run: cargo fmt --check
+      - name: Линтер
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Тесты
+        run: cargo test --workspace
+      - name: ts-типы не разъехались
+        run: |
+          git status --porcelain -- web/src/bindings
+          test -z "$(git status --porcelain -- web/src/bindings)"
