@@ -112,12 +112,28 @@ API (`crates/icarus/src/openai.rs`):
 |---|---|---|
 | `ICARUS_DATA_DIR` | `./data` | сессии pi, рабочие каталоги чатов |
 | `ICARUS_PI_IMAGE` | `icarus-pi:<pi.version>` | образ pi |
-| `ICARUS_PI_API_KEY` | не задан | ключ провайдера; уходит в контейнер как `ICARUS_PI_API_KEY_ENV`, не логируется |
-| `ICARUS_PI_API_KEY_ENV` | `DEEPSEEK_API_KEY` | имя переменной окружения для ключа в контейнере |
-| `ICARUS_PI_PROVIDER` | `deepseek` | провайдер pi |
-| `ICARUS_PI_MODEL` | `deepseek-flash` | модель pi |
+| `ICARUS_PI_PROVIDER` | `deepinfra` | провайдер pi; для встроенных — `deepseek` и т.п. |
+| `ICARUS_PI_MODEL` | `deepseek-ai/DeepSeek-V4.1-Flash` | модель pi |
+| `ICARUS_PI_API_KEY` | не задан | общий override ключа; иначе берётся переменная провайдера |
+| `ICARUS_PI_API_KEY_ENV` | `DEEPINFRA_API_KEY` | имя переменной с ключом, которая уходит в контейнер |
 | `ICARUS_PI_THINKING` | `off` | thinking level |
 | `ICARUS_API_KEY` | не задан | если задан — `/v1` требует `Authorization: Bearer` |
+
+Провайдер по умолчанию — **DeepInfra**, как в старом Икаре: `api.deepinfra.com/v1/openai`,
+ключ `DEEPINFRA_API_KEY`, модель `deepseek-ai/DeepSeek-V4.1-Flash`. DeepInfra нет в каталоге pi,
+поэтому сервис генерирует `<data>/chats/<chat_id>/agent/models.json` (baseUrl, `openai-completions`,
+метаданные модели, `reasoning_effort`) и подставляет `PI_CODING_AGENT_DIR=/agent`. DeepSeek —
+встроенный провайдер, для локальной разработки его можно включить явно:
+
+```sh
+export ICARUS_PI_PROVIDER=deepseek
+export ICARUS_PI_MODEL=deepseek-flash
+export ICARUS_PI_API_KEY="$(pi auth print-api-key --provider deepseek)"
+```
+
+`ICARUS_PI_API_KEY_ENV` при этом не нужен: для `deepseek` сервис сам берёт
+`DEEPSEEK_API_KEY`, для `deepinfra` — `DEEPINFRA_API_KEY`. Явно задавать его стоит только
+для незнакомого кастомного провайдера.
 
 `ICARUS_PI` и `ICARUS_PI_EXTENSION` прод больше не читает: host-запуска нет. `./script/pi` остаётся
 шагом release-поставки (дерево pi в bundle), а путь к расширению задан в образе.
@@ -130,8 +146,9 @@ API (`crates/icarus/src/openai.rs`):
 - `--tmpfs /tmp` и `--tmpfs /home/node` (uid 1000) — единственные writable места вне сессий;
 - `-v <data>/chats/<chat_id>/workspace:/workspace:ro` — пустая папка чата только на чтение;
 - `-v <data>/chats/<chat_id>/sessions:/sessions` — сессии pi и `history.json`;
-- `ICARUS_HISTORY_PATH=/sessions/history.json`; ключ провайдера — в переменной из
-  `ICARUS_PI_API_KEY_ENV`;
+- `-v <data>/chats/<chat_id>/agent:/agent` — `models.json` кастомного провайдера и настройки pi;
+- `ICARUS_HISTORY_PATH=/sessions/history.json`, `PI_CODING_AGENT_DIR=/agent`; ключ провайдера — в
+  переменной из `ICARUS_PI_API_KEY_ENV`;
 - `~/.pi` с хоста не монтируется: ключи, MCP и настройки хоста в контейнер не попадают.
 
 Проверить изоляцию (имя контейнера — из `docker ps`, префикс `icarus-pi-`):
@@ -214,12 +231,13 @@ docker compose exec postgres psql -U icarus -d icarus \
 
 ```sh
 ./script/update    # node/pnpm, пакеты панели, крейты
-export ICARUS_PI_API_KEY="$(pi auth print-api-key --provider deepseek)"  # ключ провайдера
+export DEEPINFRA_API_KEY=...   # ключ провайдера по умолчанию (DeepInfra)
 ./script/server    # образ pi + PostgreSQL + сервис + Vite; Ctrl+C гасит всё
 ```
 
 `./script/server` вызывает `./script/pi-image`: если образа `icarus-pi:<pi.version>` нет, он
 соберётся. Ключ нужен, чтобы pi в контейнере мог звать провайдера; `~/.pi` при этом не монтируется.
+Вместо `DEEPINFRA_API_KEY` можно задать `ICARUS_PI_API_KEY` — это общий override.
 
 - панель (Vite, живая перезагрузка): `http://127.0.0.1:5173`
 - API: `http://127.0.0.1:8080/api/health`

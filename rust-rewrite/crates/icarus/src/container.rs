@@ -21,10 +21,12 @@ pub const EXTENSION_PATH: &str = "/opt/icarus/extensions/icarus-history.ts";
 pub struct ContainerSpec {
     pub name: String,
     pub image: String,
-    /// Каталог чата на хосте. В контейнер монтируется только чтение в `/workspace`.
+    /// Пустой рабочий каталог чата. В контейнер монтируется только чтение в `/workspace`.
     pub workspace: PathBuf,
     /// Каталог сессий на хосте. В контейнер монтируется на запись в `/sessions`.
     pub sessions: PathBuf,
+    /// Каталог конфигурации pi: `models.json` для кастомного провайдера и настройки.
+    pub agent: PathBuf,
     /// Переменные окружения контейнера: ключ провайдера и путь истории.
     pub env: Vec<(String, String)>,
     /// Аргументы самого pi — после имени образа.
@@ -60,6 +62,8 @@ impl ContainerSpec {
         args.push(format!("{}:/workspace:ro", self.workspace.display()));
         args.push("-v".to_owned());
         args.push(format!("{}:/sessions", self.sessions.display()));
+        args.push("-v".to_owned());
+        args.push(format!("{}:/agent", self.agent.display()));
         for (key, value) in &self.env {
             args.push("-e".to_owned());
             args.push(format!("{key}={value}"));

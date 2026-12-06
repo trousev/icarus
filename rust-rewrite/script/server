@@ -105,12 +105,23 @@ fi
 
 # --- pi ------------------------------------------------------------------------
 # Каждый разговор живёт в своём контейнере из этого образа (версия — pi.version).
-# Ключ провайдера сервис передаёт в контейнер из ICARUS_PI_API_KEY; без него pi
-# не сможет звать провайдера, поэтому честно предупреждаем, а не падаем.
+# Провайдер по умолчанию — DeepInfra (как в старом Икаре), ключ DEEPINFRA_API_KEY.
+# ICARUS_PI_API_KEY — общий override; без ключа pi не сможет звать провайдера,
+# поэтому честно предупреждаем, а не падаем.
 PI_IMAGE="$(./script/pi-image)"
 ICARUS_DATA_DIR="${ICARUS_DATA_DIR:-$ROOT/data}"
-[ -n "${ICARUS_PI_API_KEY:-}" ] \
-  || warn 'ICARUS_PI_API_KEY не задан: pi в контейнере не сможет обратиться к провайдеру'
+PROVIDER="${ICARUS_PI_PROVIDER:-deepinfra}"
+case "$PROVIDER" in
+deepinfra) DEFAULT_KEY_ENV=DEEPINFRA_API_KEY ;;
+deepseek) DEFAULT_KEY_ENV=DEEPSEEK_API_KEY ;;
+openai) DEFAULT_KEY_ENV=OPENAI_API_KEY ;;
+anthropic) DEFAULT_KEY_ENV=ANTHROPIC_API_KEY ;;
+*) DEFAULT_KEY_ENV=DEEPINFRA_API_KEY ;;
+esac
+KEY_ENV="${ICARUS_PI_API_KEY_ENV:-$DEFAULT_KEY_ENV}"
+if [ -z "${ICARUS_PI_API_KEY:-}" ] && [ -z "${!KEY_ENV:-}" ]; then
+  warn "ключ провайдера не задан (ICARUS_PI_API_KEY или $KEY_ENV): pi в контейнере не сможет обратиться к провайдеру"
+fi
 
 # --- сервис --------------------------------------------------------------------
 say 'собираю сервис'
@@ -129,6 +140,9 @@ if [ -n "${ICARUS_PI_API_KEY:-}" ]; then
 fi
 if [ -n "${ICARUS_PI_API_KEY_ENV:-}" ]; then
   SERVICE_ENV+=("ICARUS_PI_API_KEY_ENV=$ICARUS_PI_API_KEY_ENV")
+fi
+if [ -n "${!KEY_ENV:-}" ]; then
+  SERVICE_ENV+=("$KEY_ENV=${!KEY_ENV}")
 fi
 env "${SERVICE_ENV[@]}" ./target/debug/icarus &
 API_PID=$!
