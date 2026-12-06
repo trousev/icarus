@@ -1,23 +1,31 @@
-//! HTTP: API для панели и раздача самого SPA из бинарника.
+//! HTTP: API для панели, OpenAI-совместимый вход и раздача самого SPA из бинарника.
+
+use std::sync::Arc;
 
 use axum::{
     Json, Router,
     extract::State,
     http::{StatusCode, Uri, header},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use icarus_core::Health;
 use sea_orm::DatabaseConnection;
 
+use crate::{config::Config, openai, pi::Pi};
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: DatabaseConnection,
+    pub config: Config,
+    pub pi: Arc<Pi>,
 }
 
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
+        .route("/v1/models", get(openai::models))
+        .route("/v1/chat/completions", post(openai::chat_completions))
         .fallback(asset)
         .with_state(state)
 }
@@ -42,10 +50,10 @@ async fn health(State(state): State<AppState>) -> Response {
 #[folder = "../../web/dist"]
 struct Assets;
 
-/// Всё, чего нет в `dist`, отдаём `index.html`; для `/api` — честный 404.
+/// Всё, чего нет в `dist`, отдаём `index.html`; для `/api` и `/v1` — честный 404.
 async fn asset(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
-    if path.starts_with("api/") {
+    if path.starts_with("api/") || path.starts_with("v1/") {
         return StatusCode::NOT_FOUND.into_response();
     }
     let path = if path.is_empty() { "index.html" } else { path };

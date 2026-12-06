@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Поставка: release-бинарник + дерево pi + расширение истории в tar.gz.
+#
+#   ./script/bundle
+#
+# pi ставится зафиксированной версии (pi.version) в target/pi — в репозитории его нет.
+# Результат: target/bundle/icarus-<версия>-<target>.tar.gz
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
+die() { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
+
+command -v cargo >/dev/null 2>&1 || die 'не нашёл cargo'
+command -v tar >/dev/null 2>&1 || die 'не нашёл tar'
+
+./script/pi >/dev/null
+
+say 'собираю release-бинарник'
+cargo build --release --package icarus
+
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+TARGET="$(rustc -vV | sed -n 's/^host: //p')"
+[ -n "$VERSION" ] && [ -n "$TARGET" ] || die 'не определил версию или target'
+
+NAME="icarus-$VERSION-$TARGET"
+STAGE="$ROOT/target/bundle/$NAME"
+case "$STAGE" in
+"$ROOT"/target/bundle/icarus-*) ;;
+*) die "неожиданный путь сборки: $STAGE" ;;
+esac
+rm -rf "$STAGE"
+
+say "собираю $NAME"
+mkdir -p "$STAGE/extensions"
+cp target/release/icarus "$STAGE/icarus"
+cp -a target/pi "$STAGE/pi"
+cp extensions/icarus-history.ts "$STAGE/extensions/icarus-history.ts"
+
+tar -czf "$ROOT/target/bundle/$NAME.tar.gz" -C "$ROOT/target/bundle" "$NAME"
+say "готово: target/bundle/$NAME.tar.gz"

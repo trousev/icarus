@@ -40,10 +40,14 @@
   `display_name`, `role` (`guest`/`user`/`admin`, по умолчанию `guest`), `created_at`.
 - `chat` — разговор: `id`, `owner_id` → `app_user` (`ON DELETE CASCADE`),
   `conversation_id` (из `x-icarus-conversation-id`, уникальный), `pi_session_id` (уникальный),
-  `title`, `created_at`, `updated_at`. Сообщения здесь не хранятся — они живут в сессии pi.
+  `title`, `created_at`, `updated_at`.
+- `chat_message` — снапшот истории pi: `id bigserial`, `chat_id` → `chat` (`ON DELETE CASCADE`),
+  `seq`, `role`, `payload jsonb`, `created_at`, уникальная пара `(chat_id, seq)`. Строки не
+  дописываются, а заменяются целиком после каждого хода.
 
 Запросы — в `crates/icarus/src/repo.rs`: найти/завести пользователя, создать чат, найти чат по
-`conversation_id`, список чатов владельца (свежие первыми), обновить заголовок и `updated_at`.
+`conversation_id`, список чатов владельца (свежие первыми), обновить заголовок и `updated_at`,
+заменить снапшот истории.
 
 Миграции накатываются при старте: `db::connect` открывает `DatabaseConnection` и вызывает
 `Migrator::up`. Отдельного шага установки нет, повторный запуск ничего не применяет дважды.
@@ -57,6 +61,44 @@
 3. добавить `Box::new(...::Migration)` в `Migrator::migrations()` — порядок списка и есть порядок
    накатывания;
 4. проверить тестом или запуском: миграция применится к временной базе `#[sqlx::test]`.
+
+## pi и OpenAI-совместимый API
+
+pi — часть поставки, но не часть репозитория: версия зафиксирована в `pi.version` (сейчас 1.8.0),
+а `./script/pi` ставит ровно её в `target/pi` (npm, `--ignore-scripts`, идемпотентно) и печатает
+путь к бинарнику. Это шаг сборки; `./script/server` вызывает его сам.
+
+API (`crates/icarus/src/openai.rs`):
+
+- `POST /v1/chat/completions` — stream (`data: {...}` + `data: [DONE]`) и non-stream;
+- `GET /v1/models` — модель из конфига.
+
+Разговор определяется только заголовком `x-icarus-conversation-id`; без него (или с пустым) — 400 в
+формате OpenAI, без фолбэков на историю или тело. Из `messages` берётся только последняя реплика
+пользователя: история живёт в pi. Если реплики нет — 400. Второй запрос, пока идёт ответ, — 409.
+
+Каждый разговор получает стабильный `pi_session_id`. `Pi` (`crates/icarus/src/pi.rs`) — registry
+живых процессов: первый ход запускает pi в режиме RPC с `--session-id` и `--session-dir`, следующие
+переиспользуют процесс; умерший процесс поднимается заново с тем же id. Рабочий каталог — пустая
+`<data>/chats/<chat_id>/workspace`, чтобы pi не читал проект; сессии —
+`<data>/chats/<chat_id>/sessions`, история переживает рестарт сервиса.
+
+Историю отдаёт расширение `extensions/icarus-history.ts`: на `agent_before_settle` оно атомарно
+пишет `{"sessionId","messages"}` в `$ICARUS_HISTORY_PATH`. Сервис читает файл после `agent_settled`
+и одной транзакцией заменяет снапшот в `chat_message` (удалить старые строки, вставить новые по
+`seq`) и обновляет `chat.updated_at`.
+
+Конфиг, кроме `DATABASE_URL` и `ICARUS_ADDR`:
+
+| Переменная | По умолчанию | Что это |
+|---|---|---|
+| `ICARUS_DATA_DIR` | `./data` | сессии pi, рабочие каталоги чатов |
+| `ICARUS_PI` | `pi` из `PATH` | бинарник pi |
+| `ICARUS_PI_EXTENSION` | `extensions/icarus-history.ts` | расширение истории |
+| `ICARUS_PI_PROVIDER` | `deepseek` | провайдер pi |
+| `ICARUS_PI_MODEL` | `deepseek-flash` | модель pi |
+| `ICARUS_PI_THINKING` | `off` | thinking level |
+| `ICARUS_API_KEY` | не задан | если задан — `/v1` требует `Authorization: Bearer` |
 
 ## Что отвергнуто
 
@@ -110,6 +152,12 @@
 Повторный запуск начинается с уборки: `script/server` гасит контейнер прошлого запуска и прибивает
 свои же процессы на портах. Чужие процессы не трогает — говорит, кто занял порт.
 
+## Поставка
+
+`./script/bundle` собирает release-бинарник, ставит pi и упаковывает всё в
+`target/bundle/icarus-<версия>-<target>.tar.gz`: сам `icarus`, дерево `pi/` и `extensions/`.
+Для запуска распакованной поставки нужен Node >= 22.19 — pi это Node-приложение.
+
 ## Проверки
 
 ```sh
@@ -118,8 +166,8 @@
 ```
 
 Тесты сервиса — интеграционные: `#[sqlx::test(migrations = false)]` создаёт временную базу, дальше
-`Migrator::up` накатывает схему SeaORM. Тесты панели — jest + Testing Library, `fetch` в jsdom
-подменяется вручную.
+`Migrator::up` накатывает схему SeaORM. pi в тестах — фейковый процесс `tests/fake_pi` (Python 3,
+JSONL RPC без сети). Тесты панели — jest + Testing Library, `fetch` в jsdom подменяется вручную.
 
 Одиночный бинарник с панелью внутри: `pnpm -C web build && cargo build --release`.
 

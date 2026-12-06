@@ -3,6 +3,8 @@
 //! Библиотека, а не только бинарник: десктопное приложение (Tauri) поднимает этот же сервер
 //! в своём процессе и открывает окно на `127.0.0.1`.
 
+use std::sync::Arc;
+
 use sea_orm::DatabaseConnection;
 
 pub mod config;
@@ -10,6 +12,8 @@ pub mod db;
 pub mod entity;
 pub mod http;
 pub mod migration;
+pub mod openai;
+pub mod pi;
 pub mod repo;
 
 /// Всё, что нужно серверу, чтобы жить: настройки и база.
@@ -29,7 +33,12 @@ impl App {
     pub async fn serve(self) -> anyhow::Result<()> {
         let listener = tokio::net::TcpListener::bind(&self.config.addr).await?;
         tracing::info!(addr = %self.config.addr, "Икар слушает");
-        let router = http::router(http::AppState { db: self.db });
+        let pi = Arc::new(pi::Pi::new(&self.config));
+        let router = http::router(http::AppState {
+            db: self.db,
+            config: self.config,
+            pi,
+        });
         axum::serve(listener, router).await?;
         Ok(())
     }

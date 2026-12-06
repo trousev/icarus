@@ -103,12 +103,23 @@ if ! docker compose up -d --wait --wait-timeout 90 postgres; then
   die 'база не поднялась'
 fi
 
+# --- pi ------------------------------------------------------------------------
+# Версия зафиксирована в pi.version; ставится в target/pi (в git pi не лежит).
+PI_BIN="$(./script/pi)"
+PI_EXTENSION="$ROOT/extensions/icarus-history.ts"
+ICARUS_DATA_DIR="${ICARUS_DATA_DIR:-$ROOT/data}"
+
 # --- сервис --------------------------------------------------------------------
 say 'собираю сервис'
 cargo build --package icarus
 
 say 'запускаю сервис'
-DATABASE_URL="$DATABASE_URL" ICARUS_ADDR="127.0.0.1:$API_PORT" ./target/debug/icarus &
+DATABASE_URL="$DATABASE_URL" \
+  ICARUS_ADDR="127.0.0.1:$API_PORT" \
+  ICARUS_DATA_DIR="$ICARUS_DATA_DIR" \
+  ICARUS_PI="$PI_BIN" \
+  ICARUS_PI_EXTENSION="$PI_EXTENSION" \
+  ./target/debug/icarus &
 API_PID=$!
 
 deadline=$((SECONDS + 300))
@@ -129,6 +140,8 @@ echo
 say "панель:  http://127.0.0.1:$WEB_PORT"
 say "API:     http://127.0.0.1:$API_PORT/api/health"
 say "база:    postgres://icarus@127.0.0.1:$PG_PORT/icarus"
+say "pi:      $PI_BIN"
+say "данные:  $ICARUS_DATA_DIR"
 say 'Ctrl+C — остановить всё'
 echo
 

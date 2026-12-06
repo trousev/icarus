@@ -22,6 +22,7 @@ async fn migration_creates_tables(pool: sqlx::PgPool) {
     let manager = SchemaManager::new(&db);
     assert!(manager.has_table("app_user").await.unwrap());
     assert!(manager.has_table("chat").await.unwrap());
+    assert!(manager.has_table("chat_message").await.unwrap());
 }
 
 #[sqlx::test(migrations = false)]
