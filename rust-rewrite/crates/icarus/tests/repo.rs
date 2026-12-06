@@ -1,0 +1,161 @@
+//! Модели «пользователь и его чат»: схема, связи и репозиторные запросы.
+
+mod common;
+
+use std::time::Duration;
+
+use icarus::entity::{app_user, chat};
+use icarus::repo;
+use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+use sea_orm_migration::SchemaManager;
+use uuid::Uuid;
+
+async fn user(db: &sea_orm::DatabaseConnection, external_id: &str) -> app_user::Model {
+    repo::find_or_create_user(db, external_id, "Человек")
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = false)]
+async fn migration_creates_tables(pool: sqlx::PgPool) {
+    let db = common::migrate(pool).await.unwrap();
+    let manager = SchemaManager::new(&db);
+    assert!(manager.has_table("app_user").await.unwrap());
+    assert!(manager.has_table("chat").await.unwrap());
+}
+
+#[sqlx::test(migrations = false)]
+async fn user_is_created_and_found_by_external_id(pool: sqlx::PgPool) {
+    let db = common::migrate(pool).await.unwrap();
+
+    let created = repo::find_or_create_user(&db, "alice", "Алиса")
+        .await
+        .unwrap();
+    assert_eq!(created.external_id, "alice");
+    assert_eq!(created.display_name, "Алиса");
+    assert_eq!(created.role, "guest");
+
+    let found = repo::find_or_create_user(&db, "alice", "Другое имя")
+        .await
+        .unwrap();
+    assert_eq!(found.id, created.id);
+    assert_eq!(found.display_name, "Алиса");
+}
+
+#[sqlx::test(migrations = false)]
+async fn chat_is_linked_to_its_owner(pool: sqlx::PgPool) {
+    let db = common::migrate(pool).await.unwrap();
+    let alice = user(&db, "alice").await;
+
+    let created = repo::create_chat(&db, alice.id, "conv-1", "pi-1", Some("Первый"))
+        .await
+        .unwrap();
+    assert_eq!(created.owner_id, alice.id);
+    assert_eq!(created.title.as_deref(), Some("Первый"));
+
+    let found = repo::find_chat_by_conversation_id(&db, "conv-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.id, created.id);
+
+    let (_, owner) = chat::Entity::find_by_id(created.id)
+        .find_also_related(app_user::Entity)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(owner.unwrap().id, alice.id);
+}
+
+#[sqlx::test(migrations = false)]
+async fn external_and_chat_ids_are_unique(pool: sqlx::PgPool) {
+    let db = common::migrate(pool).await.unwrap();
+    let alice = user(&db, "alice").await;
+    repo::create_chat(&db, alice.id, "conv-1", "pi-1", None)
+        .await
+        .unwrap();
+
+    let duplicate_user = app_user::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        external_id: Set("alice".to_owned()),
+        display_name: Set("Двойник".to_owned()),
+        ..Default::default()
+    }
+    .insert(&db)
+    .await;
+    assert!(duplicate_user.is_err());
+
+    assert!(
+        repo::create_chat(&db, alice.id, "conv-1", "pi-2", None)
+            .await
+            .is_err()
+    );
+    assert!(
+        repo::create_chat(&db, alice.id, "conv-2", "pi-1", None)
+            .await
+            .is_err()
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn chats_are_listed_by_owner_newest_first(pool: sqlx::PgPool) {
+    let db = common::migrate(pool).await.unwrap();
+    let alice = user(&db, "alice").await;
+    let bob = user(&db, "bob").await;
+
+    repo::create_chat(&db, alice.id, "a-old", "pi-a-old", None)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    repo::create_chat(&db, alice.id, "a-new", "pi-a-new", None)
+        .await
+        .unwrap();
+    repo::create_chat(&db, bob.id, "b-1", "pi-b-1", None)
+        .await
+        .unwrap();
+
+    let chats = repo::list_chats_by_owner(&db, alice.id).await.unwrap();
+    assert_eq!(chats.len(), 2);
+    assert_eq!(chats[0].conversation_id, "a-new");
+    assert_eq!(chats[1].conversation_id, "a-old");
+}
+
+#[sqlx::test(migrations = false)]
+async fn deleting_user_cascades_to_chats(pool: sqlx::PgPool) {
+    let db = common::migrate(pool).await.unwrap();
+    let alice = user(&db, "alice").await;
+    repo::create_chat(&db, alice.id, "conv-1", "pi-1", None)
+        .await
+        .unwrap();
+
+    app_user::Entity::delete_by_id(alice.id)
+        .exec(&db)
+        .await
+        .unwrap();
+
+    assert!(
+        repo::find_chat_by_conversation_id(&db, "conv-1")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn chat_title_and_updated_at_are_updated(pool: sqlx::PgPool) {
+    let db = common::migrate(pool).await.unwrap();
+    let alice = user(&db, "alice").await;
+    let created = repo::create_chat(&db, alice.id, "conv-1", "pi-1", Some("Старый"))
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    let updated = repo::update_chat_title(&db, created.id, Some("Новый"))
+        .await
+        .unwrap();
+
+    assert_eq!(updated.title.as_deref(), Some("Новый"));
+    assert!(updated.updated_at > created.updated_at);
+    assert_eq!(updated.created_at, created.created_at);
+}
