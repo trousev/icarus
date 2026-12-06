@@ -8,6 +8,7 @@ use std::sync::Arc;
 use sea_orm::DatabaseConnection;
 
 pub mod config;
+pub mod container;
 pub mod db;
 pub mod entity;
 pub mod http;
@@ -33,7 +34,18 @@ impl App {
     pub async fn serve(self) -> anyhow::Result<()> {
         let listener = tokio::net::TcpListener::bind(&self.config.addr).await?;
         tracing::info!(addr = %self.config.addr, "Икар слушает");
-        let pi = Arc::new(pi::Pi::new(&self.config));
+
+        let pi = Arc::new(pi::Pi::new(
+            &self.config,
+            Arc::new(container::DockerRuntime),
+        ));
+        // После падения сервиса контейнеры pi остаются жить: убираем их, а строки в базе
+        // закрываем, чтобы watchdog не считал их работающими.
+        if let Err(error) = pi.cleanup_stale(&self.db).await {
+            tracing::error!(error = %error, "уборка pi-контейнеров: docker недоступен?");
+        }
+        pi::spawn_watchdog(pi.clone(), self.db.clone());
+
         let router = http::router(http::AppState {
             db: self.db,
             config: self.config,

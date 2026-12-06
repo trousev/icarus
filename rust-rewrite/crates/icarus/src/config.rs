@@ -2,6 +2,9 @@
 
 use std::{env, path::PathBuf};
 
+/// Версия pi из `pi.version`: тот же тег у образа `icarus-pi:<версия>`.
+const PI_VERSION: &str = include_str!("../../../pi.version");
+
 #[derive(Debug, Clone)]
 pub struct Config {
     /// Строка подключения к PostgreSQL.
@@ -10,17 +13,17 @@ pub struct Config {
     pub addr: String,
     /// Данные инсталляции: сессии pi, рабочие каталоги чатов, снапшоты истории.
     pub data_dir: PathBuf,
-    /// Бинарник pi. Ставится `./script/pi` в `target/pi`.
-    pub pi: PathBuf,
-    /// Расширение, которое пишет снапшот истории.
-    pub pi_extension: PathBuf,
+    /// Образ pi. Собирается `./script/pi-image`, тег — `icarus-pi:<pi.version>`.
+    pub pi_image: String,
     pub pi_provider: String,
     pub pi_model: String,
     pub pi_thinking: String,
+    /// Ключ провайдера: уходит в контейнер как `pi_api_key_env`. Не логируется.
+    pub pi_api_key: Option<String>,
+    /// Имя переменной окружения, в которую кладётся ключ (например, `DEEPSEEK_API_KEY`).
+    pub pi_api_key_env: String,
     /// Если задан — `/v1` требует `Authorization: Bearer <ключ>`.
     pub api_key: Option<String>,
-    /// Дополнительные переменные окружения процесса pi: тесты кладут сюда `FAKE_PI_LOG`.
-    pub pi_env: Vec<(String, String)>,
 }
 
 impl Config {
@@ -33,19 +36,19 @@ impl Config {
             data_dir: env::var("ICARUS_DATA_DIR")
                 .unwrap_or_else(|_| "./data".to_owned())
                 .into(),
-            pi: env::var("ICARUS_PI")
-                .unwrap_or_else(|_| "pi".to_owned())
-                .into(),
-            pi_extension: env::var("ICARUS_PI_EXTENSION")
-                .unwrap_or_else(|_| "extensions/icarus-history.ts".to_owned())
-                .into(),
+            pi_image: env::var("ICARUS_PI_IMAGE")
+                .unwrap_or_else(|_| format!("icarus-pi:{}", PI_VERSION.trim())),
             pi_provider: env::var("ICARUS_PI_PROVIDER").unwrap_or_else(|_| "deepseek".to_owned()),
             pi_model: env::var("ICARUS_PI_MODEL").unwrap_or_else(|_| "deepseek-flash".to_owned()),
             pi_thinking: env::var("ICARUS_PI_THINKING").unwrap_or_else(|_| "off".to_owned()),
+            pi_api_key: env::var("ICARUS_PI_API_KEY")
+                .ok()
+                .filter(|key| !key.is_empty()),
+            pi_api_key_env: env::var("ICARUS_PI_API_KEY_ENV")
+                .unwrap_or_else(|_| "DEEPSEEK_API_KEY".to_owned()),
             api_key: env::var("ICARUS_API_KEY")
                 .ok()
                 .filter(|key| !key.is_empty()),
-            pi_env: Vec::new(),
         })
     }
 }

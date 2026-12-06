@@ -1,0 +1,7 @@
+# Контекст сборки образа pi — корень rust-rewrite: нужны только Dockerfile и
+# extensions/icarus-history.ts. Остальное в образ не едет и замедляет сборку.
+target
+web/node_modules
+web/dist
+data
+.git

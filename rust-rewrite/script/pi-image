@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Собирает образ pi версии из pi.version и печатает его тег.
+#
+#   ./script/pi-image           # идемпотентно: если образ уже есть, не пересобирает
+#   ./script/pi-image --force   # пересобрать
+#   PI_IMAGE="$(./script/pi-image)"
+#
+# На stdout — только тег: его удобно подставлять в ICARUS_PI_IMAGE. Прогресс — в stderr.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+say() { printf '\033[1m==>\033[0m %s\n' "$*" >&2; }
+die() { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
+
+FORCE=0
+for arg in "$@"; do
+  case "$arg" in
+  --force) FORCE=1 ;;
+  *) die "неизвестный аргумент: $arg (можно --force)" ;;
+  esac
+done
+
+VERSION="$(tr -d '[:space:]' <pi.version)"
+[ -n "$VERSION" ] || die 'pi.version пуст'
+IMAGE="icarus-pi:$VERSION"
+
+command -v docker >/dev/null 2>&1 || die 'не нашёл docker'
+docker info >/dev/null 2>&1 || die 'docker не отвечает — запусти демон'
+
+if [ "$FORCE" = 0 ] && docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  say "образ $IMAGE уже есть"
+  printf '%s\n' "$IMAGE"
+  exit 0
+fi
+
+say "собираю $IMAGE (pi $VERSION)"
+docker build \
+  --file docker/pi/Dockerfile \
+  --build-arg "PI_VERSION=$VERSION" \
+  --tag "$IMAGE" \
+  . >&2
+say "готово: $IMAGE"
+printf '%s\n' "$IMAGE"

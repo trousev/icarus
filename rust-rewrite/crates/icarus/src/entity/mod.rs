@@ -3,3 +3,5 @@
 pub mod app_user;
 pub mod chat;
 pub mod chat_message;
+pub mod pi_instance;
+pub mod service_setting;

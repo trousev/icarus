@@ -52,7 +52,11 @@ pub async fn chat_completions(
         .try_turn(chat.id)
         .await
         .ok_or_else(ApiError::busy)?;
-    let session = state.pi.session(&chat).await.map_err(ApiError::pi)?;
+    let session = state
+        .pi
+        .session(&state.db, &chat)
+        .await
+        .map_err(ApiError::pi_unavailable)?;
     let model = request
         .model
         .clone()
@@ -332,6 +336,18 @@ impl ApiError {
             kind: "server_error",
             message: format!("{error:#}"),
             code: None,
+        }
+    }
+
+    /// Контейнер pi не запустился: нет Docker или образа. Фолбэка на хост нет,
+    /// поэтому честная 503, а не 500.
+    fn pi_unavailable(error: anyhow::Error) -> Self {
+        tracing::error!(error = %error, "запуск контейнера pi");
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            kind: "server_error",
+            message: format!("{error:#}"),
+            code: Some("pi_unavailable"),
         }
     }
 }
