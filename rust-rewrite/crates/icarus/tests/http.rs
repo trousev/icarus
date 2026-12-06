@@ -9,12 +9,13 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
 use http_body_util::BodyExt;
-use icarus::http::{AppState, router};
-use sea_orm::DatabaseConnection;
+use icarus::http::router;
 use tower::ServiceExt;
 
-async fn get(db: DatabaseConnection, uri: &str) -> Response {
-    router(AppState { db })
+use common::Fixture;
+
+async fn get(fixture: &Fixture, uri: &str) -> Response {
+    router(fixture.state.clone())
         .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
         .await
         .unwrap()
@@ -22,8 +23,8 @@ async fn get(db: DatabaseConnection, uri: &str) -> Response {
 
 #[sqlx::test(migrations = false)]
 async fn health_reports_database(pool: sqlx::PgPool) {
-    let db = common::migrate(pool).await.unwrap();
-    let response = get(db, "/api/health").await;
+    let fixture = Fixture::new(pool).await;
+    let response = get(&fixture, "/api/health").await;
     assert_eq!(response.status(), StatusCode::OK);
 
     let body = response.into_body().collect().await.unwrap().to_bytes();
@@ -34,15 +35,22 @@ async fn health_reports_database(pool: sqlx::PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn unknown_api_is_404(pool: sqlx::PgPool) {
-    let db = common::migrate(pool).await.unwrap();
-    let response = get(db, "/api/nope").await;
+    let fixture = Fixture::new(pool).await;
+    let response = get(&fixture, "/api/nope").await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test(migrations = false)]
+async fn unknown_v1_is_404(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let response = get(&fixture, "/v1/nope").await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 #[sqlx::test(migrations = false)]
 async fn unknown_path_serves_panel(pool: sqlx::PgPool) {
-    let db = common::migrate(pool).await.unwrap();
-    let response = get(db, "/chat/42").await;
+    let fixture = Fixture::new(pool).await;
+    let response = get(&fixture, "/chat/42").await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[header::CONTENT_TYPE], "text/html");
 }

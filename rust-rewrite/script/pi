@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Ставит pi зафиксированной версии (pi.version) в target/pi — это шаг сборки,
+# в репозиторий pi не кладём.
+#
+#   ./script/pi           # поставить (идемпотентно) и напечатать путь к бинарнику
+#   PI_BIN="$(./script/pi)"
+#
+# На stdout скрипт печатает только путь: его удобно подставлять в ICARUS_PI.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+PREFIX="$ROOT/target/pi"
+PACKAGE="@earendil-works/pi-coding-agent"
+BIN="$PREFIX/node_modules/.bin/pi"
+
+say() { printf '\033[1m==>\033[0m %s\n' "$*" >&2; }
+die() { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
+
+VERSION="$(tr -d '[:space:]' <pi.version)"
+[ -n "$VERSION" ] || die 'pi.version пуст'
+
+command -v node >/dev/null 2>&1 || die 'не нашёл node: нужен >= 22.19 (см. .nvmrc)'
+node -e 'const [maj, min] = process.versions.node.split(".").map(Number);
+  if (maj < 22 || (maj === 22 && min < 19)) {
+    console.error(`[x] node ${process.versions.node} слишком старый: pi нужен node >= 22.19`);
+    process.exit(1);
+  }' || exit 1
+
+installed() {
+  node -p "require('$PREFIX/node_modules/$PACKAGE/package.json').version" 2>/dev/null || true
+}
+
+if [ -x "$BIN" ] && [ "$(installed)" = "$VERSION" ]; then
+  say "pi $VERSION уже стоит: $BIN"
+  printf '%s\n' "$BIN"
+  exit 0
+fi
+
+command -v npm >/dev/null 2>&1 || die 'не нашёл npm: pi ставится из npm'
+say "ставлю $PACKAGE@$VERSION в $PREFIX"
+mkdir -p "$PREFIX"
+npm install --prefix "$PREFIX" --no-save --ignore-scripts --no-audit --no-fund --loglevel=error \
+  "$PACKAGE@$VERSION" >&2
+
+[ "$(installed)" = "$VERSION" ] || die "поставилась не та версия: $(installed), нужна $VERSION"
+[ -x "$BIN" ] || die "нет бинарника $BIN"
+say "pi $VERSION готов: $BIN"
+printf '%s\n' "$BIN"

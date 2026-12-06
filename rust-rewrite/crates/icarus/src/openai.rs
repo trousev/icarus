@@ -1,0 +1,351 @@
+//! OpenAI-совместимый вход: `/v1/chat/completions` (stream и non-stream) и `/v1/models`.
+//!
+//! Разговор определяется только заголовком `x-icarus-conversation-id`. Из `messages`
+//! берётся только последняя реплика пользователя: история живёт в pi, а не в запросе.
+
+use std::{convert::Infallible, sync::Arc};
+
+use axum::{
+    Json,
+    extract::State,
+    http::{HeaderMap, StatusCode, header},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::{OwnedMutexGuard, mpsc};
+use tokio_stream::{StreamExt, wrappers::UnboundedReceiverStream};
+use uuid::Uuid;
+
+use crate::{
+    entity::chat,
+    http::AppState,
+    pi::{self, PiSession},
+    repo,
+};
+
+const CONVERSATION_HEADER: &str = "x-icarus-conversation-id";
+const TITLE_LIMIT: usize = 120;
+
+#[derive(Deserialize)]
+pub struct CompletionRequest {
+    #[serde(default)]
+    messages: Vec<Value>,
+    #[serde(default)]
+    stream: bool,
+    model: Option<String>,
+}
+
+pub async fn chat_completions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<CompletionRequest>,
+) -> Result<Response, ApiError> {
+    authorize(&state, &headers)?;
+    let prompt = last_user_message(&request.messages).ok_or_else(ApiError::missing_user_message)?;
+    let chat = resolve_chat(&state, &headers, &prompt).await?;
+    let turn = state
+        .pi
+        .try_turn(chat.id)
+        .await
+        .ok_or_else(ApiError::busy)?;
+    let session = state.pi.session(&chat).await.map_err(ApiError::pi)?;
+    let model = request
+        .model
+        .clone()
+        .unwrap_or_else(|| state.pi.model().to_owned());
+
+    if request.stream {
+        return Ok(stream(state, session, prompt, model, turn));
+    }
+
+    let mut content = String::new();
+    let usage = session
+        .run_turn(&state.db, &prompt, |delta| content.push_str(delta))
+        .await
+        .map_err(ApiError::pi)?;
+    drop(turn);
+    Ok(Json(completion(model, content, usage)).into_response())
+}
+
+pub async fn models(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    authorize(&state, &headers)?;
+    Ok(Json(json!({
+        "object": "list",
+        "data": [{
+            "id": state.pi.model(),
+            "object": "model",
+            "created": created(),
+            "owned_by": state.pi.provider(),
+        }],
+    })))
+}
+
+/// SSE: роль, дельты `text_delta` из pi, финальный чанк с `finish_reason: "stop"` и usage.
+fn stream(
+    state: AppState,
+    session: Arc<PiSession>,
+    prompt: String,
+    model: String,
+    turn: OwnedMutexGuard<()>,
+) -> Response {
+    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        let _turn = turn;
+        let id = completion_id();
+        let timestamp = created();
+        let deltas = tx.clone();
+        let _ = tx.send(
+            chunk(
+                &id,
+                timestamp,
+                &model,
+                json!({"role": "assistant", "content": ""}),
+                None,
+            )
+            .to_string(),
+        );
+
+        let result = session
+            .run_turn(&state.db, &prompt, |delta| {
+                let _ = deltas.send(
+                    chunk(&id, timestamp, &model, json!({"content": delta}), None).to_string(),
+                );
+            })
+            .await;
+
+        match result {
+            Ok(usage) => {
+                let mut final_chunk = chunk(&id, timestamp, &model, json!({}), Some("stop"));
+                final_chunk["usage"] = usage_json(usage);
+                let _ = tx.send(final_chunk.to_string());
+                let _ = tx.send("[DONE]".to_owned());
+            }
+            Err(error) => {
+                tracing::error!(error = %error, "ход pi");
+                let _ = tx.send(
+                    json!({"error": {"message": format!("{error:#}"), "type": "server_error", "param": null, "code": null}})
+                        .to_string(),
+                );
+            }
+        }
+    });
+
+    let stream = UnboundedReceiverStream::new(rx)
+        .map(|data| Ok::<_, Infallible>(Event::default().data(data)));
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+fn completion(model: String, content: String, usage: pi::Usage) -> Value {
+    json!({
+        "id": completion_id(),
+        "object": "chat.completion",
+        "created": created(),
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": content},
+            "finish_reason": "stop",
+        }],
+        "usage": usage_json(usage),
+    })
+}
+
+fn chunk(id: &str, created: i64, model: &str, delta: Value, finish_reason: Option<&str>) -> Value {
+    json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+    })
+}
+
+fn usage_json(usage: pi::Usage) -> Value {
+    json!({
+        "prompt_tokens": usage.prompt_tokens,
+        "completion_tokens": usage.completion_tokens,
+        "total_tokens": usage.total_tokens,
+    })
+}
+
+fn created() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn completion_id() -> String {
+    format!("chatcmpl-{}", Uuid::new_v4().simple())
+}
+
+/// Найти чат по заголовку разговора или завести его (первая реплика задаёт тайтл).
+async fn resolve_chat(
+    state: &AppState,
+    headers: &HeaderMap,
+    prompt: &str,
+) -> Result<chat::Model, ApiError> {
+    let conversation_id = headers
+        .get(CONVERSATION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(ApiError::missing_conversation_id)?
+        .to_owned();
+    let title = title_of(prompt);
+
+    if let Some(chat) = repo::find_chat_by_conversation_id(&state.db, &conversation_id)
+        .await
+        .map_err(ApiError::db)?
+    {
+        if chat.title.as_deref().is_none_or(str::is_empty) {
+            return repo::update_chat_title(&state.db, chat.id, Some(&title))
+                .await
+                .map_err(ApiError::db);
+        }
+        return Ok(chat);
+    }
+
+    let external_id = headers
+        .get("x-icarus-user-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("anonymous");
+    let user = repo::find_or_create_user(&state.db, external_id, external_id)
+        .await
+        .map_err(ApiError::db)?;
+    repo::create_chat(
+        &state.db,
+        user.id,
+        &conversation_id,
+        &Uuid::new_v4().to_string(),
+        Some(&title),
+    )
+    .await
+    .map_err(ApiError::db)
+}
+
+fn last_user_message(messages: &[Value]) -> Option<String> {
+    messages
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "user")
+        .and_then(|message| text(&message["content"]))
+        .filter(|text| !text.trim().is_empty())
+}
+
+/// Содержимое сообщения: строка или массив частей (у частей берём `text`).
+fn text(content: &Value) -> Option<String> {
+    match content {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(parts) => Some(
+            parts
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+fn title_of(prompt: &str) -> String {
+    prompt.trim().chars().take(TITLE_LIMIT).collect()
+}
+
+fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    let Some(expected) = &state.config.api_key else {
+        return Ok(());
+    };
+    let given = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    if given == Some(expected.as_str()) {
+        Ok(())
+    } else {
+        Err(ApiError {
+            status: StatusCode::UNAUTHORIZED,
+            kind: "authentication_error",
+            message: "неверный или отсутствующий Authorization: Bearer".to_owned(),
+            code: Some("invalid_api_key"),
+        })
+    }
+}
+
+/// Ошибка в формате OpenAI: `{"error":{"message","type","param","code"}}`.
+pub struct ApiError {
+    status: StatusCode,
+    kind: &'static str,
+    message: String,
+    code: Option<&'static str>,
+}
+
+impl ApiError {
+    fn missing_conversation_id() -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            kind: "invalid_request_error",
+            message: format!("нужен заголовок {CONVERSATION_HEADER}"),
+            code: Some("missing_conversation_id"),
+        }
+    }
+
+    fn missing_user_message() -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            kind: "invalid_request_error",
+            message: "в messages нет последней реплики пользователя".to_owned(),
+            code: Some("missing_user_message"),
+        }
+    }
+
+    fn busy() -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            kind: "invalid_request_error",
+            message: "в этом разговоре уже идёт ответ".to_owned(),
+            code: Some("chat_busy"),
+        }
+    }
+
+    fn db(error: sea_orm::DbErr) -> Self {
+        tracing::error!(error = %error, "база");
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            kind: "server_error",
+            message: format!("{error}"),
+            code: None,
+        }
+    }
+
+    fn pi(error: anyhow::Error) -> Self {
+        tracing::error!(error = %error, "ход pi");
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            kind: "server_error",
+            message: format!("{error:#}"),
+            code: None,
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = json!({
+            "error": {
+                "message": self.message,
+                "type": self.kind,
+                "param": null,
+                "code": self.code,
+            },
+        });
+        (self.status, Json(body)).into_response()
+    }
+}
