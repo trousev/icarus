@@ -1,52 +1,62 @@
-//! pi как harness: один долгоживущий процесс на разговор, JSONL RPC по stdio.
+//! pi как harness: один контейнер на разговор, JSONL RPC по stdio.
 //!
-//! `Pi` — registry (`chat_id -> PiSession`). Первый ход запускает pi с `--session-id` и
-//! `--session-dir`; следующие ходы переиспользуют живой процесс, а если он умер — поднимают
-//! новый с тем же id (история сессии лежит на диске и переживает рестарт сервиса).
+//! `Pi` — registry (`chat_id -> PiSession`). Первый ход запускает контейнер pi с
+//! `--session-id` и `--session-dir`; следующие ходы переиспользуют живой контейнер, а если он
+//! умер — поднимают новый с тем же id (история сессии лежит на диске и переживает рестарт).
 //! Один ход на разговор: `try_turn` не даёт второму запросу стартовать (409).
 //!
 //! Reader task читает stdout постоянно: `response` разносит по pending-запросам, остальные
-//! события — в broadcast. Снапшот истории пишет extension в `$ICARUS_HISTORY_PATH`, сервис
-//! читает его после `agent_settled` и сохраняет в PostgreSQL. Процесс после хода не гасится:
-//! idle-таймаут и лимиты — задача 3.
+//! события — в broadcast. Снапшот истории пишет extension в `/sessions/history.json`, сервис
+//! читает его после `agent_settled` и сохраняет в PostgreSQL. Лимиты, idle-kill и уборка
+//! осиротевших контейнеров — в watchdog, а не на каждый HTTP-ход.
 //!
-//! Запуск процесса — единственное место, которое придётся заменить на docker.
+//! Контейнер запускается только через `ContainerRuntime`: в проде это Docker, в тестах —
+//! подделка. Фолбэка на запуск pi на хосте нет.
 
 use std::{
-    collections::HashMap,
-    io,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    process::Stdio,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use anyhow::{Context, bail};
+use chrono::Utc;
 use sea_orm::DatabaseConnection;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    process::{Child, ChildStdin, ChildStdout},
     sync::{Mutex, OwnedMutexGuard, broadcast, oneshot},
 };
 use uuid::Uuid;
 
-use crate::{config::Config, entity::chat, repo};
+use crate::{
+    config::Config,
+    container::{CONTAINER_PREFIX, ContainerRuntime, ContainerSpec, EXTENSION_PATH},
+    entity::{chat, pi_instance},
+    repo,
+};
 
 pub struct Pi {
-    bin: PathBuf,
-    extension: PathBuf,
+    runtime: Arc<dyn ContainerRuntime>,
+    image: String,
     data_dir: PathBuf,
     provider: String,
     model: String,
     thinking: String,
-    env: Vec<(String, String)>,
+    /// Ключ провайдера уходит в контейнер как `api_key_env`; в логи не попадает.
+    api_key: Option<String>,
+    api_key_env: String,
     /// Замок на разговор: пока идёт ход, второй запрос не запускает pi.
     turns: Mutex<HashMap<Uuid, Arc<Mutex<()>>>>,
     sessions: Mutex<HashMap<Uuid, Arc<PiSession>>>,
+    /// Замок на жизненный цикл: лимиты и запуск/остановка не должны обгонять друг друга.
+    lifecycle: Mutex<()>,
 }
 
 /// Расход токенов хода — из `get_session_stats`; нули, если pi их не отдал.
@@ -76,28 +86,31 @@ struct Shared {
     dead: AtomicBool,
 }
 
-/// Живой процесс pi для одного разговора.
+/// Живой контейнер pi для одного разговора.
 pub struct PiSession {
     chat_id: Uuid,
+    instance_id: Uuid,
     history_path: PathBuf,
     shared: Arc<Shared>,
     stdin: Mutex<ChildStdin>,
-    /// Держит процесс: `kill_on_drop` гасит его вместе с сессией.
+    /// Держит процесс `docker run`: `kill_on_drop` гасит его вместе с сессией.
     _child: Child,
 }
 
 impl Pi {
-    pub fn new(config: &Config) -> Self {
+    pub fn new(config: &Config, runtime: Arc<dyn ContainerRuntime>) -> Self {
         Self {
-            bin: config.pi.clone(),
-            extension: config.pi_extension.clone(),
+            runtime,
+            image: config.pi_image.clone(),
             data_dir: config.data_dir.clone(),
             provider: config.pi_provider.clone(),
             model: config.pi_model.clone(),
             thinking: config.pi_thinking.clone(),
-            env: config.pi_env.clone(),
+            api_key: config.pi_api_key.clone(),
+            api_key_env: config.pi_api_key_env.clone(),
             turns: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            lifecycle: Mutex::new(()),
         }
     }
 
@@ -115,73 +128,279 @@ impl Pi {
         lock.try_lock_owned().ok()
     }
 
-    /// Живая сессия разговора; умерший процесс заменяется новым с тем же session id.
-    pub async fn session(&self, chat: &chat::Model) -> anyhow::Result<Arc<PiSession>> {
-        let mut sessions = self.sessions.lock().await;
-        if let Some(session) = sessions.get(&chat.id)
-            && !session.is_dead()
-        {
-            return Ok(session.clone());
+    /// Живая сессия разговора; умерший контейнер заменяется новым с тем же session id.
+    /// Перед запуском проверяет лимиты и снимает самые давно активные инстансы.
+    pub async fn session(
+        &self,
+        db: &DatabaseConnection,
+        chat: &chat::Model,
+    ) -> anyhow::Result<Arc<PiSession>> {
+        if let Some(session) = self.live(chat.id).await {
+            return Ok(session);
         }
-        let session = PiSession::spawn(self, chat).await?;
-        sessions.insert(chat.id, session.clone());
+        let _lifecycle = self.lifecycle.lock().await;
+        // Пока ждали замок, сессию мог поднять другой ход этого разговора.
+        if let Some(session) = self.live(chat.id).await {
+            return Ok(session);
+        }
+        self.drop_dead(db, chat.id).await;
+
+        let settings = repo::settings(db).await?;
+        // Новый инстанс: место освобождаем, если уже ровно лимит.
+        self.enforce_caps(db, &settings, Some(chat.owner_id), true)
+            .await?;
+
+        let session = self.start(db, chat).await?;
+        self.sessions.lock().await.insert(chat.id, session.clone());
         Ok(session)
     }
 
-    /// Запуск pi. Здесь же — все аргументы, которые отделяют его от проекта.
-    fn launch(
-        &self,
-        chat: &chat::Model,
-        sessions: &Path,
-        workspace: &Path,
-        history: &Path,
-    ) -> io::Result<Child> {
-        Command::new(&self.bin)
-            .args(["--mode", "rpc"])
-            .arg("--provider")
-            .arg(&self.provider)
-            .arg("--model")
-            .arg(&self.model)
-            .arg("--thinking")
-            .arg(&self.thinking)
-            .arg("--session-dir")
-            .arg(sessions)
-            .arg("--session-id")
-            .arg(&chat.pi_session_id)
-            .arg("--no-extensions")
-            .arg("-e")
-            .arg(&self.extension)
-            .arg("--no-mcp")
-            .arg("--no-skills")
-            .arg("--no-prompt-templates")
-            .arg("--no-context-files")
-            .current_dir(workspace)
-            .env("ICARUS_HISTORY_PATH", history)
-            .envs(self.env.iter().map(|(key, value)| (key, value)))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
+    /// Убрать контейнеры прошлого запуска и пометить его строки остановленными.
+    pub async fn cleanup_stale(&self, db: &DatabaseConnection) -> anyhow::Result<()> {
+        self.runtime.remove_orphans(CONTAINER_PREFIX).await?;
+        let stopped = repo::stop_running(db, "restart").await?;
+        if stopped > 0 {
+            tracing::info!(
+                count = stopped,
+                "pi-инстансы прошлого запуска помечены остановленными"
+            );
+        }
+        Ok(())
     }
-}
 
-impl PiSession {
-    async fn spawn(pi: &Pi, chat: &chat::Model) -> anyhow::Result<Arc<Self>> {
-        let dir = pi.data_dir.join("chats").join(chat.id.to_string());
+    /// Один тик watchdog: idle-kill, reconcile умерших контейнеров, лимиты.
+    pub async fn watchdog_once(&self, db: &DatabaseConnection) -> anyhow::Result<()> {
+        let settings = repo::settings(db).await?;
+        let idle_timeout = chrono::Duration::from_std(settings.idle_timeout)?;
+        let _lifecycle = self.lifecycle.lock().await;
+
+        for instance in repo::running_instances(db).await? {
+            if Utc::now() - instance.last_active_at >= idle_timeout {
+                self.stop(db, &instance, "idle").await?;
+                continue;
+            }
+            if self.live(instance.chat_id).await.is_some() {
+                continue;
+            }
+            // Строки нет в registry: контейнер мог умереть сам или остаться от сбоя.
+            match self.runtime.running(&instance.container_name).await {
+                Ok(true) => self.stop(db, &instance, "exited").await?,
+                Ok(false) => {
+                    repo::stop_instance(db, instance.id, "exited").await?;
+                    self.sessions.lock().await.remove(&instance.chat_id);
+                }
+                Err(error) => {
+                    tracing::warn!(container = %instance.container_name, error = %error, "watchdog: docker ps");
+                }
+            }
+        }
+
+        // Watchdog: ровно лимит — это допустимо, убиваем только за его границей.
+        self.enforce_caps(db, &settings, None, false).await
+    }
+
+    async fn live(&self, chat_id: Uuid) -> Option<Arc<PiSession>> {
+        let sessions = self.sessions.lock().await;
+        sessions
+            .get(&chat_id)
+            .filter(|session| !session.is_dead())
+            .cloned()
+    }
+
+    /// Снять из registry мёртвую сессию и закрыть её строку.
+    async fn drop_dead(&self, db: &DatabaseConnection, chat_id: Uuid) {
+        let dead = {
+            let mut sessions = self.sessions.lock().await;
+            match sessions.get(&chat_id) {
+                Some(session) if session.is_dead() => sessions.remove(&chat_id),
+                _ => None,
+            }
+        };
+        if let Some(session) = dead
+            && let Err(error) = repo::stop_instance(db, session.instance_id, "exited").await
+        {
+            tracing::warn!(error = %error, "не смог пометить pi-инстанс остановленным");
+        }
+    }
+
+    /// Уложиться в `max_instances` и `max_per_user`, убивая самые давние по `last_active_at`.
+    /// `owner` — человек, который запускает новый инстанс; `None` — проверка правил целиком.
+    async fn enforce_caps(
+        &self,
+        db: &DatabaseConnection,
+        settings: &repo::Settings,
+        owner: Option<Uuid>,
+        reserve_new: bool,
+    ) -> anyhow::Result<()> {
+        loop {
+            let rows = repo::running_instances(db).await?;
+            let over_user = |user: Uuid| {
+                let count = rows.iter().filter(|row| row.user_id == user).count() as i64;
+                if reserve_new {
+                    count >= settings.max_per_user
+                } else {
+                    count > settings.max_per_user
+                }
+            };
+            let total = rows.len() as i64;
+            let over_total = if reserve_new {
+                total >= settings.max_instances
+            } else {
+                total > settings.max_instances
+            };
+            let victim = if over_total {
+                rows.first()
+            } else if let Some(user) = owner {
+                // Новый ход не должен выдавливать чужие инстансы: за их лимитом следит watchdog.
+                if over_user(user) {
+                    rows.iter().find(|row| row.user_id == user)
+                } else {
+                    None
+                }
+            } else {
+                let users: HashSet<Uuid> = rows.iter().map(|row| row.user_id).collect();
+                users
+                    .into_iter()
+                    .find(|user| over_user(*user))
+                    .and_then(|user| rows.iter().find(|row| row.user_id == user))
+            };
+            let Some(victim) = victim else { break };
+            self.stop(db, victim, "limit").await?;
+        }
+        Ok(())
+    }
+
+    /// Снять контейнер, убрать сессию из registry и закрыть строку.
+    async fn stop(
+        &self,
+        db: &DatabaseConnection,
+        instance: &pi_instance::Model,
+        reason: &str,
+    ) -> anyhow::Result<()> {
+        if let Err(error) = self.runtime.remove(&instance.container_name).await {
+            tracing::warn!(container = %instance.container_name, error = %error, "не смог снять контейнер pi");
+        }
+        self.sessions.lock().await.remove(&instance.chat_id);
+        repo::stop_instance(db, instance.id, reason).await?;
+        tracing::info!(container = %instance.container_name, reason, "pi-инстанс остановлен");
+        Ok(())
+    }
+
+    /// Запустить контейнер разговора: каталоги, строка в `pi_instance`, `docker run`.
+    async fn start(
+        &self,
+        db: &DatabaseConnection,
+        chat: &chat::Model,
+    ) -> anyhow::Result<Arc<PiSession>> {
+        let dir = self.data_dir.join("chats").join(chat.id.to_string());
         let sessions = dir.join("sessions");
         let workspace = dir.join("workspace");
-        let history_path = dir.join("history.json");
         tokio::fs::create_dir_all(&sessions)
             .await
             .with_context(|| format!("каталог сессий {}", sessions.display()))?;
+        // pi должен видеть в /workspace пустую папку: чистим хвосты прошлых запусков.
+        let _ = tokio::fs::remove_dir_all(&workspace).await;
         tokio::fs::create_dir_all(&workspace)
             .await
             .with_context(|| format!("рабочий каталог {}", workspace.display()))?;
         // Старый снапшот не должен пережить неудачный ход.
-        let _ = tokio::fs::remove_file(&history_path).await;
+        let history = sessions.join("history.json");
+        let _ = tokio::fs::remove_file(&history).await;
 
-        let mut child = pi.launch(chat, &sessions, &workspace, &history_path)?;
+        let restart = Uuid::new_v4().simple().to_string();
+        let name = format!("{CONTAINER_PREFIX}{}-{}", chat.id, &restart[..8]);
+        let instance =
+            repo::start_instance(db, chat.id, chat.owner_id, &name, &chat.pi_session_id).await?;
+        let spec = self.spec(chat, name, &workspace, &sessions);
+        let child = match self.runtime.run(&spec).await {
+            Ok(child) => child,
+            Err(error) => {
+                let _ = repo::stop_instance(db, instance.id, "exited").await;
+                return Err(error);
+            }
+        };
+        PiSession::start(chat.id, instance.id, history, child)
+    }
+
+    /// Всё, что отделяет pi от проекта: read-only workspace, сессии на запись,
+    /// без MCP/скиллов/контекстных файлов и без `~/.pi` с хоста.
+    fn spec(
+        &self,
+        chat: &chat::Model,
+        name: String,
+        workspace: &Path,
+        sessions: &Path,
+    ) -> ContainerSpec {
+        let mut env = vec![(
+            "ICARUS_HISTORY_PATH".to_owned(),
+            "/sessions/history.json".to_owned(),
+        )];
+        if let Some(key) = &self.api_key {
+            env.push((self.api_key_env.clone(), key.clone()));
+        }
+
+        let mut args = ["--mode", "rpc"].map(str::to_owned).to_vec();
+        for (flag, value) in [
+            ("--provider", &self.provider),
+            ("--model", &self.model),
+            ("--thinking", &self.thinking),
+        ] {
+            args.push(flag.to_owned());
+            args.push(value.clone());
+        }
+        args.extend(["--session-dir", "/sessions", "--session-id"].map(str::to_owned));
+        args.push(chat.pi_session_id.clone());
+        args.extend(
+            [
+                "--no-extensions",
+                "-e",
+                EXTENSION_PATH,
+                "--no-mcp",
+                "--no-skills",
+                "--no-prompt-templates",
+                "--no-context-files",
+            ]
+            .map(str::to_owned),
+        );
+
+        ContainerSpec {
+            name,
+            image: self.image.clone(),
+            workspace: workspace.to_path_buf(),
+            sessions: sessions.to_path_buf(),
+            env,
+            args,
+        }
+    }
+}
+
+/// Фоновая задача: раз в `pi.watchdog_interval_seconds` (читается заново каждый тик)
+/// делает idle-kill, enforce caps и reconcile. Не на каждый HTTP-ход.
+pub fn spawn_watchdog(pi: Arc<Pi>, db: DatabaseConnection) {
+    tokio::spawn(async move {
+        loop {
+            let interval = match repo::settings(&db).await {
+                Ok(settings) => settings.watchdog_interval,
+                Err(error) => {
+                    tracing::error!(error = %error, "watchdog: настройки сервиса");
+                    Duration::from_secs(60)
+                }
+            };
+            tokio::time::sleep(interval).await;
+            if let Err(error) = pi.watchdog_once(&db).await {
+                tracing::error!(error = %error, "watchdog pi");
+            }
+        }
+    });
+}
+
+impl PiSession {
+    fn start(
+        chat_id: Uuid,
+        instance_id: Uuid,
+        history_path: PathBuf,
+        mut child: Child,
+    ) -> anyhow::Result<Arc<Self>> {
         let stdin = child.stdin.take().context("pi: нет stdin")?;
         let stdout = child.stdout.take().context("pi: нет stdout")?;
         if let Some(stderr) = child.stderr.take() {
@@ -201,7 +420,8 @@ impl PiSession {
         tokio::spawn(read_stdout(stdout, shared.clone()));
 
         Ok(Arc::new(Self {
-            chat_id: chat.id,
+            chat_id,
+            instance_id,
             history_path,
             shared,
             stdin: Mutex::new(stdin),
@@ -216,7 +436,7 @@ impl PiSession {
     /// Отправить команду и дождаться `response` с тем же id.
     async fn request(&self, mut command: Value) -> anyhow::Result<Value> {
         if self.is_dead() {
-            bail!("процесс pi завершился");
+            bail!("контейнер pi завершился");
         }
         let id = Uuid::new_v4().to_string();
         let (sender, receiver) = oneshot::channel();
@@ -235,13 +455,16 @@ impl PiSession {
     }
 
     /// Провести ход: отправить последнюю реплику, стримить дельты в `on_delta`,
-    /// дождаться `agent_settled`, сохранить снапшот истории. Процесс остаётся жить.
+    /// дождаться `agent_settled`, сохранить снапшот истории. Контейнер остаётся жить.
     pub async fn run_turn(
         &self,
         db: &DatabaseConnection,
         prompt: &str,
         mut on_delta: impl FnMut(&str),
     ) -> anyhow::Result<Usage> {
+        // Реплика принята — это и есть «кто написал последним».
+        repo::touch_instance(db, self.instance_id).await?;
+
         // Подписка до prompt: быстрый ответ не должен потеряться.
         let mut events = self.shared.events.subscribe();
         let response = self
@@ -268,7 +491,7 @@ impl PiSession {
                     Some("agent_settled") => break,
                     _ => {}
                 },
-                Ok(Event::Exited) => bail!("процесс pi завершился до agent_settled"),
+                Ok(Event::Exited) => bail!("контейнер pi завершился до agent_settled"),
                 Err(broadcast::error::RecvError::Lagged(count)) => {
                     bail!("потеряно {count} событий pi");
                 }
@@ -298,6 +521,7 @@ impl PiSession {
             })?;
         let history: History = serde_json::from_str(&raw).context("разбор истории pi")?;
         repo::save_history(db, self.chat_id, &history.messages).await?;
+        repo::touch_instance(db, self.instance_id).await?;
         Ok(usage)
     }
 }

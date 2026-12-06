@@ -72,7 +72,8 @@ async fn snapshot(fixture: &Fixture, chat_id: Uuid) -> Vec<chat_message::Model> 
 }
 
 fn history_file(fixture: &Fixture, chat_id: Uuid) -> Value {
-    let path = fixture.chat_dir(chat_id).join("history.json");
+    // Extension пишет в /sessions (в контейнере) — на хосте это каталог сессий чата.
+    let path = fixture.chat_dir(chat_id).join("sessions/history.json");
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 

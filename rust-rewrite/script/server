@@ -104,22 +104,33 @@ if ! docker compose up -d --wait --wait-timeout 90 postgres; then
 fi
 
 # --- pi ------------------------------------------------------------------------
-# Версия зафиксирована в pi.version; ставится в target/pi (в git pi не лежит).
-PI_BIN="$(./script/pi)"
-PI_EXTENSION="$ROOT/extensions/icarus-history.ts"
+# Каждый разговор живёт в своём контейнере из этого образа (версия — pi.version).
+# Ключ провайдера сервис передаёт в контейнер из ICARUS_PI_API_KEY; без него pi
+# не сможет звать провайдера, поэтому честно предупреждаем, а не падаем.
+PI_IMAGE="$(./script/pi-image)"
 ICARUS_DATA_DIR="${ICARUS_DATA_DIR:-$ROOT/data}"
+[ -n "${ICARUS_PI_API_KEY:-}" ] \
+  || warn 'ICARUS_PI_API_KEY не задан: pi в контейнере не сможет обратиться к провайдеру'
 
 # --- сервис --------------------------------------------------------------------
 say 'собираю сервис'
 cargo build --package icarus
 
 say 'запускаю сервис'
-DATABASE_URL="$DATABASE_URL" \
-  ICARUS_ADDR="127.0.0.1:$API_PORT" \
-  ICARUS_DATA_DIR="$ICARUS_DATA_DIR" \
-  ICARUS_PI="$PI_BIN" \
-  ICARUS_PI_EXTENSION="$PI_EXTENSION" \
-  ./target/debug/icarus &
+SERVICE_ENV=(
+  "DATABASE_URL=$DATABASE_URL"
+  "ICARUS_ADDR=127.0.0.1:$API_PORT"
+  "ICARUS_DATA_DIR=$ICARUS_DATA_DIR"
+  "ICARUS_PI_IMAGE=$PI_IMAGE"
+)
+# Ключ и имя его переменной передаём явно: иначе «ключ экспортирован, а сервис его не видит».
+if [ -n "${ICARUS_PI_API_KEY:-}" ]; then
+  SERVICE_ENV+=("ICARUS_PI_API_KEY=$ICARUS_PI_API_KEY")
+fi
+if [ -n "${ICARUS_PI_API_KEY_ENV:-}" ]; then
+  SERVICE_ENV+=("ICARUS_PI_API_KEY_ENV=$ICARUS_PI_API_KEY_ENV")
+fi
+env "${SERVICE_ENV[@]}" ./target/debug/icarus &
 API_PID=$!
 
 deadline=$((SECONDS + 300))
@@ -140,7 +151,7 @@ echo
 say "панель:  http://127.0.0.1:$WEB_PORT"
 say "API:     http://127.0.0.1:$API_PORT/api/health"
 say "база:    postgres://icarus@127.0.0.1:$PG_PORT/icarus"
-say "pi:      $PI_BIN"
+say "pi:      $PI_IMAGE (docker)"
 say "данные:  $ICARUS_DATA_DIR"
 say 'Ctrl+C — остановить всё'
 echo

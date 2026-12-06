@@ -1,26 +1,113 @@
 //! Общее для интеграционных тестов: временная база из `#[sqlx::test]`, миграции SeaORM
 //! и временный каталог данных с фейковым pi.
+//!
+//! Docker в тестах не нужен: `FakeRuntime` запоминает spec контейнера и запускает
+//! `tests/fake_pi` напрямую, подменяя контейнерные пути на хостовые.
 
 // Каждый тестовый бинарник включает модуль целиком, а использует свою часть.
 #![allow(dead_code)]
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    process::Stdio,
+    sync::{Arc, Mutex},
+};
 
-use icarus::{config::Config, http::AppState, migration::Migrator, pi::Pi};
+use async_trait::async_trait;
+use icarus::{
+    config::Config,
+    container::{ContainerRuntime, ContainerSpec},
+    http::AppState,
+    migration::Migrator,
+    pi::Pi,
+};
 use sea_orm::{DatabaseConnection, DbErr};
 use sea_orm_migration::MigratorTrait;
+use tokio::process::{Child, Command};
 use uuid::Uuid;
 
 const FAKE_PI: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_pi");
-const EXTENSION: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../extensions/icarus-history.ts"
-);
 
 pub async fn migrate(pool: sqlx::PgPool) -> Result<DatabaseConnection, DbErr> {
     let db = DatabaseConnection::from(pool);
     Migrator::up(&db, None).await?;
     Ok(db)
+}
+
+/// Подделка Docker: вместо `docker run` запускает `tests/fake_pi` с теми же аргументами,
+/// а spec и снятые имена записывает, чтобы тест видел, что именно заказал сервис.
+pub struct FakeRuntime {
+    bin: PathBuf,
+    log: PathBuf,
+    env: Vec<(String, String)>,
+    specs: Mutex<Vec<ContainerSpec>>,
+    removed: Mutex<Vec<String>>,
+}
+
+impl FakeRuntime {
+    pub fn new(bin: PathBuf, log: PathBuf, env: Vec<(String, String)>) -> Self {
+        Self {
+            bin,
+            log,
+            env,
+            specs: Mutex::new(Vec::new()),
+            removed: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn specs(&self) -> Vec<ContainerSpec> {
+        self.specs.lock().unwrap().clone()
+    }
+
+    pub fn removed(&self) -> Vec<String> {
+        self.removed.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl ContainerRuntime for FakeRuntime {
+    async fn run(&self, spec: &ContainerSpec) -> anyhow::Result<Child> {
+        self.specs.lock().unwrap().push(spec.clone());
+        // В контейнере сессии лежат в /sessions; fake_pi работает с хостовым путём.
+        let sessions = spec.sessions.display().to_string();
+        let args: Vec<String> = spec
+            .args
+            .iter()
+            .map(|arg| {
+                if arg == "/sessions" {
+                    sessions.clone()
+                } else {
+                    arg.clone()
+                }
+            })
+            .collect();
+
+        let mut command = Command::new(&self.bin);
+        command
+            .args(&args)
+            .current_dir(&spec.workspace)
+            .env("ICARUS_HISTORY_PATH", spec.sessions.join("history.json"))
+            .env("FAKE_PI_LOG", &self.log)
+            .envs(self.env.iter().map(|(key, value)| (key, value)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        Ok(command.spawn()?)
+    }
+
+    async fn remove(&self, name: &str) -> anyhow::Result<()> {
+        self.removed.lock().unwrap().push(name.to_owned());
+        Ok(())
+    }
+
+    async fn running(&self, _name: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    async fn remove_orphans(&self, _prefix: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 /// Тестовая инсталляция: база, `AppState` с фейковым pi и чистый каталог данных.
@@ -29,6 +116,7 @@ pub struct Fixture {
     pub state: AppState,
     pub data_dir: PathBuf,
     pub log: PathBuf,
+    pub runtime: Arc<FakeRuntime>,
 }
 
 impl Fixture {
@@ -38,26 +126,36 @@ impl Fixture {
 
     /// `env` — переменные окружения фейкового pi поверх `FAKE_PI_LOG`.
     pub async fn with_env(pool: sqlx::PgPool, env: Vec<(String, String)>) -> Self {
+        Self::with_config(pool, env, |_| {}).await
+    }
+
+    /// То же, но с возможностью поправить конфиг (например, ключ провайдера).
+    pub async fn with_config(
+        pool: sqlx::PgPool,
+        env: Vec<(String, String)>,
+        configure: impl FnOnce(&mut Config),
+    ) -> Self {
         let db = migrate(pool).await.unwrap();
         let data_dir = std::env::temp_dir().join(format!("icarus-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&data_dir).unwrap();
         let log = data_dir.join("fake-pi.log");
 
-        let mut pi_env = vec![("FAKE_PI_LOG".to_owned(), log.display().to_string())];
-        pi_env.extend(env);
-        let config = Config {
+        let mut config = Config {
             database_url: String::new(),
             addr: String::new(),
             data_dir: data_dir.clone(),
-            pi: FAKE_PI.into(),
-            pi_extension: EXTENSION.into(),
+            pi_image: "icarus-pi:test".to_owned(),
             pi_provider: "deepseek".to_owned(),
             pi_model: "deepseek-flash".to_owned(),
             pi_thinking: "off".to_owned(),
+            pi_api_key: None,
+            pi_api_key_env: "DEEPSEEK_API_KEY".to_owned(),
             api_key: None,
-            pi_env,
         };
-        let pi = Arc::new(Pi::new(&config));
+        configure(&mut config);
+
+        let runtime = Arc::new(FakeRuntime::new(FAKE_PI.into(), log.clone(), env));
+        let pi = Arc::new(Pi::new(&config, runtime.clone()));
         Self {
             state: AppState {
                 db: db.clone(),
@@ -67,6 +165,7 @@ impl Fixture {
             db,
             data_dir,
             log,
+            runtime,
         }
     }
 

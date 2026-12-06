@@ -4,6 +4,7 @@ use sea_orm_migration::prelude::*;
 
 mod m20261206_000001_create_app_user_and_chat;
 mod m20261206_000002_create_chat_message;
+mod m20261206_000003_create_pi_instance_and_service_setting;
 
 pub struct Migrator;
 
@@ -13,6 +14,7 @@ impl MigratorTrait for Migrator {
         vec![
             Box::new(m20261206_000001_create_app_user_and_chat::Migration),
             Box::new(m20261206_000002_create_chat_message::Migration),
+            Box::new(m20261206_000003_create_pi_instance_and_service_setting::Migration),
         ]
     }
 }
