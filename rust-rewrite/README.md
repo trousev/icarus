@@ -12,10 +12,10 @@
 
 | Слой | Выбор | Почему |
 |---|---|---|
-| Сервис | Rust: `axum` + `tokio` | Один процесс на все входы, SSE из коробки, tokio-процессы для `docker exec` |
+| Сервис | Rust: `axum` + `tokio` | Один процесс на все входы, SSE из коробки, tokio-процессы для `docker run` |
 | Состояние | PostgreSQL 18 + SeaORM 2 | Конкурентность, `jsonb`, FTS, pgvector, advisory locks, LISTEN/NOTIFY |
 | Векторы | `pgvector` 0.8 | Права и данные в одной транзакции: «чужое не видно в поиске» фильтруется в SQL |
-| Харнесс | pi, TypeScript, в user-контейнере | Не переписывается; сервис говорит с ним JSONL по stdio |
+| Харнесс | pi, TypeScript, в отдельном Docker-контейнере на разговор | Не переписывается; сервис говорит с ним JSONL по stdio |
 | Панель | React 19 + Vite 8 + TypeScript 6 | Зрелая экосистема, ноль риска «умершей библиотеки» |
 | UI | Tailwind 4 + shadcn/ui | Компоненты копируются в репозиторий, lock-in нулевой |
 | Десктоп | Tauri 2, позже | Тот же бандл в системном webview; отдельного UI не будет |
@@ -44,10 +44,15 @@
 - `chat_message` — снапшот истории pi: `id bigserial`, `chat_id` → `chat` (`ON DELETE CASCADE`),
   `seq`, `role`, `payload jsonb`, `created_at`, уникальная пара `(chat_id, seq)`. Строки не
   дописываются, а заменяются целиком после каждого хода.
+- `pi_instance` — журнал контейнеров pi: `id`, `chat_id` → `chat` (каскад), `user_id` → `app_user`
+  (каскад), `container_name` (не уникален: перезапуски), `session_id`, `started_at`,
+  `last_active_at`, `stopped_at`, `stop_reason` (`idle`/`limit`/`exited`/`restart`).
+- `service_setting` — настройки сервиса: `key` (pk), `value jsonb`, `updated_at`. Дефолты лимитов и
+  watchdog засеяны миграцией.
 
 Запросы — в `crates/icarus/src/repo.rs`: найти/завести пользователя, создать чат, найти чат по
 `conversation_id`, список чатов владельца (свежие первыми), обновить заголовок и `updated_at`,
-заменить снапшот истории.
+заменить снапшот истории, запустить/тронуть/остановить инстанс pi, прочитать настройки.
 
 Миграции накатываются при старте: `db::connect` открывает `DatabaseConnection` и вызывает
 `Migrator::up`. Отдельного шага установки нет, повторный запуск ничего не применяет дважды.
@@ -66,11 +71,18 @@
    накатывания;
 4. проверить тестом или запуском: миграция применится к временной базе `#[sqlx::test]`.
 
-## pi и OpenAI-совместимый API
+## pi в Docker и OpenAI-совместимый API
 
-pi — часть поставки, но не часть репозитория: версия зафиксирована в `pi.version` (сейчас 1.8.0),
-а `./script/pi` ставит ровно её в `target/pi` (npm, `--ignore-scripts`, идемпотентно) и печатает
-путь к бинарнику. Это шаг сборки; `./script/server` вызывает его сам.
+Прод-запуск pi — только в контейнере: один `docker run` на разговор, фолбэка на запуск pi на хосте
+нет. Образ собирается из `docker/pi/Dockerfile` (`node:24-bookworm-slim`, pi ровно из `pi.version`):
+
+```sh
+./script/pi-image          # идемпотентно; --force — пересобрать; печатает тег icarus-pi:<версия>
+```
+
+`./script/server` собирает образ сам, если его нет, и передаёт сервису `ICARUS_PI_IMAGE`. Если
+Docker недоступен или образа нет, `POST /v1/chat/completions` отвечает 503 (`pi_unavailable`), а не
+поднимает pi на хосте.
 
 API (`crates/icarus/src/openai.rs`):
 
@@ -82,27 +94,86 @@ API (`crates/icarus/src/openai.rs`):
 пользователя: история живёт в pi. Если реплики нет — 400. Второй запрос, пока идёт ответ, — 409.
 
 Каждый разговор получает стабильный `pi_session_id`. `Pi` (`crates/icarus/src/pi.rs`) — registry
-живых процессов: первый ход запускает pi в режиме RPC с `--session-id` и `--session-dir`, следующие
-переиспользуют процесс; умерший процесс поднимается заново с тем же id. Рабочий каталог — пустая
-`<data>/chats/<chat_id>/workspace`, чтобы pi не читал проект; сессии —
-`<data>/chats/<chat_id>/sessions`, история переживает рестарт сервиса.
+живых контейнеров: первый ход запускает контейнер pi в режиме RPC с `--session-id` и
+`--session-dir`, следующие переиспользуют его; умерший контейнер поднимается заново с тем же id.
+Рабочий каталог — всегда пустая `<data>/chats/<chat_id>/workspace`, чтобы pi не читал проект;
+сессии — `<data>/chats/<chat_id>/sessions`, история переживает рестарт сервиса.
 
-Историю отдаёт расширение `extensions/icarus-history.ts`: на `agent_before_settle` оно атомарно
-пишет `{"sessionId","messages"}` в `$ICARUS_HISTORY_PATH`. Сервис читает файл после `agent_settled`
-и одной транзакцией заменяет снапшот в `chat_message` (удалить старые строки, вставить новые по
-`seq`) и обновляет `chat.updated_at`.
+Историю отдаёт расширение `extensions/icarus-history.ts` (в образе —
+`/opt/icarus/extensions/icarus-history.ts`): на `agent_before_settle` оно атомарно пишет
+`{"sessionId","messages"}` в `$ICARUS_HISTORY_PATH` (`/sessions/history.json`). Сервис читает
+хостовый `<data>/chats/<chat_id>/sessions/history.json` после `agent_settled` и одной транзакцией
+заменяет снапшот в `chat_message` (удалить старые строки, вставить новые по `seq`) и обновляет
+`chat.updated_at`.
 
 Конфиг, кроме `DATABASE_URL` и `ICARUS_ADDR`:
 
 | Переменная | По умолчанию | Что это |
 |---|---|---|
 | `ICARUS_DATA_DIR` | `./data` | сессии pi, рабочие каталоги чатов |
-| `ICARUS_PI` | `pi` из `PATH` | бинарник pi |
-| `ICARUS_PI_EXTENSION` | `extensions/icarus-history.ts` | расширение истории |
+| `ICARUS_PI_IMAGE` | `icarus-pi:<pi.version>` | образ pi |
+| `ICARUS_PI_API_KEY` | не задан | ключ провайдера; уходит в контейнер как `ICARUS_PI_API_KEY_ENV`, не логируется |
+| `ICARUS_PI_API_KEY_ENV` | `DEEPSEEK_API_KEY` | имя переменной окружения для ключа в контейнере |
 | `ICARUS_PI_PROVIDER` | `deepseek` | провайдер pi |
 | `ICARUS_PI_MODEL` | `deepseek-flash` | модель pi |
 | `ICARUS_PI_THINKING` | `off` | thinking level |
 | `ICARUS_API_KEY` | не задан | если задан — `/v1` требует `Authorization: Bearer` |
+
+`ICARUS_PI` и `ICARUS_PI_EXTENSION` прод больше не читает: host-запуска нет. `./script/pi` остаётся
+шагом release-поставки (дерево pi в bundle), а путь к расширению задан в образе.
+
+## Docker-тюрьма
+
+Контейнер pi (`crates/icarus/src/container.rs`) запускается так:
+
+- `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges`, `--pids-limit 256`;
+- `--tmpfs /tmp` и `--tmpfs /home/node` (uid 1000) — единственные writable места вне сессий;
+- `-v <data>/chats/<chat_id>/workspace:/workspace:ro` — пустая папка чата только на чтение;
+- `-v <data>/chats/<chat_id>/sessions:/sessions` — сессии pi и `history.json`;
+- `ICARUS_HISTORY_PATH=/sessions/history.json`; ключ провайдера — в переменной из
+  `ICARUS_PI_API_KEY_ENV`;
+- `~/.pi` с хоста не монтируется: ключи, MCP и настройки хоста в контейнер не попадают.
+
+Проверить изоляцию (имя контейнера — из `docker ps`, префикс `icarus-pi-`):
+
+```sh
+docker inspect <name> --format '{{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}}'
+docker exec <name> touch /workspace/x     # Read-only file system
+docker exec <name> ls -A /workspace       # пусто
+```
+
+### Лимиты, idle и watchdog
+
+Настройки лежат в `service_setting` (меняются в базе, API для них нет):
+
+| Ключ | Дефолт | Что это |
+|---|---|---|
+| `pi.max_instances` | 20 | максимум живых контейнеров всего |
+| `pi.max_per_user` | 10 | максимум живых контейнеров на человека |
+| `pi.idle_timeout_seconds` | 3600 | сколько секунд без активности живёт контейнер |
+| `pi.watchdog_interval_seconds` | 60 | период фоновой проверки |
+
+При запуске нового инстанса и на каждом тике watchdog проверяются лимиты: при превышении
+убиваются самые старые по `last_active_at` (LRU), строка получает `stop_reason = 'limit'`.
+`last_active_at` обновляется на принятом prompt и после `agent_settled`. Idle-контейнер
+(`now - last_active_at >= idle_timeout_seconds`) получает `stop_reason = 'idle'`. Умерший сам
+контейнер при следующем ходе или тике получает `stop_reason = 'exited'`; при старте сервиса все
+контейнеры `icarus-pi-*` сносятся, а незакрытые строки — `stop_reason = 'restart'`.
+
+Watchdog — фоновая tokio-задача в `App::serve`; на каждом тике она заново читает настройки, поэтому
+`pi.idle_timeout_seconds` и `pi.watchdog_interval_seconds` применяются без рестарта. На HTTP-ход
+watchdog не запускается.
+
+Поменять настройку:
+
+```sh
+docker compose exec postgres psql -U icarus -d icarus \
+  -c "UPDATE service_setting SET value='2', updated_at=now() WHERE key='pi.max_instances'"
+```
+
+`stop_reason`: `idle` — idle-таймаут, `limit` — вытеснен ради лимита, `exited` — контейнер умер сам,
+`restart` — остался от прошлого запуска сервиса.
+
 
 ## Что отвергнуто
 
@@ -143,8 +214,12 @@ API (`crates/icarus/src/openai.rs`):
 
 ```sh
 ./script/update    # node/pnpm, пакеты панели, крейты
-./script/server    # PostgreSQL в контейнере + сервис + Vite; Ctrl+C гасит всё
+export ICARUS_PI_API_KEY="$(pi auth print-api-key --provider deepseek)"  # ключ провайдера
+./script/server    # образ pi + PostgreSQL + сервис + Vite; Ctrl+C гасит всё
 ```
+
+`./script/server` вызывает `./script/pi-image`: если образа `icarus-pi:<pi.version>` нет, он
+соберётся. Ключ нужен, чтобы pi в контейнере мог звать провайдера; `~/.pi` при этом не монтируется.
 
 - панель (Vite, живая перезагрузка): `http://127.0.0.1:5173`
 - API: `http://127.0.0.1:8080/api/health`
@@ -158,10 +233,16 @@ API (`crates/icarus/src/openai.rs`):
 
 ## Поставка
 
-`./script/bundle` собирает панель и release-бинарник, ставит pi и упаковывает всё в
-`target/bundle/icarus-<версия>-<target>.tar.gz`: обёртку `icarus` (сама находит вложенные pi и
-расширение), `icarus-bin`, дерево `pi/` и `extensions/`. Запуск — `./icarus`; нужен только
-Node >= 22.19, потому что pi — Node-приложение.
+`./script/bundle` собирает панель и release-бинарник, ставит pi (`./script/pi` → `target/pi`) и
+упаковывает всё в `target/bundle/icarus-<версия>-<target>.tar.gz`: обёртку `icarus`, `icarus-bin`,
+дерево `pi/` и `extensions/`. Дерево pi остаётся в поставке; прод-запуск при этом идёт не из него,
+а из Docker-образа — и там, и там ровно `pi.version` (1.8.0). Для запуска нужен Docker и собранный
+образ; Dockerfile лежит в репозитории (`docker/pi/Dockerfile`), версия в нём — из `pi.version`:
+
+```sh
+./script/pi-image    # на машине с репозиторием: соберёт icarus-pi:<pi.version>
+./icarus
+```
 
 ## Проверки
 

@@ -45,14 +45,11 @@ cp target/release/icarus "$STAGE/icarus-bin"
 cp -a target/pi "$STAGE/pi"
 cp extensions/icarus-history.ts "$STAGE/extensions/icarus-history.ts"
 
-# Обёртка сама находит вложенный pi и расширение: из распакованного бандла всё работает
-# без переменных окружения. Заданные пользователем значения не перетираются.
+# Обёртка запускает бинарник из распакованного бандла. Дерево pi в поставке остаётся,
+# но прод-рантайм берёт pi из Docker-образа (ICARUS_PI_IMAGE), а не из ICARUS_PI.
 cat >"$STAGE/icarus" <<'SH'
 #!/bin/sh
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-: "${ICARUS_PI:=$dir/pi/node_modules/.bin/pi}"
-: "${ICARUS_PI_EXTENSION:=$dir/extensions/icarus-history.ts}"
-export ICARUS_PI ICARUS_PI_EXTENSION
 exec "$dir/icarus-bin" "$@"
 SH
 chmod +x "$STAGE/icarus"
