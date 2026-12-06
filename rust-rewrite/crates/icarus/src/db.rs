@@ -1,12 +1,15 @@
-//! PostgreSQL: пул и миграции. Отдельного шага установки нет — схема разворачивается при старте.
+//! PostgreSQL: подключение через SeaORM и миграции. Отдельного шага установки нет —
+//! схема разворачивается при старте.
 
-use sqlx::postgres::{PgPool, PgPoolOptions};
+use sea_orm::{ConnectOptions, Database, DatabaseConnection};
+use sea_orm_migration::MigratorTrait;
 
-pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
-    let pool = PgPoolOptions::new()
-        .max_connections(10)
-        .connect(url)
-        .await?;
-    sqlx::migrate!("./migrations").run(&pool).await?;
-    Ok(pool)
+use crate::migration::Migrator;
+
+pub async fn connect(url: &str) -> anyhow::Result<DatabaseConnection> {
+    let mut options = ConnectOptions::new(url);
+    options.max_connections(10);
+    let db = Database::connect(options).await?;
+    Migrator::up(&db, None).await?;
+    Ok(db)
 }

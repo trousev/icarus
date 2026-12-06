@@ -3,28 +3,33 @@
 //! Библиотека, а не только бинарник: десктопное приложение (Tauri) поднимает этот же сервер
 //! в своём процессе и открывает окно на `127.0.0.1`.
 
+use sea_orm::DatabaseConnection;
+
 pub mod config;
 pub mod db;
+pub mod entity;
 pub mod http;
+pub mod migration;
+pub mod repo;
 
 /// Всё, что нужно серверу, чтобы жить: настройки и база.
 pub struct App {
     pub config: config::Config,
-    pub pool: sqlx::PgPool,
+    pub db: DatabaseConnection,
 }
 
 impl App {
     pub async fn new(config: config::Config) -> anyhow::Result<Self> {
-        let pool = db::connect(&config.database_url)
+        let db = db::connect(&config.database_url)
             .await
             .map_err(|error| error.context("подключение к PostgreSQL"))?;
-        Ok(Self { config, pool })
+        Ok(Self { config, db })
     }
 
     pub async fn serve(self) -> anyhow::Result<()> {
         let listener = tokio::net::TcpListener::bind(&self.config.addr).await?;
         tracing::info!(addr = %self.config.addr, "Икар слушает");
-        let router = http::router(http::AppState { pool: self.pool });
+        let router = http::router(http::AppState { db: self.db });
         axum::serve(listener, router).await?;
         Ok(())
     }

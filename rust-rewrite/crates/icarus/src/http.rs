@@ -8,10 +8,11 @@ use axum::{
     routing::get,
 };
 use icarus_core::Health;
+use sea_orm::DatabaseConnection;
 
 #[derive(Clone)]
 pub struct AppState {
-    pub pool: sqlx::PgPool,
+    pub db: DatabaseConnection,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -22,10 +23,7 @@ pub fn router(state: AppState) -> Router {
 }
 
 async fn health(State(state): State<AppState>) -> Response {
-    let db = sqlx::query_scalar::<_, i32>("SELECT 1")
-        .fetch_one(&state.pool)
-        .await
-        .is_ok();
+    let db = state.db.ping().await.is_ok();
     let status = if db {
         StatusCode::OK
     } else {
