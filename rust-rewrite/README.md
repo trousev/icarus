@@ -52,6 +52,10 @@
 Миграции накатываются при старте: `db::connect` открывает `DatabaseConnection` и вызывает
 `Migrator::up`. Отдельного шага установки нет, повторный запуск ничего не применяет дважды.
 
+Схема рассчитана на пустую базу: baseline-миграции не используют `IF NOT EXISTS` и падают на
+конфликте, а не оставляют старые таблицы молча. База от старого каркаса не поддерживается — её
+надо пересоздать: `docker compose down -v postgres`, дальше `./script/server` накатит схему с нуля.
+
 Как добавить миграцию:
 
 1. новый файл `crates/icarus/src/migration/mYYYYMMDD_NNNNNN_имя.rs` — имя файла становится
@@ -154,9 +158,10 @@ API (`crates/icarus/src/openai.rs`):
 
 ## Поставка
 
-`./script/bundle` собирает release-бинарник, ставит pi и упаковывает всё в
-`target/bundle/icarus-<версия>-<target>.tar.gz`: сам `icarus`, дерево `pi/` и `extensions/`.
-Для запуска распакованной поставки нужен Node >= 22.19 — pi это Node-приложение.
+`./script/bundle` собирает панель и release-бинарник, ставит pi и упаковывает всё в
+`target/bundle/icarus-<версия>-<target>.tar.gz`: обёртку `icarus` (сама находит вложенные pi и
+расширение), `icarus-bin`, дерево `pi/` и `extensions/`. Запуск — `./icarus`; нужен только
+Node >= 22.19, потому что pi — Node-приложение.
 
 ## Проверки
 

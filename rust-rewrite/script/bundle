@@ -15,8 +15,14 @@ die() { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 
 command -v cargo >/dev/null 2>&1 || die 'не нашёл cargo'
 command -v tar >/dev/null 2>&1 || die 'не нашёл tar'
+command -v pnpm >/dev/null 2>&1 || die 'не нашёл pnpm — сначала ./script/update'
+[ -d web/node_modules ] || die 'нет web/node_modules — сначала ./script/update'
+[ -x web/node_modules/.bin/vite ] || die 'нет vite в web/node_modules — сначала ./script/update'
 
 ./script/pi >/dev/null
+
+say 'собираю панель'
+pnpm -C web build
 
 say 'собираю release-бинарник'
 cargo build --release --package icarus
@@ -35,9 +41,21 @@ rm -rf "$STAGE"
 
 say "собираю $NAME"
 mkdir -p "$STAGE/extensions"
-cp target/release/icarus "$STAGE/icarus"
+cp target/release/icarus "$STAGE/icarus-bin"
 cp -a target/pi "$STAGE/pi"
 cp extensions/icarus-history.ts "$STAGE/extensions/icarus-history.ts"
+
+# Обёртка сама находит вложенный pi и расширение: из распакованного бандла всё работает
+# без переменных окружения. Заданные пользователем значения не перетираются.
+cat >"$STAGE/icarus" <<'SH'
+#!/bin/sh
+dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+: "${ICARUS_PI:=$dir/pi/node_modules/.bin/pi}"
+: "${ICARUS_PI_EXTENSION:=$dir/extensions/icarus-history.ts}"
+export ICARUS_PI ICARUS_PI_EXTENSION
+exec "$dir/icarus-bin" "$@"
+SH
+chmod +x "$STAGE/icarus"
 
 tar -czf "$ROOT/target/bundle/$NAME.tar.gz" -C "$ROOT/target/bundle" "$NAME"
 say "готово: target/bundle/$NAME.tar.gz"

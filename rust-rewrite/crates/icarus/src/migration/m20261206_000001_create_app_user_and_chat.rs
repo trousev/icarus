@@ -14,7 +14,6 @@ impl MigrationTrait for Migration {
             .create_table(
                 Table::create()
                     .table(app_user::Entity)
-                    .if_not_exists()
                     .col(pk_uuid(app_user::Column::Id))
                     .col(text_uniq(app_user::Column::ExternalId))
                     .col(text(app_user::Column::DisplayName))
@@ -34,7 +33,6 @@ impl MigrationTrait for Migration {
             .create_table(
                 Table::create()
                     .table(chat::Entity)
-                    .if_not_exists()
                     .col(pk_uuid(chat::Column::Id))
                     .col(uuid(chat::Column::OwnerId))
                     .col(text_uniq(chat::Column::ConversationId))

@@ -14,7 +14,6 @@ impl MigrationTrait for Migration {
             .create_table(
                 Table::create()
                     .table(chat_message::Entity)
-                    .if_not_exists()
                     .col(big_pk_auto(chat_message::Column::Id))
                     .col(uuid(chat_message::Column::ChatId))
                     .col(integer(chat_message::Column::Seq))
