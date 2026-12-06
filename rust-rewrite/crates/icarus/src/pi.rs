@@ -42,6 +42,10 @@ use crate::{
     repo,
 };
 
+/// DeepInfra — OpenAI-совместимый хост, которого нет в каталоге pi. Его описание
+/// уезжает в `models.json` внутри контейнера (как в старом Икаре).
+const DEEPINFRA_BASE_URL: &str = "https://api.deepinfra.com/v1/openai";
+
 pub struct Pi {
     runtime: Arc<dyn ContainerRuntime>,
     image: String,
@@ -307,11 +311,18 @@ impl Pi {
         let history = sessions.join("history.json");
         let _ = tokio::fs::remove_file(&history).await;
 
+        // Agent-каталог pi: models.json для DeepInfra и прочая конфигурация контейнера.
+        let agent = dir.join("agent");
+        tokio::fs::create_dir_all(&agent)
+            .await
+            .with_context(|| format!("каталог конфигурации pi {}", agent.display()))?;
+        self.write_models_json(&agent).await?;
+
         let restart = Uuid::new_v4().simple().to_string();
         let name = format!("{CONTAINER_PREFIX}{}-{}", chat.id, &restart[..8]);
         let instance =
             repo::start_instance(db, chat.id, chat.owner_id, &name, &chat.pi_session_id).await?;
-        let spec = self.spec(chat, name, &workspace, &sessions);
+        let spec = self.spec(chat, name, &workspace, &sessions, &agent);
         let child = match self.runtime.run(&spec).await {
             Ok(child) => child,
             Err(error) => {
@@ -322,19 +333,37 @@ impl Pi {
         PiSession::start(chat.id, instance.id, history, child)
     }
 
+    /// Кастомный провайдер, которого pi не знает. DeepInfra описывается в models.json;
+    /// для встроенных провайдеров файла быть не должно, иначе он переживёт смену модели.
+    async fn write_models_json(&self, agent: &Path) -> anyhow::Result<()> {
+        let path = agent.join("models.json");
+        if self.provider == "deepinfra" {
+            tokio::fs::write(&path, deepinfra_models_json(&self.model, &self.api_key_env))
+                .await
+                .with_context(|| format!("models.json для {}", path.display()))?;
+        } else {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+        Ok(())
+    }
+
     /// Всё, что отделяет pi от проекта: read-only workspace, сессии на запись,
-    /// без MCP/скиллов/контекстных файлов и без `~/.pi` с хоста.
+    /// agent-каталог с models.json, без MCP/скиллов/контекстных файлов и без `~/.pi` с хоста.
     fn spec(
         &self,
         chat: &chat::Model,
         name: String,
         workspace: &Path,
         sessions: &Path,
+        agent: &Path,
     ) -> ContainerSpec {
-        let mut env = vec![(
-            "ICARUS_HISTORY_PATH".to_owned(),
-            "/sessions/history.json".to_owned(),
-        )];
+        let mut env = vec![
+            (
+                "ICARUS_HISTORY_PATH".to_owned(),
+                "/sessions/history.json".to_owned(),
+            ),
+            ("PI_CODING_AGENT_DIR".to_owned(), "/agent".to_owned()),
+        ];
         if let Some(key) = &self.api_key {
             env.push((self.api_key_env.clone(), key.clone()));
         }
@@ -368,6 +397,7 @@ impl Pi {
             image: self.image.clone(),
             workspace: workspace.to_path_buf(),
             sessions: sessions.to_path_buf(),
+            agent: agent.to_path_buf(),
             env,
             args,
         }
@@ -563,4 +593,102 @@ async fn write_json(stdin: &mut ChildStdin, value: Value) -> anyhow::Result<()> 
     stdin.write_all(&line).await?;
     stdin.flush().await?;
     Ok(())
+}
+
+/// Описание DeepInfra для `models.json`. Каталог повторяет старый Икар: метаданные
+/// известных моделей, для незнакомой — осторожные defaults (текст, без reasoning).
+fn deepinfra_models_json(model: &str, key_env: &str) -> String {
+    let provider = json!({
+        "name": "DeepInfra",
+        "baseUrl": DEEPINFRA_BASE_URL,
+        "api": "openai-completions",
+        "apiKey": format!("${key_env}"),
+        "compat": {
+            // DeepSeek на DeepInfra не принимает developer role.
+            "supportsDeveloperRole": false,
+            // DeepInfra знает reasoning_effort, но не thinking:{type} из DeepSeek API.
+            "thinkingFormat": "openai",
+            "supportsReasoningEffort": true
+        },
+        "models": [deepinfra_model(model)]
+    });
+    let file = json!({ "providers": { "deepinfra": provider } });
+    serde_json::to_string_pretty(&file).unwrap_or_default() + "\n"
+}
+
+/// Метаданные одной модели DeepInfra: цены и лимиты с их страниц, для незнакомой —
+/// безопасный текст без reasoning.
+fn deepinfra_model(id: &str) -> Value {
+    let (name, reasoning, input, context, max, cost) = match id {
+        "deepseek-ai/DeepSeek-V4.1-Flash" => (
+            "DeepSeek V4.1 Flash",
+            true,
+            vec!["text", "image"],
+            1_048_576,
+            65_536,
+            Some((0.2, 0.6, 0.006, 0.2)),
+        ),
+        "deepseek-ai/DeepSeek-V4-Flash-0731" => (
+            "DeepSeek V4 Flash 0731",
+            true,
+            vec!["text"],
+            1_048_576,
+            65_536,
+            Some((0.09, 0.18, 0.018, 0.09)),
+        ),
+        "deepseek-ai/DeepSeek-V4-Pro-0813" => (
+            "DeepSeek V4 Pro 0813",
+            true,
+            vec!["text"],
+            1_048_576,
+            65_536,
+            Some((1.3, 2.6, 0.1, 1.3)),
+        ),
+        "zai-org/GLM-5.2" => (
+            "GLM-5.2",
+            true,
+            vec!["text"],
+            1_048_576,
+            65_536,
+            Some((0.75, 2.4, 0.14, 0.75)),
+        ),
+        "zai-org/GLM-5.3-Flash" => (
+            "GLM 5.3 Flash",
+            true,
+            vec!["text", "image"],
+            1_048_576,
+            65_536,
+            Some((0.15, 0.5, 0.03, 0.15)),
+        ),
+        _ => (id, false, vec!["text"], 131_072, 16_384, None),
+    };
+
+    let mut model = json!({
+        "id": id,
+        "name": name,
+        "reasoning": reasoning,
+        "input": input,
+        "contextWindow": context,
+        "maxTokens": max,
+    });
+    if reasoning {
+        model["thinkingLevelMap"] = json!({
+            "off": "none",
+            "minimal": "minimal",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "max"
+        });
+    }
+    if let Some((input, output, cache_read, cache_write)) = cost {
+        model["cost"] = json!({
+            "input": input,
+            "output": output,
+            "cacheRead": cache_read,
+            "cacheWrite": cache_write
+        });
+    }
+    model
 }

@@ -122,6 +122,7 @@ async fn container_spec_is_hardened_and_mounts_chat_dirs(pool: sqlx::PgPool) {
     assert_eq!(spec.image, "icarus-pi:test");
     assert_eq!(spec.workspace, dir.join("workspace"));
     assert_eq!(spec.sessions, dir.join("sessions"));
+    assert_eq!(spec.agent, dir.join("agent"));
     assert_eq!(
         spec.env,
         vec![
@@ -129,6 +130,7 @@ async fn container_spec_is_hardened_and_mounts_chat_dirs(pool: sqlx::PgPool) {
                 "ICARUS_HISTORY_PATH".to_owned(),
                 "/sessions/history.json".to_owned()
             ),
+            ("PI_CODING_AGENT_DIR".to_owned(), "/agent".to_owned()),
             ("DEEPSEEK_API_KEY".to_owned(), "sk-test".to_owned()),
         ]
     );
@@ -154,6 +156,10 @@ async fn container_spec_is_hardened_and_mounts_chat_dirs(pool: sqlx::PgPool) {
         args.contains(&format!("-v {}:/sessions", dir.join("sessions").display())),
         "{args}"
     );
+    assert!(
+        args.contains(&format!("-v {}:/agent", dir.join("agent").display())),
+        "{args}"
+    );
     assert!(args.contains("--session-dir /sessions"), "{args}");
     assert!(
         args.contains(&format!("--session-id {}", chat.pi_session_id)),
@@ -167,6 +173,51 @@ async fn container_spec_is_hardened_and_mounts_chat_dirs(pool: sqlx::PgPool) {
     assert!(args.contains("--no-skills"), "{args}");
     assert!(args.contains("--no-context-files"), "{args}");
     assert!(args.contains("--no-extensions"), "{args}");
+}
+
+#[sqlx::test(migrations = false)]
+async fn deepinfra_models_json_describes_custom_provider(pool: sqlx::PgPool) {
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.pi_provider = "deepinfra".to_owned();
+        config.pi_model = "deepseek-ai/DeepSeek-V4.1-Flash".to_owned();
+        config.pi_api_key_env = "DEEPINFRA_API_KEY".to_owned();
+        config.pi_api_key = Some("sk-test".to_owned());
+    })
+    .await;
+
+    let response = ask(&fixture, "conv-1", Some("alice"), "привет").await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let chat = chat(&fixture, "conv-1").await;
+    let dir = fixture.chat_dir(chat.id);
+    let spec = &fixture.runtime.specs()[0];
+    assert_eq!(spec.agent, dir.join("agent"));
+    assert!(
+        spec.env
+            .contains(&("DEEPINFRA_API_KEY".to_owned(), "sk-test".to_owned()))
+    );
+
+    let raw = std::fs::read_to_string(dir.join("agent/models.json")).unwrap();
+    let file: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let provider = &file["providers"]["deepinfra"];
+    assert_eq!(provider["baseUrl"], "https://api.deepinfra.com/v1/openai");
+    assert_eq!(provider["api"], "openai-completions");
+    assert_eq!(provider["apiKey"], "$DEEPINFRA_API_KEY");
+    assert_eq!(provider["compat"]["supportsDeveloperRole"], false);
+    assert_eq!(provider["compat"]["thinkingFormat"], "openai");
+
+    let model = &provider["models"][0];
+    assert_eq!(model["id"], "deepseek-ai/DeepSeek-V4.1-Flash");
+    assert_eq!(model["reasoning"], true);
+    assert_eq!(model["input"], json!(["text", "image"]));
+    assert_eq!(model["thinkingLevelMap"]["off"], "none");
+    assert_eq!(model["contextWindow"], 1_048_576);
+
+    let args = spec.docker_args().join(" ");
+    assert!(
+        args.contains(&format!("-v {}:/agent", dir.join("agent").display())),
+        "{args}"
+    );
 }
 
 #[sqlx::test(migrations = false)]
