@@ -11,6 +11,7 @@ export const ru = {
   'nav.newChat': 'Новый чат',
   'nav.history': 'История чатов',
   'nav.recent': 'Недавние',
+  'nav.pinned': 'Закреплённые',
   'nav.open': 'Открыть панель чатов',
 
   'account.you': 'Вы',
@@ -36,6 +37,20 @@ export const ru = {
 
   'chat.untitled': 'Новый чат',
   'chat.attachment': 'Вложение',
+  'chat.actions': 'Действия с чатом: {name}',
+  'chat.pin': 'Закрепить',
+  'chat.unpin': 'Открепить',
+  'chat.rename': 'Переименовать',
+  'chat.renameLabel': 'Новое название',
+  'chat.renameSubmit': 'Сохранить',
+
+  'folder.empty': 'Папка пуста',
+  'folder.move': 'Переместить в папку',
+  'folder.remove': 'Убрать из папки',
+  'folder.name': 'Название папки',
+  'folder.nameLabel': 'Название новой папки',
+  'folder.create': 'Создать новую…',
+  'folder.createSubmit': 'Создать',
 
   'tool.group': 'Размышляю',
   'tool.groupActive': 'Размышляю…',

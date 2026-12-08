@@ -2,17 +2,46 @@
 
 import type { ChatAttachment } from './bindings/ChatAttachment';
 import type { ChatDetail } from './bindings/ChatDetail';
+import type { ChatFolder } from './bindings/ChatFolder';
 import type { ChatSummary } from './bindings/ChatSummary';
 import { t } from './i18n';
 
 export type { ChatAttachment } from './bindings/ChatAttachment';
 export type { ChatDetail } from './bindings/ChatDetail';
+export type { ChatFolder } from './bindings/ChatFolder';
 export type { ChatMessage } from './bindings/ChatMessage';
 export type { ChatSummary } from './bindings/ChatSummary';
 export type { ChatTool } from './bindings/ChatTool';
 
 export async function listChats(): Promise<ChatSummary[]> {
   return request<ChatSummary[]>('/api/chats');
+}
+
+export async function listFolders(): Promise<ChatFolder[]> {
+  return request<ChatFolder[]>('/api/folders');
+}
+
+export async function createFolder(name: string, chatId?: string): Promise<ChatFolder> {
+  return request<ChatFolder>('/api/folders', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, chatId }),
+  });
+}
+
+export type ChatChanges = {
+  title?: string;
+  pinned?: boolean;
+  folderId?: string | null;
+};
+
+/// Rename, pin or move a chat. Missing fields stay unchanged.
+export async function updateChat(id: string, changes: ChatChanges): Promise<ChatSummary> {
+  return request<ChatSummary>(`/api/chats/${id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(changes),
+  });
 }
 
 export async function createChat(title: string): Promise<ChatSummary> {

@@ -4,7 +4,7 @@ mod common;
 
 use std::time::Duration;
 
-use icarus::entity::{app_user, chat};
+use icarus::entity::{app_user, chat, chat_folder};
 use icarus::repo;
 use sea_orm::{ActiveModelTrait, EntityTrait, Set};
 use sea_orm_migration::SchemaManager;
@@ -22,6 +22,7 @@ async fn migration_creates_tables(pool: sqlx::PgPool) {
     let manager = SchemaManager::new(&db);
     assert!(manager.has_table("app_user").await.unwrap());
     assert!(manager.has_table("chat").await.unwrap());
+    assert!(manager.has_table("chat_folder").await.unwrap());
     assert!(manager.has_table("chat_message").await.unwrap());
 }
 
@@ -159,4 +160,31 @@ async fn chat_title_and_updated_at_are_updated(pool: sqlx::PgPool) {
     assert_eq!(updated.title.as_deref(), Some("Новый"));
     assert!(updated.updated_at > created.updated_at);
     assert_eq!(updated.created_at, created.created_at);
+}
+
+#[sqlx::test(migrations = false)]
+async fn folder_deletion_keeps_the_chat(pool: sqlx::PgPool) {
+    let db = common::migrate(pool).await.unwrap();
+    let alice = user(&db, "alice").await;
+    let folder = repo::create_folder(&db, alice.id, "Дизайн").await.unwrap();
+    let chat = repo::create_chat(&db, alice.id, "conv-1", "pi-1", None)
+        .await
+        .unwrap();
+
+    let moved = repo::set_chat_folder(&db, chat.id, Some(folder.id))
+        .await
+        .unwrap();
+    assert_eq!(moved.folder_id, Some(folder.id));
+
+    let pinned = repo::set_chat_pinned(&db, chat.id, true).await.unwrap();
+    assert!(pinned.pinned);
+
+    chat_folder::Entity::delete_by_id(folder.id)
+        .exec(&db)
+        .await
+        .unwrap();
+
+    let found = repo::find_chat(&db, chat.id).await.unwrap().unwrap();
+    assert_eq!(found.folder_id, None);
+    assert!(found.pinned);
 }

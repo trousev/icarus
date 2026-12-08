@@ -15,16 +15,29 @@ pub struct Health {
     pub db: bool,
 }
 
-/// Строка «Недавних» в панели.
+/// A chat row in the panel.
 #[derive(Debug, Serialize, TS)]
-#[ts(export)]
+#[ts(export, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct ChatSummary {
     pub id: String,
     pub title: String,
-    /// Есть ответ, который ещё не открыли.
+    /// The answer has not been opened yet.
     pub unread: bool,
-    /// pi сейчас работает над этим чатом.
+    /// pi is working on this chat.
     pub working: bool,
+    /// The chat is in the "Pinned" section.
+    pub pinned: bool,
+    /// The chat's folder; `None` means "Recent".
+    pub folder_id: Option<String>,
+}
+
+/// A folder that groups chats.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct ChatFolder {
+    pub id: String,
+    pub name: String,
 }
 
 /// Разговор с лентой, как её показывает панель.

@@ -15,16 +15,16 @@ use axum::{
     },
 };
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
-use icarus_core::{ChatAttachment, ChatDetail, ChatMessage, ChatSummary, ChatTool};
+use icarus_core::{ChatAttachment, ChatDetail, ChatFolder, ChatMessage, ChatSummary, ChatTool};
 use sea_orm::DbErr;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use tokio::sync::{OwnedMutexGuard, mpsc};
 use tokio_stream::{StreamExt, wrappers::UnboundedReceiverStream};
 use uuid::Uuid;
 
 use crate::{
-    entity::{app_user, chat, chat_attachment, chat_message},
+    entity::{app_user, chat, chat_attachment, chat_folder, chat_message},
     http::AppState,
     pi::{ImageInput, PiSession, TurnEvent, content_text, shorten, tool_arg},
     repo,
@@ -52,12 +52,41 @@ pub struct SendMessageRequest {
     attachment_ids: Vec<Uuid>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateFolderRequest {
+    name: String,
+    /// The chat that moves into the new folder right away.
+    #[serde(default)]
+    chat_id: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateChatRequest {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    pinned: Option<bool>,
+    /// `null` removes the chat from its folder; a missing field leaves it alone.
+    #[serde(default, deserialize_with = "some_option")]
+    folder_id: Option<Option<Uuid>>,
+}
+
+/// Tell `"folderId": null` (remove from the folder) from a missing field.
+fn some_option<'de, D>(deserializer: D) -> Result<Option<Option<Uuid>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<Uuid>::deserialize(deserializer).map(Some)
+}
+
 pub async fn list(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<ChatSummary>>, ApiError> {
     let user = current_user(&state, &headers).await?;
-    let chats = repo::list_recent_chats(&state.db, user.id)
+    let chats = repo::list_chats(&state.db, user.id)
         .await
         .map_err(ApiError::db)?;
     let mut out = Vec::with_capacity(chats.len());
@@ -65,6 +94,83 @@ pub async fn list(
         out.push(summary(chat, state.pi.is_busy(chat.id).await));
     }
     Ok(Json(out))
+}
+
+pub async fn folders(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ChatFolder>>, ApiError> {
+    let user = current_user(&state, &headers).await?;
+    let folders = repo::list_folders(&state.db, user.id)
+        .await
+        .map_err(ApiError::db)?;
+    Ok(Json(folders.iter().map(folder_view).collect()))
+}
+
+pub async fn create_folder(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<CreateFolderRequest>,
+) -> Result<Response, ApiError> {
+    let name = request.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::bad_request("пустое название папки"));
+    }
+    let user = current_user(&state, &headers).await?;
+    let chat = match request.chat_id {
+        Some(id) => Some(chat_or_404(&state, id, user.id).await?),
+        None => None,
+    };
+    let folder = repo::create_folder(&state.db, user.id, name)
+        .await
+        .map_err(ApiError::db)?;
+    if let Some(chat) = chat {
+        repo::set_chat_folder(&state.db, chat.id, Some(folder.id))
+            .await
+            .map_err(ApiError::db)?;
+    }
+    Ok((StatusCode::CREATED, Json(folder_view(&folder))).into_response())
+}
+
+/// Rename, pin or move a chat. Fields missing from the body stay unchanged.
+pub async fn update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(request): Json<UpdateChatRequest>,
+) -> Result<Json<ChatSummary>, ApiError> {
+    let user = current_user(&state, &headers).await?;
+    let mut chat = chat_or_404(&state, id, user.id).await?;
+
+    if let Some(title) = request.title {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(ApiError::bad_request("пустое название чата"));
+        }
+        chat = repo::update_chat_title(&state.db, chat.id, Some(title))
+            .await
+            .map_err(ApiError::db)?;
+    }
+    if let Some(folder_id) = request.folder_id {
+        if let Some(folder_id) = folder_id {
+            repo::find_folder(&state.db, folder_id)
+                .await
+                .map_err(ApiError::db)?
+                .filter(|folder| folder.owner_id == user.id)
+                .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "папка не найдена"))?;
+        }
+        chat = repo::set_chat_folder(&state.db, chat.id, folder_id)
+            .await
+            .map_err(ApiError::db)?;
+    }
+    if let Some(pinned) = request.pinned {
+        chat = repo::set_chat_pinned(&state.db, chat.id, pinned)
+            .await
+            .map_err(ApiError::db)?;
+    }
+
+    let working = state.pi.is_busy(chat.id).await;
+    Ok(Json(summary(&chat, working)))
 }
 
 pub async fn create(
@@ -275,6 +381,15 @@ fn summary(chat: &chat::Model, working: bool) -> ChatSummary {
         title: title_of_chat(chat),
         unread: chat.unread,
         working,
+        pinned: chat.pinned,
+        folder_id: chat.folder_id.map(|id| id.to_string()),
+    }
+}
+
+fn folder_view(folder: &chat_folder::Model) -> ChatFolder {
+    ChatFolder {
+        id: folder.id.to_string(),
+        name: folder.name.clone(),
     }
 }
 
