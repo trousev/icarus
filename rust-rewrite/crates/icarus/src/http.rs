@@ -12,7 +12,7 @@ use axum::{
 use icarus_core::Health;
 use sea_orm::DatabaseConnection;
 
-use crate::{config::Config, openai, pi::Pi};
+use crate::{chat_api, config::Config, openai, pi::Pi};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -24,6 +24,9 @@ pub struct AppState {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/chats", get(chat_api::list).post(chat_api::create))
+        .route("/api/chats/{id}", get(chat_api::detail))
+        .route("/api/chats/{id}/messages", post(chat_api::send))
         .route("/v1/models", get(openai::models))
         .route("/v1/chat/completions", post(openai::chat_completions))
         .fallback(asset)

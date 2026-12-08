@@ -1,0 +1,82 @@
+// Клиент API панели: «Недавние», история и стрим одного хода.
+
+import type { ChatDetail } from './bindings/ChatDetail';
+import type { ChatSummary } from './bindings/ChatSummary';
+
+export type { ChatDetail } from './bindings/ChatDetail';
+export type { ChatMessage } from './bindings/ChatMessage';
+export type { ChatSummary } from './bindings/ChatSummary';
+
+export async function listChats(): Promise<ChatSummary[]> {
+  return request<ChatSummary[]>('/api/chats');
+}
+
+export async function createChat(title: string): Promise<ChatSummary> {
+  return request<ChatSummary>('/api/chats', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title }),
+  });
+}
+
+export async function getChat(id: string): Promise<ChatDetail> {
+  return request<ChatDetail>(`/api/chats/${id}`);
+}
+
+type StreamEvent =
+  | { type: 'delta'; text: string }
+  | { type: 'done' }
+  | { type: 'error'; message: string };
+
+/// Один ход pi: дельты уходят в `onDelta`, конец — возврат, ошибка — исключение.
+export async function streamMessage(
+  chatId: string,
+  text: string,
+  onDelta: (delta: string) => void,
+): Promise<void> {
+  const response = await fetch(`/api/chats/${chatId}/messages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text }),
+  });
+  if (!response.ok) throw new Error(await errorMessage(response));
+  if (response.body === null) throw new Error('сервер не отдал поток ответа');
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return;
+    buffer += decoder.decode(value, { stream: true });
+    let boundary = buffer.indexOf('\n\n');
+    while (boundary !== -1) {
+      const block = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      for (const rawLine of block.split('\n')) {
+        const line = rawLine.replace(/\r$/, '');
+        if (!line.startsWith('data: ')) continue;
+        const event = JSON.parse(line.slice('data: '.length)) as StreamEvent;
+        if (event.type === 'delta') onDelta(event.text);
+        else if (event.type === 'error') throw new Error(event.message);
+        else return;
+      }
+      boundary = buffer.indexOf('\n\n');
+    }
+  }
+}
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(url, init);
+  if (!response.ok) throw new Error(await errorMessage(response));
+  return response.json() as Promise<T>;
+}
+
+async function errorMessage(response: Response): Promise<string> {
+  try {
+    const body = (await response.json()) as { error?: { message?: string } };
+    return body.error?.message ?? response.statusText;
+  } catch {
+    return response.statusText;
+  }
+}

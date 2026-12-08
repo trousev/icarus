@@ -151,6 +151,8 @@ impl Fixture {
             pi_api_key: None,
             pi_api_key_env: "DEEPSEEK_API_KEY".to_owned(),
             api_key: None,
+            panel_user_header: "Remote-User".to_owned(),
+            panel_dev_user: Some("local".to_owned()),
         };
         configure(&mut config);
 

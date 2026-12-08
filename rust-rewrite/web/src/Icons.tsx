@@ -1,0 +1,84 @@
+// Иконки из прототипа: те же viewBox, толщина и геометрия.
+
+export function ChevronLeftIcon() {
+  return (
+    <svg
+      className="od-icon"
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M12.5 5 7.5 10l5 5" />
+    </svg>
+  );
+}
+
+export function PlusIcon() {
+  return (
+    <svg
+      className="od-icon"
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      aria-hidden="true"
+    >
+      <path d="M10 4.5v11M4.5 10h11" />
+    </svg>
+  );
+}
+
+export function SendIcon() {
+  return (
+    <svg
+      className="od-icon"
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M4 10h11M10.5 5l5 5-5 5" />
+    </svg>
+  );
+}
+
+export function MenuIcon() {
+  return (
+    <svg
+      className="od-icon"
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      strokeLinecap="round"
+      aria-hidden="true"
+    >
+      <path d="M3.5 5.5h13M3.5 10h13M3.5 14.5h13" />
+    </svg>
+  );
+}
+
+export function ChevronUpIcon() {
+  return (
+    <svg
+      className="od-icon account-chevron"
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M5 12.5 10 7.5l5 5" />
+    </svg>
+  );
+}

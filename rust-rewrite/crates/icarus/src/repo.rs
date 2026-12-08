@@ -5,7 +5,7 @@ use std::time::Duration;
 use chrono::Utc;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    Set, TransactionTrait,
+    QuerySelect, Set, TransactionTrait,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -78,6 +78,35 @@ pub async fn find_chat_by_conversation_id(
     chat::Entity::find()
         .filter(chat::Column::ConversationId.eq(conversation_id))
         .one(db)
+        .await
+}
+
+pub async fn find_chat(db: &DatabaseConnection, id: Uuid) -> Result<Option<chat::Model>, DbErr> {
+    chat::Entity::find_by_id(id).one(db).await
+}
+
+/// Разговоры владельца для «Недавних»: последний тронутый — сверху.
+pub async fn list_recent_chats(
+    db: &DatabaseConnection,
+    owner_id: Uuid,
+) -> Result<Vec<chat::Model>, DbErr> {
+    chat::Entity::find()
+        .filter(chat::Column::OwnerId.eq(owner_id))
+        .order_by_desc(chat::Column::UpdatedAt)
+        .limit(100)
+        .all(db)
+        .await
+}
+
+/// Снапшот истории чата по порядку реплик.
+pub async fn chat_history(
+    db: &DatabaseConnection,
+    chat_id: Uuid,
+) -> Result<Vec<chat_message::Model>, DbErr> {
+    chat_message::Entity::find()
+        .filter(chat_message::Column::ChatId.eq(chat_id))
+        .order_by_asc(chat_message::Column::Seq)
+        .all(db)
         .await
 }
 
