@@ -1,4 +1,4 @@
-//! Сущности SeaORM. Таблицы и колонки описаны здесь, миграции ссылаются на те же имена.
+//! SeaORM entities. Tables and columns are described here, migrations use the same names.
 
 pub mod app_user;
 pub mod chat;

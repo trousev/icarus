@@ -23,7 +23,7 @@ export default tseslint.config(
     },
   },
   {
-    // Тесты живут в тех же src: им нужны jest и node, а не браузер.
+    // Tests live in the same src: they need jest and node, not the browser.
     files: ['**/*.test.{ts,tsx}', 'src/test/**/*.{ts,tsx}'],
     languageOptions: {
       globals: { ...globals.jest, ...globals.node },

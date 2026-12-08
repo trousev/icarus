@@ -1,5 +1,5 @@
-//! OpenAI-совместимый API: разговор по заголовку, только последняя реплика в pi,
-//! stream/non-stream, снапшот истории в PostgreSQL.
+//! OpenAI-compatible API: a conversation by header, only the last message into pi,
+//! stream/non-stream, a history snapshot in PostgreSQL.
 
 mod common;
 
@@ -72,7 +72,7 @@ async fn snapshot(fixture: &Fixture, chat_id: Uuid) -> Vec<chat_message::Model> 
 }
 
 fn history_file(fixture: &Fixture, chat_id: Uuid) -> Value {
-    // Extension пишет в /sessions (в контейнере) — на хосте это каталог сессий чата.
+    // The extension writes into /sessions (in the container) — on the host that is the chat session directory.
     let path = fixture.chat_dir(chat_id).join("sessions/history.json");
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
@@ -84,7 +84,7 @@ async fn missing_or_empty_conversation_id_is_openai_400(pool: sqlx::PgPool) {
     for conversation in [None, Some(""), Some("   ")] {
         let response = send(
             fixture.state.clone(),
-            post(conversation, completion(false, only_user("привет"))),
+            post(conversation, completion(false, only_user("hello"))),
         )
         .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -100,7 +100,7 @@ async fn missing_or_empty_conversation_id_is_openai_400(pool: sqlx::PgPool) {
         );
     }
 
-    assert!(fixture.prompts().is_empty(), "pi не должен запускаться");
+    assert!(fixture.prompts().is_empty(), "pi must not start");
     assert!(!fixture.data_dir.join("chats").exists());
 }
 
@@ -108,10 +108,10 @@ async fn missing_or_empty_conversation_id_is_openai_400(pool: sqlx::PgPool) {
 async fn non_stream_echoes_only_last_user_message(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     let messages = json!([
-        {"role": "system", "content": "старая система"},
-        {"role": "user", "content": "старая реплика"},
-        {"role": "assistant", "content": "старый ответ"},
-        {"role": "user", "content": "новая реплика"}
+        {"role": "system", "content": "old system"},
+        {"role": "user", "content": "old message"},
+        {"role": "assistant", "content": "old answer"},
+        {"role": "user", "content": "new message"}
     ]);
 
     let response = send(
@@ -127,13 +127,13 @@ async fn non_stream_echoes_only_last_user_message(pool: sqlx::PgPool) {
     assert_eq!(body["choices"][0]["message"]["role"], "assistant");
     assert_eq!(body["choices"][0]["finish_reason"], "stop");
     let content = body["choices"][0]["message"]["content"].as_str().unwrap();
-    assert_eq!(content, "echo: новая реплика");
-    assert!(!content.contains("старая реплика"));
+    assert_eq!(content, "echo: new message");
+    assert!(!content.contains("old message"));
     assert_eq!(body["usage"]["prompt_tokens"], 11);
     assert_eq!(body["usage"]["completion_tokens"], 7);
     assert_eq!(body["usage"]["total_tokens"], 18);
 
-    assert_eq!(fixture.prompts(), vec!["новая реплика".to_owned()]);
+    assert_eq!(fixture.prompts(), vec!["new message".to_owned()]);
 }
 
 #[sqlx::test(migrations = false)]
@@ -141,7 +141,7 @@ async fn stream_sends_role_deltas_finish_and_done(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     let response = send(
         fixture.state.clone(),
-        post(Some("conv-1"), completion(true, only_user("стрим"))),
+        post(Some("conv-1"), completion(true, only_user("stream"))),
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -167,7 +167,7 @@ async fn stream_sends_role_deltas_finish_and_done(pool: sqlx::PgPool) {
         .iter()
         .filter_map(|chunk| chunk["choices"][0]["delta"]["content"].as_str())
         .collect();
-    assert_eq!(content, "echo: стрим");
+    assert_eq!(content, "echo: stream");
 
     let last = chunks.last().unwrap();
     assert_eq!(last["choices"][0]["finish_reason"], "stop");
@@ -180,13 +180,13 @@ async fn history_snapshot_matches_pi_and_grows_on_next_turn(pool: sqlx::PgPool) 
 
     let first = send(
         fixture.state.clone(),
-        post(Some("conv-1"), completion(false, only_user("первая"))),
+        post(Some("conv-1"), completion(false, only_user("first"))),
     )
     .await;
     assert_eq!(first.status(), StatusCode::OK);
 
     let chat = chat_by_conversation(&fixture, "conv-1").await;
-    assert_eq!(chat.title.as_deref(), Some("первая"));
+    assert_eq!(chat.title.as_deref(), Some("first"));
 
     let file = history_file(&fixture, chat.id);
     assert_eq!(file["sessionId"], chat.pi_session_id);
@@ -204,32 +204,32 @@ async fn history_snapshot_matches_pi_and_grows_on_next_turn(pool: sqlx::PgPool) 
 
     let second = send(
         fixture.state.clone(),
-        post(Some("conv-1"), completion(false, only_user("вторая"))),
+        post(Some("conv-1"), completion(false, only_user("second"))),
     )
     .await;
     assert_eq!(second.status(), StatusCode::OK);
     let body = json_body(second).await;
-    assert_eq!(body["choices"][0]["message"]["content"], "echo: вторая");
+    assert_eq!(body["choices"][0]["message"]["content"], "echo: second");
 
-    // Тот же чат и тот же pi: процесс пережил первый ход и помнит сессию.
+    // The same chat and the same pi: the process survived the first turn and remembers the session.
     let chat_after = chat_by_conversation(&fixture, "conv-1").await;
     assert_eq!(chat_after.id, chat.id);
     assert_eq!(chat_after.pi_session_id, chat.pi_session_id);
-    assert_eq!(fixture.prompts(), vec!["первая", "вторая"]);
+    assert_eq!(fixture.prompts(), vec!["first", "second"]);
 
     let file = history_file(&fixture, chat_after.id);
     let messages = file["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 5);
 
     let rows = snapshot(&fixture, chat_after.id).await;
-    assert_eq!(rows.len(), 5, "старый снапшот заменён новым");
+    assert_eq!(rows.len(), 5, "the old snapshot is replaced by the new one");
     let roles: Vec<&str> = rows.iter().map(|row| row.role.as_str()).collect();
     assert_eq!(roles, ["system", "user", "assistant", "user", "assistant"]);
     for (seq, (row, message)) in rows.iter().zip(messages).enumerate() {
         assert_eq!(row.seq, seq as i32);
         assert_eq!(&row.payload, message);
     }
-    assert_eq!(rows[3].payload["content"], "вторая");
+    assert_eq!(rows[3].payload["content"], "second");
 
     assert_eq!(
         app_user::Entity::find().count(&fixture.db).await.unwrap(),
@@ -241,7 +241,7 @@ async fn history_snapshot_matches_pi_and_grows_on_next_turn(pool: sqlx::PgPool) 
 #[sqlx::test(migrations = false)]
 async fn empty_chat_title_is_filled_from_last_user_message(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
-    let user = icarus::repo::find_or_create_user(&fixture.db, "alice", "Алиса")
+    let user = icarus::repo::find_or_create_user(&fixture.db, "alice", "Alice")
         .await
         .unwrap();
     let existing = icarus::repo::create_chat(&fixture.db, user.id, "conv-1", "pi-1", None)
@@ -250,14 +250,14 @@ async fn empty_chat_title_is_filled_from_last_user_message(pool: sqlx::PgPool) {
 
     let response = send(
         fixture.state.clone(),
-        post(Some("conv-1"), completion(false, only_user("привет"))),
+        post(Some("conv-1"), completion(false, only_user("hello"))),
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
 
     let chat = chat_by_conversation(&fixture, "conv-1").await;
     assert_eq!(chat.id, existing.id);
-    assert_eq!(chat.title.as_deref(), Some("привет"));
+    assert_eq!(chat.title.as_deref(), Some("hello"));
 }
 
 #[sqlx::test(migrations = false)]
@@ -266,7 +266,7 @@ async fn second_request_while_answer_is_running_is_409(pool: sqlx::PgPool) {
 
     let first = send(
         fixture.state.clone(),
-        post(Some("conv-1"), completion(true, only_user("долго"))),
+        post(Some("conv-1"), completion(true, only_user("slow"))),
     )
     .await;
     assert_eq!(first.status(), StatusCode::OK);
@@ -275,14 +275,14 @@ async fn second_request_while_answer_is_running_is_409(pool: sqlx::PgPool) {
     while fixture.prompts().is_empty() {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "pi не получил реплику"
+            "pi received no message"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
     let second = send(
         fixture.state.clone(),
-        post(Some("conv-1"), completion(false, only_user("ещё раз"))),
+        post(Some("conv-1"), completion(false, only_user("again"))),
     )
     .await;
     assert_eq!(second.status(), StatusCode::CONFLICT);
@@ -290,10 +290,10 @@ async fn second_request_while_answer_is_running_is_409(pool: sqlx::PgPool) {
     assert_eq!(body["error"]["type"], "invalid_request_error");
     assert_eq!(body["error"]["code"], "chat_busy");
 
-    // Первый ход доходит до конца и не запускает второй процесс.
+    // The first turn finishes and does not start a second process.
     let raw = text_body(first).await;
     assert!(raw.contains("[DONE]"));
-    assert_eq!(fixture.prompts(), vec!["долго"]);
+    assert_eq!(fixture.prompts(), vec!["slow"]);
 }
 
 #[sqlx::test(migrations = false)]

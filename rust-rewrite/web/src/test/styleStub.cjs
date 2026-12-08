@@ -1,2 +1,2 @@
-// Заглушка для импортов CSS: в тестах стили не нужны.
+// Stub for CSS imports: the tests do not need the styles.
 module.exports = {};

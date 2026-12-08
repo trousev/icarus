@@ -1,12 +1,12 @@
-//! Типы, которые делят сервер и панель.
+//! Types shared by the server and the panel.
 //!
-//! `cargo test -p icarus-core` перегенерирует `web/src/bindings` (путь задан в `.cargo/config.toml`).
-//! В CI после тестов проверяется, что сгенерированное не разъехалось с исходниками.
+//! `cargo test -p icarus-core` regenerates `web/src/bindings` (the path is set in `.cargo/config.toml`).
+//! After the tests CI checks that the generated files did not drift from the sources.
 
 use serde::Serialize;
 use ts_rs::TS;
 
-/// Ответ `GET /api/health`.
+/// Response of `GET /api/health`.
 #[derive(Debug, Serialize, TS)]
 #[ts(export)]
 pub struct Health {
@@ -40,7 +40,7 @@ pub struct ChatFolder {
     pub name: String,
 }
 
-/// Разговор с лентой, как её показывает панель.
+/// A conversation with its feed, as the panel shows it.
 #[derive(Debug, Serialize, TS)]
 #[ts(export)]
 pub struct ChatDetail {
@@ -49,7 +49,7 @@ pub struct ChatDetail {
     pub messages: Vec<ChatMessage>,
 }
 
-/// Одна реплика в ленте. `ts` — миллисекунды Unix.
+/// One message in the feed. `ts` is Unix milliseconds.
 #[derive(Debug, Serialize, TS)]
 #[ts(export, rename_all = "camelCase")]
 #[serde(rename_all = "camelCase")]
@@ -58,23 +58,23 @@ pub struct ChatMessage {
     pub text: String,
     #[ts(type = "number")]
     pub ts: i64,
-    /// Размышления модели за ход; показываются свёрнутой группой.
+    /// The model's reasoning for the turn; shown as a collapsed group.
     pub thinking: Option<String>,
-    /// Сколько длился ход до последнего токена; только для подписи у thinking.
+    /// How long the turn took until the last token; only for the thinking caption.
     pub thinking_seconds: Option<u32>,
-    /// Вызовы инструментов за ход: имя, аргумент, результат.
+    /// Tool calls of the turn: name, argument, result.
     pub tools: Vec<ChatTool>,
-    /// Картинки и файлы, приложенные к реплике.
+    /// Images and files attached to the message.
     pub attachments: Vec<ChatAttachment>,
 }
 
-/// Приложенный к реплике файл. `url` — адрес, по которому его отдаёт сервис.
+/// A file attached to a message. `url` is the address the service serves it at.
 #[derive(Debug, Serialize, TS)]
 #[ts(export, rename_all = "camelCase")]
 #[serde(rename_all = "camelCase")]
 pub struct ChatAttachment {
     pub id: String,
-    /// `image` или `file`.
+    /// `image` or `file`.
     pub kind: String,
     pub name: String,
     #[ts(type = "number")]
@@ -83,7 +83,7 @@ pub struct ChatAttachment {
     pub url: String,
 }
 
-/// Вызов инструмента внутри хода.
+/// A tool call inside a turn.
 #[derive(Debug, Serialize, TS)]
 #[ts(export, rename_all = "camelCase")]
 #[serde(rename_all = "camelCase")]
@@ -91,7 +91,7 @@ pub struct ChatTool {
     pub id: String,
     pub name: String,
     pub arg: String,
-    /// `running`, `ok` или `error`.
+    /// `running`, `ok` or `error`.
     pub status: String,
     pub result: Option<String>,
     pub error: Option<String>,

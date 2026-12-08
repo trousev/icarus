@@ -1,7 +1,7 @@
-//! `cargo build` должен работать на чистом клоне — до того, как собрана панель.
+//! `cargo build` must work on a clean clone — before the panel is built.
 //!
-//! Если `web/dist` ещё нет, кладём заглушку. В release пустая панель — ошибка сборки,
-//! а не тихая поставка бинарника с «соберите фронт».
+//! When `web/dist` is missing we write a stub. In release an empty panel is a build error,
+//! not a silent delivery of a binary that says "build the frontend".
 
 use std::path::Path;
 
@@ -13,13 +13,13 @@ fn main() {
         return;
     }
     if std::env::var("PROFILE").as_deref() == Ok("release") {
-        println!("cargo::error=web/dist не собран: pnpm -C web install && pnpm -C web build");
+        println!("cargo::error=web/dist is not built: pnpm -C web install && pnpm -C web build");
         return;
     }
-    std::fs::create_dir_all(&dist).expect("каталог web/dist");
+    std::fs::create_dir_all(&dist).expect("web/dist directory");
     std::fs::write(
         dist.join("index.html"),
-        "<!doctype html><meta charset=\"utf-8\"><title>Икар</title><p>Панель не собрана: pnpm -C web build</p>",
+        "<!doctype html><meta charset=\"utf-8\"><title>Icarus</title><p>Panel is not built: pnpm -C web build</p>",
     )
-    .expect("заглушка панели");
+    .expect("panel stub");
 }

@@ -1,4 +1,4 @@
-//! Запросы к базе, которыми пользуется сервис. Абстракций сверх этого нет.
+//! Database queries the service uses. No abstractions beyond these.
 
 use std::time::Duration;
 
@@ -14,14 +14,14 @@ use crate::entity::{
     app_user, chat, chat_attachment, chat_folder, chat_message, pi_instance, service_setting,
 };
 
-/// Ключи настроек. Те же дефолты засеяла миграция `000003`.
+/// Setting keys. The same defaults were seeded by migration `000003`.
 pub const MAX_INSTANCES_KEY: &str = "pi.max_instances";
 pub const MAX_PER_USER_KEY: &str = "pi.max_per_user";
 pub const IDLE_TIMEOUT_KEY: &str = "pi.idle_timeout_seconds";
 pub const WATCHDOG_INTERVAL_KEY: &str = "pi.watchdog_interval_seconds";
 
-/// Лимиты и таймауты сервиса. Читаются заново на каждом тике watchdog, поэтому
-/// изменения в базе применяются без рестарта.
+/// Service limits and timeouts. They are read again on every watchdog tick, so
+/// changes in the database apply without a restart.
 #[derive(Debug, Clone, Copy)]
 pub struct Settings {
     pub max_instances: i64,
@@ -30,7 +30,7 @@ pub struct Settings {
     pub watchdog_interval: Duration,
 }
 
-/// Найти человека по внешнему id, а если его ещё нет — завести.
+/// Find a person by external id, or create one if it does not exist yet.
 pub async fn find_or_create_user(
     db: &DatabaseConnection,
     external_id: &str,
@@ -53,7 +53,7 @@ pub async fn find_or_create_user(
     .await
 }
 
-/// Завести разговор. Сообщения сюда не пишутся — только связь владельца и сессии pi.
+/// Create a conversation. Messages are not written here — only the link between the owner and the pi session.
 pub async fn create_chat(
     db: &DatabaseConnection,
     owner_id: Uuid,
@@ -136,7 +136,7 @@ pub async fn list_chats(
         .await
 }
 
-/// Снапшот истории чата по порядку реплик.
+/// The chat's history snapshot in message order.
 pub async fn chat_history(
     db: &DatabaseConnection,
     chat_id: Uuid,
@@ -148,7 +148,7 @@ pub async fn chat_history(
         .await
 }
 
-/// Разговоры владельца, свежие первыми.
+/// The owner's conversations, newest first.
 pub async fn list_chats_by_owner(
     db: &DatabaseConnection,
     owner_id: Uuid,
@@ -160,7 +160,7 @@ pub async fn list_chats_by_owner(
         .await
 }
 
-/// Ответ готов: чат становится непрочитанным, пока его не откроют.
+/// The reply is ready: the chat becomes unread until it is opened.
 pub async fn mark_chat_read(db: &DatabaseConnection, chat_id: Uuid) -> Result<(), DbErr> {
     chat::Entity::update_many()
         .set(chat::ActiveModel {
@@ -222,8 +222,8 @@ pub async fn set_chat_folder(
     chat.update(db).await
 }
 
-/// Заменить снапшот истории чата: удалить старые строки, вставить новые по порядку,
-/// обновить `chat.updated_at` — одной транзакцией.
+/// Replace the chat history snapshot: delete the old rows, insert the new ones in order,
+/// update `chat.updated_at` — in one transaction.
 pub async fn save_history(
     db: &DatabaseConnection,
     chat_id: Uuid,
@@ -261,7 +261,7 @@ pub async fn save_history(
     txn.commit().await
 }
 
-/// Записать загруженный файл; к сообщению он привяжется после хода.
+/// Write an uploaded file; it gets attached to the message after the turn.
 pub async fn create_attachment(
     db: &DatabaseConnection,
     id: Uuid,
@@ -317,7 +317,7 @@ pub async fn find_attachment(
     chat_attachment::Entity::find_by_id(id).one(db).await
 }
 
-/// Привязать загруженные файлы к seq последней реплики пользователя.
+/// Attach uploaded files to the seq of the last user message.
 pub async fn bind_attachments(
     db: &DatabaseConnection,
     chat_id: Uuid,
@@ -349,8 +349,8 @@ pub async fn last_user_seq(db: &DatabaseConnection, chat_id: Uuid) -> Result<Opt
         .map(|row| row.seq))
 }
 
-/// Настройки сервиса. Нет строки — берём дефолт: база могла пережить миграцию,
-/// а ключ добавлен позже.
+/// Service settings. No row means the default: the database may have survived a migration
+/// that added the key later.
 pub async fn settings(db: &DatabaseConnection) -> Result<Settings, DbErr> {
     let rows = service_setting::Entity::find().all(db).await?;
     let number = |key: &str, default: i64| {
@@ -363,7 +363,7 @@ pub async fn settings(db: &DatabaseConnection) -> Result<Settings, DbErr> {
         max_instances: number(MAX_INSTANCES_KEY, 20),
         max_per_user: number(MAX_PER_USER_KEY, 10),
         idle_timeout: Duration::from_secs(number(IDLE_TIMEOUT_KEY, 3600).max(0) as u64),
-        // Ноль означал бы busy-loop, поэтому минимум — секунда.
+        // Zero would mean a busy loop, so the minimum is one second.
         watchdog_interval: Duration::from_secs(number(WATCHDOG_INTERVAL_KEY, 60).max(1) as u64),
     })
 }
@@ -392,7 +392,7 @@ pub async fn set_setting(db: &DatabaseConnection, key: &str, value: Value) -> Re
     Ok(())
 }
 
-/// Записать запуск контейнера pi.
+/// Record a pi container start.
 pub async fn start_instance(
     db: &DatabaseConnection,
     chat_id: Uuid,
@@ -412,7 +412,7 @@ pub async fn start_instance(
     .await
 }
 
-/// Отметить активность: новый prompt или завершённый ход.
+/// Mark activity: a new prompt or a finished turn.
 pub async fn touch_instance(db: &DatabaseConnection, id: Uuid) -> Result<(), DbErr> {
     let mut row: pi_instance::ActiveModel = pi_instance::Entity::find_by_id(id)
         .one(db)
@@ -424,8 +424,8 @@ pub async fn touch_instance(db: &DatabaseConnection, id: Uuid) -> Result<(), DbE
     Ok(())
 }
 
-/// Пометить инстанс остановленным. Уже остановленный не трогаем: причина первого
-/// события важнее (`idle` не должен превратиться в `exited` при reconcile).
+/// Mark an instance as stopped. An already stopped one is left alone: the reason of the first
+/// event matters more (`idle` must not become `exited` on reconcile).
 pub async fn stop_instance(db: &DatabaseConnection, id: Uuid, reason: &str) -> Result<(), DbErr> {
     pi_instance::Entity::update_many()
         .set(pi_instance::ActiveModel {
@@ -440,7 +440,7 @@ pub async fn stop_instance(db: &DatabaseConnection, id: Uuid, reason: &str) -> R
     Ok(())
 }
 
-/// Все незакрытые инстансы, самые давно активные первыми (порядок LRU).
+/// All open instances, longest idle first (LRU order).
 pub async fn running_instances(db: &DatabaseConnection) -> Result<Vec<pi_instance::Model>, DbErr> {
     pi_instance::Entity::find()
         .filter(pi_instance::Column::StoppedAt.is_null())
@@ -449,7 +449,7 @@ pub async fn running_instances(db: &DatabaseConnection) -> Result<Vec<pi_instanc
         .await
 }
 
-/// Пометить остановленными всё, что осталось от прошлого запуска сервиса.
+/// Mark everything left over from the previous service run as stopped.
 pub async fn stop_running(db: &DatabaseConnection, reason: &str) -> Result<u64, DbErr> {
     let result = pi_instance::Entity::update_many()
         .set(pi_instance::ActiveModel {

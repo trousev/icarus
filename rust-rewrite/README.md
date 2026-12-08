@@ -1,133 +1,136 @@
-# Икар: переписывание на Rust
+# Icarus: the Rust rewrite
 
-Отдельная папка: старое приложение лежит рядом и не трогается, пока переписывание не догонит его
-по спецификации. Здесь — стек, скелет и то, что уже работает.
+A separate folder: the old app sits next to it and is not touched until the rewrite catches up with
+it by the spec. Here are the stack, the skeleton and what already works.
 
-## Стек
+## Stack
 
-Решение о технологиях для переписывания по `icarus.md`. Здесь — что выбрано, почему и что из этого
-следует. Поведение описано в спецификации, здесь его нет.
+The technology decision for the rewrite comes from `icarus.md`. Here is what was chosen, why, and what
+follows from it. The behavior is described in the spec, not here.
 
-## Решения
+## Decisions
 
-| Слой | Выбор | Почему |
+| Layer | Choice | Why |
 |---|---|---|
-| Сервис | Rust: `axum` + `tokio` | Один процесс на все входы, SSE из коробки, tokio-процессы для `docker run` |
-| Состояние | PostgreSQL 18 + SeaORM 2 | Конкурентность, `jsonb`, FTS, pgvector, advisory locks, LISTEN/NOTIFY |
-| Векторы | `pgvector` 0.8 | Права и данные в одной транзакции: «чужое не видно в поиске» фильтруется в SQL |
-| Харнесс | pi, TypeScript, в отдельном Docker-контейнере на разговор | Не переписывается; сервис говорит с ним JSONL по stdio |
-| Панель | React 19 + Vite 8 + TypeScript 6 | Зрелая экосистема, ноль риска «умершей библиотеки» |
-| UI | Tailwind 4 + shadcn/ui | Компоненты копируются в репозиторий, lock-in нулевой |
-| Десктоп | Tauri 2, позже | Тот же бандл в системном webview; отдельного UI не будет |
-| Контракт Rust↔TS | `ts-rs` | Типы генерируются из Rust, в CI проверяется, что не разъехались |
-| Сборка | `dist/` вшивается в бинарник | Одна поставка, Node в проде не нужен |
+| Service | Rust: `axum` + `tokio` | One process for every entry, SSE out of the box, tokio processes for `docker run` |
+| State | PostgreSQL 18 + SeaORM 2 | Concurrency, `jsonb`, FTS, pgvector, advisory locks, LISTEN/NOTIFY |
+| Vectors | `pgvector` 0.8 | Rights and data in one transaction: "someone else's is invisible in search" is filtered in SQL |
+| Harness | pi, TypeScript, in a separate Docker container per conversation | Not rewritten; the service talks to it over JSONL on stdio |
+| Panel | React 19 + Vite 8 + TypeScript 6 | A mature ecosystem, zero risk of a "dead library" |
+| UI | Tailwind 4 + shadcn/ui | Components are copied into the repository, zero lock-in |
+| Desktop | Tauri 2, later | The same bundle in the system webview; there will be no separate UI |
+| Rust↔TS contract | `ts-rs` | Types are generated from Rust, CI checks that they did not drift |
+| Build | `dist/` is embedded into the binary | One delivery, no Node in production |
 
-Версии зафиксированы в `Cargo.toml` и `web/package.json`; ссылка на них — единственный источник правды.
+Versions are pinned in `Cargo.toml` and `web/package.json`; a link to them is the only source of truth.
 
-## ORM и миграции
+## ORM and migrations
 
-Выбран **SeaORM 2.0.4 + sea-orm-migration 2.0.4**. Идеал — Django ORM с миграциями, которые
-генерируются по коду, но зрелого code-first генератора для Rust нет. SeaORM — SQLAlchemy-стиль:
-сущности описываются кодом, миграции остаются версионированными файлами, а не магией. Модели,
-колонки и связи при этом типизированы (`DeriveEntityModel` даёт `Model`, `ActiveModel`, `Column`,
-`Relation`), запросы идут через них, без ручного SQL. `Migrator` хранит применённые версии в
-таблице `seaql_migrations`. Самописный генератор миграций по диффу моделей не делаем: это была бы
-своя незрелая магия вместо ORM.
+**SeaORM 2.0.4 + sea-orm-migration 2.0.4** was chosen. The ideal is a Django ORM with migrations
+generated from the code, but Rust has no mature code-first generator. SeaORM is SQLAlchemy-style:
+entities are described in code, migrations stay versioned files instead of magic. Models, columns and
+relations are typed (`DeriveEntityModel` gives `Model`, `ActiveModel`, `Column`, `Relation`), queries go
+through them, without raw SQL. `Migrator` keeps the applied versions in the `seaql_migrations` table.
+We do not write our own migration generator based on a model diff: that would be immature magic of our
+own instead of an ORM.
 
-Модели (`crates/icarus/src/entity/`):
+Models (`crates/icarus/src/entity/`):
 
-- `app_user` — человек: `id`, `external_id` (id из `x-icarus-user-id`, уникальный),
-  `display_name`, `role` (`guest`/`user`/`admin`, по умолчанию `guest`), `created_at`.
+- `app_user` — a person: `id`, `external_id` (the id from `x-icarus-user-id`, unique),
+  `display_name`, `role` (`guest`/`user`/`admin`, `guest` by default), `created_at`.
 - `chat` — conversation: `id`, `owner_id` → `app_user` (`ON DELETE CASCADE`),
   `conversation_id` (from `x-icarus-conversation-id`, unique), `pi_session_id` (unique),
   `title`, `unread`, `folder_id` → `chat_folder` (`ON DELETE SET NULL`), `pinned`,
   `created_at`, `updated_at`.
 - `chat_folder` — chat folder: `id`, `owner_id` → `app_user` (cascade), `name`, `created_at`.
-- `chat_message` — снапшот истории pi: `id bigserial`, `chat_id` → `chat` (`ON DELETE CASCADE`),
-  `seq`, `role`, `payload jsonb`, `created_at`, уникальная пара `(chat_id, seq)`. Строки не
-  дописываются, а заменяются целиком после каждого хода.
-- `pi_instance` — журнал контейнеров pi: `id`, `chat_id` → `chat` (каскад), `user_id` → `app_user`
-  (каскад), `container_name` (не уникален: перезапуски), `session_id`, `started_at`,
+- `chat_message` — snapshot of the pi history: `id bigserial`, `chat_id` → `chat` (`ON DELETE CASCADE`),
+  `seq`, `role`, `payload jsonb`, `created_at`, a unique pair `(chat_id, seq)`. Rows are not
+  appended, they are replaced whole after every turn.
+- `pi_instance` — the log of pi containers: `id`, `chat_id` → `chat` (cascade), `user_id` → `app_user`
+  (cascade), `container_name` (not unique: restarts), `session_id`, `started_at`,
   `last_active_at`, `stopped_at`, `stop_reason` (`idle`/`limit`/`exited`/`restart`).
-- `service_setting` — настройки сервиса: `key` (pk), `value jsonb`, `updated_at`. Дефолты лимитов и
-  watchdog засеяны миграцией.
+- `service_setting` — service settings: `key` (pk), `value jsonb`, `updated_at`. The limit and watchdog
+  defaults are seeded by a migration.
 
 Queries live in `crates/icarus/src/repo.rs`: find or create a user, create a chat, find a chat by
 `conversation_id`, list the owner's chats (newest first), update the title and `updated_at`,
 pin a chat, move it into a folder, create and list folders, replace the history snapshot,
 start/touch/stop a pi instance, read settings.
 
-Миграции накатываются при старте: `db::connect` открывает `DatabaseConnection` и вызывает
-`Migrator::up`. Отдельного шага установки нет, повторный запуск ничего не применяет дважды.
+Migrations are applied at start: `db::connect` opens a `DatabaseConnection` and calls
+`Migrator::up`. There is no separate install step, and a repeated run applies nothing twice.
 
-Схема рассчитана на пустую базу: baseline-миграции не используют `IF NOT EXISTS` и падают на
-конфликте, а не оставляют старые таблицы молча. База от старого каркаса не поддерживается — её
-надо пересоздать: `docker compose down -v postgres`, дальше `./script/server` накатит схему с нуля.
+The schema assumes an empty database: the baseline migrations do not use `IF NOT EXISTS` and fail on a
+conflict instead of silently leaving old tables behind. A database from the old skeleton is not
+supported — it has to be recreated: `docker compose down -v postgres`, then `./script/server` applies
+the schema from scratch.
 
-Как добавить миграцию:
+How to add a migration:
 
-1. новый файл `crates/icarus/src/migration/mYYYYMMDD_NNNNNN_имя.rs` — имя файла становится
-   версией в `seaql_migrations`;
-2. в нём `Migration` и `MigrationTrait::up`, схема собирается через `Table::create()` и хелперы
-   `schema::*`, а не сырым SQL;
-3. добавить `Box::new(...::Migration)` в `Migrator::migrations()` — порядок списка и есть порядок
-   накатывания;
-4. проверить тестом или запуском: миграция применится к временной базе `#[sqlx::test]`.
+1. a new file `crates/icarus/src/migration/mYYYYMMDD_NNNNNN_name.rs` — the file name becomes the
+   version in `seaql_migrations`;
+2. inside, `Migration` and `MigrationTrait::up`, the schema is built with `Table::create()` and the
+   `schema::*` helpers, not raw SQL;
+3. add `Box::new(...::Migration)` to `Migrator::migrations()` — the order of the list is the order of
+   application;
+4. check it with a test or a run: the migration is applied to a temporary `#[sqlx::test]` database.
 
-## pi в Docker и OpenAI-совместимый API
+## pi in Docker and the OpenAI-compatible API
 
-Прод-запуск pi — только в контейнере: один `docker run` на разговор, фолбэка на запуск pi на хосте
-нет. Образ собирается из `docker/pi/Dockerfile` (`node:24-bookworm-slim`, pi ровно из `pi.version`):
+The production run of pi is container-only: one `docker run` per conversation, there is no fallback to
+running pi on the host. The image is built from `docker/pi/Dockerfile` (`node:24-bookworm-slim`, pi
+exactly from `pi.version`):
 
 ```sh
-./script/pi-image          # идемпотентно; --force — пересобрать; печатает тег icarus-pi:<версия>
+./script/pi-image          # idempotent; --force rebuilds; prints the tag icarus-pi:<version>
 ```
 
-`./script/server` собирает образ сам, если его нет, и передаёт сервису `ICARUS_PI_IMAGE`. Если
-Docker недоступен или образа нет, `POST /v1/chat/completions` отвечает 503 (`pi_unavailable`), а не
-поднимает pi на хосте.
+`./script/server` builds the image itself when it is missing and passes `ICARUS_PI_IMAGE` to the
+service. When Docker is unavailable or the image is missing, `POST /v1/chat/completions` answers 503
+(`pi_unavailable`) instead of starting pi on the host.
 
 API (`crates/icarus/src/openai.rs`):
 
-- `POST /v1/chat/completions` — stream (`data: {...}` + `data: [DONE]`) и non-stream;
-- `GET /v1/models` — модель из конфига.
+- `POST /v1/chat/completions` — stream (`data: {...}` + `data: [DONE]`) and non-stream;
+- `GET /v1/models` — the model from the config.
 
-Разговор определяется только заголовком `x-icarus-conversation-id`; без него (или с пустым) — 400 в
-формате OpenAI, без фолбэков на историю или тело. Из `messages` берётся только последняя реплика
-пользователя: история живёт в pi. Если реплики нет — 400. Второй запрос, пока идёт ответ, — 409.
+A conversation is identified only by the `x-icarus-conversation-id` header; without it (or with an
+empty one) — 400 in the OpenAI format, without fallbacks to the history or the body. Of `messages`
+only the last user message is taken: the history lives in pi. When there is no message — 400. A second
+request while an answer is running — 409.
 
-Каждый разговор получает стабильный `pi_session_id`. `Pi` (`crates/icarus/src/pi.rs`) — registry
-живых контейнеров: первый ход запускает контейнер pi в режиме RPC с `--session-id` и
-`--session-dir`, следующие переиспользуют его; умерший контейнер поднимается заново с тем же id.
-Рабочий каталог — всегда пустая `<data>/chats/<chat_id>/workspace`, чтобы pi не читал проект;
-сессии — `<data>/chats/<chat_id>/sessions`, история переживает рестарт сервиса.
+Every conversation gets a stable `pi_session_id`. `Pi` (`crates/icarus/src/pi.rs`) is a registry of
+live containers: the first turn starts a pi container in RPC mode with `--session-id` and
+`--session-dir`, the next ones reuse it; a dead container is started again with the same id.
+The workspace is always an empty `<data>/chats/<chat_id>/workspace`, so pi does not read the project;
+sessions are `<data>/chats/<chat_id>/sessions`, the history survives a service restart.
 
-Историю отдаёт расширение `extensions/icarus-history.ts` (в образе —
-`/opt/icarus/extensions/icarus-history.ts`): на `agent_before_settle` оно атомарно пишет
-`{"sessionId","messages"}` в `$ICARUS_HISTORY_PATH` (`/sessions/history.json`). Сервис читает
-хостовый `<data>/chats/<chat_id>/sessions/history.json` после `agent_settled` и одной транзакцией
-заменяет снапшот в `chat_message` (удалить старые строки, вставить новые по `seq`) и обновляет
-`chat.updated_at`.
+The history is written by the `extensions/icarus-history.ts` extension (in the image —
+`/opt/icarus/extensions/icarus-history.ts`): on `agent_before_settle` it atomically writes
+`{"sessionId","messages"}` to `$ICARUS_HISTORY_PATH` (`/sessions/history.json`). The service reads the
+host path `<data>/chats/<chat_id>/sessions/history.json` after `agent_settled` and replaces the
+snapshot in `chat_message` in one transaction (delete the old rows, insert the new ones by `seq`) and
+updates `chat.updated_at`.
 
-Конфиг, кроме `DATABASE_URL` и `ICARUS_ADDR`:
+Config besides `DATABASE_URL` and `ICARUS_ADDR`:
 
-| Переменная | По умолчанию | Что это |
+| Variable | Default | What it is |
 |---|---|---|
-| `ICARUS_DATA_DIR` | `./data` | сессии pi, рабочие каталоги чатов |
-| `ICARUS_PI_IMAGE` | `icarus-pi:<pi.version>` | образ pi |
-| `ICARUS_PI_PROVIDER` | `deepinfra` | провайдер pi; для встроенных — `deepseek` и т.п. |
-| `ICARUS_PI_MODEL` | `deepseek-ai/DeepSeek-V4.1-Flash` | модель pi |
-| `ICARUS_PI_API_KEY` | не задан | общий override ключа; иначе берётся переменная провайдера |
-| `ICARUS_PI_API_KEY_ENV` | `DEEPINFRA_API_KEY` | имя переменной с ключом, которая уходит в контейнер |
+| `ICARUS_DATA_DIR` | `./data` | pi sessions, chat workspaces |
+| `ICARUS_PI_IMAGE` | `icarus-pi:<pi.version>` | the pi image |
+| `ICARUS_PI_PROVIDER` | `deepinfra` | pi provider; for built-in ones — `deepseek` and so on |
+| `ICARUS_PI_MODEL` | `deepseek-ai/DeepSeek-V4.1-Flash` | the pi model |
+| `ICARUS_PI_API_KEY` | not set | the general key override; otherwise the provider's variable is used |
+| `ICARUS_PI_API_KEY_ENV` | `DEEPINFRA_API_KEY` | the name of the variable holding the key that goes into the container |
 | `ICARUS_PI_THINKING` | `off` | thinking level |
-| `ICARUS_API_KEY` | не задан | если задан — `/v1` требует `Authorization: Bearer` |
-| `ICARUS_CONFIG` | `config.yaml` | YAML-конфиг сервиса; `./script/server` подставляет `config.development.yaml` |
+| `ICARUS_API_KEY` | not set | when set, `/v1` requires `Authorization: Bearer` |
+| `ICARUS_CONFIG` | `config.yaml` | the YAML config of the service; `./script/server` substitutes `config.development.yaml` |
 
-Провайдер по умолчанию — **DeepInfra**, как в старом Икаре: `api.deepinfra.com/v1/openai`,
-ключ `DEEPINFRA_API_KEY`, модель `deepseek-ai/DeepSeek-V4.1-Flash`. DeepInfra нет в каталоге pi,
-поэтому сервис генерирует `<data>/chats/<chat_id>/agent/models.json` (baseUrl, `openai-completions`,
-метаданные модели, `reasoning_effort`) и подставляет `PI_CODING_AGENT_DIR=/agent`. DeepSeek —
-встроенный провайдер, для локальной разработки его можно включить явно:
+The default provider is **DeepInfra**, as in the old Icarus: `api.deepinfra.com/v1/openai`, the key
+`DEEPINFRA_API_KEY`, the model `deepseek-ai/DeepSeek-V4.1-Flash`. DeepInfra is not in pi's catalog, so
+the service generates `<data>/chats/<chat_id>/agent/models.json` (baseUrl, `openai-completions`, model
+metadata, `reasoning_effort`) and sets `PI_CODING_AGENT_DIR=/agent`. DeepSeek is a built-in provider,
+and for local development it can be enabled explicitly:
 
 ```sh
 export ICARUS_PI_PROVIDER=deepseek
@@ -135,21 +138,22 @@ export ICARUS_PI_MODEL=deepseek-flash
 export ICARUS_PI_API_KEY="$(pi auth print-api-key --provider deepseek)"
 ```
 
-`ICARUS_PI_API_KEY_ENV` при этом не нужен: для `deepseek` сервис сам берёт
-`DEEPSEEK_API_KEY`, для `deepinfra` — `DEEPINFRA_API_KEY`. Явно задавать его стоит только
-для незнакомого кастомного провайдера.
+`ICARUS_PI_API_KEY_ENV` is not needed then: for `deepseek` the service takes `DEEPSEEK_API_KEY` itself,
+for `deepinfra` — `DEEPINFRA_API_KEY`. Setting it explicitly is worth it only for an unknown custom
+provider.
 
-`ICARUS_PI` и `ICARUS_PI_EXTENSION` прод больше не читает: host-запуска нет. `./script/pi` остаётся
-шагом release-поставки (дерево pi в bundle), а путь к расширению задан в образе.
+Production no longer reads `ICARUS_PI` and `ICARUS_PI_EXTENSION`: there is no host run. `./script/pi`
+remains a release-delivery step (the pi tree in the bundle), and the extension path is fixed in the
+image.
 
-## Панель и SSO
+## Panel and SSO
 
-Пароля у панели нет: вошедшего называет SSO-прокси. nginx с Authelia проверяет сессию и
-подставляет `Remote-User`; сервис читает это имя из заголовка `panel.userHeader` (по умолчанию
-`Remote-User`) и заводит человека с этим id. Порт сервиса не должен смотреть наружу мимо прокси:
-кто дошёл до него напрямую, назовёт себя любым заголовком.
+The panel has no password: the SSO proxy names the signed-in person. nginx with Authelia checks the
+session and sets `Remote-User`; the service reads that name from the `panel.userHeader` header
+(`Remote-User` by default) and creates the person with that id. The service port must not be exposed
+past the proxy: whoever reaches it directly can call themselves any header.
 
-Для локального запуска без прокси `./script/server` подставляет
+For a local run without a proxy `./script/server` substitutes
 `ICARUS_CONFIG=config.development.yaml`:
 
 ```yaml
@@ -158,8 +162,8 @@ panel:
   devUser: trousev
 ```
 
-`panel.devUser` — кого считать вошедшим, только если заголовка нет вообще. Без заголовка и без
-`devUser` панель отвечает 401. В проде используется `config.yaml` без `devUser`.
+`panel.devUser` is who counts as signed in, only when the header is missing entirely. Without the
+header and without `devUser` the panel answers 401. Production uses a `config.yaml` without `devUser`.
 
 ## Localization
 
@@ -181,17 +185,17 @@ its own set: Russian `one`/`few`/`many`, English `one`/`other`.
 
 Server messages (`crates/icarus/src/*.rs`) are not localized: the panel shows them as is.
 
-## Статусы и вложения
+## Statuses and attachments
 
-`GET /api/chats` отдаёт `unread` (есть неоткрытый ответ) и `working` (в чате идёт ход pi).
-`POST /api/chats/{id}/read` снимает непрочитанное. Панель мигает точкой, пока pi работает,
-и закрашивает её для неоткрытого ответа.
+`GET /api/chats` returns `unread` (there is an answer that was not opened) and `working` (a pi turn is
+running in the chat). `POST /api/chats/{id}/read` clears the unread mark. The panel blinks a dot while
+pi works and fills it in for an answer that was not opened.
 
-Файлы: `POST /api/chats/{id}/attachments` (multipart, до 50 МБ), отдача —
-`GET /api/attachments/{id}`. Файлы лежат в `<data>/chats/<chat_id>/sessions/uploads`, то есть
-внутри смонтированного `/sessions`; картинки уходят в pi как vision-вход, остальным
-в prompt добавляется путь вида `/sessions/uploads/<id>`. SVG и прочий активный контент
-отдаётся как файл, не inline.
+Files: `POST /api/chats/{id}/attachments` (multipart, up to 50 MB), served by
+`GET /api/attachments/{id}`. The files live in `<data>/chats/<chat_id>/sessions/uploads`, that is
+inside the mounted `/sessions`; images go into pi as vision input, for the rest a path like
+`/sessions/uploads/<id>` is added to the prompt. SVG and other active content is served as a file, not
+inline.
 
 ## Folders and pinning
 
@@ -202,146 +206,150 @@ field leaves it alone). `GET /api/chats` includes `pinned` and `folderId`, and t
 chats into "Pinned", folders and "Recent". A chat can be moved through the `⋯` menu or dragged
 onto the target section. Moving a chat into a folder unpins it, as in the mockup.
 
-## Docker-тюрьма
+## The Docker jail
 
-Контейнер pi (`crates/icarus/src/container.rs`) запускается так:
+The pi container (`crates/icarus/src/container.rs`) is started like this:
 
 - `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges`, `--pids-limit 256`;
-- `--tmpfs /tmp` и `--tmpfs /home/node` (uid 1000) — единственные writable места вне сессий;
-- `-v <data>/chats/<chat_id>/workspace:/workspace:ro` — пустая папка чата только на чтение;
-- `-v <data>/chats/<chat_id>/sessions:/sessions` — сессии pi и `history.json`;
-- `-v <data>/chats/<chat_id>/agent:/agent` — `models.json` кастомного провайдера и настройки pi;
-- `ICARUS_HISTORY_PATH=/sessions/history.json`, `PI_CODING_AGENT_DIR=/agent`; ключ провайдера — в
-  переменной из `ICARUS_PI_API_KEY_ENV`;
-- `~/.pi` с хоста не монтируется: ключи, MCP и настройки хоста в контейнер не попадают.
+- `--tmpfs /tmp` and `--tmpfs /home/node` (uid 1000) — the only writable places outside the sessions;
+- `-v <data>/chats/<chat_id>/workspace:/workspace:ro` — the chat's empty folder, read-only;
+- `-v <data>/chats/<chat_id>/sessions:/sessions` — pi sessions and `history.json`;
+- `-v <data>/chats/<chat_id>/agent:/agent` — `models.json` of the custom provider and pi settings;
+- `ICARUS_HISTORY_PATH=/sessions/history.json`, `PI_CODING_AGENT_DIR=/agent`; the provider key goes
+  into the variable from `ICARUS_PI_API_KEY_ENV`;
+- `~/.pi` from the host is not mounted: host keys, MCP and settings do not reach the container.
 
-Проверить изоляцию (имя контейнера — из `docker ps`, префикс `icarus-pi-`):
+To check the isolation (the container name comes from `docker ps`, prefix `icarus-pi-`):
 
 ```sh
 docker inspect <name> --format '{{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}}'
 docker exec <name> touch /workspace/x     # Read-only file system
-docker exec <name> ls -A /workspace       # пусто
+docker exec <name> ls -A /workspace       # empty
 ```
 
-### Лимиты, idle и watchdog
+### Limits, idle and the watchdog
 
-Настройки лежат в `service_setting` (меняются в базе, API для них нет):
+The settings live in `service_setting` (changed in the database, there is no API for them):
 
-| Ключ | Дефолт | Что это |
+| Key | Default | What it is |
 |---|---|---|
-| `pi.max_instances` | 20 | максимум живых контейнеров всего |
-| `pi.max_per_user` | 10 | максимум живых контейнеров на человека |
-| `pi.idle_timeout_seconds` | 3600 | сколько секунд без активности живёт контейнер |
-| `pi.watchdog_interval_seconds` | 60 | период фоновой проверки |
+| `pi.max_instances` | 20 | the maximum number of live containers in total |
+| `pi.max_per_user` | 10 | the maximum number of live containers per person |
+| `pi.idle_timeout_seconds` | 3600 | how many seconds a container lives without activity |
+| `pi.watchdog_interval_seconds` | 60 | the period of the background check |
 
-При запуске нового инстанса и на каждом тике watchdog проверяются лимиты: при превышении
-убиваются самые старые по `last_active_at` (LRU), строка получает `stop_reason = 'limit'`.
-`last_active_at` обновляется на принятом prompt и после `agent_settled`. Idle-контейнер
-(`now - last_active_at >= idle_timeout_seconds`) получает `stop_reason = 'idle'`. Умерший сам
-контейнер при следующем ходе или тике получает `stop_reason = 'exited'`; при старте сервиса все
-контейнеры `icarus-pi-*` сносятся, а незакрытые строки — `stop_reason = 'restart'`.
+When a new instance starts and on every watchdog tick the limits are checked: when they are exceeded,
+the oldest by `last_active_at` are killed (LRU), and the row gets `stop_reason = 'limit'`.
+`last_active_at` is updated on an accepted prompt and after `agent_settled`. An idle container
+(`now - last_active_at >= idle_timeout_seconds`) gets `stop_reason = 'idle'`. A container that died on
+its own gets `stop_reason = 'exited'` on the next turn or tick; at service start every `icarus-pi-*`
+container is removed, and the open rows — `stop_reason = 'restart'`.
 
-Watchdog — фоновая tokio-задача в `App::serve`; на каждом тике она заново читает настройки, поэтому
-`pi.idle_timeout_seconds` и `pi.watchdog_interval_seconds` применяются без рестарта. На HTTP-ход
-watchdog не запускается.
+The watchdog is a background tokio task in `App::serve`; on every tick it re-reads the settings, so
+`pi.idle_timeout_seconds` and `pi.watchdog_interval_seconds` apply without a restart. It does not run
+on an HTTP turn.
 
-Поменять настройку:
+To change a setting:
 
 ```sh
 docker compose exec postgres psql -U icarus -d icarus \
   -c "UPDATE service_setting SET value='2', updated_at=now() WHERE key='pi.max_instances'"
 ```
 
-`stop_reason`: `idle` — idle-таймаут, `limit` — вытеснен ради лимита, `exited` — контейнер умер сам,
-`restart` — остался от прошлого запуска сервиса.
+`stop_reason`: `idle` — the idle timeout, `limit` — pushed out for a limit, `exited` — the container
+died on its own, `restart` — left over from a previous service run.
 
 
-## Что отвергнуто
+## Rejected
 
-- **Leptos / Dioxus** — лучшие Rust-фронтенды, но ядро в 2–3 человека, а 0.9/0.8 ломают API. Для панели
-  это лишний риск без выигрыша: Rust уже занят сервисом.
-- **Yew** — за квартал 6 коммитов, из них три от dependabot. Мёртв.
-- **Sycamore** — один мейнтейнер.
-- **askama/maud + htmx** — минимально и надёжно, но чат всё равно остался бы на JS, а админка выиграла бы
-  немного. React выбран ради экосистемы (markdown, подсветка, формы, деревья файлов).
-- **SQLite** — один писатель, нет `jsonb`-индексов, FTS и векторов в одном месте. Заменён на PostgreSQL.
-- **Next.js / SSR** — панель за SSO, SEO нет; Vite SPA проще.
-- **Отдельная векторная БД** (Qdrant/Weaviate) — второй источник правды, который надо держать в согласии с
-  правами. pgvector этого не требует.
+- **Leptos / Dioxus** — the best Rust frontends, but the core is 2–3 people and 0.9/0.8 break the API.
+  For the panel that is extra risk without a win: Rust is already taken by the service.
+- **Yew** — 6 commits in a quarter, three of them from dependabot. Dead.
+- **Sycamore** — a single maintainer.
+- **askama/maud + htmx** — minimal and reliable, but the chat would still be on JS, and the admin UI
+  would gain little. React was chosen for the ecosystem (markdown, highlighting, forms, file trees).
+- **SQLite** — one writer, no `jsonb` indexes, FTS and vectors in one place. Replaced with PostgreSQL.
+- **Next.js / SSR** — the panel is behind SSO, there is no SEO; a Vite SPA is simpler.
+- **A separate vector database** (Qdrant/Weaviate) — a second source of truth that has to be kept in
+  agreement with the rights. pgvector does not require that.
 
-## Следствия
+## Consequences
 
-- `compose.yaml` поднимает PostgreSQL для разработки; два скрипта — весь рабочий цикл:
-  `./script/update` ставит зависимости, `./script/server` поднимает базу, сервис и Vite.
-- Десктоп-режим (Tauri) — либо тонкий клиент к серверу, либо (позже) встроенный PostgreSQL через
-  `postgresql_embedded`. Решать при появлении окна.
-- Бэкап инсталляции = `pg_dump` + файлы памяти, скиллов и артефактов (они остаются на диске).
-- Миграции — `sea-orm-migration`, версионированные файлы; рабочий путь только вперёд, откат =
-  восстановление из дампа.
-- Планировщик использует advisory lock: пропущенный запуск догоняется ровно один раз.
-- Поиск — гибрид: `tsvector` для слов, `pgvector` для смысла, слияние через RRF, права — в `WHERE`.
+- `compose.yaml` starts PostgreSQL for development; two scripts are the whole work cycle:
+  `./script/update` installs the dependencies, `./script/server` starts the database, the service and
+  Vite.
+- Desktop mode (Tauri) — either a thin client to the server or (later) an embedded PostgreSQL through
+  `postgresql_embedded`. To be decided when the window appears.
+- An installation backup = `pg_dump` + the files of memory, skills and artifacts (they stay on disk).
+- Migrations — `sea-orm-migration`, versioned files; the working path is forward only, a rollback is a
+  restore from a dump.
+- The scheduler uses an advisory lock: a missed run is caught up exactly once.
+- Search is a hybrid: `tsvector` for words, `pgvector` for meaning, merged through RRF, the rights —
+  in `WHERE`.
 
-## Открытые вопросы
+## Open questions
 
-- Размерность эмбеддингов: колонка `vector(N)` фиксирует N. Или один провайдер эмбеддингов на
-  инсталляцию, или таблица на каждую размерность. Решить вместе с памятью.
-- Формат файла конфигурации (TOML) и его минимум: путь к данным, адрес и порт, заголовок SSO,
-  `DATABASE_URL`.
-- Аутентификация панели: подписанная cookie после SSO-заголовков; API — Bearer-токены в базе (хэш).
+- The dimension of the embeddings: a `vector(N)` column fixes N. Either one embedding provider per
+  installation or a table per dimension. To be decided together with memory.
+- The format of the configuration file (TOML) and its minimum: the data path, the address and port, the
+  SSO header, `DATABASE_URL`.
+- Panel authentication: a signed cookie after the SSO headers; for the API — Bearer tokens in the
+  database (hash).
 
-## Запуск
+## Running
 
-Из этой папки — две команды:
+From this folder — two commands:
 
 ```sh
-./script/update    # node/pnpm, пакеты панели, крейты
-export DEEPINFRA_API_KEY=...   # ключ провайдера по умолчанию (DeepInfra)
-./script/server    # образ pi + PostgreSQL + сервис + Vite; Ctrl+C гасит всё
+./script/update    # node/pnpm, panel packages, crates
+export DEEPINFRA_API_KEY=...   # the key of the default provider (DeepInfra)
+./script/server    # pi image + PostgreSQL + service + Vite; Ctrl+C stops everything
 ```
 
-`./script/server` вызывает `./script/pi-image`: если образа `icarus-pi:<pi.version>` нет, он
-соберётся. Ключ нужен, чтобы pi в контейнере мог звать провайдера; `~/.pi` при этом не монтируется.
-Вместо `DEEPINFRA_API_KEY` можно задать `ICARUS_PI_API_KEY` — это общий override.
+`./script/server` calls `./script/pi-image`: if the `icarus-pi:<pi.version>` image is missing, it gets
+built. The key is needed so pi in the container can call the provider; `~/.pi` is not mounted for that.
+Instead of `DEEPINFRA_API_KEY` you can set `ICARUS_PI_API_KEY` — that is the general override.
 
-`./script/server` читает `.env` из `rust-rewrite/`, а если его нет — `../.env` (корень старого
-Икара). Уже заданные переменные окружения сильнее файлов; локальный `.env` сильнее корневого.
-В `.env` можно положить ключ и выбор провайдера, например для DeepSeek:
+`./script/server` reads `.env` from `rust-rewrite/`, and when it is missing — `../.env` (the root of the
+old Icarus). Already set environment variables beat the files; the local `.env` beats the root one.
+In `.env` you can put the key and the provider choice, for example for DeepSeek:
 `DEEPSEEK_API_KEY=...`, `ICARUS_PI_PROVIDER=deepseek`, `ICARUS_PI_MODEL=deepseek-flash`.
 
-- панель (Vite, живая перезагрузка): `http://127.0.0.1:5173`
+- panel (Vite, live reload): `http://127.0.0.1:5173`
 - API: `http://127.0.0.1:8080/api/health`
-- база: `127.0.0.1:55432` — нарочно не 5432: на стандартном может сидеть PostgreSQL из пакета.
-  Порт меняется одной переменной: `ICARUS_PG_PORT=55433 ./script/server`.
+- database: `127.0.0.1:55432` — deliberately not 5432: a packaged PostgreSQL may sit on the standard
+  one. The port changes with a single variable: `ICARUS_PG_PORT=55433 ./script/server`.
 
-Миграции применяются при старте.
+Migrations are applied at start.
 
-Повторный запуск начинается с уборки: `script/server` гасит контейнер прошлого запуска и прибивает
-свои же процессы на портах. Чужие процессы не трогает — говорит, кто занял порт.
+A repeated run starts with cleanup: `script/server` stops the container of the previous run and kills
+its own processes on the ports. It does not touch anyone else's processes — it says who took the port.
 
-## Поставка
+## Delivery
 
-`./script/bundle` собирает панель и release-бинарник, ставит pi (`./script/pi` → `target/pi`) и
-упаковывает всё в `target/bundle/icarus-<версия>-<target>.tar.gz`: обёртку `icarus`, `icarus-bin`,
-дерево `pi/` и `extensions/`. Дерево pi остаётся в поставке; прод-запуск при этом идёт не из него,
-а из Docker-образа — и там, и там ровно `pi.version` (1.8.0). Для запуска нужен Docker и собранный
-образ; Dockerfile лежит в репозитории (`docker/pi/Dockerfile`), версия в нём — из `pi.version`:
+`./script/bundle` builds the panel and the release binary, installs pi (`./script/pi` → `target/pi`)
+and packs it all into `target/bundle/icarus-<version>-<target>.tar.gz`: the `icarus` wrapper,
+`icarus-bin`, the `pi/` tree and `extensions/`. The pi tree stays in the delivery; the production run
+does not come from it but from the Docker image — and in both places it is exactly `pi.version`
+(1.8.0). Running needs Docker and a built image; the Dockerfile is in the repository
+(`docker/pi/Dockerfile`), the version in it comes from `pi.version`:
 
 ```sh
-./script/pi-image    # на машине с репозиторием: соберёт icarus-pi:<pi.version>
+./script/pi-image    # on a machine with the repository: builds icarus-pi:<pi.version>
 ./icarus
 ```
 
-## Проверки
+## Checks
 
 ```sh
 ./script/lint    # rustfmt, clippy -D warnings, eslint, tsc
-./script/test    # cargo test (нужна база — поднимет сам) и jest
+./script/test    # cargo test (needs a database — starts one itself) and jest
 ```
 
-Тесты сервиса — интеграционные: `#[sqlx::test(migrations = false)]` создаёт временную базу, дальше
-`Migrator::up` накатывает схему SeaORM. pi в тестах — фейковый процесс `tests/fake_pi` (Python 3,
-JSONL RPC без сети). Тесты панели — jest + Testing Library, `fetch` в jsdom подменяется вручную.
+The service tests are integration tests: `#[sqlx::test(migrations = false)]` creates a temporary
+database, then `Migrator::up` applies the SeaORM schema. pi in tests is the fake process
+`tests/fake_pi` (Python 3, JSONL RPC without network). The panel tests are jest + Testing Library,
+`fetch` in jsdom is substituted by hand.
 
-Одиночный бинарник с панелью внутри: `pnpm -C web build && cargo build --release`.
-
+A single binary with the panel inside: `pnpm -C web build && cargo build --release`.
 

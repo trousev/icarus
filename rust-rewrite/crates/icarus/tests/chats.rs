@@ -1,4 +1,4 @@
-//! API панели чата: «Недавние», лента и стрим одного хода pi.
+//! Chat panel API: "Recent", the feed and the stream of one pi turn.
 
 mod common;
 
@@ -131,15 +131,15 @@ fn content(events: &[Value]) -> String {
 #[sqlx::test(migrations = false)]
 async fn create_lists_chat_and_opens_empty_thread(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
-    let id = create_id(fixture.state.clone(), "Дизайн-система").await;
+    let id = create_id(fixture.state.clone(), "Design system").await;
 
     let chats = list(fixture.state.clone()).await;
     assert_eq!(chats.len(), 1);
     assert_eq!(chats[0]["id"], id.to_string());
-    assert_eq!(chats[0]["title"], "Дизайн-система");
+    assert_eq!(chats[0]["title"], "Design system");
 
     let chat = detail(fixture.state.clone(), id).await;
-    assert_eq!(chat["title"], "Дизайн-система");
+    assert_eq!(chat["title"], "Design system");
     assert_eq!(chat["messages"], json!([]));
 }
 
@@ -148,15 +148,15 @@ async fn chat_without_title_is_named_new_chat(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     let response = create(fixture.state.clone(), None).await;
     assert_eq!(response.status(), StatusCode::CREATED);
-    assert_eq!(body(response).await["title"], "Новый чат");
+    assert_eq!(body(response).await["title"], "New chat");
 }
 
 #[sqlx::test(migrations = false)]
 async fn send_streams_deltas_and_persists_visible_messages(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
-    let id = create_id(fixture.state.clone(), "Первый").await;
+    let id = create_id(fixture.state.clone(), "First").await;
 
-    let response = send(fixture.state.clone(), id, "привет").await;
+    let response = send(fixture.state.clone(), id, "hello").await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response.headers()[header::CONTENT_TYPE],
@@ -164,19 +164,19 @@ async fn send_streams_deltas_and_persists_visible_messages(pool: sqlx::PgPool) {
     );
 
     let events = events(&text(response).await);
-    assert_eq!(content(&events), "echo: привет");
+    assert_eq!(content(&events), "echo: hello");
     assert_eq!(events.last().unwrap()["type"], "done");
 
     let chat = detail(fixture.state.clone(), id).await;
     let messages = chat["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0]["role"], "user");
-    assert_eq!(messages[0]["text"], "привет");
+    assert_eq!(messages[0]["text"], "hello");
     assert_eq!(messages[1]["role"], "assistant");
-    assert_eq!(messages[1]["text"], "echo: привет");
+    assert_eq!(messages[1]["text"], "echo: hello");
     assert!(messages[0]["ts"].as_i64().unwrap() > 0);
 
-    // system из снапшота pi в ленту не попадает.
+    // system from the pi snapshot does not reach the feed.
     let rows = repo::chat_history(&fixture.db, id).await.unwrap();
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[0].role, "system");
@@ -185,15 +185,15 @@ async fn send_streams_deltas_and_persists_visible_messages(pool: sqlx::PgPool) {
 #[sqlx::test(migrations = false)]
 async fn next_message_continues_the_same_chat(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
-    let id = create_id(fixture.state.clone(), "Разговор").await;
+    let id = create_id(fixture.state.clone(), "Conversation").await;
 
-    let first = send(fixture.state.clone(), id, "первая").await;
+    let first = send(fixture.state.clone(), id, "first").await;
     assert_eq!(first.status(), StatusCode::OK);
-    assert_eq!(content(&events(&text(first).await)), "echo: первая");
+    assert_eq!(content(&events(&text(first).await)), "echo: first");
 
-    let second = send(fixture.state.clone(), id, "вторая").await;
+    let second = send(fixture.state.clone(), id, "second").await;
     assert_eq!(second.status(), StatusCode::OK);
-    assert_eq!(content(&events(&text(second).await)), "echo: вторая");
+    assert_eq!(content(&events(&text(second).await)), "echo: second");
 
     let chat = detail(fixture.state.clone(), id).await;
     let messages = chat["messages"].as_array().unwrap();
@@ -202,9 +202,9 @@ async fn next_message_continues_the_same_chat(pool: sqlx::PgPool) {
         .iter()
         .map(|message| message["text"].as_str().unwrap())
         .collect();
-    assert_eq!(texts, ["первая", "echo: первая", "вторая", "echo: вторая"]);
+    assert_eq!(texts, ["first", "echo: first", "second", "echo: second"]);
 
-    assert_eq!(fixture.prompts(), vec!["первая", "вторая"]);
+    assert_eq!(fixture.prompts(), vec!["first", "second"]);
     assert_eq!(list(fixture.state.clone()).await.len(), 1);
 }
 
@@ -212,25 +212,25 @@ async fn next_message_continues_the_same_chat(pool: sqlx::PgPool) {
 async fn first_message_names_an_untitled_chat(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     let id = create_id(fixture.state.clone(), "").await;
-    let long = "Собери палитру для тёплой тёмной темы и покажи токены";
+    let long = "Build a palette for a warm dark theme and show the tokens";
     assert_eq!(
         send(fixture.state.clone(), id, long).await.status(),
         StatusCode::OK
     );
 
     let chats = list(fixture.state.clone()).await;
-    assert_eq!(chats[0]["title"], "Собери палитру для тёплой тёмной т…");
+    assert_eq!(chats[0]["title"], "Build a palette for a warm dark th…");
 }
 
 #[sqlx::test(migrations = false)]
 async fn empty_message_and_unknown_chat_are_rejected(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
-    let id = create_id(fixture.state.clone(), "Чат").await;
+    let id = create_id(fixture.state.clone(), "Chat").await;
 
     let empty = send(fixture.state.clone(), id, "   ").await;
     assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
 
-    let missing = send(fixture.state.clone(), Uuid::new_v4(), "привет").await;
+    let missing = send(fixture.state.clone(), Uuid::new_v4(), "hello").await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     assert!(
         body(missing).await["error"]["message"]
@@ -278,7 +278,7 @@ async fn sso_header_names_the_user_and_hides_other_chats(pool: sqlx::PgPool) {
                 .header(header::CONTENT_TYPE, "application/json"),
             Some("alice"),
         )
-        .body(Body::from(json!({ "title": "Алискин чат" }).to_string()))
+        .body(Body::from(json!({ "title": "Alice's chat" }).to_string()))
         .unwrap(),
     )
     .await;
@@ -309,7 +309,7 @@ async fn sso_header_names_the_user_and_hides_other_chats(pool: sqlx::PgPool) {
                 .header(header::CONTENT_TYPE, "application/json"),
             Some("bob"),
         )
-        .body(Body::from(json!({ "text": "чужое" }).to_string()))
+        .body(Body::from(json!({ "text": "someone else's" }).to_string()))
         .unwrap(),
     )
     .await;
@@ -325,12 +325,12 @@ async fn sso_header_names_the_user_and_hides_other_chats(pool: sqlx::PgPool) {
                 .header(header::CONTENT_TYPE, "application/json"),
             Some("alice"),
         )
-        .body(Body::from(json!({ "text": "привет" }).to_string()))
+        .body(Body::from(json!({ "text": "hello" }).to_string()))
         .unwrap(),
     )
     .await;
     assert_eq!(own_send.status(), StatusCode::OK);
-    assert_eq!(content(&events(&text(own_send).await)), "echo: привет");
+    assert_eq!(content(&events(&text(own_send).await)), "echo: hello");
 }
 
 #[sqlx::test(migrations = false)]
@@ -370,9 +370,9 @@ async fn no_header_and_no_dev_user_is_401(pool: sqlx::PgPool) {
 #[sqlx::test(migrations = false)]
 async fn thinking_and_tools_are_grouped_into_one_assistant_turn(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
-    let id = create_id(fixture.state.clone(), "Инструменты").await;
+    let id = create_id(fixture.state.clone(), "Tools").await;
 
-    let response = send(fixture.state.clone(), id, "[[tools]] покажи файлы").await;
+    let response = send(fixture.state.clone(), id, "[[tools]] show files").await;
     assert_eq!(response.status(), StatusCode::OK);
     let events = events(&text(response).await);
 
@@ -381,7 +381,7 @@ async fn thinking_and_tools_are_grouped_into_one_assistant_turn(pool: sqlx::PgPo
         .filter(|event| event["type"] == "thinking_delta")
         .filter_map(|event| event["text"].as_str())
         .collect();
-    assert_eq!(thinking, "Надо посмотреть файл.");
+    assert_eq!(thinking, "Let me look at the file.");
 
     let start = events
         .iter()
@@ -400,13 +400,13 @@ async fn thinking_and_tools_are_grouped_into_one_assistant_turn(pool: sqlx::PgPo
 
     let chat = detail(fixture.state.clone(), id).await;
     let messages = chat["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 2, "ход — одна реплика ассистента");
+    assert_eq!(messages.len(), 2, "a turn is one assistant message");
     assert_eq!(messages[0]["role"], "user");
     let assistant = &messages[1];
-    assert_eq!(assistant["text"], "Готово: file.txt.");
+    assert_eq!(assistant["text"], "Done: file.txt.");
     assert_eq!(
         assistant["thinking"],
-        "Надо посмотреть файл.\n\nСейчас проверю."
+        "Let me look at the file.\n\nChecking now."
     );
     assert!(assistant["thinkingSeconds"].as_u64().unwrap() >= 1);
     let tools = assistant["tools"].as_array().unwrap();
@@ -460,13 +460,13 @@ fn file_part(boundary: &str, name: &str, mime: &str, bytes: &[u8]) -> Vec<u8> {
 #[sqlx::test(migrations = false)]
 async fn finished_turn_is_unread_until_the_chat_is_read(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
-    let id = create_id(fixture.state.clone(), "Непрочитанный").await;
+    let id = create_id(fixture.state.clone(), "Unread").await;
 
     let before = list(fixture.state.clone()).await;
     assert_eq!(before[0]["unread"], false);
     assert_eq!(before[0]["working"], false);
 
-    let response = send(fixture.state.clone(), id, "ответь").await;
+    let response = send(fixture.state.clone(), id, "reply").await;
     assert_eq!(response.status(), StatusCode::OK);
     let _ = text(response).await;
     let after = list(fixture.state.clone()).await;
@@ -489,9 +489,9 @@ async fn finished_turn_is_unread_until_the_chat_is_read(pool: sqlx::PgPool) {
 #[sqlx::test(migrations = false)]
 async fn working_is_true_while_the_turn_runs(pool: sqlx::PgPool) {
     let fixture = Fixture::with_env(pool, vec![("FAKE_PI_DELAY".to_owned(), "1".to_owned())]).await;
-    let id = create_id(fixture.state.clone(), "В работе").await;
+    let id = create_id(fixture.state.clone(), "Working").await;
 
-    let response = send(fixture.state.clone(), id, "долго").await;
+    let response = send(fixture.state.clone(), id, "slow").await;
     assert_eq!(response.status(), StatusCode::OK);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while fixture.prompts().is_empty() {
@@ -505,7 +505,7 @@ async fn working_is_true_while_the_turn_runs(pool: sqlx::PgPool) {
 #[sqlx::test(migrations = false)]
 async fn upload_serves_a_file_and_binds_it_to_the_reply(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
-    let id = create_id(fixture.state.clone(), "Файл").await;
+    let id = create_id(fixture.state.clone(), "File").await;
     let boundary = "----icarus-test";
     let response = call(
         fixture.state.clone(),
@@ -541,14 +541,13 @@ async fn upload_serves_a_file_and_binds_it_to_the_reply(pool: sqlx::PgPool) {
     assert_eq!(download.headers()[header::CONTENT_TYPE], "text/plain");
     assert_eq!(text(download).await, "hello");
 
-    let sent =
-        send_with_attachments(fixture.state.clone(), id, "смотри", vec![attachment_id]).await;
+    let sent = send_with_attachments(fixture.state.clone(), id, "look", vec![attachment_id]).await;
     assert_eq!(sent.status(), StatusCode::OK);
     assert!(text(sent).await.contains("[DONE]") || true);
 
     let chat = detail(fixture.state.clone(), id).await;
     let messages = chat["messages"].as_array().unwrap();
-    assert_eq!(messages[0]["text"], "смотри");
+    assert_eq!(messages[0]["text"], "look");
     let files = messages[0]["attachments"].as_array().unwrap();
     assert_eq!(files.len(), 1);
     assert_eq!(files[0]["name"], "note.txt");
@@ -557,7 +556,7 @@ async fn upload_serves_a_file_and_binds_it_to_the_reply(pool: sqlx::PgPool) {
 #[sqlx::test(migrations = false)]
 async fn image_only_message_keeps_the_attachment(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
-    let id = create_id(fixture.state.clone(), "Картинка").await;
+    let id = create_id(fixture.state.clone(), "Image").await;
     let boundary = "----icarus-image";
     let png = base64::engine::general_purpose::STANDARD
         .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZQmcAAAAASUVORK5CYII=")
@@ -594,21 +593,21 @@ async fn image_only_message_keeps_the_attachment(pool: sqlx::PgPool) {
 #[sqlx::test(migrations = false)]
 async fn folder_is_created_and_listed(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
-    let response = create_folder(fixture.state.clone(), json!({"name": "Дизайн"})).await;
+    let response = create_folder(fixture.state.clone(), json!({"name": "Design"})).await;
     assert_eq!(response.status(), StatusCode::CREATED);
     let folder = body(response).await;
-    assert_eq!(folder["name"], "Дизайн");
+    assert_eq!(folder["name"], "Design");
 
     let list = folders(fixture.state.clone()).await;
     assert_eq!(list.len(), 1);
     assert_eq!(list[0]["id"], folder["id"]);
-    assert_eq!(list[0]["name"], "Дизайн");
+    assert_eq!(list[0]["name"], "Design");
 }
 
 #[sqlx::test(migrations = false)]
 async fn chat_moves_to_folder_and_unpins(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
-    let id = create_id(fixture.state.clone(), "Чат").await;
+    let id = create_id(fixture.state.clone(), "Chat").await;
 
     let response = patch(fixture.state.clone(), id, json!({"pinned": true})).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -618,7 +617,7 @@ async fn chat_moves_to_folder_and_unpins(pool: sqlx::PgPool) {
 
     let response = create_folder(
         fixture.state.clone(),
-        json!({"name": "Дизайн", "chatId": id}),
+        json!({"name": "Design", "chatId": id}),
     )
     .await;
     assert_eq!(response.status(), StatusCode::CREATED);
@@ -638,11 +637,11 @@ async fn chat_moves_to_folder_and_unpins(pool: sqlx::PgPool) {
 #[sqlx::test(migrations = false)]
 async fn foreign_folder_and_chat_are_not_touched(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
-    let id = create_id(fixture.state.clone(), "Свой чат").await;
-    let bob = repo::find_or_create_user(&fixture.db, "bob", "Боб")
+    let id = create_id(fixture.state.clone(), "Own chat").await;
+    let bob = repo::find_or_create_user(&fixture.db, "bob", "Bob")
         .await
         .unwrap();
-    let folder = repo::create_folder(&fixture.db, bob.id, "Боб")
+    let folder = repo::create_folder(&fixture.db, bob.id, "Bob")
         .await
         .unwrap();
 
@@ -680,5 +679,5 @@ async fn foreign_folder_and_chat_are_not_touched(pool: sqlx::PgPool) {
     assert_eq!(response.status(), StatusCode::OK);
     let list = body(response).await;
     assert_eq!(list.as_array().unwrap().len(), 1);
-    assert_eq!(list[0]["name"], "Боб");
+    assert_eq!(list[0]["name"], "Bob");
 }

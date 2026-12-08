@@ -4,7 +4,7 @@ import App from './App';
 import './styles.css';
 
 const root = document.getElementById('root');
-if (root === null) throw new Error('нет #root');
+if (root === null) throw new Error('no #root');
 
 createRoot(root).render(
   <StrictMode>

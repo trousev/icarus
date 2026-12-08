@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# Dev-окружение: PostgreSQL в контейнере, сервис на Rust и Vite с панелью.
+# Dev environment: PostgreSQL in a container, the Rust service and Vite with the panel.
 #
 #   ./script/server
 #
-# Ctrl+C гасит всё: Vite, сервис и контейнер с базой. Данные остаются в томе.
-# Повторный запуск начинается с уборки хвостов прошлого (контейнер и наши процессы на портах).
+# Ctrl+C stops everything: Vite, the service and the database container. The data stays in the volume.
+# A repeated run starts by cleaning up the leftovers of the previous one (container and our processes on the ports).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-# .env: сначала rust-rewrite/.env, потом ../.env (корень старого Икара).
-# Уже заданные переменные окружения сильнее файлов, локальный .env сильнее корневого.
+# .env: first rust-rewrite/.env, then ../.env (the root of the old Icarus).
+# Already set environment variables beat the files, the local .env beats the root one.
 load_env() {
   local file="$1" line key value
   [ -f "$file" ] || return 0
@@ -35,9 +35,9 @@ load_env() {
 load_env "$ROOT/.env"
 load_env "$ROOT/../.env"
 
-# Порт базы — нарочно не 5432: на стандартном может оказаться PostgreSQL из пакета,
-# и тогда непонятно, к какой базе мы вообще подключились. Меняется и здесь, и в compose.yaml
-# одной переменной.
+# The database port is deliberately not 5432: the standard one may hold a packaged PostgreSQL,
+# and then it is unclear which database we connected to at all. It changes here and in compose.yaml
+# with a single variable.
 PG_PORT="${ICARUS_PG_PORT:-55432}"
 API_PORT=8080
 WEB_PORT=5173
@@ -54,30 +54,30 @@ cleanup() {
   [ -z "$WEB_PID" ] || kill "$WEB_PID" 2>/dev/null || true
   [ -z "$API_PID" ] || kill "$API_PID" 2>/dev/null || true
   wait 2>/dev/null || true
-  say 'гашу базу'
+  say 'stopping the database'
   docker compose down --remove-orphans --timeout 5 >/dev/null 2>&1 || true
-  say 'остановлено'
+  say 'stopped'
 }
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 trap cleanup EXIT
 
-# --- что нужно ----------------------------------------------------------------
-command -v docker >/dev/null 2>&1 || die 'не нашёл docker'
-docker compose version >/dev/null 2>&1 || die 'не нашёл docker compose v2'
-docker info >/dev/null 2>&1 || die 'docker не отвечает — запусти демон'
-command -v cargo >/dev/null 2>&1 || die 'не нашёл cargo: ./script/update'
-command -v ss >/dev/null 2>&1 || die 'не нашёл ss (iproute2)'
-command -v curl >/dev/null 2>&1 || die 'не нашёл curl'
-[ -d web/node_modules ] || die 'нет web/node_modules — сначала ./script/update'
-[ -x web/node_modules/.bin/vite ] || die 'нет vite в node_modules — сначала ./script/update'
+# --- what is needed ------------------------------------------------------------
+command -v docker >/dev/null 2>&1 || die 'docker not found'
+docker compose version >/dev/null 2>&1 || die 'docker compose v2 not found'
+docker info >/dev/null 2>&1 || die 'docker is not responding — start the daemon'
+command -v cargo >/dev/null 2>&1 || die 'cargo not found: ./script/update'
+command -v ss >/dev/null 2>&1 || die 'ss not found (iproute2)'
+command -v curl >/dev/null 2>&1 || die 'curl not found'
+[ -d web/node_modules ] || die 'no web/node_modules — run ./script/update first'
+[ -x web/node_modules/.bin/vite ] || die 'no vite in node_modules — run ./script/update first'
 
 pid_on_port() { ss -ltnpH "sport = :$1" 2>/dev/null | grep -oP 'pid=\K[0-9]+' | head -n1 || true; }
 port_busy() { [ -n "$(ss -ltnH "sport = :$1" 2>/dev/null)" ]; }
 
-# Свой ли это процесс: работает из папки проекта (сервис — из корня, Vite — из web/)
-# или в командной строке стоит путь к проекту. Чужое не трогаем: на чужой порт честнее
-# пожаловаться, чем убить незнакомое.
+# Is it our process: does it run from the project directory (the service from the root, Vite from web/)
+# or does the command line hold a path to the project. We touch nobody else's: complaining about
+# a foreign port is more honest than killing something unknown.
 our_process() {
   local cwd
   cwd="$(readlink -f "/proc/$1/cwd" 2>/dev/null || true)"
@@ -92,9 +92,9 @@ free_port() {
   pid="$(pid_on_port "$port")"
   [ -n "$pid" ] || return 0
   if ! our_process "$pid"; then
-    die "порт $port занят чужим процессом (pid $pid): $(tr '\0' ' ' <"/proc/$pid/cmdline")"
+    die "port $port is taken by a foreign process (pid $pid): $(tr '\0' ' ' <"/proc/$pid/cmdline")"
   fi
-  say "прибиваю хвост прошлого запуска на порту $port (pid $pid)"
+  say "killing the leftover of the previous run on port $port (pid $pid)"
   kill "$pid" 2>/dev/null || true
   for _ in $(seq 1 20); do
     kill -0 "$pid" 2>/dev/null || return 0
@@ -103,36 +103,36 @@ free_port() {
   kill -9 "$pid" 2>/dev/null || true
 }
 
-# --- уборка прошлого запуска ---------------------------------------------------
-say 'убираю контейнер прошлого запуска'
+# --- cleaning up the previous run ----------------------------------------------
+say 'removing the container of the previous run'
 docker compose down --remove-orphans --timeout 5 >/dev/null 2>&1 || true
 
-# Порт освобождается не мгновенно после down — даём ему секунду-две.
+# The port is not freed instantly after down — give it a second or two.
 for _ in $(seq 1 20); do
   port_busy "$PG_PORT" || break
   sleep 0.1
 done
 if port_busy "$PG_PORT"; then
-  die "порт $PG_PORT занят: похоже, остался чужой PostgreSQL.
-     Посмотри: docker ps --filter publish=$PG_PORT
-     Если порт занят хост-базой — запусти с другим: ICARUS_PG_PORT=55433 ./script/server"
+  die "port $PG_PORT is taken: a foreign PostgreSQL seems to be left over.
+     Look: docker ps --filter publish=$PG_PORT
+     If a host database holds the port — run with another one: ICARUS_PG_PORT=55433 ./script/server"
 fi
 
 free_port "$API_PORT"
 free_port "$WEB_PORT"
 
-# --- база ----------------------------------------------------------------------
-say "поднимаю PostgreSQL на 127.0.0.1:$PG_PORT"
+# --- database ------------------------------------------------------------------
+say "starting PostgreSQL on 127.0.0.1:$PG_PORT"
 if ! docker compose up -d --wait --wait-timeout 90 postgres; then
   docker compose logs --tail 40 postgres || true
-  die 'база не поднялась'
+  die 'the database did not start'
 fi
 
 # --- pi ------------------------------------------------------------------------
-# Каждый разговор живёт в своём контейнере из этого образа (версия — pi.version).
-# Провайдер по умолчанию — DeepInfra (как в старом Икаре), ключ DEEPINFRA_API_KEY.
-# ICARUS_PI_API_KEY — общий override; без ключа pi не сможет звать провайдера,
-# поэтому честно предупреждаем, а не падаем.
+# Every conversation lives in its own container from this image (the version comes from pi.version).
+# The default provider is DeepInfra (as in the old Icarus), the key is DEEPINFRA_API_KEY.
+# ICARUS_PI_API_KEY is the general override; without a key pi cannot call the provider,
+# so we warn honestly instead of failing.
 PI_IMAGE="$(./script/pi-image)"
 ICARUS_DATA_DIR="${ICARUS_DATA_DIR:-$ROOT/data}"
 PROVIDER="${ICARUS_PI_PROVIDER:-deepinfra}"
@@ -145,19 +145,19 @@ anthropic) DEFAULT_KEY_ENV=ANTHROPIC_API_KEY ;;
 esac
 KEY_ENV="${ICARUS_PI_API_KEY_ENV:-$DEFAULT_KEY_ENV}"
 if [ -z "${ICARUS_PI_API_KEY:-}" ] && [ -z "${!KEY_ENV:-}" ]; then
-  warn "ключ провайдера не задан (ICARUS_PI_API_KEY или $KEY_ENV): pi в контейнере не сможет обратиться к провайдеру"
+  warn "no provider key is set (ICARUS_PI_API_KEY or $KEY_ENV): pi in the container will not reach the provider"
 fi
 
-# --- сервис --------------------------------------------------------------------
-say 'собираю сервис'
+# --- service -------------------------------------------------------------------
+say 'building the service'
 cargo build --package icarus
 
-# Локальный запуск идёт с config.development.yaml: панель открывается от имени
-# panel.devUser, потому что SSO-прокси перед ней нет. Свой файл — через ICARUS_CONFIG.
+# The local run goes with config.development.yaml: the panel opens as
+# panel.devUser because there is no SSO proxy in front of it. A custom file — via ICARUS_CONFIG.
 ICARUS_CONFIG="${ICARUS_CONFIG:-$ROOT/config.development.yaml}"
-[ -f "$ICARUS_CONFIG" ] || die "нет файла конфигурации: $ICARUS_CONFIG"
+[ -f "$ICARUS_CONFIG" ] || die "no configuration file: $ICARUS_CONFIG"
 
-say 'запускаю сервис'
+say 'starting the service'
 SERVICE_ENV=(
   "DATABASE_URL=$DATABASE_URL"
   "ICARUS_ADDR=127.0.0.1:$API_PORT"
@@ -165,7 +165,7 @@ SERVICE_ENV=(
   "ICARUS_PI_IMAGE=$PI_IMAGE"
   "ICARUS_CONFIG=$ICARUS_CONFIG"
 )
-# Ключ и имя его переменной передаём явно: иначе «ключ экспортирован, а сервис его не видит».
+# The key and the name of its variable are passed explicitly: otherwise "the key is exported, but the service does not see it".
 if [ -n "${ICARUS_PI_API_KEY:-}" ]; then
   SERVICE_ENV+=("ICARUS_PI_API_KEY=$ICARUS_PI_API_KEY")
 fi
@@ -180,28 +180,28 @@ API_PID=$!
 
 deadline=$((SECONDS + 300))
 until curl -fsS -m 1 "http://127.0.0.1:$API_PORT/api/health" >/dev/null 2>&1; do
-  kill -0 "$API_PID" 2>/dev/null || die 'сервис завершился до первого ответа (смотри логи выше)'
-  [ "$SECONDS" -lt "$deadline" ] || die 'сервис не ответил за 300 секунд'
+  kill -0 "$API_PID" 2>/dev/null || die 'the service exited before the first answer (see the logs above)'
+  [ "$SECONDS" -lt "$deadline" ] || die 'the service did not answer within 300 seconds'
   printf '.'
   sleep 0.5
 done
 printf '\n'
 
-# --- панель ---------------------------------------------------------------------
-say 'запускаю Vite'
+# --- panel ---------------------------------------------------------------------
+say 'starting Vite'
 ( cd web && exec ./node_modules/.bin/vite ) &
 WEB_PID=$!
 
 echo
-say "панель:  http://127.0.0.1:$WEB_PORT"
+say "panel:   http://127.0.0.1:$WEB_PORT"
 say "API:     http://127.0.0.1:$API_PORT/api/health"
-say "база:    postgres://icarus@127.0.0.1:$PG_PORT/icarus"
+say "db:      postgres://icarus@127.0.0.1:$PG_PORT/icarus"
 say "pi:      $PI_IMAGE (docker)"
-say "данные:  $ICARUS_DATA_DIR"
-say "конфиг:  $ICARUS_CONFIG"
-say 'Ctrl+C — остановить всё'
+say "data:    $ICARUS_DATA_DIR"
+say "config:  $ICARUS_CONFIG"
+say 'Ctrl+C — stop everything'
 echo
 
 if ! wait -n "$API_PID" "$WEB_PID"; then
-  warn 'один из процессов завершился с ошибкой — гашу остальные'
+  warn 'one of the processes exited with an error — stopping the others'
 fi

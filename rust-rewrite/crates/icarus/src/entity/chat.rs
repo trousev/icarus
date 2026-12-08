@@ -1,4 +1,4 @@
-//! Разговор. Сообщения живут в сессии pi, здесь — только сам факт чата.
+//! A conversation. Messages live in the pi session; here is only the fact of the chat.
 
 use sea_orm::entity::prelude::*;
 

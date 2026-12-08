@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import App from './App';
 
-// jsdom не приносит fetch: в тестах сеть задаём сами.
+// jsdom does not bring fetch: the tests set up the network themselves.
 const fetchMock = jest.fn();
 
 beforeEach(() => {
@@ -58,7 +58,7 @@ function route(
   });
 }
 
-test('на пустой базе показывает приветствие и неактивную отправку', async () => {
+test('shows the welcome screen and a disabled send button on an empty database', async () => {
   route(() => json([]));
   render(<App />);
 
@@ -68,7 +68,7 @@ test('на пустой базе показывает приветствие и 
   expect(screen.queryByText('Недавние')).not.toBeInTheDocument();
 });
 
-test('загружает недавний чат и его ленту', async () => {
+test('loads a recent chat and its feed', async () => {
   route((url) => {
     if (url === '/api/chats') return json([{ id: 'c1', title: 'Дизайн-система Icarus' }]);
     if (url === '/api/chats/c1') {
@@ -81,7 +81,7 @@ test('загружает недавний чат и его ленту', async ()
         ],
       });
     }
-    throw new Error(`неожиданный запрос ${url}`);
+    throw new Error(`unexpected request ${url}`);
   });
   render(<App />);
 
@@ -91,7 +91,7 @@ test('загружает недавний чат и его ленту', async ()
   expect(screen.getByRole('button', { name: 'Дизайн-система Icarus' })).toBeInTheDocument();
 });
 
-test('создаёт чат по первой реплике и показывает ответ', async () => {
+test('creates a chat from the first message and shows the answer', async () => {
   const chats: { id: string; title: string }[] = [];
   const now = Date.UTC(2026, 0, 1, 20, 19);
   route((url, init) => {
@@ -117,7 +117,7 @@ test('создаёт чат по первой реплике и показыва
         ],
       });
     }
-    throw new Error(`неожиданный запрос ${url}`);
+    throw new Error(`unexpected request ${url}`);
   });
   render(<App />);
 
@@ -132,7 +132,7 @@ test('создаёт чат по первой реплике и показыва
   expect(screen.getByRole('button', { name: 'привет' })).toBeInTheDocument();
 });
 
-test('складывает thinking и инструменты в одну реплику', async () => {
+test('folds thinking and tools into one message', async () => {
   const chats: { id: string; title: string }[] = [];
   const now = Date.UTC(2026, 0, 1, 20, 19);
   route((url, init) => {
@@ -184,7 +184,7 @@ test('складывает thinking и инструменты в одну реп
         ],
       });
     }
-    throw new Error(`неожиданный запрос ${url}`);
+    throw new Error(`unexpected request ${url}`);
   });
   render(<App />);
 
@@ -204,7 +204,7 @@ test('складывает thinking и инструменты в одну реп
   );
 });
 
-test('рендерит markdown ответа, а не сырой текст', async () => {
+test('renders the answer markdown, not raw text', async () => {
   const markdown =
     '## Заголовок\n\n**жирный** и `код`\n\n' +
     '| A | B |\n|---|---|\n| 1 | 2 |\n\n' +
@@ -228,7 +228,7 @@ test('рендерит markdown ответа, а не сырой текст', as
         ],
       });
     }
-    throw new Error(`неожиданный запрос ${url}`);
+    throw new Error(`unexpected request ${url}`);
   });
   render(<App />);
 
@@ -244,7 +244,7 @@ test('рендерит markdown ответа, а не сырой текст', as
   expect(screen.getByText('<script>alert(1)</script>')).toBeInTheDocument();
 });
 
-test('показывает непрочитанный и работающий чат разными точками', async () => {
+test('marks an unread and a working chat with different dots', async () => {
   route((url) => {
     if (url === '/api/chats') {
       return json([
@@ -255,7 +255,7 @@ test('показывает непрочитанный и работающий ч
     if (url === '/api/chats/c1') {
       return json({ id: 'c1', title: 'Рабочий', messages: [] });
     }
-    throw new Error(`неожиданный запрос ${url}`);
+    throw new Error(`unexpected request ${url}`);
   });
   render(<App />);
 
@@ -267,7 +267,7 @@ test('показывает непрочитанный и работающий ч
   expect(working).not.toHaveClass('is-unread');
 });
 
-test('рисует вложения и открывает картинку в просмотрщике', async () => {
+test('draws attachments and opens an image in the viewer', async () => {
   const images = [
     {
       id: 'a1',
@@ -314,7 +314,7 @@ test('рисует вложения и открывает картинку в п
       });
     }
     if (url === '/api/chats/c1/read') return json({}, 204);
-    throw new Error(`неожиданный запрос ${url}`);
+    throw new Error(`unexpected request ${url}`);
   });
   render(<App />);
 
@@ -334,7 +334,7 @@ test('рисует вложения и открывает картинку в п
   expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 });
 
-test('загружает файл из композера и показывает его в реплике', async () => {
+test('uploads a file from the composer and shows it in the message', async () => {
   const chats: { id: string; title: string; unread: boolean; working: boolean }[] = [];
   route((url, init) => {
     if (url === '/api/chats' && init?.method === 'POST') {
@@ -393,7 +393,7 @@ test('загружает файл из композера и показывае�
         ],
       });
     }
-    throw new Error(`неожиданный запрос ${url}`);
+    throw new Error(`unexpected request ${url}`);
   });
   render(<App />);
 
@@ -426,7 +426,7 @@ test('groups chats into pinned, folders and recent', async () => {
       if (url === '/api/chats/p1') {
         return json({ id: 'p1', title: 'Закреплённый', messages: [] });
       }
-      throw new Error(`неожиданный запрос ${url}`);
+      throw new Error(`unexpected request ${url}`);
     },
     [{ id: 'f1', name: 'Дизайн' }],
   );
@@ -459,7 +459,7 @@ test('pins a chat from the menu', async () => {
       return json({ ...chat, pinned: changes.pinned });
     }
     if (url === '/api/chats/c1') return json({ id: 'c1', title: 'Чат', messages: [] });
-    throw new Error(`неожиданный запрос ${url}`);
+    throw new Error(`unexpected request ${url}`);
   });
   render(<App />);
 
@@ -493,7 +493,7 @@ test('creates a folder from the menu and moves a chat into it', async () => {
       return json({ id: 'f1', name: 'Дизайн' }, 201);
     }
     if (url === '/api/chats/c1') return json({ id: 'c1', title: 'Чат', messages: [] });
-    throw new Error(`неожиданный запрос ${url}`);
+    throw new Error(`unexpected request ${url}`);
   });
   render(<App />);
 
@@ -537,7 +537,7 @@ test('moves a chat into a folder and removes it from the folder', async () => {
         return json({ ...chat, folderId: chat.folderId });
       }
       if (url === '/api/chats/c1') return json({ id: 'c1', title: 'Чат', messages: [] });
-      throw new Error(`неожиданный запрос ${url}`);
+      throw new Error(`unexpected request ${url}`);
     },
     [{ id: 'f1', name: 'Дизайн' }],
   );
@@ -584,7 +584,7 @@ test('drags a chat into a folder', async () => {
         return json({ ...chat, folderId: chat.folderId });
       }
       if (url === '/api/chats/c1') return json({ id: 'c1', title: 'Чат', messages: [] });
-      throw new Error(`неожиданный запрос ${url}`);
+      throw new Error(`unexpected request ${url}`);
     },
     [{ id: 'f1', name: 'Дизайн' }],
   );
@@ -629,7 +629,7 @@ test('drags a chat from a folder into Recent', async () => {
         return json({ ...chat, folderId: chat.folderId, pinned: chat.pinned });
       }
       if (url === '/api/chats/c1') return json({ id: 'c1', title: 'Чат', messages: [] });
-      throw new Error(`неожиданный запрос ${url}`);
+      throw new Error(`unexpected request ${url}`);
     },
     [{ id: 'f1', name: 'Дизайн' }],
   );
@@ -672,7 +672,7 @@ test('drags a chat into Pinned', async () => {
       return json({ ...chat, pinned: chat.pinned });
     }
     if (url === '/api/chats/c1') return json({ id: 'c1', title: 'Чат', messages: [] });
-    throw new Error(`неожиданный запрос ${url}`);
+    throw new Error(`unexpected request ${url}`);
   });
   render(<App />);
 

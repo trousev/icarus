@@ -1,10 +1,10 @@
-//! Общее для интеграционных тестов: временная база из `#[sqlx::test]`, миграции SeaORM
-//! и временный каталог данных с фейковым pi.
+//! Shared by the integration tests: a temporary database from `#[sqlx::test]`, SeaORM migrations
+//! and a temporary data directory with a fake pi.
 //!
-//! Docker в тестах не нужен: `FakeRuntime` запоминает spec контейнера и запускает
-//! `tests/fake_pi` напрямую, подменяя контейнерные пути на хостовые.
+//! Docker is not needed in tests: `FakeRuntime` records the container spec and starts
+//! `tests/fake_pi` directly, replacing container paths with host ones.
 
-// Каждый тестовый бинарник включает модуль целиком, а использует свою часть.
+// Every test binary includes the whole module and uses its own part.
 #![allow(dead_code)]
 
 use std::{
@@ -34,8 +34,8 @@ pub async fn migrate(pool: sqlx::PgPool) -> Result<DatabaseConnection, DbErr> {
     Ok(db)
 }
 
-/// Подделка Docker: вместо `docker run` запускает `tests/fake_pi` с теми же аргументами,
-/// а spec и снятые имена записывает, чтобы тест видел, что именно заказал сервис.
+/// A Docker fake: instead of `docker run` it starts `tests/fake_pi` with the same arguments,
+/// and records the spec and the removed names so the test sees what the service ordered.
 pub struct FakeRuntime {
     bin: PathBuf,
     log: PathBuf,
@@ -68,7 +68,7 @@ impl FakeRuntime {
 impl ContainerRuntime for FakeRuntime {
     async fn run(&self, spec: &ContainerSpec) -> anyhow::Result<Child> {
         self.specs.lock().unwrap().push(spec.clone());
-        // В контейнере сессии лежат в /sessions; fake_pi работает с хостовым путём.
+        // In the container the sessions live in /sessions; fake_pi works with the host path.
         let sessions = spec.sessions.display().to_string();
         let args: Vec<String> = spec
             .args
@@ -110,7 +110,7 @@ impl ContainerRuntime for FakeRuntime {
     }
 }
 
-/// Тестовая инсталляция: база, `AppState` с фейковым pi и чистый каталог данных.
+/// A test installation: the database, `AppState` with a fake pi and a clean data directory.
 pub struct Fixture {
     pub db: DatabaseConnection,
     pub state: AppState,
@@ -124,12 +124,12 @@ impl Fixture {
         Self::with_env(pool, Vec::new()).await
     }
 
-    /// `env` — переменные окружения фейкового pi поверх `FAKE_PI_LOG`.
+    /// `env` — environment variables of the fake pi on top of `FAKE_PI_LOG`.
     pub async fn with_env(pool: sqlx::PgPool, env: Vec<(String, String)>) -> Self {
         Self::with_config(pool, env, |_| {}).await
     }
 
-    /// То же, но с возможностью поправить конфиг (например, ключ провайдера).
+    /// The same, but with a way to adjust the config (for example the provider key).
     pub async fn with_config(
         pool: sqlx::PgPool,
         env: Vec<(String, String)>,
@@ -171,7 +171,7 @@ impl Fixture {
         }
     }
 
-    /// Реплики, которые получил фейковый pi (по одной на ход).
+    /// The messages the fake pi received (one per turn).
     pub fn prompts(&self) -> Vec<String> {
         let Ok(raw) = std::fs::read_to_string(&self.log) else {
             return Vec::new();

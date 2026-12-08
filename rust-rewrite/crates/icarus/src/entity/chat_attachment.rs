@@ -1,5 +1,5 @@
-//! Файл, приложенный к сообщению. Сам файл лежит в каталоге сессий чата,
-//! здесь — имя, тип и к какому сообщению он относится.
+//! A file attached to a message. The file itself lives in the chat's session directory;
+//! here we keep the name, the type and the message it belongs to.
 
 use sea_orm::entity::prelude::*;
 
@@ -9,7 +9,7 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: Uuid,
     pub chat_id: Uuid,
-    /// Заполняется после хода: seq реплики пользователя в снапшоте истории.
+    /// Set after the turn: the seq of the user message in the history snapshot.
     pub message_seq: Option<i32>,
     pub kind: String,
     pub name: String,

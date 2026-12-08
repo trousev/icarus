@@ -1,5 +1,5 @@
-//! Инстансы pi: настройки, лимиты, idle, уборка после рестарта и spec контейнера.
-//! Реального Docker не требуют — работает `FakeRuntime` из `common`.
+//! pi instances: settings, limits, idle, cleanup after a restart and the container spec.
+//! They need no real Docker — the `FakeRuntime` from `common` does the work.
 
 mod common;
 
@@ -89,7 +89,7 @@ async fn service_setting_is_seeded_and_settings_are_loaded(pool: sqlx::PgPool) {
     assert_eq!(settings.idle_timeout, Duration::from_secs(3600));
     assert_eq!(settings.watchdog_interval, Duration::from_secs(60));
 
-    // Изменение в базе применяется без рестарта: settings читаются заново.
+    // A change in the database applies without a restart: settings are read again.
     repo::set_setting(&fixture.db, repo::MAX_INSTANCES_KEY, json!(3))
         .await
         .unwrap();
@@ -109,7 +109,7 @@ async fn container_spec_is_hardened_and_mounts_chat_dirs(pool: sqlx::PgPool) {
     })
     .await;
 
-    let response = ask(&fixture, "conv-1", Some("alice"), "привет").await;
+    let response = ask(&fixture, "conv-1", Some("alice"), "hello").await;
     assert_eq!(response.status(), StatusCode::OK);
 
     let chat = chat(&fixture, "conv-1").await;
@@ -143,7 +143,7 @@ async fn container_spec_is_hardened_and_mounts_chat_dirs(pool: sqlx::PgPool) {
         "--pids-limit 256",
         "--workdir /workspace",
     ] {
-        assert!(args.contains(flag), "нет {flag}: {args}");
+        assert!(args.contains(flag), "no {flag}: {args}");
     }
     assert!(
         args.contains(&format!(
@@ -185,7 +185,7 @@ async fn deepinfra_models_json_describes_custom_provider(pool: sqlx::PgPool) {
     })
     .await;
 
-    let response = ask(&fixture, "conv-1", Some("alice"), "привет").await;
+    let response = ask(&fixture, "conv-1", Some("alice"), "hello").await;
     assert_eq!(response.status(), StatusCode::OK);
 
     let chat = chat(&fixture, "conv-1").await;
@@ -228,14 +228,14 @@ async fn max_instances_evicts_oldest_and_records_limit(pool: sqlx::PgPool) {
         .unwrap();
 
     assert_eq!(
-        ask(&fixture, "conv-1", None, "первый").await.status(),
+        ask(&fixture, "conv-1", None, "first").await.status(),
         StatusCode::OK
     );
     let first_chat = chat(&fixture, "conv-1").await;
     let first = latest_instance(&fixture, first_chat.id).await;
 
     assert_eq!(
-        ask(&fixture, "conv-2", None, "второй").await.status(),
+        ask(&fixture, "conv-2", None, "second").await.status(),
         StatusCode::OK
     );
     let second_chat = chat(&fixture, "conv-2").await;
@@ -248,19 +248,19 @@ async fn max_instances_evicts_oldest_and_records_limit(pool: sqlx::PgPool) {
     assert_eq!(second.stopped_at, None);
     assert!(
         fixture.runtime.removed().contains(&first.container_name),
-        "FakeRuntime.remove не вызван для {}",
+        "FakeRuntime.remove was not called for {}",
         first.container_name
     );
 
-    // Первый чат снова работает: новый контейнер с тем же session id.
+    // The first chat works again: a new container with the same session id.
     assert_eq!(
-        ask(&fixture, "conv-1", None, "ещё раз").await.status(),
+        ask(&fixture, "conv-1", None, "once more").await.status(),
         StatusCode::OK
     );
     let third = latest_instance(&fixture, first_chat.id).await;
     assert_eq!(third.session_id, first_chat.pi_session_id);
     assert_eq!(third.stop_reason, None);
-    assert!(fixture.prompts().contains(&"ещё раз".to_owned()));
+    assert!(fixture.prompts().contains(&"once more".to_owned()));
 }
 
 #[sqlx::test(migrations = false)]
@@ -271,7 +271,7 @@ async fn max_per_user_evicts_only_that_users_oldest(pool: sqlx::PgPool) {
         .unwrap();
 
     assert_eq!(
-        ask(&fixture, "alice-1", Some("alice"), "раз")
+        ask(&fixture, "alice-1", Some("alice"), "one")
             .await
             .status(),
         StatusCode::OK
@@ -279,13 +279,13 @@ async fn max_per_user_evicts_only_that_users_oldest(pool: sqlx::PgPool) {
     let alice_first = latest_instance(&fixture, chat(&fixture, "alice-1").await.id).await;
 
     assert_eq!(
-        ask(&fixture, "bob-1", Some("bob"), "два").await.status(),
+        ask(&fixture, "bob-1", Some("bob"), "two").await.status(),
         StatusCode::OK
     );
     let bob = latest_instance(&fixture, chat(&fixture, "bob-1").await.id).await;
 
     assert_eq!(
-        ask(&fixture, "alice-2", Some("alice"), "три")
+        ask(&fixture, "alice-2", Some("alice"), "three")
             .await
             .status(),
         StatusCode::OK
@@ -296,7 +296,7 @@ async fn max_per_user_evicts_only_that_users_oldest(pool: sqlx::PgPool) {
     let bob = instance_by_id(&fixture, bob.id).await;
     assert_eq!(alice_first.stop_reason.as_deref(), Some("limit"));
     assert!(alice_first.stopped_at.is_some());
-    assert_eq!(bob.stop_reason, None, "чужой чат не трогаем");
+    assert_eq!(bob.stop_reason, None, "we do not touch someone else's chat");
     assert_eq!(bob.stopped_at, None);
     assert_eq!(alice_second.stop_reason, None);
     assert!(
@@ -316,13 +316,13 @@ async fn watchdog_kills_idle_instance_but_not_fresh(pool: sqlx::PgPool) {
         .unwrap();
 
     assert_eq!(
-        ask(&fixture, "conv-young", None, "свежий").await.status(),
+        ask(&fixture, "conv-young", None, "fresh").await.status(),
         StatusCode::OK
     );
     let young = latest_instance(&fixture, chat(&fixture, "conv-young").await.id).await;
 
-    // Старая строка без живой сессии: активность была давно.
-    let user = repo::find_or_create_user(&fixture.db, "old", "Старый")
+    // An old row without a live session: the activity was long ago.
+    let user = repo::find_or_create_user(&fixture.db, "old", "Old")
         .await
         .unwrap();
     let old_chat = repo::create_chat(&fixture.db, user.id, "conv-old", "pi-old", None)
@@ -349,14 +349,14 @@ async fn watchdog_kills_idle_instance_but_not_fresh(pool: sqlx::PgPool) {
     );
 
     let young = instance_by_id(&fixture, young.id).await;
-    assert_eq!(young.stop_reason, None, "свежий инстанс не трогаем");
+    assert_eq!(young.stop_reason, None, "we do not touch a fresh instance");
     assert_eq!(young.stopped_at, None);
 }
 
 #[sqlx::test(migrations = false)]
 async fn cleanup_stale_marks_previous_instances_stopped(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
-    let user = repo::find_or_create_user(&fixture.db, "alice", "Алиса")
+    let user = repo::find_or_create_user(&fixture.db, "alice", "Alice")
         .await
         .unwrap();
     let chat = repo::create_chat(&fixture.db, user.id, "conv-1", "pi-1", None)
@@ -388,22 +388,22 @@ async fn watchdog_keeps_instances_at_limit_and_evicts_above_it(pool: sqlx::PgPoo
         .unwrap();
 
     assert_eq!(
-        ask(&fixture, "conv-1", None, "раз").await.status(),
+        ask(&fixture, "conv-1", None, "one").await.status(),
         StatusCode::OK
     );
     assert_eq!(
-        ask(&fixture, "conv-2", None, "два").await.status(),
+        ask(&fixture, "conv-2", None, "two").await.status(),
         StatusCode::OK
     );
     let first = latest_instance(&fixture, chat(&fixture, "conv-1").await.id).await;
     let second = latest_instance(&fixture, chat(&fixture, "conv-2").await.id).await;
 
-    // Ровно лимит (2 из 2) — watchdog никого не трогает.
+    // Exactly at the limit (2 of 2) — the watchdog touches nobody.
     fixture.state.pi.watchdog_once(&fixture.db).await.unwrap();
     assert_eq!(instance_by_id(&fixture, first.id).await.stopped_at, None);
     assert_eq!(instance_by_id(&fixture, second.id).await.stopped_at, None);
 
-    // Лимит снижен: 2 > 1, умирает самый давно активный.
+    // The limit was lowered: 2 > 1, the longest idle instance dies.
     repo::set_setting(&fixture.db, repo::MAX_INSTANCES_KEY, json!(1))
         .await
         .unwrap();
@@ -420,8 +420,8 @@ async fn watchdog_keeps_instances_at_limit_and_evicts_above_it(pool: sqlx::PgPoo
 #[sqlx::test(migrations = false)]
 async fn workspace_is_emptied_before_container_start(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
-    // Прошлый запуск оставил файл в рабочем каталоге.
-    let user = repo::find_or_create_user(&fixture.db, "alice", "Алиса")
+    // The previous run left a file in the workspace.
+    let user = repo::find_or_create_user(&fixture.db, "alice", "Alice")
         .await
         .unwrap();
     let chat = repo::create_chat(&fixture.db, user.id, "conv-1", "pi-1", None)
@@ -429,33 +429,37 @@ async fn workspace_is_emptied_before_container_start(pool: sqlx::PgPool) {
         .unwrap();
     let workspace = fixture.chat_dir(chat.id).join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
-    std::fs::write(workspace.join("leftover.txt"), "хвост прошлого запуска").unwrap();
+    std::fs::write(
+        workspace.join("leftover.txt"),
+        "a leftover from the previous run",
+    )
+    .unwrap();
 
     assert_eq!(
-        ask(&fixture, "conv-1", None, "привет").await.status(),
+        ask(&fixture, "conv-1", None, "hello").await.status(),
         StatusCode::OK
     );
 
     assert!(
         std::fs::read_dir(&workspace).unwrap().next().is_none(),
-        "в /workspace должен монтироваться пустой каталог"
+        "an empty directory must be mounted into /workspace"
     );
     assert!(
         fixture
             .chat_dir(chat.id)
             .join("sessions/history.json")
             .exists(),
-        "сессии и историю не трогаем"
+        "we do not touch sessions and history"
     );
 }
 
-/// Docker недоступен или образ не собран: честная 503, без запуска pi на хосте.
+/// Docker is unavailable or the image is not built: an honest 503, without running pi on the host.
 struct BrokenRuntime;
 
 #[async_trait::async_trait]
 impl ContainerRuntime for BrokenRuntime {
     async fn run(&self, _spec: &ContainerSpec) -> anyhow::Result<Child> {
-        anyhow::bail!("образ icarus-pi:test не найден")
+        anyhow::bail!("image icarus-pi:test not found")
     }
 
     async fn remove(&self, _name: &str) -> anyhow::Result<()> {
@@ -477,7 +481,7 @@ async fn unavailable_runtime_is_503(pool: sqlx::PgPool) {
     let config = fixture.state.config.clone();
     fixture.state.pi = Arc::new(Pi::new(&config, Arc::new(BrokenRuntime)));
 
-    let response = ask(&fixture, "conv-1", None, "привет").await;
+    let response = ask(&fixture, "conv-1", None, "hello").await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
@@ -486,10 +490,10 @@ async fn unavailable_runtime_is_503(pool: sqlx::PgPool) {
     assert!(
         body["error"]["message"]
             .as_str()
-            .is_some_and(|message| message.contains("образ"))
+            .is_some_and(|message| message.contains("image"))
     );
     assert!(
         fixture.prompts().is_empty(),
-        "host-запуска pi быть не должно"
+        "there must be no host run of pi"
     );
 }

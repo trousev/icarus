@@ -1,7 +1,7 @@
-//! Икар: сервис.
+//! Icarus: the service.
 //!
-//! Библиотека, а не только бинарник: десктопное приложение (Tauri) поднимает этот же сервер
-//! в своём процессе и открывает окно на `127.0.0.1`.
+//! A library, not only a binary: the desktop app (Tauri) starts this same server
+//! in its own process and opens a window on `127.0.0.1`.
 
 use std::sync::Arc;
 
@@ -18,7 +18,7 @@ pub mod openai;
 pub mod pi;
 pub mod repo;
 
-/// Всё, что нужно серверу, чтобы жить: настройки и база.
+/// Everything the server needs to live: settings and the database.
 pub struct App {
     pub config: config::Config,
     pub db: DatabaseConnection,
@@ -28,7 +28,7 @@ impl App {
     pub async fn new(config: config::Config) -> anyhow::Result<Self> {
         let db = db::connect(&config.database_url)
             .await
-            .map_err(|error| error.context("подключение к PostgreSQL"))?;
+            .map_err(|error| error.context("connecting to PostgreSQL"))?;
         Ok(Self { config, db })
     }
 
@@ -36,20 +36,20 @@ impl App {
         if let Some(user) = &self.config.panel_dev_user {
             tracing::warn!(
                 user = %user,
-                "panel.devUser задан: панель открывается без SSO; в проде так нельзя"
+                "panel.devUser is set: the panel opens without SSO; never do this in production"
             );
         }
         let listener = tokio::net::TcpListener::bind(&self.config.addr).await?;
-        tracing::info!(addr = %self.config.addr, "Икар слушает");
+        tracing::info!(addr = %self.config.addr, "Icarus is listening");
 
         let pi = Arc::new(pi::Pi::new(
             &self.config,
             Arc::new(container::DockerRuntime),
         ));
-        // После падения сервиса контейнеры pi остаются жить: убираем их, а строки в базе
-        // закрываем, чтобы watchdog не считал их работающими.
+        // After a crash pi containers keep running: we remove them and close their rows in the
+        // database so the watchdog does not count them as alive.
         if let Err(error) = pi.cleanup_stale(&self.db).await {
-            tracing::error!(error = %error, "уборка pi-контейнеров: docker недоступен?");
+            tracing::error!(error = %error, "pi container cleanup: is docker down?");
         }
         pi::spawn_watchdog(pi.clone(), self.db.clone());
 

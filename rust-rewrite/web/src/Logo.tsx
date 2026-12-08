@@ -1,4 +1,4 @@
-// Логотип из прототипа: солнце у левого края. Геометрия не пересобирается.
+// The logo from the prototype: the sun at the left edge. The geometry is not rebuilt.
 export function IcarusDefs() {
   return (
     <svg

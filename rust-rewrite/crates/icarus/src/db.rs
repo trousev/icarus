@@ -1,5 +1,5 @@
-//! PostgreSQL: подключение через SeaORM и миграции. Отдельного шага установки нет —
-//! схема разворачивается при старте.
+//! PostgreSQL: connection through SeaORM and migrations. There is no separate install step —
+//! the schema is deployed at start.
 
 use sea_orm::{ConnectOptions, Database, DatabaseConnection};
 use sea_orm_migration::MigratorTrait;

@@ -2,6 +2,6 @@
 import type { ChatMessage } from "./ChatMessage";
 
 /**
- * Разговор с лентой, как её показывает панель.
+ * A conversation with its feed, as the panel shows it.
  */
 export type ChatDetail = { id: string, title: string, messages: Array<ChatMessage>, };

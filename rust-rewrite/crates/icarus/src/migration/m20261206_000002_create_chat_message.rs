@@ -1,4 +1,4 @@
-//! Снапшот истории pi: после каждого хода старые строки чата заменяются новыми.
+//! Snapshot of the pi history: after every turn the chat's old rows are replaced with new ones.
 
 use sea_orm_migration::{prelude::*, schema::*};
 
