@@ -1,5 +1,10 @@
 # AGENTS.md
 
+## Scope
+
+The project is being rewritten in Rust. Unless a request says otherwise, it is about the
+Rust rewrite (`rust-rewrite/`), not the legacy TypeScript implementation.
+
 ## Language
 
 The project language is English: code, identifiers, comments, doc comments, test names,
