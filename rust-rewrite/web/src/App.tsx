@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from 'react';
+import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import {
   ChevronDownIcon,
   ChevronLeftIcon,
@@ -11,6 +11,7 @@ import {
   XIcon,
 } from './Icons';
 import { IcarusDefs, IcarusMark } from './Logo';
+import { renderMarkdown } from './markdown';
 import {
   createChat,
   getChat,
@@ -510,9 +511,19 @@ function Message({ message }: { message: ChatMessage }) {
       {!user && (thinking !== null || tools.length > 0) && (
         <ToolGroup thinking={thinking} thinkingSeconds={message.thinkingSeconds} tools={tools} />
       )}
-      {message.text !== '' && <div className="msg-body">{message.text}</div>}
+      {message.text !== '' &&
+        (user ? (
+          <div className="msg-body">{message.text}</div>
+        ) : (
+          <Markdown text={message.text} />
+        ))}
     </article>
   );
+}
+
+function Markdown({ text }: { text: string }) {
+  const html = useMemo(() => renderMarkdown(text), [text]);
+  return <div className="msg-body markdown" dangerouslySetInnerHTML={{ __html: html }} />;
 }
 
 function ToolGroup({

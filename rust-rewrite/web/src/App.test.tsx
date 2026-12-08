@@ -181,6 +181,46 @@ test('складывает thinking и инструменты в одну реп
     'Надо посмотреть.\n\nСейчас проверю.',
   );
   await waitFor(() =>
-    expect(document.querySelector('.msg.assistant .msg-body')?.textContent).toBe('Готово.'),
+    expect(document.querySelector('.msg.assistant .msg-body')?.textContent?.trim()).toBe('Готово.'),
   );
+});
+
+test('рендерит markdown ответа, а не сырой текст', async () => {
+  const markdown =
+    '## Заголовок\n\n**жирный** и `код`\n\n' +
+    '| A | B |\n|---|---|\n| 1 | 2 |\n\n' +
+    '[ссылка](https://example.com)\n\n<script>alert(1)</script>';
+  route((url) => {
+    if (url === '/api/chats') return json([{ id: 'c1', title: 'Markdown' }]);
+    if (url === '/api/chats/c1') {
+      return json({
+        id: 'c1',
+        title: 'Markdown',
+        messages: [
+          { role: 'user', text: 'покажи', ts: Date.now(), thinking: null, thinkingSeconds: null, tools: [] },
+          {
+            role: 'assistant',
+            text: markdown,
+            ts: Date.now(),
+            thinking: null,
+            thinkingSeconds: null,
+            tools: [],
+          },
+        ],
+      });
+    }
+    throw new Error(`неожиданный запрос ${url}`);
+  });
+  render(<App />);
+
+  expect(await screen.findByRole('heading', { name: 'Заголовок', level: 2 })).toBeInTheDocument();
+  expect(screen.getByText('жирный').tagName).toBe('STRONG');
+  expect(screen.getByText('код').tagName).toBe('CODE');
+  expect(screen.getByRole('table')).toBeInTheDocument();
+  const link = screen.getByRole('link', { name: 'ссылка' });
+  expect(link).toHaveAttribute('href', 'https://example.com');
+  expect(link).toHaveAttribute('target', '_blank');
+  expect(link).toHaveAttribute('rel', 'noreferrer');
+  expect(document.querySelector('.msg-body.markdown script')).toBeNull();
+  expect(screen.getByText('<script>alert(1)</script>')).toBeInTheDocument();
 });
