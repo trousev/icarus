@@ -11,6 +11,7 @@ pub struct Model {
     pub conversation_id: String,
     pub pi_session_id: String,
     pub title: Option<String>,
+    pub unread: bool,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
 }

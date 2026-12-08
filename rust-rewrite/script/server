@@ -152,12 +152,18 @@ fi
 say 'собираю сервис'
 cargo build --package icarus
 
+# Локальный запуск идёт с config.development.yaml: панель открывается от имени
+# panel.devUser, потому что SSO-прокси перед ней нет. Свой файл — через ICARUS_CONFIG.
+ICARUS_CONFIG="${ICARUS_CONFIG:-$ROOT/config.development.yaml}"
+[ -f "$ICARUS_CONFIG" ] || die "нет файла конфигурации: $ICARUS_CONFIG"
+
 say 'запускаю сервис'
 SERVICE_ENV=(
   "DATABASE_URL=$DATABASE_URL"
   "ICARUS_ADDR=127.0.0.1:$API_PORT"
   "ICARUS_DATA_DIR=$ICARUS_DATA_DIR"
   "ICARUS_PI_IMAGE=$PI_IMAGE"
+  "ICARUS_CONFIG=$ICARUS_CONFIG"
 )
 # Ключ и имя его переменной передаём явно: иначе «ключ экспортирован, а сервис его не видит».
 if [ -n "${ICARUS_PI_API_KEY:-}" ]; then
@@ -192,6 +198,7 @@ say "API:     http://127.0.0.1:$API_PORT/api/health"
 say "база:    postgres://icarus@127.0.0.1:$PG_PORT/icarus"
 say "pi:      $PI_IMAGE (docker)"
 say "данные:  $ICARUS_DATA_DIR"
+say "конфиг:  $ICARUS_CONFIG"
 say 'Ctrl+C — остановить всё'
 echo
 

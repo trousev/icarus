@@ -83,27 +83,63 @@ def log_prompt(message):
 
 def handle_prompt(command):
     message = command.get("message", "")
+    images = command.get("images") or []
     log_prompt(message)
     send({"id": command.get("id"), "type": "response", "command": "prompt",
           "success": True, "data": {"disposition": "started"}})
 
-    answer = "echo: " + message
     timestamp = int(time.time() * 1000)
-    messages = load_session() + [
-        {"role": "user", "content": message, "timestamp": timestamp},
-        {"role": "assistant", "content": [{"type": "text", "text": answer}],
-         "timestamp": timestamp},
-    ]
-    save_session(messages)
+    if "[[tools]]" in message:
+        messages = load_session() + [
+            {"role": "user", "content": message, "timestamp": timestamp},
+            {"role": "assistant", "timestamp": timestamp + 1000, "content": [
+                {"type": "thinking", "thinking": "Надо посмотреть файл."},
+                {"type": "text", "text": "Сейчас проверю."},
+                {"type": "toolCall", "id": "call_1", "name": "bash",
+                 "arguments": {"command": "ls -la"}},
+            ]},
+            {"role": "toolResult", "toolCallId": "call_1", "toolName": "bash",
+             "content": [{"type": "text", "text": "file.txt"}],
+             "isError": False, "timestamp": timestamp + 2000},
+            {"role": "assistant", "timestamp": timestamp + 3000, "content": [
+                {"type": "text", "text": "Готово: file.txt."},
+            ]},
+        ]
+        save_session(messages)
 
-    send({"type": "agent_start"})
-    for piece in ("echo: ", message):
+        send({"type": "agent_start"})
         send({"type": "message_update", "assistantMessageEvent":
-              {"type": "text_delta", "contentIndex": 0, "delta": piece}})
-        if DELAY:
-            time.sleep(DELAY)
-    send({"type": "message_end", "message": messages[-1]})
-    send({"type": "agent_end", "messages": [messages[-1]], "willRetry": False})
+              {"type": "thinking_delta", "contentIndex": 0, "delta": "Надо посмотреть файл."}})
+        send({"type": "message_update", "assistantMessageEvent":
+              {"type": "text_delta", "contentIndex": 1, "delta": "Сейчас проверю."}})
+        send({"type": "tool_execution_start", "toolCallId": "call_1",
+              "toolName": "bash", "args": {"command": "ls -la"}})
+        send({"type": "tool_execution_end", "toolCallId": "call_1",
+              "toolName": "bash",
+              "result": {"content": [{"type": "text", "text": "file.txt"}]},
+              "isError": False})
+        send({"type": "message_update", "assistantMessageEvent":
+              {"type": "text_delta", "contentIndex": 0, "delta": "Готово: file.txt."}})
+        answer_message = messages[-1]
+    else:
+        answer = "echo: " + message + (f" [images:{len(images)}]" if images else "")
+        messages = load_session() + [
+            {"role": "user", "content": message, "timestamp": timestamp},
+            {"role": "assistant", "content": [{"type": "text", "text": answer}],
+             "timestamp": timestamp},
+        ]
+        save_session(messages)
+
+        send({"type": "agent_start"})
+        for piece in ("echo: ", message):
+            send({"type": "message_update", "assistantMessageEvent":
+                  {"type": "text_delta", "contentIndex": 0, "delta": piece}})
+            if DELAY:
+                time.sleep(DELAY)
+        answer_message = messages[-1]
+
+    send({"type": "message_end", "message": answer_message})
+    send({"type": "agent_end", "messages": [answer_message], "willRetry": False})
     write_history(history_messages())
     send({"type": "agent_settled", "aborted": False})
 

@@ -118,6 +118,7 @@ API (`crates/icarus/src/openai.rs`):
 | `ICARUS_PI_API_KEY_ENV` | `DEEPINFRA_API_KEY` | имя переменной с ключом, которая уходит в контейнер |
 | `ICARUS_PI_THINKING` | `off` | thinking level |
 | `ICARUS_API_KEY` | не задан | если задан — `/v1` требует `Authorization: Bearer` |
+| `ICARUS_CONFIG` | `config.yaml` | YAML-конфиг сервиса; `./script/server` подставляет `config.development.yaml` |
 
 Провайдер по умолчанию — **DeepInfra**, как в старом Икаре: `api.deepinfra.com/v1/openai`,
 ключ `DEEPINFRA_API_KEY`, модель `deepseek-ai/DeepSeek-V4.1-Flash`. DeepInfra нет в каталоге pi,
@@ -137,6 +138,37 @@ export ICARUS_PI_API_KEY="$(pi auth print-api-key --provider deepseek)"
 
 `ICARUS_PI` и `ICARUS_PI_EXTENSION` прод больше не читает: host-запуска нет. `./script/pi` остаётся
 шагом release-поставки (дерево pi в bundle), а путь к расширению задан в образе.
+
+## Панель и SSO
+
+Пароля у панели нет: вошедшего называет SSO-прокси. nginx с Authelia проверяет сессию и
+подставляет `Remote-User`; сервис читает это имя из заголовка `panel.userHeader` (по умолчанию
+`Remote-User`) и заводит человека с этим id. Порт сервиса не должен смотреть наружу мимо прокси:
+кто дошёл до него напрямую, назовёт себя любым заголовком.
+
+Для локального запуска без прокси `./script/server` подставляет
+`ICARUS_CONFIG=config.development.yaml`:
+
+```yaml
+panel:
+  userHeader: Remote-User
+  devUser: trousev
+```
+
+`panel.devUser` — кого считать вошедшим, только если заголовка нет вообще. Без заголовка и без
+`devUser` панель отвечает 401. В проде используется `config.yaml` без `devUser`.
+
+## Статусы и вложения
+
+`GET /api/chats` отдаёт `unread` (есть неоткрытый ответ) и `working` (в чате идёт ход pi).
+`POST /api/chats/{id}/read` снимает непрочитанное. Панель мигает точкой, пока pi работает,
+и закрашивает её для неоткрытого ответа.
+
+Файлы: `POST /api/chats/{id}/attachments` (multipart, до 50 МБ), отдача —
+`GET /api/attachments/{id}`. Файлы лежат в `<data>/chats/<chat_id>/sessions/uploads`, то есть
+внутри смонтированного `/sessions`; картинки уходят в pi как vision-вход, остальным
+в prompt добавляется путь вида `/sessions/uploads/<id>`. SVG и прочий активный контент
+отдаётся как файл, не inline.
 
 ## Docker-тюрьма
 

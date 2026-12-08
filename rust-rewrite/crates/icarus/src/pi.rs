@@ -71,6 +71,31 @@ pub struct Usage {
     pub total_tokens: u64,
 }
 
+/// Что ход показывает панели по мере поступления. Текст — видимый ответ, thinking —
+/// размышления, Tool* — вызовы инструментов и их результаты.
+#[derive(Debug, Clone)]
+pub enum TurnEvent {
+    Text(String),
+    Thinking(String),
+    ToolStart {
+        id: String,
+        name: String,
+        arg: String,
+    },
+    ToolEnd {
+        id: String,
+        result: String,
+        is_error: bool,
+    },
+}
+
+/// Картинка для vision-входа pi: base64 без data-префикса.
+#[derive(Debug, Clone)]
+pub struct ImageInput {
+    pub data: String,
+    pub mime_type: String,
+}
+
 /// Файл, который пишет extension: `{"sessionId": "...", "messages": [...]}`.
 #[derive(Deserialize)]
 struct History {
@@ -130,6 +155,15 @@ impl Pi {
     pub async fn try_turn(&self, chat_id: Uuid) -> Option<OwnedMutexGuard<()>> {
         let lock = self.turns.lock().await.entry(chat_id).or_default().clone();
         lock.try_lock_owned().ok()
+    }
+
+    /// Идёт ли сейчас ход в этом чате. Нужно панели для мигающей точки.
+    pub async fn is_busy(&self, chat_id: Uuid) -> bool {
+        let lock = self.turns.lock().await.get(&chat_id).cloned();
+        match lock {
+            Some(lock) => lock.try_lock().is_err(),
+            None => false,
+        }
     }
 
     /// Живая сессия разговора; умерший контейнер заменяется новым с тем же session id.
@@ -484,22 +518,36 @@ impl PiSession {
         receiver.await.context("pi завершился, не ответив")
     }
 
-    /// Провести ход: отправить последнюю реплику, стримить дельты в `on_delta`,
+    /// Провести ход: отправить последнюю реплику, стримить дельты в `on_event`,
     /// дождаться `agent_settled`, сохранить снапшот истории. Контейнер остаётся жить.
     pub async fn run_turn(
         &self,
         db: &DatabaseConnection,
         prompt: &str,
-        mut on_delta: impl FnMut(&str),
+        images: &[ImageInput],
+        mut on_event: impl FnMut(TurnEvent),
     ) -> anyhow::Result<Usage> {
         // Реплика принята — это и есть «кто написал последним».
         repo::touch_instance(db, self.instance_id).await?;
 
         // Подписка до prompt: быстрый ответ не должен потеряться.
         let mut events = self.shared.events.subscribe();
-        let response = self
-            .request(json!({"type": "prompt", "message": prompt}))
-            .await?;
+        let mut command = json!({"type": "prompt", "message": prompt});
+        if !images.is_empty() {
+            command["images"] = Value::Array(
+                images
+                    .iter()
+                    .map(|image| {
+                        json!({
+                            "type": "image",
+                            "data": &image.data,
+                            "mimeType": &image.mime_type,
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        let response = self.request(command).await?;
         if response["success"] != true {
             bail!("pi отклонил запрос: {}", response["error"]);
         }
@@ -509,10 +557,35 @@ impl PiSession {
                 Ok(Event::Pi(record)) => match record["type"].as_str() {
                     Some("message_update") => {
                         let event = &record["assistantMessageEvent"];
-                        if event["type"] == "text_delta"
-                            && let Some(delta) = event["delta"].as_str()
-                        {
-                            on_delta(delta);
+                        if let Some(delta) = event["delta"].as_str() {
+                            match event["type"].as_str() {
+                                Some("text_delta") => on_event(TurnEvent::Text(delta.to_owned())),
+                                Some("thinking_delta") => {
+                                    on_event(TurnEvent::Thinking(delta.to_owned()));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some("tool_execution_start") => {
+                        let id = record["toolCallId"].as_str().unwrap_or_default();
+                        if !id.is_empty() {
+                            let name = record["toolName"].as_str().unwrap_or("tool");
+                            on_event(TurnEvent::ToolStart {
+                                id: id.to_owned(),
+                                name: name.to_owned(),
+                                arg: tool_arg(name, &record["args"]),
+                            });
+                        }
+                    }
+                    Some("tool_execution_end") => {
+                        let id = record["toolCallId"].as_str().unwrap_or_default();
+                        if !id.is_empty() {
+                            on_event(TurnEvent::ToolEnd {
+                                id: id.to_owned(),
+                                result: tool_result_text(&record["result"]),
+                                is_error: record["isError"].as_bool().unwrap_or(false),
+                            });
                         }
                     }
                     Some("extension_error") => {
@@ -691,4 +764,89 @@ fn deepinfra_model(id: &str) -> Value {
         });
     }
     model
+}
+
+/// Текст части сообщения pi: строка или массив частей. Общий для ленты и для
+/// аргументов инструментов: формат один и тот же.
+pub(crate) fn content_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect(),
+        _ => String::new(),
+    }
+}
+
+/// Короткий аргумент для строки инструмента: путь, команда или первый осмысленный
+/// строковый аргумент. Всё остальное — компактный JSON.
+pub(crate) fn tool_arg(name: &str, args: &Value) -> String {
+    let raw = match name {
+        "bash" => args["command"].as_str(),
+        "read" | "write" | "edit" => args["path"].as_str().or_else(|| args["file_path"].as_str()),
+        _ => preferred_arg(args),
+    };
+    let raw = match raw {
+        Some(value) => value.to_owned(),
+        None => serde_json::to_string(args).unwrap_or_default(),
+    };
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    shorten(&collapsed, 120)
+}
+
+fn preferred_arg(args: &Value) -> Option<&str> {
+    const KEYS: [&str; 7] = [
+        "path",
+        "command",
+        "query",
+        "url",
+        "pattern",
+        "name",
+        "description",
+    ];
+    let object = args.as_object()?;
+    for key in KEYS {
+        if let Some(value) = object.get(key).and_then(Value::as_str) {
+            return Some(value);
+        }
+    }
+    object.values().find_map(Value::as_str)
+}
+
+/// Результат инструмента одной строкой для панели. pi отдаёт `content` или
+/// произвольный JSON; всё, что больше лимита, обрезается.
+pub(crate) fn tool_result_text(result: &Value) -> String {
+    let text = match result {
+        Value::String(text) => text.clone(),
+        Value::Object(object) => object
+            .get("content")
+            .map(content_text)
+            .filter(|text| !text.is_empty())
+            .or_else(|| {
+                object
+                    .get("output")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                object
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| serde_json::to_string(result).unwrap_or_default()),
+        Value::Null => String::new(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    };
+    shorten(&text, 4000)
+}
+
+pub(crate) fn shorten(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let mut short: String = text.chars().take(limit).collect();
+    short.push('…');
+    short
 }

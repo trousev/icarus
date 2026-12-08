@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use sea_orm::DatabaseConnection;
 
+pub mod chat_api;
 pub mod config;
 pub mod container;
 pub mod db;
@@ -32,6 +33,12 @@ impl App {
     }
 
     pub async fn serve(self) -> anyhow::Result<()> {
+        if let Some(user) = &self.config.panel_dev_user {
+            tracing::warn!(
+                user = %user,
+                "panel.devUser задан: панель открывается без SSO; в проде так нельзя"
+            );
+        }
         let listener = tokio::net::TcpListener::bind(&self.config.addr).await?;
         tracing::info!(addr = %self.config.addr, "Икар слушает");
 
