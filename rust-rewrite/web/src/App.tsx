@@ -1,8 +1,12 @@
-import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent, type RefObject } from 'react';
 import {
+  AttachIcon,
   ChevronDownIcon,
   ChevronLeftIcon,
+  ChevronRightIcon,
   ChevronUpIcon,
+  DownloadIcon,
+  FileIcon,
   MenuIcon,
   PlusIcon,
   ReasonIcon,
@@ -16,7 +20,10 @@ import {
   createChat,
   getChat,
   listChats,
+  markChatRead,
   streamMessage,
+  uploadAttachments,
+  type ChatAttachment,
   type ChatMessage,
   type ChatSummary,
   type ChatTool,
@@ -53,12 +60,31 @@ function messageOf(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
 
+function formatBytes(bytes: number): string {
+  if (!bytes) return '0 Б';
+  const units = ['Б', 'КБ', 'МБ', 'ГБ'];
+  let value = bytes;
+  let index = 0;
+  while (value >= 1024 && index < units.length - 1) {
+    value /= 1024;
+    index += 1;
+  }
+  return `${index === 0 ? String(value) : value.toFixed(value < 10 ? 1 : 0)} ${units[index]}`;
+}
+
+type DraftAttachment = { file: File; url: string };
+type LightboxState = { images: ChatAttachment[]; index: number };
+
 export default function App() {
   const [chats, setChats] = useState<ChatSummary[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [draft, setDraft] = useState('');
   const [pendingChatId, setPendingChatId] = useState<string | null>(null);
+  const [drafts, setDrafts] = useState<DraftAttachment[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [lightbox, setLightbox] = useState<LightboxState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
   const [drawer, setDrawer] = useState(false);
@@ -68,10 +94,13 @@ export default function App() {
   const loadRef = useRef(0);
   const threadRef = useRef<HTMLElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const draftsRef = useRef<DraftAttachment[]>([]);
 
   const empty = messages.length === 0;
   const sending = pendingChatId !== null;
+  const busy = sending || uploading;
   const typing = pendingChatId !== null && pendingChatId === activeId;
+  const anyWorking = chats.some((chat) => chat.working);
 
   useEffect(() => {
     let cancelled = false;
@@ -87,6 +116,12 @@ export default function App() {
         activeRef.current = chat.id;
         setActiveId(chat.id);
         setMessages(chat.messages);
+        if (list[0].unread) {
+          void markChatRead(chat.id).catch(() => undefined);
+          setChats((prev) =>
+            prev.map((item) => (item.id === chat.id ? { ...item, unread: false } : item)),
+          );
+        }
       } catch (cause) {
         if (!cancelled) setError(messageOf(cause));
       }
@@ -123,8 +158,83 @@ export default function App() {
     });
   }, [activeId, messages, pendingChatId]);
 
+  useEffect(() => {
+    draftsRef.current = drafts;
+  }, [drafts]);
+
+  useEffect(
+    () => () => {
+      for (const draft of draftsRef.current) URL.revokeObjectURL(draft.url);
+    },
+    [],
+  );
+
+  // Пока pi работает, раз в три секунды обновляем статусы; заодно снимаем
+  // непрочитанное с открытого чата, если ответ пришёл, пока мы на нём.
+  useEffect(() => {
+    if (!anyWorking) return;
+    const timer = window.setInterval(() => {
+      void (async () => {
+        try {
+          const list = await listChats();
+          const active = activeRef.current;
+          const current = active === null ? undefined : list.find((chat) => chat.id === active);
+          if (current?.unread && active !== null) {
+            current.unread = false;
+            await markChatRead(active).catch(() => undefined);
+          }
+          setChats(list);
+        } catch {
+          // Следующий тик попробует снова.
+        }
+      })();
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [anyWorking]);
+
+  useEffect(() => {
+    if (lightbox === null) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setLightbox(null);
+        return;
+      }
+      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+      event.preventDefault();
+      setLightbox((prev) => {
+        if (prev === null || prev.images.length < 2) return prev;
+        const step = event.key === 'ArrowRight' ? 1 : -1;
+        return {
+          ...prev,
+          index: (prev.index + step + prev.images.length) % prev.images.length,
+        };
+      });
+    };
+    document.addEventListener('keydown', onKeyDown);
+    document.body.classList.add('lightbox-open');
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      document.body.classList.remove('lightbox-open');
+    };
+  }, [lightbox]);
+
+  useEffect(() => {
+    const prevent = (event: DragEvent) => {
+      if (event.dataTransfer !== null && Array.from(event.dataTransfer.types).includes('Files')) {
+        event.preventDefault();
+      }
+    };
+    document.addEventListener('dragover', prevent);
+    document.addEventListener('drop', prevent);
+    return () => {
+      document.removeEventListener('dragover', prevent);
+      document.removeEventListener('drop', prevent);
+    };
+  }, []);
+
   async function openChat(id: string) {
     const request = ++loadRef.current;
+    const wasUnread = chats.find((item) => item.id === id)?.unread ?? false;
     try {
       const chat = await getChat(id);
       if (request !== loadRef.current) return;
@@ -132,8 +242,11 @@ export default function App() {
       setActiveId(chat.id);
       setMessages(chat.messages);
       setChats((prev) =>
-        prev.map((item) => (item.id === chat.id ? { ...item, title: chat.title } : item)),
+        prev.map((item) =>
+          item.id === chat.id ? { ...item, title: chat.title, unread: false } : item,
+        ),
       );
+      if (wasUnread) void markChatRead(chat.id).catch(() => undefined);
       setError(null);
       setDrawer(false);
     } catch (cause) {
@@ -147,20 +260,66 @@ export default function App() {
     setActiveId(null);
     setMessages([]);
     setDraft('');
+    for (const draft of drafts) URL.revokeObjectURL(draft.url);
+    setDrafts([]);
     setError(null);
     setDrawer(false);
     requestAnimationFrame(() => textareaRef.current?.focus());
   }
 
+  function addFiles(files: FileList | File[]) {
+    const list = Array.from(files);
+    if (list.length === 0) return;
+    setDrafts((prev) => [
+      ...prev,
+      ...list.map((file) => ({ file, url: URL.createObjectURL(file) })),
+    ]);
+  }
+
+  function removeDraft(index: number) {
+    setDrafts((prev) => {
+      const draft = prev[index];
+      if (draft !== undefined) URL.revokeObjectURL(draft.url);
+      return prev.filter((_, position) => position !== index);
+    });
+  }
+
+  function handleDragOver(event: ReactDragEvent<HTMLDivElement>) {
+    if (!Array.from(event.dataTransfer.types).includes('Files')) return;
+    event.preventDefault();
+    setDragging(true);
+  }
+
+  function handleDragLeave(event: ReactDragEvent<HTMLDivElement>) {
+    if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+    setDragging(false);
+  }
+
+  function handleDrop(event: ReactDragEvent<HTMLDivElement>) {
+    if (!Array.from(event.dataTransfer.types).includes('Files')) return;
+    event.preventDefault();
+    setDragging(false);
+    addFiles(event.dataTransfer.files);
+  }
+
+  function openImage(attachment: ChatAttachment) {
+    const images = messages.flatMap((message) =>
+      (message.attachments ?? []).filter((item) => item.kind === 'image'),
+    );
+    const index = images.findIndex((item) => item.id === attachment.id);
+    setLightbox({ images, index: index < 0 ? 0 : index });
+  }
+
   async function send(raw?: string) {
     const text = (raw ?? draft).trim();
-    if (text === '' || sending) return;
+    if ((text === '' && drafts.length === 0) || busy) return;
 
     let chatId = activeId;
     setError(null);
     try {
       if (chatId === null) {
-        const chat = await createChat(makeTitle(text));
+        const title = makeTitle(text || drafts[0]?.file.name || 'Вложение');
+        const chat = await createChat(title);
         chatId = chat.id;
         activeRef.current = chat.id;
         setActiveId(chat.id);
@@ -168,17 +327,44 @@ export default function App() {
         setMessages([]);
       }
       const id: string = chatId;
+
+      let uploaded: ChatAttachment[] = [];
+      if (drafts.length > 0) {
+        setUploading(true);
+        try {
+          uploaded = await uploadAttachments(
+            id,
+            drafts.map((draft) => draft.file),
+          );
+        } finally {
+          setUploading(false);
+        }
+      }
+
+      for (const draft of drafts) URL.revokeObjectURL(draft.url);
+      setDrafts([]);
+      setDraft('');
       setMessages((prev) => [
         ...prev,
-        { role: 'user', text, ts: Date.now(), thinking: null, thinkingSeconds: null, tools: [] },
+        {
+          role: 'user',
+          text,
+          ts: Date.now(),
+          thinking: null,
+          thinkingSeconds: null,
+          tools: [],
+          attachments: uploaded,
+        },
       ]);
-      setDraft('');
+      setChats((prev) =>
+        prev.map((chat) => (chat.id === id ? { ...chat, working: true, unread: false } : chat)),
+      );
       setPendingChatId(id);
       requestAnimationFrame(() => textareaRef.current?.focus());
 
       let finished = false;
       try {
-        await streamMessage(id, text, (event) => {
+        await streamMessage(id, text, uploaded.map((attachment) => attachment.id), (event) => {
           if (activeRef.current !== id) return;
           setMessages((prev) => applyStreamEvent(prev, event));
         });
@@ -187,8 +373,17 @@ export default function App() {
         setError(messageOf(cause));
       }
       setPendingChatId((prev) => (prev === id ? null : prev));
+      setChats((prev) =>
+        prev.map((chat) => (chat.id === id ? { ...chat, working: false } : chat)),
+      );
 
       if (finished) {
+        if (activeRef.current === id) {
+          setChats((prev) =>
+            prev.map((chat) => (chat.id === id ? { ...chat, unread: false } : chat)),
+          );
+          await markChatRead(id).catch(() => undefined);
+        }
         setChats(await listChats());
         if (activeRef.current === id) {
           const chat = await getChat(id);
@@ -197,7 +392,13 @@ export default function App() {
       }
     } catch (cause) {
       setError(messageOf(cause));
+      setUploading(false);
       setPendingChatId(null);
+      if (chatId !== null) {
+        setChats((prev) =>
+          prev.map((chat) => (chat.id === chatId ? { ...chat, working: false } : chat)),
+        );
+      }
     }
   }
 
@@ -250,7 +451,15 @@ export default function App() {
                   onClick={() => void openChat(chat.id)}
                 >
                   <span className="chat-lead" aria-hidden="true">
-                    <span className="chat-dot" />
+                    <span
+                      className={`chat-dot${
+                        chat.working
+                          ? ' is-working'
+                          : chat.unread && chat.id !== activeId
+                            ? ' is-unread'
+                            : ''
+                      }`}
+                    />
                   </span>
                   <span className="chat-name od-truncate">{chat.title}</span>
                 </button>
@@ -293,7 +502,21 @@ export default function App() {
           </button>
 
           <div className="workspace" id="workspace">
-            <div className="chat-col" id="chatCol">
+            <div
+              className="chat-col"
+              id="chatCol"
+              onDragOver={handleDragOver}
+              onDragLeave={handleDragLeave}
+              onDrop={handleDrop}
+            >
+              {dragging && (
+                <div className="drop-overlay" id="dropOverlay">
+                  <div className="drop-overlay-inner">
+                    <AttachIcon />
+                    <span>Отпустите файлы, чтобы прикрепить</span>
+                  </div>
+                </div>
+              )}
               <section className="thread" id="thread" aria-label="Диалог" ref={threadRef}>
                 <div className="thread-inner">
                   {empty ? (
@@ -306,10 +529,13 @@ export default function App() {
                         <Composer
                           hero
                           value={draft}
-                          disabled={sending}
+                          disabled={busy}
                           error={error}
                           textareaRef={textareaRef}
+                          attachments={drafts}
                           onChange={setDraft}
+                          onFiles={addFiles}
+                          onRemoveAttachment={removeDraft}
                           onSend={() => void send()}
                         />
                       </div>
@@ -332,7 +558,7 @@ export default function App() {
                     <>
                       <div className="messages" id="messages">
                         {messages.map((message, index) => (
-                          <Message key={index} message={message} />
+                          <Message key={index} message={message} onImageClick={openImage} />
                         ))}
                       </div>
                       {typing && <Typing />}
@@ -344,10 +570,13 @@ export default function App() {
               {!empty && (
                 <Composer
                   value={draft}
-                  disabled={sending}
+                  disabled={busy}
                   error={error}
                   textareaRef={textareaRef}
+                  attachments={drafts}
                   onChange={setDraft}
+                  onFiles={addFiles}
+                  onRemoveAttachment={removeDraft}
                   onSend={() => void send()}
                 />
               )}
@@ -355,6 +584,23 @@ export default function App() {
           </div>
         </main>
       </div>
+      {lightbox !== null && (
+        <Lightbox
+          images={lightbox.images}
+          index={lightbox.index}
+          onClose={() => setLightbox(null)}
+          onStep={(step) =>
+            setLightbox((prev) =>
+              prev === null
+                ? prev
+                : {
+                    ...prev,
+                    index: (prev.index + step + prev.images.length) % prev.images.length,
+                  },
+            )
+          }
+        />
+      )}
     </>
   );
 }
@@ -364,7 +610,10 @@ type ComposerProps = {
   disabled: boolean;
   error: string | null;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
+  attachments: DraftAttachment[];
   onChange: (value: string) => void;
+  onFiles: (files: FileList | File[]) => void;
+  onRemoveAttachment: (index: number) => void;
   onSend: () => void;
   hero?: boolean;
 };
@@ -374,17 +623,42 @@ function Composer({
   disabled,
   error,
   textareaRef,
+  attachments,
   onChange,
+  onFiles,
+  onRemoveAttachment,
   onSend,
   hero = false,
 }: ComposerProps) {
+  const fileInputRef = useRef<HTMLInputElement>(null);
   return (
     <footer className={hero ? 'composer hero' : 'composer'} id="composer">
       <div className="composer-inner">
+        {attachments.length > 0 && (
+          <div className="composer-attach" id="composerAttach">
+            {attachments.map((draft, index) => (
+              <DraftTile
+                key={`${draft.file.name}-${draft.file.lastModified}-${index}`}
+                draft={draft}
+                onRemove={() => onRemoveAttachment(index)}
+              />
+            ))}
+          </div>
+        )}
         <label className="sr-only" htmlFor="prompt">
           Сообщение
         </label>
         <div className="composer-box">
+          <button
+            className="attach-btn"
+            type="button"
+            aria-label="Прикрепить файл"
+            title="Прикрепить файл"
+            disabled={disabled}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            <AttachIcon />
+          </button>
           <textarea
             ref={textareaRef}
             id="prompt"
@@ -405,12 +679,22 @@ function Composer({
             type="button"
             id="sendBtn"
             aria-label="Отправить сообщение"
-            disabled={disabled || value.trim() === ''}
+            disabled={disabled || (value.trim() === '' && attachments.length === 0)}
             onClick={onSend}
           >
             <SendIcon />
           </button>
         </div>
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          hidden
+          onChange={(event) => {
+            if (event.target.files !== null) onFiles(event.target.files);
+            event.target.value = '';
+          }}
+        />
         {error !== null && (
           <p className="composer-hint" role="status">
             {error}
@@ -420,6 +704,34 @@ function Composer({
     </footer>
   );
 }
+
+function DraftTile({ draft, onRemove }: { draft: DraftAttachment; onRemove: () => void }) {
+  const image = draft.file.type.startsWith('image/');
+  return (
+    <div className={`attach-tile${image ? '' : ' attach-tile-file'}`}>
+      {image ? (
+        <img className="attach-tile-img" src={draft.url} alt={draft.file.name} />
+      ) : (
+        <>
+          <span className="attach-tile-file-ic" aria-hidden="true">
+            <FileIcon />
+          </span>
+          <span className="attach-tile-file-name">{draft.file.name}</span>
+          <span className="attach-tile-file-size">{formatBytes(draft.file.size)}</span>
+        </>
+      )}
+      <button
+        className="attach-tile-remove"
+        type="button"
+        aria-label="Убрать вложение"
+        onClick={onRemove}
+      >
+        <XIcon />
+      </button>
+    </div>
+  );
+}
+
 
 /// Стрим приходит не одним текстом: thinking и вызовы инструментов складываются
 /// в одну реплику ассистента. Текст, накопленный до tool_start, — комментарий
@@ -435,6 +747,7 @@ function applyStreamEvent(prev: ChatMessage[], event: StreamEvent): ChatMessage[
       thinking: null,
       thinkingSeconds: null,
       tools: [],
+      attachments: [],
     });
     index = next.length - 1;
   }
@@ -493,10 +806,17 @@ function plural(count: number, one: string, few: string, many: string): string {
   return many;
 }
 
-function Message({ message }: { message: ChatMessage }) {
+function Message({
+  message,
+  onImageClick,
+}: {
+  message: ChatMessage;
+  onImageClick: (attachment: ChatAttachment) => void;
+}) {
   const user = message.role === 'user';
   const tools = message.tools ?? [];
   const thinking = message.thinking ?? null;
+  const attachments = message.attachments ?? [];
   return (
     <article className={user ? 'msg user' : 'msg assistant'}>
       <div className="msg-head">
@@ -508,6 +828,9 @@ function Message({ message }: { message: ChatMessage }) {
         <span className="msg-name">{user ? 'Вы' : 'Icarus'}</span>
         <span className="msg-time">{formatTime(message.ts)}</span>
       </div>
+      {attachments.length > 0 && (
+        <MessageAttachments attachments={attachments} onImageClick={onImageClick} />
+      )}
       {!user && (thinking !== null || tools.length > 0) && (
         <ToolGroup thinking={thinking} thinkingSeconds={message.thinkingSeconds} tools={tools} />
       )}
@@ -524,6 +847,153 @@ function Message({ message }: { message: ChatMessage }) {
 function Markdown({ text }: { text: string }) {
   const html = useMemo(() => renderMarkdown(text), [text]);
   return <div className="msg-body markdown" dangerouslySetInnerHTML={{ __html: html }} />;
+}
+
+function MessageAttachments({
+  attachments,
+  onImageClick,
+}: {
+  attachments: ChatAttachment[];
+  onImageClick: (attachment: ChatAttachment) => void;
+}) {
+  return (
+    <div className="msg-attachments">
+      {attachments.map((attachment) => (
+        <MessageTile
+          key={attachment.id}
+          attachment={attachment}
+          onImageClick={onImageClick}
+        />
+      ))}
+    </div>
+  );
+}
+
+function MessageTile({
+  attachment,
+  onImageClick,
+}: {
+  attachment: ChatAttachment;
+  onImageClick: (attachment: ChatAttachment) => void;
+}) {
+  const download = (
+    <a
+      className="msg-tile-download"
+      href={attachment.url}
+      download={attachment.name}
+      aria-label={`Скачать ${attachment.name}`}
+      title="Скачать"
+      onClick={(event) => event.stopPropagation()}
+      onKeyDown={(event) => event.stopPropagation()}
+    >
+      <DownloadIcon />
+    </a>
+  );
+  if (attachment.kind === 'image') {
+    return (
+      <div
+        className="msg-tile msg-tile-image"
+        role="button"
+        tabIndex={0}
+        aria-label={`Открыть изображение: ${attachment.name}`}
+        onClick={() => onImageClick(attachment)}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            onImageClick(attachment);
+          }
+        }}
+      >
+        <img
+          className="msg-tile-img"
+          src={attachment.url}
+          alt={attachment.name}
+          loading="lazy"
+        />
+        {download}
+      </div>
+    );
+  }
+  return (
+    <div className="msg-tile msg-tile-file">
+      <span className="msg-tile-file-ic" aria-hidden="true">
+        <FileIcon />
+      </span>
+      <span className="msg-tile-file-name">{attachment.name}</span>
+      <span className="msg-tile-file-size">{formatBytes(attachment.size)}</span>
+      {download}
+    </div>
+  );
+}
+
+function Lightbox({
+  images,
+  index,
+  onClose,
+  onStep,
+}: {
+  images: ChatAttachment[];
+  index: number;
+  onClose: () => void;
+  onStep: (step: number) => void;
+}) {
+  const image = images[index];
+  if (image === undefined) return null;
+  return (
+    <div
+      className="lightbox"
+      id="lightbox"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Просмотр изображения"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <button
+        className="lightbox-btn lightbox-close"
+        type="button"
+        aria-label="Закрыть просмотр"
+        title="Закрыть"
+        onClick={onClose}
+        autoFocus
+      >
+        <XIcon />
+      </button>
+      {images.length > 1 && (
+        <button
+          className="lightbox-btn lightbox-nav lightbox-prev"
+          type="button"
+          aria-label="Предыдущее изображение"
+          onClick={() => onStep(-1)}
+        >
+          <ChevronLeftIcon />
+        </button>
+      )}
+      <div className="lightbox-stage">
+        <img
+          key={image.id}
+          className="lightbox-img is-pop"
+          src={image.url}
+          alt={image.name}
+        />
+        <figcaption className="lightbox-caption">{image.name}</figcaption>
+      </div>
+      {images.length > 1 && (
+        <button
+          className="lightbox-btn lightbox-nav lightbox-next"
+          type="button"
+          aria-label="Следующее изображение"
+          onClick={() => onStep(1)}
+        >
+          <ChevronRightIcon />
+        </button>
+      )}
+      <div className="lightbox-counter" aria-live="polite">
+        {index + 1} / {images.length}
+      </div>
+    </div>
+  );
 }
 
 function ToolGroup({

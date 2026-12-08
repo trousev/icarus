@@ -89,6 +89,13 @@ pub enum TurnEvent {
     },
 }
 
+/// Картинка для vision-входа pi: base64 без data-префикса.
+#[derive(Debug, Clone)]
+pub struct ImageInput {
+    pub data: String,
+    pub mime_type: String,
+}
+
 /// Файл, который пишет extension: `{"sessionId": "...", "messages": [...]}`.
 #[derive(Deserialize)]
 struct History {
@@ -148,6 +155,15 @@ impl Pi {
     pub async fn try_turn(&self, chat_id: Uuid) -> Option<OwnedMutexGuard<()>> {
         let lock = self.turns.lock().await.entry(chat_id).or_default().clone();
         lock.try_lock_owned().ok()
+    }
+
+    /// Идёт ли сейчас ход в этом чате. Нужно панели для мигающей точки.
+    pub async fn is_busy(&self, chat_id: Uuid) -> bool {
+        let lock = self.turns.lock().await.get(&chat_id).cloned();
+        match lock {
+            Some(lock) => lock.try_lock().is_err(),
+            None => false,
+        }
     }
 
     /// Живая сессия разговора; умерший контейнер заменяется новым с тем же session id.
@@ -508,6 +524,7 @@ impl PiSession {
         &self,
         db: &DatabaseConnection,
         prompt: &str,
+        images: &[ImageInput],
         mut on_event: impl FnMut(TurnEvent),
     ) -> anyhow::Result<Usage> {
         // Реплика принята — это и есть «кто написал последним».
@@ -515,9 +532,22 @@ impl PiSession {
 
         // Подписка до prompt: быстрый ответ не должен потеряться.
         let mut events = self.shared.events.subscribe();
-        let response = self
-            .request(json!({"type": "prompt", "message": prompt}))
-            .await?;
+        let mut command = json!({"type": "prompt", "message": prompt});
+        if !images.is_empty() {
+            command["images"] = Value::Array(
+                images
+                    .iter()
+                    .map(|image| {
+                        json!({
+                            "type": "image",
+                            "data": &image.data,
+                            "mimeType": &image.mime_type,
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        let response = self.request(command).await?;
         if response["success"] != true {
             bail!("pi отклонил запрос: {}", response["error"]);
         }

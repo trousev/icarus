@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import App from './App';
 
 // jsdom не приносит fetch: в тестах сеть задаём сами.
@@ -223,4 +223,174 @@ test('рендерит markdown ответа, а не сырой текст', as
   expect(link).toHaveAttribute('rel', 'noreferrer');
   expect(document.querySelector('.msg-body.markdown script')).toBeNull();
   expect(screen.getByText('<script>alert(1)</script>')).toBeInTheDocument();
+});
+
+test('показывает непрочитанный и работающий чат разными точками', async () => {
+  route((url) => {
+    if (url === '/api/chats') {
+      return json([
+        { id: 'c1', title: 'Рабочий', unread: false, working: true },
+        { id: 'c2', title: 'Непрочитанный', unread: true, working: false },
+      ]);
+    }
+    if (url === '/api/chats/c1') {
+      return json({ id: 'c1', title: 'Рабочий', messages: [] });
+    }
+    throw new Error(`неожиданный запрос ${url}`);
+  });
+  render(<App />);
+
+  await screen.findByText('Непрочитанный');
+  const working = document.querySelector('[data-chat-id="c1"] .chat-dot');
+  const unread = document.querySelector('[data-chat-id="c2"] .chat-dot');
+  expect(working).toHaveClass('is-working');
+  expect(unread).toHaveClass('is-unread');
+  expect(working).not.toHaveClass('is-unread');
+});
+
+test('рисует вложения и открывает картинку в просмотрщике', async () => {
+  const images = [
+    {
+      id: 'a1',
+      kind: 'image',
+      name: 'dot.png',
+      size: 68,
+      mime: 'image/png',
+      url: '/api/attachments/a1',
+    },
+    {
+      id: 'a2',
+      kind: 'image',
+      name: 'dot2.png',
+      size: 68,
+      mime: 'image/png',
+      url: '/api/attachments/a2',
+    },
+    {
+      id: 'a3',
+      kind: 'file',
+      name: 'note.txt',
+      size: 5,
+      mime: 'text/plain',
+      url: '/api/attachments/a3',
+    },
+  ];
+  route((url) => {
+    if (url === '/api/chats') return json([{ id: 'c1', title: 'Файлы', unread: false, working: false }]);
+    if (url === '/api/chats/c1') {
+      return json({
+        id: 'c1',
+        title: 'Файлы',
+        messages: [
+          {
+            role: 'user',
+            text: 'смотри',
+            ts: Date.now(),
+            thinking: null,
+            thinkingSeconds: null,
+            tools: [],
+            attachments: images,
+          },
+        ],
+      });
+    }
+    if (url === '/api/chats/c1/read') return json({}, 204);
+    throw new Error(`неожиданный запрос ${url}`);
+  });
+  render(<App />);
+
+  expect(await screen.findByText('note.txt')).toBeInTheDocument();
+  expect(screen.getByText('5 Б')).toBeInTheDocument();
+  expect(screen.getByRole('link', { name: 'Скачать note.txt' })).toHaveAttribute(
+    'download',
+    'note.txt',
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'Открыть изображение: dot.png' }));
+  const dialog = screen.getByRole('dialog', { name: 'Просмотр изображения' });
+  expect(dialog).toBeInTheDocument();
+  expect(within(dialog).getByText('1 / 2')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Следующее изображение' }));
+  expect(within(dialog).getByText('2 / 2')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Закрыть просмотр' }));
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+});
+
+test('загружает файл из композера и показывает его в реплике', async () => {
+  const chats: { id: string; title: string; unread: boolean; working: boolean }[] = [];
+  route((url, init) => {
+    if (url === '/api/chats' && init?.method === 'POST') {
+      chats.push({ id: 'c1', title: 'note.txt', unread: false, working: false });
+      return json(chats[0], 201);
+    }
+    if (url === '/api/chats' && init?.method === undefined) return json(chats);
+    if (url === '/api/chats/c1/attachments') {
+      return json([
+        {
+          id: 'a1',
+          kind: 'file',
+          name: 'note.txt',
+          size: 2,
+          mime: 'text/plain',
+          url: '/api/attachments/a1',
+        },
+      ]);
+    }
+    if (url === '/api/chats/c1/messages') {
+      return sse('data: {"type":"delta","text":"ok"}\n\ndata: {"type":"done"}\n\n');
+    }
+    if (url === '/api/chats/c1/read') return json({}, 204);
+    if (url === '/api/chats/c1') {
+      return json({
+        id: 'c1',
+        title: 'note.txt',
+        messages: [
+          {
+            role: 'user',
+            text: '',
+            ts: Date.now(),
+            thinking: null,
+            thinkingSeconds: null,
+            tools: [],
+            attachments: [
+              {
+                id: 'a1',
+                kind: 'file',
+                name: 'note.txt',
+                size: 2,
+                mime: 'text/plain',
+                url: '/api/attachments/a1',
+              },
+            ],
+          },
+          {
+            role: 'assistant',
+            text: 'ok',
+            ts: Date.now(),
+            thinking: null,
+            thinkingSeconds: null,
+            tools: [],
+            attachments: [],
+          },
+        ],
+      });
+    }
+    throw new Error(`неожиданный запрос ${url}`);
+  });
+  render(<App />);
+
+  await screen.findByRole('heading', { name: 'Чем помочь сегодня?' });
+  const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+  const file = new File(['hi'], 'note.txt', { type: 'text/plain' });
+  Object.defineProperty(input, 'files', { configurable: true, value: [file] });
+  fireEvent.change(input);
+
+  expect(await screen.findByText('note.txt')).toBeInTheDocument();
+  const send = screen.getByRole('button', { name: 'Отправить сообщение' });
+  expect(send).toBeEnabled();
+  fireEvent.click(send);
+
+  expect(await screen.findByText('ok')).toBeInTheDocument();
+  expect(
+    document.querySelector('.msg .msg-tile-file .msg-tile-file-name')?.textContent,
+  ).toBe('note.txt');
 });

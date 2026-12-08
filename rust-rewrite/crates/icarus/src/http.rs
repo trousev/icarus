@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -26,7 +26,13 @@ pub fn router(state: AppState) -> Router {
         .route("/api/health", get(health))
         .route("/api/chats", get(chat_api::list).post(chat_api::create))
         .route("/api/chats/{id}", get(chat_api::detail))
+        .route("/api/chats/{id}/read", post(chat_api::mark_read))
+        .route(
+            "/api/chats/{id}/attachments",
+            post(chat_api::upload).layer(DefaultBodyLimit::max(50 * 1024 * 1024)),
+        )
         .route("/api/chats/{id}/messages", post(chat_api::send))
+        .route("/api/attachments/{id}", get(chat_api::download))
         .route("/v1/models", get(openai::models))
         .route("/v1/chat/completions", post(openai::chat_completions))
         .fallback(asset)

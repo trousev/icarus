@@ -1,8 +1,10 @@
 // Клиент API панели: «Недавние», история и стрим одного хода.
 
+import type { ChatAttachment } from './bindings/ChatAttachment';
 import type { ChatDetail } from './bindings/ChatDetail';
 import type { ChatSummary } from './bindings/ChatSummary';
 
+export type { ChatAttachment } from './bindings/ChatAttachment';
 export type { ChatDetail } from './bindings/ChatDetail';
 export type { ChatMessage } from './bindings/ChatMessage';
 export type { ChatSummary } from './bindings/ChatSummary';
@@ -24,6 +26,25 @@ export async function getChat(id: string): Promise<ChatDetail> {
   return request<ChatDetail>(`/api/chats/${id}`);
 }
 
+export async function markChatRead(id: string): Promise<void> {
+  const response = await fetch(`/api/chats/${id}/read`, { method: 'POST' });
+  if (!response.ok) throw new Error(await errorMessage(response));
+}
+
+export async function uploadAttachments(
+  chatId: string,
+  files: File[],
+): Promise<ChatAttachment[]> {
+  const body = new FormData();
+  for (const file of files) body.append('file', file);
+  const response = await fetch(`/api/chats/${chatId}/attachments`, {
+    method: 'POST',
+    body,
+  });
+  if (!response.ok) throw new Error(await errorMessage(response));
+  return response.json() as Promise<ChatAttachment[]>;
+}
+
 export type StreamEvent =
   | { type: 'delta'; text: string }
   | { type: 'thinking_delta'; text: string }
@@ -36,12 +57,13 @@ export type StreamEvent =
 export async function streamMessage(
   chatId: string,
   text: string,
+  attachmentIds: string[],
   onEvent: (event: StreamEvent) => void,
 ): Promise<void> {
   const response = await fetch(`/api/chats/${chatId}/messages`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text }),
+    body: JSON.stringify({ text, attachmentIds }),
   });
   if (!response.ok) throw new Error(await errorMessage(response));
   if (response.body === null) throw new Error('сервер не отдал поток ответа');

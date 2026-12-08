@@ -9,7 +9,8 @@ rust-version.workspace = true
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
-axum = "0.8.9"
+axum = { version = "0.8.9", features = ["multipart"] }
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 icarus-core = { path = "../icarus-core" }
 mime_guess = "2"

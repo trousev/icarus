@@ -83,6 +83,7 @@ def log_prompt(message):
 
 def handle_prompt(command):
     message = command.get("message", "")
+    images = command.get("images") or []
     log_prompt(message)
     send({"id": command.get("id"), "type": "response", "command": "prompt",
           "success": True, "data": {"disposition": "started"}})
@@ -121,7 +122,7 @@ def handle_prompt(command):
               {"type": "text_delta", "contentIndex": 0, "delta": "Готово: file.txt."}})
         answer_message = messages[-1]
     else:
-        answer = "echo: " + message
+        answer = "echo: " + message + (f" [images:{len(images)}]" if images else "")
         messages = load_session() + [
             {"role": "user", "content": message, "timestamp": timestamp},
             {"role": "assistant", "content": [{"type": "text", "text": answer}],

@@ -10,7 +10,7 @@ use sea_orm::{
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::entity::{app_user, chat, chat_message, pi_instance, service_setting};
+use crate::entity::{app_user, chat, chat_attachment, chat_message, pi_instance, service_setting};
 
 /// Ключи настроек. Те же дефолты засеяла миграция `000003`.
 pub const MAX_INSTANCES_KEY: &str = "pi.max_instances";
@@ -122,6 +122,19 @@ pub async fn list_chats_by_owner(
         .await
 }
 
+/// Ответ готов: чат становится непрочитанным, пока его не откроют.
+pub async fn mark_chat_read(db: &DatabaseConnection, chat_id: Uuid) -> Result<(), DbErr> {
+    chat::Entity::update_many()
+        .set(chat::ActiveModel {
+            unread: Set(false),
+            ..Default::default()
+        })
+        .filter(chat::Column::Id.eq(chat_id))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
 pub async fn update_chat_title(
     db: &DatabaseConnection,
     chat_id: Uuid,
@@ -171,8 +184,97 @@ pub async fn save_history(
         .ok_or_else(|| DbErr::RecordNotFound("chat".to_owned()))?;
     let mut chat: chat::ActiveModel = chat.into();
     chat.updated_at = Set(Utc::now());
+    chat.unread = Set(true);
     chat.update(&txn).await?;
     txn.commit().await
+}
+
+/// Записать загруженный файл; к сообщению он привяжется после хода.
+pub async fn create_attachment(
+    db: &DatabaseConnection,
+    id: Uuid,
+    chat_id: Uuid,
+    kind: &str,
+    name: &str,
+    mime: &str,
+    size: i64,
+) -> Result<chat_attachment::Model, DbErr> {
+    chat_attachment::ActiveModel {
+        id: Set(id),
+        chat_id: Set(chat_id),
+        kind: Set(kind.to_owned()),
+        name: Set(name.to_owned()),
+        mime: Set(mime.to_owned()),
+        size: Set(size),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+}
+
+pub async fn attachments_for_chat(
+    db: &DatabaseConnection,
+    chat_id: Uuid,
+) -> Result<Vec<chat_attachment::Model>, DbErr> {
+    chat_attachment::Entity::find()
+        .filter(chat_attachment::Column::ChatId.eq(chat_id))
+        .order_by_asc(chat_attachment::Column::CreatedAt)
+        .all(db)
+        .await
+}
+
+pub async fn attachments_by_ids(
+    db: &DatabaseConnection,
+    chat_id: Uuid,
+    ids: &[Uuid],
+) -> Result<Vec<chat_attachment::Model>, DbErr> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    chat_attachment::Entity::find()
+        .filter(chat_attachment::Column::ChatId.eq(chat_id))
+        .filter(chat_attachment::Column::Id.is_in(ids.to_vec()))
+        .all(db)
+        .await
+}
+
+pub async fn find_attachment(
+    db: &DatabaseConnection,
+    id: Uuid,
+) -> Result<Option<chat_attachment::Model>, DbErr> {
+    chat_attachment::Entity::find_by_id(id).one(db).await
+}
+
+/// Привязать загруженные файлы к seq последней реплики пользователя.
+pub async fn bind_attachments(
+    db: &DatabaseConnection,
+    chat_id: Uuid,
+    ids: &[Uuid],
+    message_seq: i32,
+) -> Result<(), DbErr> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    chat_attachment::Entity::update_many()
+        .set(chat_attachment::ActiveModel {
+            message_seq: Set(Some(message_seq)),
+            ..Default::default()
+        })
+        .filter(chat_attachment::Column::ChatId.eq(chat_id))
+        .filter(chat_attachment::Column::Id.is_in(ids.to_vec()))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+pub async fn last_user_seq(db: &DatabaseConnection, chat_id: Uuid) -> Result<Option<i32>, DbErr> {
+    Ok(chat_message::Entity::find()
+        .filter(chat_message::Column::ChatId.eq(chat_id))
+        .filter(chat_message::Column::Role.eq("user"))
+        .order_by_desc(chat_message::Column::Seq)
+        .one(db)
+        .await?
+        .map(|row| row.seq))
 }
 
 /// Настройки сервиса. Нет строки — берём дефолт: база могла пережить миграцию,

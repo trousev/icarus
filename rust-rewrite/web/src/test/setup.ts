@@ -35,3 +35,9 @@ if (typeof globalThis.TextEncoder !== 'function') {
 if (typeof globalThis.TextDecoder !== 'function') {
   globalThis.TextDecoder = TextDecoder as unknown as typeof globalThis.TextDecoder;
 }
+
+// jsdom не умеет object URL для превью вложений.
+if (typeof URL.createObjectURL !== 'function') {
+  URL.createObjectURL = () => 'blob:mock';
+  URL.revokeObjectURL = () => undefined;
+}

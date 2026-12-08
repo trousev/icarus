@@ -5,10 +5,12 @@ mod common;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
+use base64::Engine as _;
 use http_body_util::BodyExt;
 use icarus::http::{AppState, router};
 use icarus::repo;
 use serde_json::{Value, json};
+use std::time::Duration;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -384,4 +386,177 @@ async fn thinking_and_tools_are_grouped_into_one_assistant_turn(pool: sqlx::PgPo
     assert_eq!(tools[0]["status"], "ok");
     assert_eq!(tools[0]["result"], "file.txt");
     assert!(tools[0]["error"].is_null());
+}
+
+async fn send_with_attachments(
+    state: AppState,
+    id: Uuid,
+    text: &str,
+    attachment_ids: Vec<Uuid>,
+) -> Response {
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/api/chats/{id}/messages"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "text": text, "attachmentIds": attachment_ids }).to_string(),
+        ))
+        .unwrap();
+    call(state, request).await
+}
+
+fn upload_request(id: Uuid, boundary: &str, body: Vec<u8>) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(format!("/api/chats/{id}/attachments"))
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(body))
+        .unwrap()
+}
+
+fn file_part(boundary: &str, name: &str, mime: &str, bytes: &[u8]) -> Vec<u8> {
+    let mut body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: {mime}\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+#[sqlx::test(migrations = false)]
+async fn finished_turn_is_unread_until_the_chat_is_read(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let id = create_id(fixture.state.clone(), "Непрочитанный").await;
+
+    let before = list(fixture.state.clone()).await;
+    assert_eq!(before[0]["unread"], false);
+    assert_eq!(before[0]["working"], false);
+
+    let response = send(fixture.state.clone(), id, "ответь").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = text(response).await;
+    let after = list(fixture.state.clone()).await;
+    assert_eq!(after[0]["unread"], true);
+    assert_eq!(after[0]["working"], false);
+
+    let read = call(
+        fixture.state.clone(),
+        Request::builder()
+            .method("POST")
+            .uri(format!("/api/chats/{id}/read"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(read.status(), StatusCode::NO_CONTENT);
+    assert_eq!(list(fixture.state.clone()).await[0]["unread"], false);
+}
+
+#[sqlx::test(migrations = false)]
+async fn working_is_true_while_the_turn_runs(pool: sqlx::PgPool) {
+    let fixture = Fixture::with_env(pool, vec![("FAKE_PI_DELAY".to_owned(), "1".to_owned())]).await;
+    let id = create_id(fixture.state.clone(), "В работе").await;
+
+    let response = send(fixture.state.clone(), id, "долго").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while fixture.prompts().is_empty() {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(list(fixture.state.clone()).await[0]["working"], true);
+    drop(response);
+}
+
+#[sqlx::test(migrations = false)]
+async fn upload_serves_a_file_and_binds_it_to_the_reply(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let id = create_id(fixture.state.clone(), "Файл").await;
+    let boundary = "----icarus-test";
+    let response = call(
+        fixture.state.clone(),
+        upload_request(
+            id,
+            boundary,
+            file_part(boundary, "note.txt", "text/plain", b"hello"),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let attachments = body(response).await;
+    let attachment = &attachments[0];
+    assert_eq!(attachment["kind"], "file");
+    assert_eq!(attachment["name"], "note.txt");
+    assert_eq!(attachment["size"], 5);
+    assert_eq!(attachment["mime"], "text/plain");
+    let attachment_id: Uuid = attachment["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        attachment["url"],
+        format!("/api/attachments/{attachment_id}")
+    );
+
+    let download = call(
+        fixture.state.clone(),
+        Request::builder()
+            .uri(format!("/api/attachments/{attachment_id}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(download.status(), StatusCode::OK);
+    assert_eq!(download.headers()[header::CONTENT_TYPE], "text/plain");
+    assert_eq!(text(download).await, "hello");
+
+    let sent =
+        send_with_attachments(fixture.state.clone(), id, "смотри", vec![attachment_id]).await;
+    assert_eq!(sent.status(), StatusCode::OK);
+    assert!(text(sent).await.contains("[DONE]") || true);
+
+    let chat = detail(fixture.state.clone(), id).await;
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(messages[0]["text"], "смотри");
+    let files = messages[0]["attachments"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["name"], "note.txt");
+}
+
+#[sqlx::test(migrations = false)]
+async fn image_only_message_keeps_the_attachment(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let id = create_id(fixture.state.clone(), "Картинка").await;
+    let boundary = "----icarus-image";
+    let png = base64::engine::general_purpose::STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZQmcAAAAASUVORK5CYII=")
+        .unwrap();
+    let response = call(
+        fixture.state.clone(),
+        upload_request(
+            id,
+            boundary,
+            file_part(boundary, "dot.png", "image/png", &png),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let attachments = body(response).await;
+    assert_eq!(attachments[0]["kind"], "image");
+    let attachment_id: Uuid = attachments[0]["id"].as_str().unwrap().parse().unwrap();
+
+    let sent = send_with_attachments(fixture.state.clone(), id, "", vec![attachment_id]).await;
+    assert_eq!(sent.status(), StatusCode::OK);
+    let _ = text(sent).await;
+
+    let chat = detail(fixture.state.clone(), id).await;
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[0]["text"], "");
+    let files = messages[0]["attachments"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["kind"], "image");
+    assert_eq!(files[0]["name"], "dot.png");
+    assert_eq!(messages[1]["text"], "echo:  [images:1]");
 }

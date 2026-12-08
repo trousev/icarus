@@ -3,18 +3,19 @@
 //! Пока живёт один локальный человек: панель не спрашивает, кто он. Это единственное
 //! место, где панель касается базы напрямую; историю по-прежнему пишет `pi::run_turn`.
 
-use std::{collections::HashMap, convert::Infallible};
+use std::{collections::HashMap, convert::Infallible, path::PathBuf};
 
 use axum::{
     Json,
-    extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    extract::{Multipart, Path, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
 };
-use icarus_core::{ChatDetail, ChatMessage, ChatSummary, ChatTool};
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+use icarus_core::{ChatAttachment, ChatDetail, ChatMessage, ChatSummary, ChatTool};
 use sea_orm::DbErr;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -23,14 +24,17 @@ use tokio_stream::{StreamExt, wrappers::UnboundedReceiverStream};
 use uuid::Uuid;
 
 use crate::{
-    entity::{app_user, chat, chat_message},
+    entity::{app_user, chat, chat_attachment, chat_message},
     http::AppState,
-    pi::{PiSession, TurnEvent, content_text, shorten, tool_arg},
+    pi::{ImageInput, PiSession, TurnEvent, content_text, shorten, tool_arg},
     repo,
 };
 
 /// Длина заголовка в «Недавних» — как у прототипа.
 const TITLE_LIMIT: usize = 34;
+
+/// Служебная приписка к prompt: pi видит пути файлов, панель — нет.
+const ATTACHMENT_NOTE: &str = "[icarus:attachments]";
 
 #[derive(Deserialize)]
 pub struct CreateChatRequest {
@@ -39,8 +43,13 @@ pub struct CreateChatRequest {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SendMessageRequest {
+    #[serde(default)]
     text: String,
+    /// Файлы, загруженные до отправки; привяжутся к этой реплике.
+    #[serde(default)]
+    attachment_ids: Vec<Uuid>,
 }
 
 pub async fn list(
@@ -51,7 +60,11 @@ pub async fn list(
     let chats = repo::list_recent_chats(&state.db, user.id)
         .await
         .map_err(ApiError::db)?;
-    Ok(Json(chats.iter().map(summary).collect()))
+    let mut out = Vec::with_capacity(chats.len());
+    for chat in &chats {
+        out.push(summary(chat, state.pi.is_busy(chat.id).await));
+    }
+    Ok(Json(out))
 }
 
 pub async fn create(
@@ -73,7 +86,7 @@ pub async fn create(
     )
     .await
     .map_err(ApiError::db)?;
-    Ok((StatusCode::CREATED, Json(summary(&chat))).into_response())
+    Ok((StatusCode::CREATED, Json(summary(&chat, false))).into_response())
 }
 
 pub async fn detail(
@@ -86,10 +99,13 @@ pub async fn detail(
     let rows = repo::chat_history(&state.db, chat.id)
         .await
         .map_err(ApiError::db)?;
+    let attachments = repo::attachments_for_chat(&state.db, chat.id)
+        .await
+        .map_err(ApiError::db)?;
     Ok(Json(ChatDetail {
         id: chat.id.to_string(),
         title: title_of_chat(&chat),
-        messages: history(&rows),
+        messages: history(&rows, &attachments),
     }))
 }
 
@@ -100,20 +116,62 @@ pub async fn send(
     Path(id): Path<Uuid>,
     Json(request): Json<SendMessageRequest>,
 ) -> Result<Response, ApiError> {
-    let prompt = request.text.trim().to_owned();
-    if prompt.is_empty() {
+    let text = request.text.trim().to_owned();
+    if text.is_empty() && request.attachment_ids.is_empty() {
         return Err(ApiError::bad_request("пустое сообщение"));
     }
     let user = current_user(&state, &headers).await?;
     let chat = chat_or_404(&state, id, user.id).await?;
+    let attachments = repo::attachments_by_ids(&state.db, chat.id, &request.attachment_ids)
+        .await
+        .map_err(ApiError::db)?;
+    let attachment_ids: Vec<Uuid> = attachments.iter().map(|attachment| attachment.id).collect();
+
     if chat
         .title
         .as_deref()
         .is_none_or(|title| title.trim().is_empty())
     {
-        repo::update_chat_title(&state.db, chat.id, Some(&title_of(&prompt)))
+        let title = if text.is_empty() {
+            attachments
+                .first()
+                .map(|attachment| attachment.name.as_str())
+                .unwrap_or("Вложение")
+        } else {
+            &text
+        };
+        repo::update_chat_title(&state.db, chat.id, Some(&title_of(title)))
             .await
             .map_err(ApiError::db)?;
+    }
+
+    let mut images = Vec::new();
+    let mut files = Vec::new();
+    for attachment in &attachments {
+        let path = attachment_path(&state, chat.id, attachment.id);
+        if attachment.kind == "image" {
+            let bytes = tokio::fs::read(&path).await.map_err(|error| {
+                ApiError::new(StatusCode::BAD_REQUEST, format!("файл вложения: {error}"))
+            })?;
+            images.push(ImageInput {
+                data: BASE64.encode(bytes),
+                mime_type: attachment.mime.clone(),
+            });
+        } else {
+            files.push(format!(
+                "- /sessions/uploads/{} — {}",
+                attachment.id, attachment.name
+            ));
+        }
+    }
+    let mut prompt = text;
+    if !files.is_empty() {
+        if !prompt.is_empty() {
+            prompt.push_str("\n\n");
+        }
+        prompt.push_str(ATTACHMENT_NOTE);
+        prompt.push('\n');
+        prompt.push_str(&files.join("\n"));
     }
 
     let turn = state
@@ -128,21 +186,33 @@ pub async fn send(
             format!("контейнер pi не запустился: {error:#}"),
         )
     })?;
-    Ok(stream(state, session, prompt, turn))
+    Ok(stream(
+        state,
+        session,
+        chat.id,
+        prompt,
+        images,
+        attachment_ids,
+        turn,
+    ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream(
     state: AppState,
     session: std::sync::Arc<PiSession>,
+    chat_id: Uuid,
     prompt: String,
+    images: Vec<ImageInput>,
+    attachment_ids: Vec<Uuid>,
     turn: OwnedMutexGuard<()>,
 ) -> Response {
     let (tx, rx) = mpsc::unbounded_channel::<ChatEvent>();
     tokio::spawn(async move {
-        let _turn = turn;
+        let turn = turn;
         let deltas = tx.clone();
         let result = session
-            .run_turn(&state.db, &prompt, |event| {
+            .run_turn(&state.db, &prompt, &images, |event| {
                 let event = match event {
                     TurnEvent::Text(text) => ChatEvent::Delta { text },
                     TurnEvent::Thinking(text) => ChatEvent::ThinkingDelta { text },
@@ -162,6 +232,22 @@ fn stream(
                 let _ = deltas.send(event);
             })
             .await;
+        if result.is_ok() && !attachment_ids.is_empty() {
+            match repo::last_user_seq(&state.db, chat_id).await {
+                Ok(Some(seq)) => {
+                    if let Err(error) =
+                        repo::bind_attachments(&state.db, chat_id, &attachment_ids, seq).await
+                    {
+                        tracing::error!(error = %error, "привязка вложений к реплике");
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => tracing::error!(error = %error, "seq реплики с вложениями"),
+            }
+        }
+        // Отпускаем ход до `done`: панель после ответа сразу спросит список
+        // чатов и не должна увидеть себя «в работе».
+        drop(turn);
         let event = match result {
             Ok(_) => ChatEvent::Done,
             Err(error) => {
@@ -183,10 +269,12 @@ fn stream(
         .into_response()
 }
 
-fn summary(chat: &chat::Model) -> ChatSummary {
+fn summary(chat: &chat::Model, working: bool) -> ChatSummary {
     ChatSummary {
         id: chat.id.to_string(),
         title: title_of_chat(chat),
+        unread: chat.unread,
+        working,
     }
 }
 
@@ -201,15 +289,29 @@ fn title_of_chat(chat: &chat::Model) -> String {
 
 /// Собрать ленту из снапшота pi: каждый ход — одна реплика ассистента с
 /// размышлениями и вызовами инструментов, а не пачка отдельных сообщений.
-fn history(rows: &[chat_message::Model]) -> Vec<ChatMessage> {
+fn history(
+    rows: &[chat_message::Model],
+    attachments: &[chat_attachment::Model],
+) -> Vec<ChatMessage> {
+    let mut by_seq: HashMap<i32, Vec<ChatAttachment>> = HashMap::new();
+    for attachment in attachments {
+        if let Some(seq) = attachment.message_seq {
+            by_seq
+                .entry(seq)
+                .or_default()
+                .push(attachment_view(attachment));
+        }
+    }
+
     let mut messages = Vec::new();
     let mut turn: Option<Turn> = None;
     for row in rows {
         match row.role.as_str() {
             "user" => {
                 flush(&mut messages, turn.take());
-                let text = content_text(&row.payload["content"]);
-                if !text.is_empty() {
+                let text = strip_attachment_note(&content_text(&row.payload["content"]));
+                let files = by_seq.remove(&row.seq).unwrap_or_default();
+                if !text.is_empty() || !files.is_empty() {
                     messages.push(ChatMessage {
                         role: "user".to_owned(),
                         text,
@@ -217,6 +319,7 @@ fn history(rows: &[chat_message::Model]) -> Vec<ChatMessage> {
                         thinking: None,
                         thinking_seconds: None,
                         tools: Vec::new(),
+                        attachments: files,
                     });
                 }
             }
@@ -367,7 +470,28 @@ fn flush(messages: &mut Vec<ChatMessage>, turn: Option<Turn>) {
         thinking,
         thinking_seconds,
         tools: turn.tools,
+        attachments: Vec::new(),
     });
+}
+
+fn attachment_view(attachment: &chat_attachment::Model) -> ChatAttachment {
+    ChatAttachment {
+        id: attachment.id.to_string(),
+        kind: attachment.kind.clone(),
+        name: attachment.name.clone(),
+        size: attachment.size,
+        mime: attachment.mime.clone(),
+        url: format!("/api/attachments/{}", attachment.id),
+    }
+}
+
+/// Убрать служебную приписку с путями файлов из текста реплики.
+fn strip_attachment_note(text: &str) -> String {
+    text.split(ATTACHMENT_NOTE)
+        .next()
+        .unwrap_or(text)
+        .trim_end()
+        .to_owned()
 }
 
 fn timestamp(row: &chat_message::Model) -> i64 {
@@ -396,6 +520,174 @@ fn title_of(prompt: &str) -> String {
         title.push('…');
     }
     title
+}
+
+/// Загрузить файлы в чат. К реплике они привяжутся при отправке.
+pub async fn upload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    mut multipart: Multipart,
+) -> Result<Json<Vec<ChatAttachment>>, ApiError> {
+    let user = current_user(&state, &headers).await?;
+    let chat = chat_or_404(&state, id, user.id).await?;
+    let dir = attachment_dir(&state, chat.id);
+    tokio::fs::create_dir_all(&dir).await.map_err(|error| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("каталог вложений: {error}"),
+        )
+    })?;
+
+    let mut out = Vec::new();
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|error| ApiError::bad_request(format!("multipart: {error}")))?
+    {
+        let name = clean_file_name(field.file_name().unwrap_or("файл"));
+        let mime = field
+            .content_type()
+            .map(str::to_owned)
+            .filter(|mime| !mime.is_empty())
+            .unwrap_or_else(|| "application/octet-stream".to_owned());
+        let bytes = field
+            .bytes()
+            .await
+            .map_err(|error| ApiError::bad_request(format!("файл {name}: {error}")))?;
+        if bytes.is_empty() {
+            continue;
+        }
+        let id = Uuid::new_v4();
+        tokio::fs::write(attachment_path(&state, chat.id, id), &bytes)
+            .await
+            .map_err(|error| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("сохранение вложения: {error}"),
+                )
+            })?;
+        let kind = if safe_image_mime(&mime) {
+            "image"
+        } else {
+            "file"
+        };
+        let attachment = repo::create_attachment(
+            &state.db,
+            id,
+            chat.id,
+            kind,
+            &name,
+            &mime,
+            bytes.len() as i64,
+        )
+        .await
+        .map_err(ApiError::db)?;
+        out.push(attachment_view(&attachment));
+    }
+    if out.is_empty() {
+        return Err(ApiError::bad_request("не пришло ни одного файла"));
+    }
+    Ok(Json(out))
+}
+
+/// Отдать файл вложения. Картинки — inline, остальное — на скачивание.
+pub async fn download(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    let user = current_user(&state, &headers).await?;
+    let attachment = repo::find_attachment(&state.db, id)
+        .await
+        .map_err(ApiError::db)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "вложение не найдено"))?;
+    repo::find_chat(&state.db, attachment.chat_id)
+        .await
+        .map_err(ApiError::db)?
+        .filter(|chat| chat.owner_id == user.id)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "вложение не найдено"))?;
+    let bytes = tokio::fs::read(attachment_path(&state, attachment.chat_id, attachment.id))
+        .await
+        .map_err(|error| ApiError::new(StatusCode::NOT_FOUND, format!("файл вложения: {error}")))?;
+    let content_type = HeaderValue::from_str(&attachment.mime)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let disposition = if attachment.kind == "image" {
+        HeaderValue::from_static("inline")
+    } else {
+        HeaderValue::from_static("attachment")
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CONTENT_DISPOSITION, disposition),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=31536000, immutable"),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// Открыли чат — ответ больше не непрочитанный.
+pub async fn mark_read(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let user = current_user(&state, &headers).await?;
+    let chat = chat_or_404(&state, id, user.id).await?;
+    repo::mark_chat_read(&state.db, chat.id)
+        .await
+        .map_err(ApiError::db)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn attachment_dir(state: &AppState, chat_id: Uuid) -> PathBuf {
+    state
+        .config
+        .data_dir
+        .join("chats")
+        .join(chat_id.to_string())
+        .join("sessions")
+        .join("uploads")
+}
+
+fn attachment_path(state: &AppState, chat_id: Uuid, id: Uuid) -> PathBuf {
+    attachment_dir(state, chat_id).join(id.to_string())
+}
+
+/// SVG и прочий активный контент не пускаем в `image`: он поедет файлом.
+/// Иначе прямая ссылка на вложение станет XSS в origin панели.
+fn safe_image_mime(mime: &str) -> bool {
+    matches!(
+        mime.split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif"
+    )
+}
+
+fn clean_file_name(name: &str) -> String {
+    let base = std::path::Path::new(name)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(name)
+        .trim();
+    if base.is_empty() {
+        "файл".to_owned()
+    } else {
+        shorten(base, 180)
+    }
 }
 
 /// Вошедшего называет SSO-прокси. Без заголовка — `panel.devUser` из config.yaml,

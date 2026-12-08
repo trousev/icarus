@@ -3,4 +3,12 @@
 /**
  * Строка «Недавних» в панели.
  */
-export type ChatSummary = { id: string, title: string, };
+export type ChatSummary = { id: string, title: string, 
+/**
+ * Есть ответ, который ещё не открыли.
+ */
+unread: boolean, 
+/**
+ * pi сейчас работает над этим чатом.
+ */
+working: boolean, };

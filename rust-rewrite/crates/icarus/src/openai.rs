@@ -68,7 +68,7 @@ pub async fn chat_completions(
 
     let mut content = String::new();
     let usage = session
-        .run_turn(&state.db, &prompt, |event| {
+        .run_turn(&state.db, &prompt, &[], |event| {
             if let pi::TurnEvent::Text(delta) = event {
                 content.push_str(&delta);
             }
@@ -121,7 +121,7 @@ fn stream(
         );
 
         let result = session
-            .run_turn(&state.db, &prompt, |event| {
+            .run_turn(&state.db, &prompt, &[], |event| {
                 if let pi::TurnEvent::Text(delta) = event {
                     let _ = deltas.send(
                         chunk(&id, timestamp, &model, json!({"content": delta}), None).to_string(),

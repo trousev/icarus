@@ -158,6 +158,18 @@ panel:
 `panel.devUser` — кого считать вошедшим, только если заголовка нет вообще. Без заголовка и без
 `devUser` панель отвечает 401. В проде используется `config.yaml` без `devUser`.
 
+## Статусы и вложения
+
+`GET /api/chats` отдаёт `unread` (есть неоткрытый ответ) и `working` (в чате идёт ход pi).
+`POST /api/chats/{id}/read` снимает непрочитанное. Панель мигает точкой, пока pi работает,
+и закрашивает её для неоткрытого ответа.
+
+Файлы: `POST /api/chats/{id}/attachments` (multipart, до 50 МБ), отдача —
+`GET /api/attachments/{id}`. Файлы лежат в `<data>/chats/<chat_id>/sessions/uploads`, то есть
+внутри смонтированного `/sessions`; картинки уходят в pi как vision-вход, остальным
+в prompt добавляется путь вида `/sessions/uploads/<id>`. SVG и прочий активный контент
+отдаётся как файл, не inline.
+
 ## Docker-тюрьма
 
 Контейнер pi (`crates/icarus/src/container.rs`) запускается так:
