@@ -186,7 +186,7 @@ a { color: inherit; }
   transition: background .16s var(--ease), border-color .16s var(--ease);
 }
 .chat-item:hover { background: var(--bg); border-color: var(--border); }
-.chat-item.active { background: var(--bg); border-color: var(--border); font-weight: 600; }
+.chat-item.active { background: var(--bg); border-color: var(--border); -webkit-text-stroke: .35px currentColor; }
 .chat-dot {
   width: 6px;
   height: 6px;
