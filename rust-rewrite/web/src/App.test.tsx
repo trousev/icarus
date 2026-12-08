@@ -30,11 +30,30 @@ function sse(raw: string): Response {
   return { ok: true, status: 200, statusText: '', body } as unknown as Response;
 }
 
+function dragData(): DataTransfer {
+  const store = new Map<string, string>();
+  return {
+    setData: (type: string, value: string) => {
+      store.set(type, value);
+    },
+    getData: (type: string) => store.get(type) ?? '',
+    clearData: () => store.clear(),
+    setDragImage: () => undefined,
+    effectAllowed: 'none',
+    dropEffect: 'none',
+    types: [],
+    files: [],
+    items: [],
+  } as unknown as DataTransfer;
+}
+
 function route(
   handler: (url: string, init?: RequestInit) => Response | Promise<Response>,
+  folders: { id: string; name: string }[] = [],
 ): void {
   fetchMock.mockImplementation((input: string, init?: RequestInit) => {
     const url = String(input);
+    if (url === '/api/folders' && init?.method === undefined) return json(folders);
     return handler(url, init);
   });
 }
@@ -393,4 +412,285 @@ test('загружает файл из композера и показывае�
   expect(
     document.querySelector('.msg .msg-tile-file .msg-tile-file-name')?.textContent,
   ).toBe('note.txt');
+});
+
+test('groups chats into pinned, folders and recent', async () => {
+  const chats = [
+    { id: 'p1', title: 'Закреплённый', pinned: true, folderId: null, unread: false, working: false },
+    { id: 'f1c', title: 'В папке', pinned: false, folderId: 'f1', unread: false, working: false },
+    { id: 'r1', title: 'Недавний', pinned: false, folderId: null, unread: false, working: false },
+  ];
+  route(
+    (url) => {
+      if (url === '/api/chats') return json(chats);
+      if (url === '/api/chats/p1') {
+        return json({ id: 'p1', title: 'Закреплённый', messages: [] });
+      }
+      throw new Error(`неожиданный запрос ${url}`);
+    },
+    [{ id: 'f1', name: 'Дизайн' }],
+  );
+  render(<App />);
+
+  expect(await screen.findByText('Закреплённый')).toBeInTheDocument();
+  expect(screen.getByText('Закреплённые')).toBeInTheDocument();
+  expect(screen.getByText('Дизайн')).toBeInTheDocument();
+  expect(screen.getByText('В папке')).toBeInTheDocument();
+  expect(screen.getByText('Недавние')).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Дизайн' }));
+  expect(screen.queryByText('В папке')).not.toBeInTheDocument();
+  expect(screen.getByText('Закреплённый')).toBeInTheDocument();
+});
+
+test('pins a chat from the menu', async () => {
+  const chat = {
+    id: 'c1',
+    title: 'Чат',
+    pinned: false,
+    folderId: null,
+    unread: false,
+    working: false,
+  };
+  route((url, init) => {
+    if (url === '/api/chats') return json([chat]);
+    if (url === '/api/chats/c1' && init?.method === 'PATCH') {
+      const changes = JSON.parse(String(init.body)) as { pinned: boolean };
+      return json({ ...chat, pinned: changes.pinned });
+    }
+    if (url === '/api/chats/c1') return json({ id: 'c1', title: 'Чат', messages: [] });
+    throw new Error(`неожиданный запрос ${url}`);
+  });
+  render(<App />);
+
+  await screen.findByRole('button', { name: 'Чат' });
+  fireEvent.click(screen.getByRole('button', { name: 'Действия с чатом: Чат' }));
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Закрепить' }));
+
+  await waitFor(() => expect(screen.getByText('Закреплённые')).toBeInTheDocument());
+  const patch = fetchMock.mock.calls.find(
+    ([url, init]) =>
+      String(url) === '/api/chats/c1' &&
+      (init as RequestInit | undefined)?.method === 'PATCH',
+  );
+  expect(JSON.parse(String((patch?.[1] as RequestInit | undefined)?.body))).toEqual({
+    pinned: true,
+  });
+});
+
+test('creates a folder from the menu and moves a chat into it', async () => {
+  const chat = {
+    id: 'c1',
+    title: 'Чат',
+    pinned: false,
+    folderId: null,
+    unread: false,
+    working: false,
+  };
+  route((url, init) => {
+    if (url === '/api/chats') return json([chat]);
+    if (url === '/api/folders' && init?.method === 'POST') {
+      return json({ id: 'f1', name: 'Дизайн' }, 201);
+    }
+    if (url === '/api/chats/c1') return json({ id: 'c1', title: 'Чат', messages: [] });
+    throw new Error(`неожиданный запрос ${url}`);
+  });
+  render(<App />);
+
+  await screen.findByRole('button', { name: 'Чат' });
+  fireEvent.click(screen.getByRole('button', { name: 'Действия с чатом: Чат' }));
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Переместить в папку' }));
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Создать новую…' }));
+  fireEvent.change(screen.getByLabelText('Название новой папки'), {
+    target: { value: 'Дизайн' },
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'Создать' }));
+
+  await waitFor(() => expect(screen.getByText('Дизайн')).toBeInTheDocument());
+  expect(screen.queryByText('Недавние')).not.toBeInTheDocument();
+  const post = fetchMock.mock.calls.find(
+    ([url, init]) =>
+      String(url) === '/api/folders' &&
+      (init as RequestInit | undefined)?.method === 'POST',
+  );
+  expect(JSON.parse(String((post?.[1] as RequestInit | undefined)?.body))).toEqual({
+    name: 'Дизайн',
+    chatId: 'c1',
+  });
+});
+
+test('moves a chat into a folder and removes it from the folder', async () => {
+  const chat = {
+    id: 'c1',
+    title: 'Чат',
+    pinned: false,
+    folderId: null as string | null,
+    unread: false,
+    working: false,
+  };
+  route(
+    (url, init) => {
+      if (url === '/api/chats') return json([chat]);
+      if (url === '/api/chats/c1' && init?.method === 'PATCH') {
+        const changes = JSON.parse(String(init.body)) as { folderId: string | null };
+        chat.folderId = changes.folderId;
+        return json({ ...chat, folderId: chat.folderId });
+      }
+      if (url === '/api/chats/c1') return json({ id: 'c1', title: 'Чат', messages: [] });
+      throw new Error(`неожиданный запрос ${url}`);
+    },
+    [{ id: 'f1', name: 'Дизайн' }],
+  );
+  render(<App />);
+
+  await screen.findByRole('button', { name: 'Чат' });
+  fireEvent.click(screen.getByRole('button', { name: 'Действия с чатом: Чат' }));
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Переместить в папку' }));
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Дизайн' }));
+
+  await waitFor(() => expect(screen.queryByText('Недавние')).not.toBeInTheDocument());
+  fireEvent.click(screen.getByRole('button', { name: 'Действия с чатом: Чат' }));
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Убрать из папки' }));
+
+  await waitFor(() => expect(screen.getByText('Недавние')).toBeInTheDocument());
+  const patches = fetchMock.mock.calls.filter(
+    ([url, init]) =>
+      String(url) === '/api/chats/c1' &&
+      (init as RequestInit | undefined)?.method === 'PATCH',
+  );
+  expect(JSON.parse(String((patches[0]?.[1] as RequestInit | undefined)?.body))).toEqual({
+    folderId: 'f1',
+  });
+  expect(JSON.parse(String((patches[1]?.[1] as RequestInit | undefined)?.body))).toEqual({
+    folderId: null,
+  });
+});
+
+test('drags a chat into a folder', async () => {
+  const chat = {
+    id: 'c1',
+    title: 'Чат',
+    pinned: false,
+    folderId: null as string | null,
+    unread: false,
+    working: false,
+  };
+  route(
+    (url, init) => {
+      if (url === '/api/chats') return json([chat]);
+      if (url === '/api/chats/c1' && init?.method === 'PATCH') {
+        const changes = JSON.parse(String(init.body)) as { folderId: string | null };
+        chat.folderId = changes.folderId;
+        return json({ ...chat, folderId: chat.folderId });
+      }
+      if (url === '/api/chats/c1') return json({ id: 'c1', title: 'Чат', messages: [] });
+      throw new Error(`неожиданный запрос ${url}`);
+    },
+    [{ id: 'f1', name: 'Дизайн' }],
+  );
+  render(<App />);
+
+  const row = await screen.findByRole('button', { name: 'Чат' });
+  const data = dragData();
+  fireEvent.dragStart(row, { dataTransfer: data });
+  fireEvent.dragOver(screen.getByRole('button', { name: 'Дизайн' }), { dataTransfer: data });
+  fireEvent.drop(screen.getByRole('button', { name: 'Дизайн' }), { dataTransfer: data });
+
+  await waitFor(() => expect(screen.queryByText('Недавние')).not.toBeInTheDocument());
+  const patch = fetchMock.mock.calls.find(
+    ([url, init]) =>
+      String(url) === '/api/chats/c1' &&
+      (init as RequestInit | undefined)?.method === 'PATCH',
+  );
+  expect(JSON.parse(String((patch?.[1] as RequestInit | undefined)?.body))).toEqual({
+    folderId: 'f1',
+  });
+});
+
+test('drags a chat from a folder into Recent', async () => {
+  const chat = {
+    id: 'c1',
+    title: 'Чат',
+    pinned: false,
+    folderId: 'f1' as string | null,
+    unread: false,
+    working: false,
+  };
+  route(
+    (url, init) => {
+      if (url === '/api/chats') return json([chat]);
+      if (url === '/api/chats/c1' && init?.method === 'PATCH') {
+        const changes = JSON.parse(String(init.body)) as {
+          pinned: boolean;
+          folderId: string | null;
+        };
+        chat.folderId = changes.folderId;
+        chat.pinned = changes.pinned;
+        return json({ ...chat, folderId: chat.folderId, pinned: chat.pinned });
+      }
+      if (url === '/api/chats/c1') return json({ id: 'c1', title: 'Чат', messages: [] });
+      throw new Error(`неожиданный запрос ${url}`);
+    },
+    [{ id: 'f1', name: 'Дизайн' }],
+  );
+  render(<App />);
+
+  const row = await screen.findByRole('button', { name: 'Чат' });
+  const data = dragData();
+  fireEvent.dragStart(row, { dataTransfer: data });
+  const recent = screen.getByText('Недавние');
+  fireEvent.dragOver(recent, { dataTransfer: data });
+  fireEvent.drop(recent, { dataTransfer: data });
+
+  await waitFor(() => expect(screen.getByText('Папка пуста')).toBeInTheDocument());
+  expect(screen.getByText('Недавние')).toBeInTheDocument();
+  const patch = fetchMock.mock.calls.find(
+    ([url, init]) =>
+      String(url) === '/api/chats/c1' &&
+      (init as RequestInit | undefined)?.method === 'PATCH',
+  );
+  expect(JSON.parse(String((patch?.[1] as RequestInit | undefined)?.body))).toEqual({
+    pinned: false,
+    folderId: null,
+  });
+});
+
+test('drags a chat into Pinned', async () => {
+  const chat = {
+    id: 'c1',
+    title: 'Чат',
+    pinned: false,
+    folderId: null,
+    unread: false,
+    working: false,
+  };
+  route((url, init) => {
+    if (url === '/api/chats') return json([chat]);
+    if (url === '/api/chats/c1' && init?.method === 'PATCH') {
+      const changes = JSON.parse(String(init.body)) as { pinned: boolean };
+      chat.pinned = changes.pinned;
+      return json({ ...chat, pinned: chat.pinned });
+    }
+    if (url === '/api/chats/c1') return json({ id: 'c1', title: 'Чат', messages: [] });
+    throw new Error(`неожиданный запрос ${url}`);
+  });
+  render(<App />);
+
+  const row = await screen.findByRole('button', { name: 'Чат' });
+  const data = dragData();
+  fireEvent.dragStart(row, { dataTransfer: data });
+  const pinned = screen.getByRole('button', { name: 'Закреплённые' });
+  fireEvent.dragOver(pinned, { dataTransfer: data });
+  fireEvent.drop(pinned, { dataTransfer: data });
+
+  await waitFor(() => expect(screen.queryByText('Недавние')).not.toBeInTheDocument());
+  expect(screen.getByText('Закреплённые')).toBeInTheDocument();
+  const patch = fetchMock.mock.calls.find(
+    ([url, init]) =>
+      String(url) === '/api/chats/c1' &&
+      (init as RequestInit | undefined)?.method === 'PATCH',
+  );
+  expect(JSON.parse(String((patch?.[1] as RequestInit | undefined)?.body))).toEqual({
+    pinned: true,
+  });
 });

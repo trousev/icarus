@@ -84,6 +84,36 @@ async fn detail(state: AppState, id: Uuid) -> Value {
     body(response).await
 }
 
+async fn patch(state: AppState, id: Uuid, changes: Value) -> Response {
+    let request = Request::builder()
+        .method("PATCH")
+        .uri(format!("/api/chats/{id}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(changes.to_string()))
+        .unwrap();
+    call(state, request).await
+}
+
+async fn create_folder(state: AppState, request: Value) -> Response {
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/folders")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(request.to_string()))
+        .unwrap();
+    call(state, request).await
+}
+
+async fn folders(state: AppState) -> Vec<Value> {
+    let request = Request::builder()
+        .uri("/api/folders")
+        .body(Body::empty())
+        .unwrap();
+    let response = call(state, request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    body(response).await.as_array().unwrap().clone()
+}
+
 fn events(raw: &str) -> Vec<Value> {
     raw.lines()
         .filter_map(|line| line.strip_prefix("data: "))
@@ -559,4 +589,96 @@ async fn image_only_message_keeps_the_attachment(pool: sqlx::PgPool) {
     assert_eq!(files[0]["kind"], "image");
     assert_eq!(files[0]["name"], "dot.png");
     assert_eq!(messages[1]["text"], "echo:  [images:1]");
+}
+
+#[sqlx::test(migrations = false)]
+async fn folder_is_created_and_listed(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let response = create_folder(fixture.state.clone(), json!({"name": "Дизайн"})).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let folder = body(response).await;
+    assert_eq!(folder["name"], "Дизайн");
+
+    let list = folders(fixture.state.clone()).await;
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["id"], folder["id"]);
+    assert_eq!(list[0]["name"], "Дизайн");
+}
+
+#[sqlx::test(migrations = false)]
+async fn chat_moves_to_folder_and_unpins(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let id = create_id(fixture.state.clone(), "Чат").await;
+
+    let response = patch(fixture.state.clone(), id, json!({"pinned": true})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let chat = body(response).await;
+    assert_eq!(chat["pinned"], true);
+    assert_eq!(chat["folderId"], Value::Null);
+
+    let response = create_folder(
+        fixture.state.clone(),
+        json!({"name": "Дизайн", "chatId": id}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let folder = body(response).await;
+
+    let chat = &list(fixture.state.clone()).await[0];
+    assert_eq!(chat["folderId"], folder["id"]);
+    assert_eq!(chat["pinned"], false);
+
+    let response = patch(fixture.state.clone(), id, json!({"folderId": null})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let chat = body(response).await;
+    assert_eq!(chat["folderId"], Value::Null);
+    assert_eq!(chat["pinned"], false);
+}
+
+#[sqlx::test(migrations = false)]
+async fn foreign_folder_and_chat_are_not_touched(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let id = create_id(fixture.state.clone(), "Свой чат").await;
+    let bob = repo::find_or_create_user(&fixture.db, "bob", "Боб")
+        .await
+        .unwrap();
+    let folder = repo::create_folder(&fixture.db, bob.id, "Боб")
+        .await
+        .unwrap();
+
+    let response = patch(
+        fixture.state.clone(),
+        id,
+        json!({"folderId": folder.id.to_string()}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        list(fixture.state.clone()).await[0]["folderId"],
+        Value::Null
+    );
+
+    let request = with_user(
+        Request::builder()
+            .method("PATCH")
+            .uri(format!("/api/chats/{id}"))
+            .header(header::CONTENT_TYPE, "application/json"),
+        Some("bob"),
+    )
+    .body(Body::from(json!({"pinned": true}).to_string()))
+    .unwrap();
+    assert_eq!(
+        call(fixture.state.clone(), request).await.status(),
+        StatusCode::NOT_FOUND
+    );
+
+    assert!(folders(fixture.state.clone()).await.is_empty());
+    let request = with_user(Request::builder().uri("/api/folders"), Some("bob"))
+        .body(Body::empty())
+        .unwrap();
+    let response = call(fixture.state.clone(), request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let list = body(response).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["name"], "Боб");
 }

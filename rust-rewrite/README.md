@@ -38,9 +38,11 @@
 
 - `app_user` — человек: `id`, `external_id` (id из `x-icarus-user-id`, уникальный),
   `display_name`, `role` (`guest`/`user`/`admin`, по умолчанию `guest`), `created_at`.
-- `chat` — разговор: `id`, `owner_id` → `app_user` (`ON DELETE CASCADE`),
-  `conversation_id` (из `x-icarus-conversation-id`, уникальный), `pi_session_id` (уникальный),
-  `title`, `created_at`, `updated_at`.
+- `chat` — conversation: `id`, `owner_id` → `app_user` (`ON DELETE CASCADE`),
+  `conversation_id` (from `x-icarus-conversation-id`, unique), `pi_session_id` (unique),
+  `title`, `unread`, `folder_id` → `chat_folder` (`ON DELETE SET NULL`), `pinned`,
+  `created_at`, `updated_at`.
+- `chat_folder` — chat folder: `id`, `owner_id` → `app_user` (cascade), `name`, `created_at`.
 - `chat_message` — снапшот истории pi: `id bigserial`, `chat_id` → `chat` (`ON DELETE CASCADE`),
   `seq`, `role`, `payload jsonb`, `created_at`, уникальная пара `(chat_id, seq)`. Строки не
   дописываются, а заменяются целиком после каждого хода.
@@ -50,9 +52,10 @@
 - `service_setting` — настройки сервиса: `key` (pk), `value jsonb`, `updated_at`. Дефолты лимитов и
   watchdog засеяны миграцией.
 
-Запросы — в `crates/icarus/src/repo.rs`: найти/завести пользователя, создать чат, найти чат по
-`conversation_id`, список чатов владельца (свежие первыми), обновить заголовок и `updated_at`,
-заменить снапшот истории, запустить/тронуть/остановить инстанс pi, прочитать настройки.
+Queries live in `crates/icarus/src/repo.rs`: find or create a user, create a chat, find a chat by
+`conversation_id`, list the owner's chats (newest first), update the title and `updated_at`,
+pin a chat, move it into a folder, create and list folders, replace the history snapshot,
+start/touch/stop a pi instance, read settings.
 
 Миграции накатываются при старте: `db::connect` открывает `DatabaseConnection` и вызывает
 `Migrator::up`. Отдельного шага установки нет, повторный запуск ничего не применяет дважды.
@@ -189,6 +192,15 @@ Server messages (`crates/icarus/src/*.rs`) are not localized: the panel shows th
 внутри смонтированного `/sessions`; картинки уходят в pi как vision-вход, остальным
 в prompt добавляется путь вида `/sessions/uploads/<id>`. SVG и прочий активный контент
 отдаётся как файл, не inline.
+
+## Folders and pinning
+
+`GET /api/folders` lists the owner's folders alphabetically; `POST /api/folders` with
+`{name, chatId?}` creates a folder and moves a chat into it right away. `PATCH /api/chats/{id}`
+changes `title`, `pinned` and `folderId` (`null` removes the chat from its folder; a missing
+field leaves it alone). `GET /api/chats` includes `pinned` and `folderId`, and the panel groups
+chats into "Pinned", folders and "Recent". A chat can be moved through the `⋯` menu or dragged
+onto the target section. Moving a chat into a folder unpins it, as in the mockup.
 
 ## Docker-тюрьма
 

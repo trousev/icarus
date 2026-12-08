@@ -10,7 +10,9 @@ use sea_orm::{
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::entity::{app_user, chat, chat_attachment, chat_message, pi_instance, service_setting};
+use crate::entity::{
+    app_user, chat, chat_attachment, chat_folder, chat_message, pi_instance, service_setting,
+};
 
 /// Ключи настроек. Те же дефолты засеяла миграция `000003`.
 pub const MAX_INSTANCES_KEY: &str = "pi.max_instances";
@@ -85,8 +87,44 @@ pub async fn find_chat(db: &DatabaseConnection, id: Uuid) -> Result<Option<chat:
     chat::Entity::find_by_id(id).one(db).await
 }
 
-/// Разговоры владельца для «Недавних»: последний тронутый — сверху.
-pub async fn list_recent_chats(
+/// Create a chat folder.
+pub async fn create_folder(
+    db: &DatabaseConnection,
+    owner_id: Uuid,
+    name: &str,
+) -> Result<chat_folder::Model, DbErr> {
+    chat_folder::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        owner_id: Set(owner_id),
+        name: Set(name.to_owned()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+}
+
+/// The owner's folders in alphabetical order, as the panel shows them.
+pub async fn list_folders(
+    db: &DatabaseConnection,
+    owner_id: Uuid,
+) -> Result<Vec<chat_folder::Model>, DbErr> {
+    chat_folder::Entity::find()
+        .filter(chat_folder::Column::OwnerId.eq(owner_id))
+        .order_by_asc(chat_folder::Column::Name)
+        .all(db)
+        .await
+}
+
+pub async fn find_folder(
+    db: &DatabaseConnection,
+    id: Uuid,
+) -> Result<Option<chat_folder::Model>, DbErr> {
+    chat_folder::Entity::find_by_id(id).one(db).await
+}
+
+/// The owner's conversations: the most recently touched first. The panel groups
+/// them into "Pinned", folders and "Recent".
+pub async fn list_chats(
     db: &DatabaseConnection,
     owner_id: Uuid,
 ) -> Result<Vec<chat::Model>, DbErr> {
@@ -147,6 +185,40 @@ pub async fn update_chat_title(
         .into();
     chat.title = Set(title.map(str::to_owned));
     chat.updated_at = Set(Utc::now());
+    chat.update(db).await
+}
+
+/// Pin or unpin a chat. This does not change the "Recent" order.
+pub async fn set_chat_pinned(
+    db: &DatabaseConnection,
+    chat_id: Uuid,
+    pinned: bool,
+) -> Result<chat::Model, DbErr> {
+    let mut chat: chat::ActiveModel = chat::Entity::find_by_id(chat_id)
+        .one(db)
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("chat".to_owned()))?
+        .into();
+    chat.pinned = Set(pinned);
+    chat.update(db).await
+}
+
+/// Put a chat into a folder (or remove it from one). As in the mockup, moving a chat
+/// into a folder unpins it: pinned chats are shown in a separate section.
+pub async fn set_chat_folder(
+    db: &DatabaseConnection,
+    chat_id: Uuid,
+    folder_id: Option<Uuid>,
+) -> Result<chat::Model, DbErr> {
+    let mut chat: chat::ActiveModel = chat::Entity::find_by_id(chat_id)
+        .one(db)
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("chat".to_owned()))?
+        .into();
+    chat.folder_id = Set(folder_id);
+    if folder_id.is_some() {
+        chat.pinned = Set(false);
+    }
     chat.update(db).await
 }
 

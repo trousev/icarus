@@ -1,13 +1,28 @@
-import { useEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent, type RefObject } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent as ReactDragEvent,
+  type FormEvent,
+  type MouseEvent as ReactMouseEvent,
+  type RefObject,
+} from 'react';
 import {
   AttachIcon,
+  CheckIcon,
   ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   ChevronUpIcon,
+  DotsIcon,
   DownloadIcon,
   FileIcon,
+  FolderIcon,
+  FolderMinusIcon,
   MenuIcon,
+  PencilIcon,
+  PinIcon,
   PlusIcon,
   ReasonIcon,
   SendIcon,
@@ -19,12 +34,16 @@ import { formatBytes, formatTime, t, type MessageKey } from './i18n';
 import { renderMarkdown } from './markdown';
 import {
   createChat,
+  createFolder,
   getChat,
   listChats,
+  listFolders,
   markChatRead,
   streamMessage,
+  updateChat,
   uploadAttachments,
   type ChatAttachment,
+  type ChatFolder,
   type ChatMessage,
   type ChatSummary,
   type ChatTool,
@@ -50,9 +69,11 @@ function messageOf(cause: unknown): string {
 
 type DraftAttachment = { file: File; url: string };
 type LightboxState = { images: ChatAttachment[]; index: number };
+type ChatMenuState = { chatId: string; right: number; top: number; bottom: number };
 
 export default function App() {
   const [chats, setChats] = useState<ChatSummary[]>([]);
+  const [folders, setFolders] = useState<ChatFolder[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [draft, setDraft] = useState('');
@@ -65,6 +86,11 @@ export default function App() {
   const [collapsed, setCollapsed] = useState(false);
   const [drawer, setDrawer] = useState(false);
   const [mobile, setMobile] = useState(false);
+  const [menu, setMenu] = useState<ChatMenuState | null>(null);
+  const [pinnedCollapsed, setPinnedCollapsed] = useState(false);
+  const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set());
+  const [draggedChatId, setDraggedChatId] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<string | null>(null);
 
   const activeRef = useRef<string | null>(null);
   const loadRef = useRef(0);
@@ -83,9 +109,10 @@ export default function App() {
     const request = ++loadRef.current;
     (async () => {
       try {
-        const list = await listChats();
+        const [list, folderList] = await Promise.all([listChats(), listFolders()]);
         if (cancelled) return;
         setChats(list);
+        setFolders(folderList);
         if (list[0] === undefined) return;
         const chat = await getChat(list[0].id);
         if (cancelled || request !== loadRef.current) return;
@@ -208,6 +235,20 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    if (menu === null) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMenu(null);
+    };
+    const onResize = () => setMenu(null);
+    document.addEventListener('keydown', onKeyDown);
+    window.addEventListener('resize', onResize);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', onResize);
+    };
+  }, [menu]);
+
   async function openChat(id: string) {
     const request = ++loadRef.current;
     const wasUnread = chats.find((item) => item.id === id)?.unread ?? false;
@@ -241,6 +282,141 @@ export default function App() {
     setError(null);
     setDrawer(false);
     requestAnimationFrame(() => textareaRef.current?.focus());
+  }
+
+  function openMenu(event: ReactMouseEvent<HTMLButtonElement>, chat: ChatSummary) {
+    event.stopPropagation();
+    if (menu?.chatId === chat.id) {
+      setMenu(null);
+      return;
+    }
+    const rect = event.currentTarget.getBoundingClientRect();
+    setMenu({
+      chatId: chat.id,
+      right: Math.max(8, window.innerWidth - rect.right),
+      top: rect.bottom + 6,
+      bottom: window.innerHeight - rect.top + 6,
+    });
+  }
+
+  async function togglePin(chat: ChatSummary) {
+    setMenu(null);
+    try {
+      const updated = await updateChat(chat.id, { pinned: !chat.pinned });
+      setChats((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+    } catch (cause) {
+      setError(messageOf(cause));
+    }
+  }
+
+  async function moveToFolder(chat: ChatSummary, folder: ChatFolder) {
+    setMenu(null);
+    setCollapsedFolders((prev) => {
+      const next = new Set(prev);
+      next.delete(folder.id);
+      return next;
+    });
+    await patchChat(chat, { folderId: folder.id });
+  }
+
+  async function removeFromFolder(chat: ChatSummary) {
+    setMenu(null);
+    await patchChat(chat, { folderId: null });
+  }
+
+  async function renameChat(chat: ChatSummary, title: string) {
+    setMenu(null);
+    if (title.trim() === '' || title.trim() === chat.title) return;
+    await patchChat(chat, { title: title.trim() });
+  }
+
+  async function createChatFolder(chat: ChatSummary, name: string) {
+    setMenu(null);
+    try {
+      const folder = await createFolder(name.trim(), chat.id);
+      setFolders((prev) => [...prev, folder]);
+      setChats((prev) =>
+        prev.map((item) =>
+          item.id === chat.id ? { ...item, folderId: folder.id, pinned: false } : item,
+        ),
+      );
+      setCollapsedFolders((prev) => {
+        const next = new Set(prev);
+        next.delete(folder.id);
+        return next;
+      });
+    } catch (cause) {
+      setError(messageOf(cause));
+    }
+  }
+
+  async function patchChat(
+    chat: ChatSummary,
+    changes: { title?: string; pinned?: boolean; folderId?: string | null },
+  ) {
+    try {
+      const updated = await updateChat(chat.id, changes);
+      setChats((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+    } catch (cause) {
+      setError(messageOf(cause));
+    }
+  }
+
+  function toggleFolder(id: string) {
+    setCollapsedFolders((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function startChatDrag(event: ReactDragEvent<HTMLButtonElement>, chat: ChatSummary) {
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData('text/plain', chat.id);
+    setDraggedChatId(chat.id);
+  }
+
+  function endChatDrag() {
+    setDraggedChatId(null);
+    setDropTarget(null);
+  }
+
+  function allowChatDrop(event: ReactDragEvent<HTMLElement>, target: string) {
+    if (draggedChatId === null && !event.dataTransfer.types.includes('text/plain')) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'move';
+    setDropTarget(target);
+  }
+
+  function leaveChatDrop(event: ReactDragEvent<HTMLElement>, target: string) {
+    if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+    setDropTarget((prev) => (prev === target ? null : prev));
+  }
+
+  function dropChat(event: ReactDragEvent<HTMLElement>, target: string) {
+    event.preventDefault();
+    const id = event.dataTransfer.getData('text/plain') || draggedChatId;
+    setDraggedChatId(null);
+    setDropTarget(null);
+    if (id === null) return;
+    const chat = chats.find((item) => item.id === id);
+    if (chat === undefined) return;
+
+    if (target === 'pinned') {
+      if (!chat.pinned) void patchChat(chat, { pinned: true });
+      return;
+    }
+    if (target === 'recent') {
+      if (chat.pinned || chat.folderId) {
+        void patchChat(chat, { pinned: false, folderId: null });
+      }
+      return;
+    }
+    const folder = folders.find((item) => item.id === target);
+    if (folder !== undefined && (chat.folderId !== folder.id || chat.pinned)) {
+      void moveToFolder(chat, folder);
+    }
   }
 
   function addFiles(files: FileList | File[]) {
@@ -378,6 +554,28 @@ export default function App() {
     }
   }
 
+  const pinnedChats = chats.filter((chat) => chat.pinned);
+  const recentChats = chats.filter((chat) => !chat.pinned && !chat.folderId);
+  const sortedFolders = useMemo(
+    () => [...folders].sort((left, right) => left.name.localeCompare(right.name, 'ru')),
+    [folders],
+  );
+  const menuChat = menu === null ? undefined : chats.find((chat) => chat.id === menu.chatId);
+
+  const renderRow = (chat: ChatSummary) => (
+    <ChatRow
+      key={chat.id}
+      chat={chat}
+      active={chat.id === activeId}
+      menuOpen={menu?.chatId === chat.id}
+      dragging={draggedChatId === chat.id}
+      onOpen={() => void openChat(chat.id)}
+      onMenu={(event) => openMenu(event, chat)}
+      onDragStart={(event) => startChatDrag(event, chat)}
+      onDragEnd={endChatDrag}
+    />
+  );
+
   const appClass = ['app', collapsed ? 'nav-collapsed' : '', drawer ? 'drawer-open' : '']
     .filter(Boolean)
     .join(' ');
@@ -417,30 +615,67 @@ export default function App() {
           </button>
 
           <nav className="chat-nav" id="chatNav" aria-label={t('nav.history')}>
-            {chats.length > 0 && <div className="chat-group-label">{t('nav.recent')}</div>}
-            {chats.map((chat) => (
-              <div className="chat-row" key={chat.id} data-chat-id={chat.id}>
-                <button
-                  className={`chat-item${chat.id === activeId ? ' active' : ''}`}
-                  type="button"
-                  aria-current={chat.id === activeId ? 'page' : undefined}
-                  onClick={() => void openChat(chat.id)}
+            {(pinnedChats.length > 0 || draggedChatId !== null) && (
+              <section
+                className={`chat-section${dropTarget === 'pinned' ? ' drop-active' : ''}`}
+                onDragOver={(event) => allowChatDrop(event, 'pinned')}
+                onDragLeave={(event) => leaveChatDrop(event, 'pinned')}
+                onDrop={(event) => dropChat(event, 'pinned')}
+              >
+                <SectionHeader
+                  label={t('nav.pinned')}
+                  collapsed={pinnedCollapsed}
+                  onToggle={() => setPinnedCollapsed((value) => !value)}
+                  dropActive={dropTarget === 'pinned'}
+                />
+                {!pinnedCollapsed && pinnedChats.map(renderRow)}
+              </section>
+            )}
+
+            {sortedFolders.map((folder) => {
+              const folderChats = chats.filter(
+                (chat) => !chat.pinned && chat.folderId === folder.id,
+              );
+              const isCollapsed = collapsedFolders.has(folder.id);
+              return (
+                <section
+                  className={`chat-section${dropTarget === folder.id ? ' drop-active' : ''}`}
+                  key={folder.id}
+                  onDragOver={(event) => allowChatDrop(event, folder.id)}
+                  onDragLeave={(event) => leaveChatDrop(event, folder.id)}
+                  onDrop={(event) => dropChat(event, folder.id)}
                 >
-                  <span className="chat-lead" aria-hidden="true">
-                    <span
-                      className={`chat-dot${
-                        chat.working
-                          ? ' is-working'
-                          : chat.unread && chat.id !== activeId
-                            ? ' is-unread'
-                            : ''
-                      }`}
-                    />
-                  </span>
-                  <span className="chat-name od-truncate">{chat.title}</span>
-                </button>
-              </div>
-            ))}
+                  <SectionHeader
+                    label={folder.name}
+                    collapsed={isCollapsed}
+                    onToggle={() => toggleFolder(folder.id)}
+                    dropActive={dropTarget === folder.id}
+                  />
+                  {!isCollapsed &&
+                    (folderChats.length > 0 ? (
+                      folderChats.map(renderRow)
+                    ) : (
+                      <div className="folder-empty">{t('folder.empty')}</div>
+                    ))}
+                </section>
+              );
+            })}
+
+            {(recentChats.length > 0 || draggedChatId !== null) && (
+              <section
+                className={`chat-section${dropTarget === 'recent' ? ' drop-active' : ''}`}
+                onDragOver={(event) => allowChatDrop(event, 'recent')}
+                onDragLeave={(event) => leaveChatDrop(event, 'recent')}
+                onDrop={(event) => dropChat(event, 'recent')}
+              >
+                <div
+                  className={`chat-group-label${dropTarget === 'recent' ? ' drop-target' : ''}`}
+                >
+                  {t('nav.recent')}
+                </div>
+                {recentChats.map(renderRow)}
+              </section>
+            )}
           </nav>
 
           <div className="sidebar-foot">
@@ -565,6 +800,24 @@ export default function App() {
           </div>
         </main>
       </div>
+      {menu !== null && menuChat !== undefined && (
+        <>
+          <div className="chat-menu-scrim" onClick={() => setMenu(null)} />
+          <ChatMenu
+            chat={menuChat}
+            folders={sortedFolders}
+            right={menu.right}
+            top={menu.top}
+            bottom={menu.bottom}
+            above={menu.bottom < menu.top}
+            onPin={() => void togglePin(menuChat)}
+            onRename={(title) => void renameChat(menuChat, title)}
+            onMove={(folder) => void moveToFolder(menuChat, folder)}
+            onCreateFolder={(name) => void createChatFolder(menuChat, name)}
+            onRemoveFromFolder={() => void removeFromFolder(menuChat)}
+          />
+        </>
+      )}
       {lightbox !== null && (
         <Lightbox
           images={lightbox.images}
@@ -583,6 +836,259 @@ export default function App() {
         />
       )}
     </>
+  );
+}
+
+function SectionHeader({
+  label,
+  collapsed,
+  onToggle,
+  dropActive = false,
+}: {
+  label: string;
+  collapsed: boolean;
+  onToggle: () => void;
+  dropActive?: boolean;
+}) {
+  return (
+    <button
+      className={`chat-group-label section-toggle${collapsed ? ' collapsed' : ''}${
+        dropActive ? ' drop-target' : ''
+      }`}
+      type="button"
+      aria-expanded={!collapsed}
+      onClick={onToggle}
+    >
+      <span className="section-chevron" aria-hidden="true">
+        <ChevronRightIcon />
+      </span>
+      <span className="section-name">{label}</span>
+    </button>
+  );
+}
+
+function ChatRow({
+  chat,
+  active,
+  menuOpen,
+  dragging,
+  onOpen,
+  onMenu,
+  onDragStart,
+  onDragEnd,
+}: {
+  chat: ChatSummary;
+  active: boolean;
+  menuOpen: boolean;
+  dragging: boolean;
+  onOpen: () => void;
+  onMenu: (event: ReactMouseEvent<HTMLButtonElement>) => void;
+  onDragStart: (event: ReactDragEvent<HTMLButtonElement>) => void;
+  onDragEnd: () => void;
+}) {
+  const dot = chat.working
+    ? ' is-working'
+    : chat.unread && !active
+      ? ' is-unread'
+      : '';
+  return (
+    <div
+      className={`chat-row${menuOpen ? ' menu-open' : ''}${dragging ? ' dragging' : ''}`}
+      data-chat-id={chat.id}
+    >
+      <button
+        className={`chat-item${active ? ' active' : ''}`}
+        type="button"
+        draggable
+        aria-current={active ? 'page' : undefined}
+        onClick={onOpen}
+        onDragStart={onDragStart}
+        onDragEnd={onDragEnd}
+      >
+        <span className="chat-lead" aria-hidden="true">
+          <span className={`chat-dot${dot}`} />
+        </span>
+        <span className="chat-name od-truncate">{chat.title}</span>
+      </button>
+      <button
+        className="chat-more"
+        type="button"
+        aria-label={t('chat.actions', { name: chat.title })}
+        aria-haspopup="menu"
+        aria-expanded={menuOpen}
+        onClick={onMenu}
+      >
+        <DotsIcon />
+      </button>
+    </div>
+  );
+}
+
+type ChatMenuProps = {
+  chat: ChatSummary;
+  folders: ChatFolder[];
+  right: number;
+  top: number;
+  bottom: number;
+  above: boolean;
+  onPin: () => void;
+  onRename: (title: string) => void;
+  onMove: (folder: ChatFolder) => void;
+  onCreateFolder: (name: string) => void;
+  onRemoveFromFolder: () => void;
+};
+
+function ChatMenu({
+  chat,
+  folders,
+  right,
+  top,
+  bottom,
+  above,
+  onPin,
+  onRename,
+  onMove,
+  onCreateFolder,
+  onRemoveFromFolder,
+}: ChatMenuProps) {
+  const [submenu, setSubmenu] = useState(false);
+  const [mode, setMode] = useState<'menu' | 'rename' | 'create'>('menu');
+  const [title, setTitle] = useState(chat.title);
+  const [folderName, setFolderName] = useState('');
+
+  const style = { right, ...(above ? { bottom } : { top }) };
+
+  if (mode === 'rename') {
+    const submit = (event: FormEvent) => {
+      event.preventDefault();
+      onRename(title);
+    };
+    return (
+      <div className="chat-menu" role="menu" style={style}>
+        <form className="chat-rename" onSubmit={submit}>
+          <input
+            type="text"
+            value={title}
+            maxLength={80}
+            aria-label={t('chat.renameLabel')}
+            autoFocus
+            onChange={(event) => setTitle(event.target.value)}
+          />
+          <button type="submit">{t('chat.renameSubmit')}</button>
+        </form>
+      </div>
+    );
+  }
+
+  const submitFolder = (event: FormEvent) => {
+    event.preventDefault();
+    const name = folderName.trim();
+    if (name !== '') onCreateFolder(name);
+  };
+
+  return (
+    <div className="chat-menu" role="menu" style={style}>
+      <button
+        className="chat-menu-item"
+        type="button"
+        role="menuitem"
+        autoFocus
+        onClick={() => setMode('rename')}
+      >
+        <PencilIcon />
+        <span className="chat-menu-label">{t('chat.rename')}</span>
+      </button>
+      <button className="chat-menu-item" type="button" role="menuitem" onClick={onPin}>
+        <PinIcon />
+        <span className="chat-menu-label">
+          {chat.pinned ? t('chat.unpin') : t('chat.pin')}
+        </span>
+      </button>
+      <button
+        className="chat-menu-item has-sub"
+        type="button"
+        role="menuitem"
+        aria-haspopup="true"
+        aria-expanded={submenu}
+        onClick={() => {
+          setSubmenu((value) => !value);
+          setMode('menu');
+        }}
+      >
+        <FolderIcon />
+        <span className="chat-menu-label">{t('folder.move')}</span>
+        <span className="chat-menu-caret" aria-hidden="true">
+          <ChevronRightIcon />
+        </span>
+      </button>
+      {submenu && (
+        <div className="chat-menu-sub">
+          {mode === 'create' ? (
+            <form className="folder-create" onSubmit={submitFolder}>
+              <input
+                type="text"
+                value={folderName}
+                placeholder={t('folder.name')}
+                maxLength={60}
+                aria-label={t('folder.nameLabel')}
+                autoFocus
+                onChange={(event) => setFolderName(event.target.value)}
+              />
+              <button type="submit">{t('folder.createSubmit')}</button>
+            </form>
+          ) : (
+            <>
+              {folders.map((folder) => {
+                const current = chat.folderId === folder.id;
+                return (
+                  <button
+                    className={`chat-sub-item${current ? ' current' : ''}`}
+                    type="button"
+                    role="menuitem"
+                    key={folder.id}
+                    aria-current={current ? 'true' : undefined}
+                    onClick={() => onMove(folder)}
+                  >
+                    <span className="chat-sub-icon" aria-hidden="true">
+                      <FolderIcon />
+                    </span>
+                    <span className="chat-sub-name">{folder.name}</span>
+                    {current && (
+                      <span className="chat-sub-check" aria-hidden="true">
+                        <CheckIcon />
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+              {folders.length > 0 && <div className="chat-sub-sep" />}
+              <button
+                className="chat-sub-item create"
+                type="button"
+                role="menuitem"
+                onClick={() => setMode('create')}
+              >
+                <span className="chat-sub-icon" aria-hidden="true">
+                  <PlusIcon />
+                </span>
+                <span className="chat-sub-name">{t('folder.create')}</span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
+      {chat.folderId && (
+        <button
+          className="chat-menu-item"
+          type="button"
+          role="menuitem"
+          onClick={onRemoveFromFolder}
+        >
+          <FolderMinusIcon />
+          <span className="chat-menu-label">{t('folder.remove')}</span>
+        </button>
+      )}
+    </div>
   );
 }
 

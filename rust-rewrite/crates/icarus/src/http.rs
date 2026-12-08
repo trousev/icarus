@@ -25,7 +25,14 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/chats", get(chat_api::list).post(chat_api::create))
-        .route("/api/chats/{id}", get(chat_api::detail))
+        .route(
+            "/api/chats/{id}",
+            get(chat_api::detail).patch(chat_api::update),
+        )
+        .route(
+            "/api/folders",
+            get(chat_api::folders).post(chat_api::create_folder),
+        )
         .route("/api/chats/{id}/read", post(chat_api::mark_read))
         .route(
             "/api/chats/{id}/attachments",
