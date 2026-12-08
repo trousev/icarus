@@ -334,3 +334,54 @@ async fn no_header_and_no_dev_user_is_401(pool: sqlx::PgPool) {
     assert_eq!(named.status(), StatusCode::OK);
     assert!(body(named).await.as_array().unwrap().is_empty());
 }
+
+#[sqlx::test(migrations = false)]
+async fn thinking_and_tools_are_grouped_into_one_assistant_turn(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let id = create_id(fixture.state.clone(), "Инструменты").await;
+
+    let response = send(fixture.state.clone(), id, "[[tools]] покажи файлы").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let events = events(&text(response).await);
+
+    let thinking: String = events
+        .iter()
+        .filter(|event| event["type"] == "thinking_delta")
+        .filter_map(|event| event["text"].as_str())
+        .collect();
+    assert_eq!(thinking, "Надо посмотреть файл.");
+
+    let start = events
+        .iter()
+        .find(|event| event["type"] == "tool_start")
+        .unwrap();
+    assert_eq!(start["name"], "bash");
+    assert_eq!(start["arg"], "ls -la");
+
+    let end = events
+        .iter()
+        .find(|event| event["type"] == "tool_end")
+        .unwrap();
+    assert_eq!(end["id"], start["id"]);
+    assert_eq!(end["result"], "file.txt");
+    assert_eq!(end["is_error"], false);
+
+    let chat = detail(fixture.state.clone(), id).await;
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2, "ход — одна реплика ассистента");
+    assert_eq!(messages[0]["role"], "user");
+    let assistant = &messages[1];
+    assert_eq!(assistant["text"], "Готово: file.txt.");
+    assert_eq!(
+        assistant["thinking"],
+        "Надо посмотреть файл.\n\nСейчас проверю."
+    );
+    assert!(assistant["thinkingSeconds"].as_u64().unwrap() >= 1);
+    let tools = assistant["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "bash");
+    assert_eq!(tools[0]["arg"], "ls -la");
+    assert_eq!(tools[0]["status"], "ok");
+    assert_eq!(tools[0]["result"], "file.txt");
+    assert!(tools[0]["error"].is_null());
+}

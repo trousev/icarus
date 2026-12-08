@@ -3,7 +3,7 @@
 //! Пока живёт один локальный человек: панель не спрашивает, кто он. Это единственное
 //! место, где панель касается базы напрямую; историю по-прежнему пишет `pi::run_turn`.
 
-use std::convert::Infallible;
+use std::{collections::HashMap, convert::Infallible};
 
 use axum::{
     Json,
@@ -14,10 +14,10 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
     },
 };
-use icarus_core::{ChatDetail, ChatMessage, ChatSummary};
+use icarus_core::{ChatDetail, ChatMessage, ChatSummary, ChatTool};
 use sea_orm::DbErr;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::sync::{OwnedMutexGuard, mpsc};
 use tokio_stream::{StreamExt, wrappers::UnboundedReceiverStream};
 use uuid::Uuid;
@@ -25,7 +25,7 @@ use uuid::Uuid;
 use crate::{
     entity::{app_user, chat, chat_message},
     http::AppState,
-    pi::PiSession,
+    pi::{PiSession, TurnEvent, content_text, shorten, tool_arg},
     repo,
 };
 
@@ -89,7 +89,7 @@ pub async fn detail(
     Ok(Json(ChatDetail {
         id: chat.id.to_string(),
         title: title_of_chat(&chat),
-        messages: rows.iter().filter_map(message).collect(),
+        messages: history(&rows),
     }))
 }
 
@@ -142,10 +142,24 @@ fn stream(
         let _turn = turn;
         let deltas = tx.clone();
         let result = session
-            .run_turn(&state.db, &prompt, |delta| {
-                let _ = deltas.send(ChatEvent::Delta {
-                    text: delta.to_owned(),
-                });
+            .run_turn(&state.db, &prompt, |event| {
+                let event = match event {
+                    TurnEvent::Text(text) => ChatEvent::Delta { text },
+                    TurnEvent::Thinking(text) => ChatEvent::ThinkingDelta { text },
+                    TurnEvent::ToolStart { id, name, arg } => {
+                        ChatEvent::ToolStart { id, name, arg }
+                    }
+                    TurnEvent::ToolEnd {
+                        id,
+                        result,
+                        is_error,
+                    } => ChatEvent::ToolEnd {
+                        id,
+                        result,
+                        is_error,
+                    },
+                };
+                let _ = deltas.send(event);
             })
             .await;
         let event = match result {
@@ -185,25 +199,182 @@ fn title_of_chat(chat: &chat::Model) -> String {
         .to_owned()
 }
 
-/// Реплика для панели: только user/assistant с непустым текстом, без system и tool.
-fn message(row: &chat_message::Model) -> Option<ChatMessage> {
-    let role = row.role.as_str();
-    if role != "user" && role != "assistant" {
-        return None;
+/// Собрать ленту из снапшота pi: каждый ход — одна реплика ассистента с
+/// размышлениями и вызовами инструментов, а не пачка отдельных сообщений.
+fn history(rows: &[chat_message::Model]) -> Vec<ChatMessage> {
+    let mut messages = Vec::new();
+    let mut turn: Option<Turn> = None;
+    for row in rows {
+        match row.role.as_str() {
+            "user" => {
+                flush(&mut messages, turn.take());
+                let text = content_text(&row.payload["content"]);
+                if !text.is_empty() {
+                    messages.push(ChatMessage {
+                        role: "user".to_owned(),
+                        text,
+                        ts: timestamp(row),
+                        thinking: None,
+                        thinking_seconds: None,
+                        tools: Vec::new(),
+                    });
+                }
+            }
+            "assistant" => {
+                let ts = timestamp(row);
+                turn.get_or_insert_with(|| Turn::new(ts))
+                    .add_assistant(row, ts);
+            }
+            "toolResult" => {
+                if let Some(turn) = turn.as_mut() {
+                    turn.add_tool_result(row, timestamp(row));
+                }
+            }
+            _ => {}
+        }
     }
-    let text = text_of(&row.payload["content"]);
-    if text.is_empty() {
-        return None;
+    flush(&mut messages, turn);
+    messages
+}
+
+/// Один ход между репликами пользователя.
+struct Turn {
+    first_ts: i64,
+    last_ts: i64,
+    /// Тексты отдельных assistant-сообщений; последний — финальный ответ.
+    texts: Vec<String>,
+    /// Настоящие thinking-части от модели.
+    thoughts: Vec<String>,
+    tools: Vec<ChatTool>,
+    tool_index: HashMap<String, usize>,
+}
+
+impl Turn {
+    fn new(ts: i64) -> Self {
+        Self {
+            first_ts: ts,
+            last_ts: ts,
+            texts: Vec::new(),
+            thoughts: Vec::new(),
+            tools: Vec::new(),
+            tool_index: HashMap::new(),
+        }
     }
-    let timestamp = row.payload["timestamp"]
+
+    fn touch(&mut self, ts: i64) {
+        self.first_ts = self.first_ts.min(ts);
+        self.last_ts = self.last_ts.max(ts);
+    }
+
+    fn add_assistant(&mut self, row: &chat_message::Model, ts: i64) {
+        self.touch(ts);
+        let Some(parts) = row.payload["content"].as_array() else {
+            return;
+        };
+        let mut text = String::new();
+        for part in parts {
+            match part["type"].as_str() {
+                Some("text") => {
+                    if let Some(value) = part["text"].as_str() {
+                        text.push_str(value);
+                    }
+                }
+                Some("thinking") => {
+                    if let Some(value) = part["thinking"].as_str() {
+                        self.thoughts.push(value.to_owned());
+                    }
+                }
+                Some("toolCall") => {
+                    let id = part["id"].as_str().unwrap_or_default();
+                    if id.is_empty() {
+                        continue;
+                    }
+                    let name = part["name"].as_str().unwrap_or("tool").to_owned();
+                    let arg = tool_arg(&name, &part["arguments"]);
+                    self.tool_index.insert(id.to_owned(), self.tools.len());
+                    self.tools.push(ChatTool {
+                        id: id.to_owned(),
+                        name,
+                        arg,
+                        status: "running".to_owned(),
+                        result: None,
+                        error: None,
+                    });
+                }
+                _ => {}
+            }
+        }
+        if !text.trim().is_empty() {
+            self.texts.push(text);
+        }
+    }
+
+    fn add_tool_result(&mut self, row: &chat_message::Model, ts: i64) {
+        self.touch(ts);
+        let id = row.payload["toolCallId"].as_str().unwrap_or_default();
+        let Some(&index) = self.tool_index.get(id) else {
+            return;
+        };
+        let text = content_text(&row.payload["content"]);
+        let is_error = row.payload["isError"].as_bool().unwrap_or(false);
+        let tool = &mut self.tools[index];
+        tool.status = if is_error { "error" } else { "ok" }.to_owned();
+        if is_error {
+            tool.error = Some(if text.trim().is_empty() {
+                "ошибка".to_owned()
+            } else {
+                shorten(&text, 4000)
+            });
+        } else {
+            tool.result = (!text.trim().is_empty()).then(|| shorten(&text, 4000));
+        }
+    }
+}
+
+fn flush(messages: &mut Vec<ChatMessage>, turn: Option<Turn>) {
+    let Some(mut turn) = turn else {
+        return;
+    };
+    if turn.texts.is_empty() && turn.thoughts.is_empty() && turn.tools.is_empty() {
+        return;
+    }
+    // Финальный ответ — текст последнего assistant-сообщения; всё, что было
+    // до него, — комментарии по ходу инструментов, их прячем в thinking.
+    let final_text = turn.texts.pop().unwrap_or_default();
+    let mut thinking_parts = turn.thoughts;
+    if !turn.texts.is_empty() {
+        thinking_parts.push(turn.texts.join("\n\n"));
+    }
+    let thinking = thinking_parts
+        .into_iter()
+        .filter(|text| !text.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let thinking = (!thinking.is_empty()).then_some(thinking);
+    let thinking_seconds = thinking
+        .as_ref()
+        .map(|_| ((turn.last_ts - turn.first_ts) / 1000).max(1) as u32);
+    for tool in &mut turn.tools {
+        if tool.status == "running" {
+            tool.status = "error".to_owned();
+            tool.error = Some("инструмент не завершился".to_owned());
+        }
+    }
+    messages.push(ChatMessage {
+        role: "assistant".to_owned(),
+        text: final_text,
+        ts: turn.first_ts,
+        thinking,
+        thinking_seconds,
+        tools: turn.tools,
+    });
+}
+
+fn timestamp(row: &chat_message::Model) -> i64 {
+    row.payload["timestamp"]
         .as_i64()
         .map(normalize_timestamp)
-        .unwrap_or_else(|| row.created_at.timestamp_millis());
-    Some(ChatMessage {
-        role: role.to_owned(),
-        text,
-        ts: timestamp,
-    })
+        .unwrap_or_else(|| row.created_at.timestamp_millis())
 }
 
 /// pi может отдать секунды вместо миллисекунд — приводим к миллисекундам.
@@ -212,18 +383,6 @@ fn normalize_timestamp(timestamp: i64) -> i64 {
         timestamp * 1000
     } else {
         timestamp
-    }
-}
-
-/// Содержимое сообщения pi: строка или массив частей (у частей берём `text`).
-fn text_of(content: &Value) -> String {
-    match content {
-        Value::String(text) => text.clone(),
-        Value::Array(parts) => parts
-            .iter()
-            .filter_map(|part| part["text"].as_str())
-            .collect(),
-        _ => String::new(),
     }
 }
 
@@ -274,9 +433,26 @@ async fn chat_or_404(state: &AppState, id: Uuid, owner_id: Uuid) -> Result<chat:
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ChatEvent {
-    Delta { text: String },
+    Delta {
+        text: String,
+    },
+    ThinkingDelta {
+        text: String,
+    },
+    ToolStart {
+        id: String,
+        name: String,
+        arg: String,
+    },
+    ToolEnd {
+        id: String,
+        result: String,
+        is_error: bool,
+    },
     Done,
-    Error { message: String },
+    Error {
+        message: String,
+    },
 }
 
 pub struct ApiError {

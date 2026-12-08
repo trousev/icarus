@@ -34,10 +34,31 @@ pub struct ChatDetail {
 
 /// Одна реплика в ленте. `ts` — миллисекунды Unix.
 #[derive(Debug, Serialize, TS)]
-#[ts(export)]
+#[ts(export, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct ChatMessage {
     pub role: String,
     pub text: String,
     #[ts(type = "number")]
     pub ts: i64,
+    /// Размышления модели за ход; показываются свёрнутой группой.
+    pub thinking: Option<String>,
+    /// Сколько длился ход до последнего токена; только для подписи у thinking.
+    pub thinking_seconds: Option<u32>,
+    /// Вызовы инструментов за ход: имя, аргумент, результат.
+    pub tools: Vec<ChatTool>,
+}
+
+/// Вызов инструмента внутри хода.
+#[derive(Debug, Serialize, TS)]
+#[ts(export, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
+pub struct ChatTool {
+    pub id: String,
+    pub name: String,
+    pub arg: String,
+    /// `running`, `ok` или `error`.
+    pub status: String,
+    pub result: Option<String>,
+    pub error: Option<String>,
 }

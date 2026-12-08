@@ -112,3 +112,75 @@ test('создаёт чат по первой реплике и показыва
   await waitFor(() => expect(screen.getByRole('button', { name: 'Отправить сообщение' })).toBeDisabled());
   expect(screen.getByRole('button', { name: 'привет' })).toBeInTheDocument();
 });
+
+test('складывает thinking и инструменты в одну реплику', async () => {
+  const chats: { id: string; title: string }[] = [];
+  const now = Date.UTC(2026, 0, 1, 20, 19);
+  route((url, init) => {
+    if (url === '/api/chats' && init?.method === 'POST') {
+      chats.push({ id: 'c1', title: 'Инструменты' });
+      return json(chats[0], 201);
+    }
+    if (url === '/api/chats') return json(chats);
+    if (url === '/api/chats/c1/messages') {
+      return sse(
+        'data: {"type":"thinking_delta","text":"Надо посмотреть."}\n\n' +
+          'data: {"type":"delta","text":"Сейчас проверю."}\n\n' +
+          'data: {"type":"tool_start","id":"t1","name":"bash","arg":"ls -la"}\n\n' +
+          'data: {"type":"tool_end","id":"t1","result":"file.txt","is_error":false}\n\n' +
+          'data: {"type":"delta","text":"Готово."}\n\n' +
+          'data: {"type":"done"}\n\n',
+      );
+    }
+    if (url === '/api/chats/c1') {
+      return json({
+        id: 'c1',
+        title: 'Инструменты',
+        messages: [
+          {
+            role: 'user',
+            text: 'проверь',
+            ts: now,
+            thinking: null,
+            thinkingSeconds: null,
+            tools: [],
+          },
+          {
+            role: 'assistant',
+            text: 'Готово.',
+            ts: now + 1000,
+            thinking: 'Надо посмотреть.\n\nСейчас проверю.',
+            thinkingSeconds: 2,
+            tools: [
+              {
+                id: 't1',
+                name: 'bash',
+                arg: 'ls -la',
+                status: 'ok',
+                result: 'file.txt',
+                error: null,
+              },
+            ],
+          },
+        ],
+      });
+    }
+    throw new Error(`неожиданный запрос ${url}`);
+  });
+  render(<App />);
+
+  await screen.findByRole('heading', { name: 'Чем помочь сегодня?' });
+  fireEvent.change(screen.getByPlaceholderText(PLACEHOLDER), { target: { value: 'проверь' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Отправить сообщение' }));
+
+  expect(await screen.findByText('Размышляю')).toBeInTheDocument();
+  expect(screen.getByText('bash')).toBeInTheDocument();
+  expect(screen.getByText('ls -la')).toBeInTheDocument();
+  expect(screen.getByText('2 с')).toBeInTheDocument();
+  expect(document.querySelector('.tool-call-body')?.textContent).toBe(
+    'Надо посмотреть.\n\nСейчас проверю.',
+  );
+  await waitFor(() =>
+    expect(document.querySelector('.msg.assistant .msg-body')?.textContent).toBe('Готово.'),
+  );
+});

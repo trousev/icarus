@@ -6,6 +6,7 @@ import type { ChatSummary } from './bindings/ChatSummary';
 export type { ChatDetail } from './bindings/ChatDetail';
 export type { ChatMessage } from './bindings/ChatMessage';
 export type { ChatSummary } from './bindings/ChatSummary';
+export type { ChatTool } from './bindings/ChatTool';
 
 export async function listChats(): Promise<ChatSummary[]> {
   return request<ChatSummary[]>('/api/chats');
@@ -23,16 +24,19 @@ export async function getChat(id: string): Promise<ChatDetail> {
   return request<ChatDetail>(`/api/chats/${id}`);
 }
 
-type StreamEvent =
+export type StreamEvent =
   | { type: 'delta'; text: string }
+  | { type: 'thinking_delta'; text: string }
+  | { type: 'tool_start'; id: string; name: string; arg: string }
+  | { type: 'tool_end'; id: string; result: string; is_error: boolean }
   | { type: 'done' }
   | { type: 'error'; message: string };
 
-/// Один ход pi: дельты уходят в `onDelta`, конец — возврат, ошибка — исключение.
+/// Один ход pi: события уходят в `onEvent`, конец — возврат, ошибка — исключение.
 export async function streamMessage(
   chatId: string,
   text: string,
-  onDelta: (delta: string) => void,
+  onEvent: (event: StreamEvent) => void,
 ): Promise<void> {
   const response = await fetch(`/api/chats/${chatId}/messages`, {
     method: 'POST',
@@ -57,9 +61,9 @@ export async function streamMessage(
         const line = rawLine.replace(/\r$/, '');
         if (!line.startsWith('data: ')) continue;
         const event = JSON.parse(line.slice('data: '.length)) as StreamEvent;
-        if (event.type === 'delta') onDelta(event.text);
-        else if (event.type === 'error') throw new Error(event.message);
-        else return;
+        if (event.type === 'error') throw new Error(event.message);
+        if (event.type === 'done') return;
+        onEvent(event);
       }
       boundary = buffer.indexOf('\n\n');
     }

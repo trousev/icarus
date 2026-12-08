@@ -1,5 +1,15 @@
 import { useEffect, useRef, useState, type RefObject } from 'react';
-import { ChevronLeftIcon, ChevronUpIcon, MenuIcon, PlusIcon, SendIcon } from './Icons';
+import {
+  ChevronDownIcon,
+  ChevronLeftIcon,
+  ChevronUpIcon,
+  MenuIcon,
+  PlusIcon,
+  ReasonIcon,
+  SendIcon,
+  SpinnerIcon,
+  XIcon,
+} from './Icons';
 import { IcarusDefs, IcarusMark } from './Logo';
 import {
   createChat,
@@ -8,6 +18,8 @@ import {
   streamMessage,
   type ChatMessage,
   type ChatSummary,
+  type ChatTool,
+  type StreamEvent,
 } from './api';
 
 const SUGGESTIONS = [
@@ -155,25 +167,19 @@ export default function App() {
         setMessages([]);
       }
       const id: string = chatId;
-      setMessages((prev) => [...prev, { role: 'user', text, ts: Date.now() }]);
+      setMessages((prev) => [
+        ...prev,
+        { role: 'user', text, ts: Date.now(), thinking: null, thinkingSeconds: null, tools: [] },
+      ]);
       setDraft('');
       setPendingChatId(id);
       requestAnimationFrame(() => textareaRef.current?.focus());
 
       let finished = false;
       try {
-        await streamMessage(id, text, (delta) => {
+        await streamMessage(id, text, (event) => {
           if (activeRef.current !== id) return;
-          setMessages((prev) => {
-            const next = [...prev];
-            const last = next[next.length - 1];
-            if (last !== undefined && last.role === 'assistant') {
-              next[next.length - 1] = { ...last, text: last.text + delta };
-            } else {
-              next.push({ role: 'assistant', text: delta, ts: Date.now() });
-            }
-            return next;
-          });
+          setMessages((prev) => applyStreamEvent(prev, event));
         });
         finished = true;
       } catch (cause) {
@@ -414,8 +420,82 @@ function Composer({
   );
 }
 
+/// Стрим приходит не одним текстом: thinking и вызовы инструментов складываются
+/// в одну реплику ассистента. Текст, накопленный до tool_start, — комментарий
+/// к инструменту, поэтому уезжает в thinking.
+function applyStreamEvent(prev: ChatMessage[], event: StreamEvent): ChatMessage[] {
+  const next = [...prev];
+  let index = next.length - 1;
+  if (next[index]?.role !== 'assistant') {
+    next.push({
+      role: 'assistant',
+      text: '',
+      ts: Date.now(),
+      thinking: null,
+      thinkingSeconds: null,
+      tools: [],
+    });
+    index = next.length - 1;
+  }
+  const message = next[index];
+  if (message === undefined) return prev;
+
+  if (event.type === 'delta') {
+    next[index] = { ...message, text: message.text + event.text };
+  } else if (event.type === 'thinking_delta') {
+    next[index] = { ...message, thinking: (message.thinking ?? '') + event.text };
+  } else if (event.type === 'tool_start') {
+    const thinking =
+      [message.thinking, message.text]
+        .filter((part): part is string => part !== null && part.trim() !== '')
+        .join('\n\n') || null;
+    next[index] = {
+      ...message,
+      text: '',
+      thinking,
+      tools: [
+        ...message.tools,
+        {
+          id: event.id,
+          name: event.name,
+          arg: event.arg,
+          status: 'running',
+          result: null,
+          error: null,
+        },
+      ],
+    };
+  } else if (event.type === 'tool_end') {
+    const value = event.result === '' ? null : event.result;
+    next[index] = {
+      ...message,
+      tools: message.tools.map((tool) =>
+        tool.id === event.id
+          ? {
+              ...tool,
+              status: event.is_error ? 'error' : 'ok',
+              result: event.is_error ? null : value,
+              error: event.is_error ? (value ?? 'ошибка') : null,
+            }
+          : tool,
+      ),
+    };
+  }
+  return next;
+}
+
+function plural(count: number, one: string, few: string, many: string): string {
+  const mod10 = count % 10;
+  const mod100 = count % 100;
+  if (mod10 === 1 && mod100 !== 11) return one;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 10 || mod100 >= 20)) return few;
+  return many;
+}
+
 function Message({ message }: { message: ChatMessage }) {
   const user = message.role === 'user';
+  const tools = message.tools ?? [];
+  const thinking = message.thinking ?? null;
   return (
     <article className={user ? 'msg user' : 'msg assistant'}>
       <div className="msg-head">
@@ -427,8 +507,88 @@ function Message({ message }: { message: ChatMessage }) {
         <span className="msg-name">{user ? 'Вы' : 'Icarus'}</span>
         <span className="msg-time">{formatTime(message.ts)}</span>
       </div>
-      <div className="msg-body">{message.text}</div>
+      {!user && (thinking !== null || tools.length > 0) && (
+        <ToolGroup thinking={thinking} thinkingSeconds={message.thinkingSeconds} tools={tools} />
+      )}
+      {message.text !== '' && <div className="msg-body">{message.text}</div>}
     </article>
+  );
+}
+
+function ToolGroup({
+  thinking,
+  thinkingSeconds,
+  tools,
+}: {
+  thinking: string | null;
+  thinkingSeconds: number | null;
+  tools: ChatTool[];
+}) {
+  const running = tools.some((tool) => tool.status === 'running');
+  const entries: ChatTool[] = [];
+  if (thinking !== null) {
+    entries.push({
+      id: 'thinking',
+      name: 'thinking',
+      arg: thinkingSeconds === null ? '' : `${thinkingSeconds} с`,
+      status: 'ok',
+      result: thinking,
+      error: null,
+    });
+  }
+  entries.push(...tools);
+  const count = tools.length;
+  const counts =
+    count > 0 ? `${count} ${plural(count, 'инструмент', 'инструмента', 'инструментов')}` : '';
+
+  return (
+    <details className="tool-group">
+      <summary className="tool-group-head">
+        <span className="tool-group-ic">
+          <ReasonIcon />
+        </span>
+        <span className="tool-group-title">{running ? 'Размышляю…' : 'Размышляю'}</span>
+        {counts !== '' && <span className="tool-group-count">{counts}</span>}
+        <span className="tool-group-chev">
+          <ChevronDownIcon />
+        </span>
+      </summary>
+      <div className="tool-group-list">
+        {entries.map((tool) => (
+          <ToolRow key={tool.id} tool={tool} />
+        ))}
+      </div>
+    </details>
+  );
+}
+
+function ToolRow({ tool }: { tool: ChatTool }) {
+  const running = tool.status === 'running';
+  const failed = tool.status === 'error' || tool.error !== null;
+  const hasDetail = tool.result !== null || tool.error !== null;
+  return (
+    <details className={`tool-call${failed ? ' is-error' : running ? '' : ' is-ok'}`}>
+      <summary>
+        {failed && (
+          <span className="tool-call-ic is-error" aria-label="Ошибка">
+            <XIcon />
+          </span>
+        )}
+        {running && (
+          <span className="tool-call-ic is-running" aria-label="Выполняется">
+            <SpinnerIcon />
+          </span>
+        )}
+        <span className="tool-call-name">{tool.name}</span>
+        <span className="tool-call-arg">{tool.arg}</span>
+        {hasDetail && (
+          <span className="tool-call-chev">
+            <ChevronDownIcon />
+          </span>
+        )}
+      </summary>
+      {hasDetail && <div className="tool-call-body">{tool.result ?? tool.error}</div>}
+    </details>
   );
 }
 
