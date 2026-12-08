@@ -3,6 +3,7 @@
 import type { ChatAttachment } from './bindings/ChatAttachment';
 import type { ChatDetail } from './bindings/ChatDetail';
 import type { ChatSummary } from './bindings/ChatSummary';
+import { t } from './i18n';
 
 export type { ChatAttachment } from './bindings/ChatAttachment';
 export type { ChatDetail } from './bindings/ChatDetail';
@@ -66,7 +67,7 @@ export async function streamMessage(
     body: JSON.stringify({ text, attachmentIds }),
   });
   if (!response.ok) throw new Error(await errorMessage(response));
-  if (response.body === null) throw new Error('сервер не отдал поток ответа');
+  if (response.body === null) throw new Error(t('error.noStream'));
 
   const reader = response.body.getReader();
   const decoder = new TextDecoder();

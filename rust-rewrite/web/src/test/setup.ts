@@ -2,6 +2,11 @@
 import '@testing-library/jest-dom';
 import { ReadableStream } from 'node:stream/web';
 import { TextDecoder, TextEncoder } from 'node:util';
+import { setLocale } from '../i18n';
+
+// Panel tests assert Russian texts, so the language is pinned instead of coming from
+// `navigator.language` (en-US in jsdom) and does not flip when locales are added.
+setLocale('ru');
 
 // jsdom без визуального режима: панель использует matchMedia и rAF только для удобства.
 if (typeof window.matchMedia !== 'function') {

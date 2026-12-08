@@ -158,6 +158,26 @@ panel:
 `panel.devUser` — кого считать вошедшим, только если заголовка нет вообще. Без заголовка и без
 `devUser` панель отвечает 401. В проде используется `config.yaml` без `devUser`.
 
+## Localization
+
+Panel texts live outside the components, in `web/src/locales/<language>.ts`: flat keys
+(`nav.newChat`) and `{name}` parameters. `web/src/i18n.ts` provides `t('key', { params })`,
+plurals via `Intl.PluralRules`, and size/time formatting for the locale. The language is picked
+at load: `?lang=en`, else `navigator.language`, else Russian; the same module sets `<html lang>`
+and the tab title.
+
+`LOCALES` holds a single locale for now — Russian, because nothing is translated yet. To add one:
+
+1. copy `web/src/locales/ru.ts` to `web/src/locales/<language>.ts`, translate the values and
+   declare `export const en: Messages = { … }` (the type comes from `i18n.ts`);
+2. add it to `LOCALES` in `web/src/i18n.ts`.
+
+`Messages` mirrors the Russian keys and plural forms: a missing or extra key does not compile,
+`tsc` names it. Plurals are CLDR forms (`one`, `few`, `many`, `other`), and each language needs
+its own set: Russian `one`/`few`/`many`, English `one`/`other`.
+
+Server messages (`crates/icarus/src/*.rs`) are not localized: the panel shows them as is.
+
 ## Статусы и вложения
 
 `GET /api/chats` отдаёт `unread` (есть неоткрытый ответ) и `working` (в чате идёт ход pi).

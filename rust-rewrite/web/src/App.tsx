@@ -15,6 +15,7 @@ import {
   XIcon,
 } from './Icons';
 import { IcarusDefs, IcarusMark } from './Logo';
+import { formatBytes, formatTime, t, type MessageKey } from './i18n';
 import { renderMarkdown } from './markdown';
 import {
   createChat,
@@ -30,46 +31,21 @@ import {
   type StreamEvent,
 } from './api';
 
-const SUGGESTIONS = [
-  {
-    title: 'Собери палитру для тёплой тёмной темы',
-    sub: 'Тёмный фон и один акцент',
-  },
-  {
-    title: 'Предложи минимальный набор компонентов',
-    sub: 'Для интерфейса чата',
-  },
-  {
-    title: 'Как описать голос Icarus',
-    sub: 'Тон, лексика и примеры',
-  },
+const SUGGESTIONS: { title: MessageKey; sub: MessageKey }[] = [
+  { title: 'welcome.palette', sub: 'welcome.paletteHint' },
+  { title: 'welcome.components', sub: 'welcome.componentsHint' },
+  { title: 'welcome.voice', sub: 'welcome.voiceHint' },
 ];
 
 /// Заголовок «Недавних» — те же 34 знака и многоточие, что в прототипе.
 function makeTitle(text: string): string {
   let clean = text.replace(/\s+/g, ' ').trim();
   if (clean.length > 34) clean = clean.slice(0, 34).replace(/[\s,.:;!?—-]+$/, '') + '…';
-  return clean || 'Новый чат';
-}
-
-function formatTime(ts: number): string {
-  return new Date(ts).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+  return clean || t('chat.untitled');
 }
 
 function messageOf(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
-}
-
-function formatBytes(bytes: number): string {
-  if (!bytes) return '0 Б';
-  const units = ['Б', 'КБ', 'МБ', 'ГБ'];
-  let value = bytes;
-  let index = 0;
-  while (value >= 1024 && index < units.length - 1) {
-    value /= 1024;
-    index += 1;
-  }
-  return `${index === 0 ? String(value) : value.toFixed(value < 10 ? 1 : 0)} ${units[index]}`;
 }
 
 type DraftAttachment = { file: File; url: string };
@@ -318,7 +294,7 @@ export default function App() {
     setError(null);
     try {
       if (chatId === null) {
-        const title = makeTitle(text || drafts[0]?.file.name || 'Вложение');
+        const title = makeTitle(text || drafts[0]?.file.name || t('chat.attachment'));
         const chat = await createChat(title);
         chatId = chat.id;
         activeRef.current = chat.id;
@@ -412,13 +388,13 @@ export default function App() {
       <div className={appClass} id="app">
         {drawer && <div className="scrim" onClick={() => setDrawer(false)} />}
 
-        <aside className="sidebar" id="sidebar" aria-label="Боковая панель">
+        <aside className="sidebar" id="sidebar" aria-label={t('nav.label')}>
           <div className="sidebar-head">
             <button
               className="brand"
               type="button"
               id="brandBtn"
-              aria-label="Icarus — новый чат"
+              aria-label={t('nav.brand')}
               onClick={newChat}
             >
               <IcarusMark />
@@ -428,7 +404,7 @@ export default function App() {
               className="icon-btn"
               type="button"
               id="collapseBtn"
-              aria-label="Свернуть панель"
+              aria-label={t('nav.collapse')}
               onClick={() => (mobile ? setDrawer(false) : setCollapsed(true))}
             >
               <ChevronLeftIcon />
@@ -437,11 +413,11 @@ export default function App() {
 
           <button className="new-chat" type="button" id="newChatBtn" onClick={newChat}>
             <PlusIcon />
-            Новый чат
+            {t('nav.newChat')}
           </button>
 
-          <nav className="chat-nav" id="chatNav" aria-label="История чатов">
-            {chats.length > 0 && <div className="chat-group-label">Недавние</div>}
+          <nav className="chat-nav" id="chatNav" aria-label={t('nav.history')}>
+            {chats.length > 0 && <div className="chat-group-label">{t('nav.recent')}</div>}
             {chats.map((chat) => (
               <div className="chat-row" key={chat.id} data-chat-id={chat.id}>
                 <button
@@ -477,11 +453,11 @@ export default function App() {
               aria-controls="profileMenu"
             >
               <span className="avatar" aria-hidden="true">
-                В
+                {t('account.you').charAt(0)}
               </span>
               <span className="account-text">
-                <span className="account-name">Вы</span>
-                <span className="account-meta">Локальный профиль</span>
+                <span className="account-name">{t('account.you')}</span>
+                <span className="account-meta">{t('account.local')}</span>
               </span>
               <ChevronUpIcon />
             </button>
@@ -493,7 +469,7 @@ export default function App() {
             className="menu-btn"
             type="button"
             id="menuBtn"
-            aria-label="Открыть панель чатов"
+            aria-label={t('nav.open')}
             aria-controls="sidebar"
             aria-expanded={mobile ? drawer : !collapsed}
             onClick={() => (mobile ? setDrawer((open) => !open) : setCollapsed(false))}
@@ -513,18 +489,23 @@ export default function App() {
                 <div className="drop-overlay" id="dropOverlay">
                   <div className="drop-overlay-inner">
                     <AttachIcon />
-                    <span>Отпустите файлы, чтобы прикрепить</span>
+                    <span>{t('composer.drop')}</span>
                   </div>
                 </div>
               )}
-              <section className="thread" id="thread" aria-label="Диалог" ref={threadRef}>
+              <section
+                className="thread"
+                id="thread"
+                aria-label={t('thread.label')}
+                ref={threadRef}
+              >
                 <div className="thread-inner">
                   {empty ? (
                     <div className="welcome" id="welcome">
                       <div className="welcome-mark">
                         <IcarusMark />
                       </div>
-                      <h2>Чем помочь сегодня?</h2>
+                      <h2>{t('welcome.title')}</h2>
                       <div className="hero-composer" id="heroComposer">
                         <Composer
                           hero
@@ -646,14 +627,14 @@ function Composer({
           </div>
         )}
         <label className="sr-only" htmlFor="prompt">
-          Сообщение
+          {t('composer.label')}
         </label>
         <div className="composer-box">
           <button
             className="attach-btn"
             type="button"
-            aria-label="Прикрепить файл"
-            title="Прикрепить файл"
+            aria-label={t('composer.attach')}
+            title={t('composer.attach')}
             disabled={disabled}
             onClick={() => fileInputRef.current?.click()}
           >
@@ -663,7 +644,7 @@ function Composer({
             ref={textareaRef}
             id="prompt"
             rows={1}
-            placeholder="Напишите сообщение… Shift + Enter — новая строка"
+            placeholder={t('composer.placeholder')}
             autoComplete="off"
             value={value}
             onChange={(event) => onChange(event.target.value)}
@@ -678,7 +659,7 @@ function Composer({
             className="send-btn"
             type="button"
             id="sendBtn"
-            aria-label="Отправить сообщение"
+            aria-label={t('composer.send')}
             disabled={disabled || (value.trim() === '' && attachments.length === 0)}
             onClick={onSend}
           >
@@ -723,7 +704,7 @@ function DraftTile({ draft, onRemove }: { draft: DraftAttachment; onRemove: () =
       <button
         className="attach-tile-remove"
         type="button"
-        aria-label="Убрать вложение"
+        aria-label={t('composer.remove')}
         onClick={onRemove}
       >
         <XIcon />
@@ -789,21 +770,13 @@ function applyStreamEvent(prev: ChatMessage[], event: StreamEvent): ChatMessage[
               ...tool,
               status: event.is_error ? 'error' : 'ok',
               result: event.is_error ? null : value,
-              error: event.is_error ? (value ?? 'ошибка') : null,
+              error: event.is_error ? (value ?? t('tool.error')) : null,
             }
           : tool,
       ),
     };
   }
   return next;
-}
-
-function plural(count: number, one: string, few: string, many: string): string {
-  const mod10 = count % 10;
-  const mod100 = count % 100;
-  if (mod10 === 1 && mod100 !== 11) return one;
-  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 10 || mod100 >= 20)) return few;
-  return many;
 }
 
 function Message({
@@ -825,7 +798,7 @@ function Message({
             <IcarusMark />
           </span>
         )}
-        <span className="msg-name">{user ? 'Вы' : 'Icarus'}</span>
+        <span className="msg-name">{user ? t('account.you') : 'Icarus'}</span>
         <span className="msg-time">{formatTime(message.ts)}</span>
       </div>
       {attachments.length > 0 && (
@@ -881,8 +854,8 @@ function MessageTile({
       className="msg-tile-download"
       href={attachment.url}
       download={attachment.name}
-      aria-label={`Скачать ${attachment.name}`}
-      title="Скачать"
+      aria-label={t('attach.downloadNamed', { name: attachment.name })}
+      title={t('attach.download')}
       onClick={(event) => event.stopPropagation()}
       onKeyDown={(event) => event.stopPropagation()}
     >
@@ -895,7 +868,7 @@ function MessageTile({
         className="msg-tile msg-tile-image"
         role="button"
         tabIndex={0}
-        aria-label={`Открыть изображение: ${attachment.name}`}
+        aria-label={t('attach.openImage', { name: attachment.name })}
         onClick={() => onImageClick(attachment)}
         onKeyDown={(event) => {
           if (event.key === 'Enter' || event.key === ' ') {
@@ -945,7 +918,7 @@ function Lightbox({
       id="lightbox"
       role="dialog"
       aria-modal="true"
-      aria-label="Просмотр изображения"
+      aria-label={t('lightbox.title')}
       onClick={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
@@ -953,8 +926,8 @@ function Lightbox({
       <button
         className="lightbox-btn lightbox-close"
         type="button"
-        aria-label="Закрыть просмотр"
-        title="Закрыть"
+        aria-label={t('lightbox.closeLabel')}
+        title={t('lightbox.close')}
         onClick={onClose}
         autoFocus
       >
@@ -964,7 +937,7 @@ function Lightbox({
         <button
           className="lightbox-btn lightbox-nav lightbox-prev"
           type="button"
-          aria-label="Предыдущее изображение"
+          aria-label={t('lightbox.prev')}
           onClick={() => onStep(-1)}
         >
           <ChevronLeftIcon />
@@ -983,7 +956,7 @@ function Lightbox({
         <button
           className="lightbox-btn lightbox-nav lightbox-next"
           type="button"
-          aria-label="Следующее изображение"
+          aria-label={t('lightbox.next')}
           onClick={() => onStep(1)}
         >
           <ChevronRightIcon />
@@ -1011,7 +984,7 @@ function ToolGroup({
     entries.push({
       id: 'thinking',
       name: 'thinking',
-      arg: thinkingSeconds === null ? '' : `${thinkingSeconds} с`,
+      arg: thinkingSeconds === null ? '' : t('tool.seconds', { count: thinkingSeconds }),
       status: 'ok',
       result: thinking,
       error: null,
@@ -1019,8 +992,7 @@ function ToolGroup({
   }
   entries.push(...tools);
   const count = tools.length;
-  const counts =
-    count > 0 ? `${count} ${plural(count, 'инструмент', 'инструмента', 'инструментов')}` : '';
+  const counts = count > 0 ? t('tool.count', { count }) : '';
 
   return (
     <details className="tool-group">
@@ -1028,7 +1000,9 @@ function ToolGroup({
         <span className="tool-group-ic">
           <ReasonIcon />
         </span>
-        <span className="tool-group-title">{running ? 'Размышляю…' : 'Размышляю'}</span>
+        <span className="tool-group-title">
+          {running ? t('tool.groupActive') : t('tool.group')}
+        </span>
         {counts !== '' && <span className="tool-group-count">{counts}</span>}
         <span className="tool-group-chev">
           <ChevronDownIcon />
@@ -1051,12 +1025,12 @@ function ToolRow({ tool }: { tool: ChatTool }) {
     <details className={`tool-call${failed ? ' is-error' : running ? '' : ' is-ok'}`}>
       <summary>
         {failed && (
-          <span className="tool-call-ic is-error" aria-label="Ошибка">
+          <span className="tool-call-ic is-error" aria-label={t('tool.failed')}>
             <XIcon />
           </span>
         )}
         {running && (
-          <span className="tool-call-ic is-running" aria-label="Выполняется">
+          <span className="tool-call-ic is-running" aria-label={t('tool.running')}>
             <SpinnerIcon />
           </span>
         )}
@@ -1079,7 +1053,7 @@ function Typing() {
       <span className="msg-avatar" aria-hidden="true">
         <IcarusMark />
       </span>
-      <span className="typing-label">Icarus печатает</span>
+      <span className="typing-label">{t('message.typing')}</span>
       <span className="dots" aria-hidden="true">
         <i />
         <i />
