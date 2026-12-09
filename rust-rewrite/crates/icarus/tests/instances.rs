@@ -136,6 +136,10 @@ async fn container_spec_is_hardened_and_mounts_chat_dirs(pool: sqlx::PgPool) {
     );
 
     let args = spec.docker_args().join(" ");
+    assert!(
+        !args.contains("sk-test") && !args.contains("DEEPSEEK_API_KEY="),
+        "the key must not be in docker's argv: {args}"
+    );
     for flag in [
         "--read-only",
         "--cap-drop ALL",
