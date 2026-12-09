@@ -16,9 +16,15 @@ import {
   XIcon,
 } from './Icons';
 import { SectionHeader } from './SectionHeader';
-import { t } from './i18n';
+import { t, type MessageKey } from './i18n';
 import type { GroupSummary, UserSummary } from './api';
 import type { AdminController, AdminSelection } from './useAdmin';
+
+const ACCESS_LEVELS: { value: string; key: MessageKey }[] = [
+  { value: 'guest', key: 'admin.roleGuest' },
+  { value: 'user', key: 'admin.roleUser' },
+  { value: 'admin', key: 'admin.roleAdmin' },
+];
 
 function matches(haystack: string[], query: string): boolean {
   if (query === '') return true;
@@ -27,11 +33,14 @@ function matches(haystack: string[], query: string): boolean {
 
 export function AdminNav({
   admin,
+  role,
   onNavigate,
 }: {
   admin: AdminController;
+  role: string;
   onNavigate: () => void;
 }) {
+  const isAdmin = role === 'admin';
   const [usersCollapsed, setUsersCollapsed] = useState(false);
   const [groupsCollapsed, setGroupsCollapsed] = useState(false);
   const [name, setName] = useState('');
@@ -177,6 +186,7 @@ export function AdminNav({
         {(query !== '' || !groupsCollapsed) && (
           <>
             {query === '' &&
+              isAdmin &&
               (admin.creatingGroup ? (
                 <form className="admin-group-create" onSubmit={submitGroup}>
                   <input
@@ -240,16 +250,18 @@ export function AdminNav({
                       </span>
                     </span>
                   </button>
-                  <button
-                    className="admin-more"
-                    type="button"
-                    aria-label={t('admin.groupActions', { name: group.name })}
-                    aria-haspopup="menu"
-                    aria-expanded={menu?.groupId === group.id}
-                    onClick={(event) => openMenu(event, group)}
-                  >
-                    <DotsIcon />
-                  </button>
+                  {isAdmin && (
+                    <button
+                      className="admin-more"
+                      type="button"
+                      aria-label={t('admin.groupActions', { name: group.name })}
+                      aria-haspopup="menu"
+                      aria-expanded={menu?.groupId === group.id}
+                      onClick={(event) => openMenu(event, group)}
+                    >
+                      <DotsIcon />
+                    </button>
+                  )}
                 </div>
               ))
             )}
@@ -258,7 +270,8 @@ export function AdminNav({
       </nav>
 
       {/* The menu is fixed and lives above the sidebar: outside its stacking context on mobile. */}
-      {menu !== null &&
+      {isAdmin &&
+        menu !== null &&
         menuGroup !== undefined &&
         createPortal(
           <>
@@ -321,7 +334,14 @@ export function AdminNav({
   );
 }
 
-export function AdminDetail({ admin }: { admin: AdminController }) {
+export function AdminDetail({
+  admin,
+  role,
+}: {
+  admin: AdminController;
+  role: string;
+}) {
+  const isAdmin = role === 'admin';
   const selected = admin.selection;
   const user =
     selected?.type === 'user'
@@ -342,9 +362,9 @@ export function AdminDetail({ admin }: { admin: AdminController }) {
           </p>
         )}
         {group !== undefined ? (
-          <GroupPanel admin={admin} group={group} />
+          <GroupPanel admin={admin} group={group} canManage={isAdmin} />
         ) : user !== undefined ? (
-          <UserPanel admin={admin} user={user} />
+          <UserPanel admin={admin} user={user} isAdmin={isAdmin} />
         ) : (
           <p className="admin-empty">{t('admin.empty')}</p>
         )}
@@ -353,7 +373,15 @@ export function AdminDetail({ admin }: { admin: AdminController }) {
   );
 }
 
-function GroupPanel({ admin, group }: { admin: AdminController; group: GroupSummary }) {
+function GroupPanel({
+  admin,
+  group,
+  canManage,
+}: {
+  admin: AdminController;
+  group: GroupSummary;
+  canManage: boolean;
+}) {
   const members = group.memberIds
     .map((id) => admin.users.find((user) => user.id === id))
     .filter((user): user is UserSummary => user !== undefined);
@@ -388,19 +416,21 @@ function GroupPanel({ admin, group }: { admin: AdminController; group: GroupSumm
                   <span className="admin-row-name">{member.displayName}</span>
                   <span className="admin-row-sub">{userSub(member)}</span>
                 </span>
-                <button
-                  className="member-remove"
-                  type="button"
-                  aria-label={t('admin.removeMember', { name: member.displayName })}
-                  onClick={() => void admin.removeMember(group.id, member.id)}
-                >
-                  <XIcon />
-                </button>
+                {canManage && (
+                  <button
+                    className="member-remove"
+                    type="button"
+                    aria-label={t('admin.removeMember', { name: member.displayName })}
+                    onClick={() => void admin.removeMember(group.id, member.id)}
+                  >
+                    <XIcon />
+                  </button>
+                )}
               </div>
             ))
           )}
         </div>
-        {candidates.length > 0 && (
+        {canManage && candidates.length > 0 && (
           <div className="member-add">
             <label className="member-add-label" htmlFor="memberPicker">
               {t('admin.addMember')}
@@ -417,7 +447,15 @@ function GroupPanel({ admin, group }: { admin: AdminController; group: GroupSumm
   );
 }
 
-function UserPanel({ admin, user }: { admin: AdminController; user: UserSummary }) {
+function UserPanel({
+  admin,
+  user,
+  isAdmin,
+}: {
+  admin: AdminController;
+  user: UserSummary;
+  isAdmin: boolean;
+}) {
   const groups = admin.groups.filter((group) => group.memberIds.includes(user.id));
 
   return (
@@ -431,6 +469,31 @@ function UserPanel({ admin, user }: { admin: AdminController; user: UserSummary 
           <p className="admin-head-meta">{userSub(user)}</p>
         </div>
       </header>
+
+      {isAdmin && (
+        <section className="admin-block">
+          <h2 className="admin-label">{t('access.label')}</h2>
+          <p className="admin-hint">{t('access.hint')}</p>
+          <div className="segmented" role="group" aria-label={t('access.label')}>
+            {ACCESS_LEVELS.map((level) => {
+              const on = user.role === level.value;
+              return (
+                <button
+                  className={`segmented-btn${on ? ' is-on' : ''}`}
+                  type="button"
+                  key={level.value}
+                  aria-pressed={on}
+                  onClick={() => {
+                    if (!on) void admin.setRole(user.id, level.value);
+                  }}
+                >
+                  {t(level.key)}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       <section className="admin-block">
         <h2 className="admin-label">{t('admin.userGroups')}</h2>

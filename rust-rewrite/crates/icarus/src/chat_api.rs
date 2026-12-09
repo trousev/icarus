@@ -22,6 +22,7 @@ use tokio_stream::{StreamExt, wrappers::UnboundedReceiverStream};
 use uuid::Uuid;
 
 use crate::{
+    access,
     api_error::ApiError,
     entity::{app_user, chat, chat_attachment, chat_folder, chat_message},
     http::AppState,
@@ -84,7 +85,7 @@ pub async fn list(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<ChatSummary>>, ApiError> {
-    let user = current_user(&state, &headers).await?;
+    let user = access::member(&state, &headers).await?;
     let chats = repo::list_chats(&state.db, user.id)
         .await
         .map_err(ApiError::db)?;
@@ -99,7 +100,7 @@ pub async fn folders(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<ChatFolder>>, ApiError> {
-    let user = current_user(&state, &headers).await?;
+    let user = access::member(&state, &headers).await?;
     let folders = repo::list_folders(&state.db, user.id)
         .await
         .map_err(ApiError::db)?;
@@ -115,7 +116,7 @@ pub async fn create_folder(
     if name.is_empty() {
         return Err(ApiError::bad_request("empty folder name"));
     }
-    let user = current_user(&state, &headers).await?;
+    let user = access::member(&state, &headers).await?;
     let chat = match request.chat_id {
         Some(id) => Some(chat_or_404(&state, id, user.id).await?),
         None => None,
@@ -138,7 +139,7 @@ pub async fn update(
     Path(id): Path<Uuid>,
     Json(request): Json<UpdateChatRequest>,
 ) -> Result<Json<ChatSummary>, ApiError> {
-    let user = current_user(&state, &headers).await?;
+    let user = access::member(&state, &headers).await?;
     let mut chat = chat_or_404(&state, id, user.id).await?;
 
     if let Some(title) = request.title {
@@ -181,7 +182,7 @@ pub async fn create(
         .and_then(|Json(request)| request.title)
         .map(|title| title.trim().to_owned())
         .filter(|title| !title.is_empty());
-    let user = current_user(&state, &headers).await?;
+    let user = access::member(&state, &headers).await?;
     let chat = repo::create_chat(
         &state.db,
         user.id,
@@ -199,7 +200,7 @@ pub async fn detail(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ChatDetail>, ApiError> {
-    let user = current_user(&state, &headers).await?;
+    let user = access::member(&state, &headers).await?;
     let chat = chat_or_404(&state, id, user.id).await?;
     let rows = repo::chat_history(&state.db, chat.id)
         .await
@@ -225,7 +226,7 @@ pub async fn send(
     if text.is_empty() && request.attachment_ids.is_empty() {
         return Err(ApiError::bad_request("empty message"));
     }
-    let user = current_user(&state, &headers).await?;
+    let user = access::member(&state, &headers).await?;
     let chat = chat_or_404(&state, id, user.id).await?;
     let attachments = repo::attachments_by_ids(&state.db, chat.id, &request.attachment_ids)
         .await
@@ -646,7 +647,7 @@ pub async fn upload(
     Path(id): Path<Uuid>,
     mut multipart: Multipart,
 ) -> Result<Json<Vec<ChatAttachment>>, ApiError> {
-    let user = current_user(&state, &headers).await?;
+    let user = access::member(&state, &headers).await?;
     let chat = chat_or_404(&state, id, user.id).await?;
     let dir = attachment_dir(&state, chat.id);
     tokio::fs::create_dir_all(&dir).await.map_err(|error| {
@@ -714,7 +715,7 @@ pub async fn download(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
-    let user = current_user(&state, &headers).await?;
+    let user = access::member(&state, &headers).await?;
     let attachment = repo::find_attachment(&state.db, id)
         .await
         .map_err(ApiError::db)?
@@ -760,7 +761,7 @@ pub async fn mark_read(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
-    let user = current_user(&state, &headers).await?;
+    let user = access::member(&state, &headers).await?;
     let chat = chat_or_404(&state, id, user.id).await?;
     repo::mark_chat_read(&state.db, chat.id)
         .await
@@ -831,9 +832,19 @@ pub(crate) async fn current_user(
                 ),
             )
         })?;
-    repo::find_or_create_user(&state.db, &external_id, &external_id)
+    let user = repo::find_or_create_user(&state.db, &external_id, &external_id)
         .await
-        .map_err(ApiError::db)
+        .map_err(ApiError::db)?;
+    // The development config pins the local profile's level: it is not a real person to promote.
+    if state.config.panel_dev_user.as_deref() == Some(user.external_id.as_str())
+        && let Some(role) = &state.config.panel_dev_role
+        && user.role != *role
+    {
+        return repo::set_user_role(&state.db, user.id, role)
+            .await
+            .map_err(ApiError::db);
+    }
+    Ok(user)
 }
 
 async fn chat_or_404(state: &AppState, id: Uuid, owner_id: Uuid) -> Result<chat::Model, ApiError> {

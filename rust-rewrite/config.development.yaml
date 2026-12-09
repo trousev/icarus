@@ -9,3 +9,7 @@ panel:
   # A local profile. The same name belonged to the person the panel created
   # chats for before SSO appeared, so the old history stays in place.
   devUser: local
+  # The local profile is the administrator of this development installation. The level is
+  # explicit: without devRole the service refuses to start, so nobody runs a local panel
+  # with accidental guest access.
+  devRole: admin

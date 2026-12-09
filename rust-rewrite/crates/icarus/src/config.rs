@@ -5,6 +5,8 @@ use std::{env, path::Path, path::PathBuf};
 use anyhow::Context;
 use serde::Deserialize;
 
+use crate::access::Access;
+
 /// The pi version from `pi.version`: the same tag for the `icarus-pi:<version>` image.
 const PI_VERSION: &str = include_str!("../../../pi.version");
 
@@ -53,6 +55,8 @@ pub struct Config {
     pub panel_user_header: String,
     /// Who counts as signed in when the header is missing. Local runs without a proxy only.
     pub panel_dev_user: Option<String>,
+    /// The access level of `panel.devUser`: `guest`, `user` or `admin`. Required with devUser.
+    pub panel_dev_role: Option<String>,
 }
 
 /// The part of `config.yaml` the service needs now. The rest arrives with the panel.
@@ -67,6 +71,7 @@ struct FileConfig {
 struct PanelConfig {
     user_header: Option<String>,
     dev_user: Option<String>,
+    dev_role: Option<String>,
 }
 
 impl Config {
@@ -84,6 +89,27 @@ impl Config {
             .ok()
             .filter(|key| !key.is_empty())
             .or_else(|| env::var(&pi_api_key_env).ok().filter(|key| !key.is_empty()));
+        let panel_dev_user = file
+            .panel
+            .dev_user
+            .map(|user| user.trim().to_owned())
+            .filter(|user| !user.is_empty());
+        let panel_dev_role = file
+            .panel
+            .dev_role
+            .map(|role| role.trim().to_owned())
+            .filter(|role| !role.is_empty());
+        if panel_dev_user.is_some() && panel_dev_role.is_none() {
+            anyhow::bail!("panel.devRole is required when panel.devUser is set");
+        }
+        if panel_dev_role.is_some() && panel_dev_user.is_none() {
+            anyhow::bail!("panel.devRole is set without panel.devUser");
+        }
+        if let Some(role) = &panel_dev_role
+            && Access::parse(role).is_none()
+        {
+            anyhow::bail!("panel.devRole must be guest, user or admin, not {role}");
+        }
         Ok(Self {
             database_url,
             addr: env::var("ICARUS_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_owned()),
@@ -106,11 +132,8 @@ impl Config {
                 .map(|header| header.trim().to_owned())
                 .filter(|header| !header.is_empty())
                 .unwrap_or_else(|| DEFAULT_PANEL_USER_HEADER.to_owned()),
-            panel_dev_user: file
-                .panel
-                .dev_user
-                .map(|user| user.trim().to_owned())
-                .filter(|user| !user.is_empty()),
+            panel_dev_user,
+            panel_dev_role,
         })
     }
 }
@@ -149,11 +172,13 @@ mod tests {
 
     #[test]
     fn panel_is_read_from_yaml() {
-        let file: FileConfig =
-            serde_yaml::from_str("panel:\n  userHeader: X-Forwarded-User\n  devUser: probe\n")
-                .unwrap();
+        let file: FileConfig = serde_yaml::from_str(
+            "panel:\n  userHeader: X-Forwarded-User\n  devUser: probe\n  devRole: admin\n",
+        )
+        .unwrap();
         assert_eq!(file.panel.user_header.as_deref(), Some("X-Forwarded-User"));
         assert_eq!(file.panel.dev_user.as_deref(), Some("probe"));
+        assert_eq!(file.panel.dev_role.as_deref(), Some("admin"));
     }
 
     #[test]

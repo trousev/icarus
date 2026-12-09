@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use sea_orm::DatabaseConnection;
 
+pub mod access;
 pub mod admin_api;
 pub mod api_error;
 pub mod chat_api;

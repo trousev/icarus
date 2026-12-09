@@ -25,6 +25,10 @@ impl ApiError {
         Self::new(StatusCode::BAD_REQUEST, message)
     }
 
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, message)
+    }
+
     pub fn db(error: DbErr) -> Self {
         tracing::error!(error = %error, "database");
         Self::new(

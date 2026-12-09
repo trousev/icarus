@@ -41,6 +41,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/chats/{id}/messages", post(chat_api::send))
         .route("/api/attachments/{id}", get(chat_api::download))
         .route("/api/users", get(admin_api::users))
+        .route("/api/users/{id}", patch(admin_api::update_user))
         .route(
             "/api/groups",
             get(admin_api::groups).post(admin_api::create_group),

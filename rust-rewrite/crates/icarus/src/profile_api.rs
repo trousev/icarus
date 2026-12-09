@@ -14,6 +14,7 @@ use icarus_core::Profile;
 use uuid::Uuid;
 
 use crate::{
+    access,
     api_error::ApiError,
     chat_api::{current_user, safe_image_mime},
     entity::app_user,
@@ -68,7 +69,7 @@ pub async fn upload_avatar(
         ));
     }
 
-    let user = current_user(&state, &headers).await?;
+    let user = access::member(&state, &headers).await?;
     let path = avatar_path(&state, user.id);
     if let Some(dir) = path.parent() {
         tokio::fs::create_dir_all(dir).await.map_err(|error| {
@@ -126,7 +127,7 @@ pub async fn delete_avatar(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Profile>, ApiError> {
-    let user = current_user(&state, &headers).await?;
+    let user = access::member(&state, &headers).await?;
     if let Err(error) = tokio::fs::remove_file(avatar_path(&state, user.id)).await
         && error.kind() != std::io::ErrorKind::NotFound
     {

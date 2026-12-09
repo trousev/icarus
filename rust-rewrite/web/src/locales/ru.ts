@@ -81,6 +81,12 @@ export const ru = {
   'lang.ru': 'Русский',
   'lang.en': 'English',
 
+  'guest.title': 'Пока без доступа',
+  'guest.text': 'Простите, вам не дали доступа, но однажды обязательно дадут.',
+
+  'access.label': 'Уровень доступа',
+  'access.hint': 'Определяет, что пользователь может делать в Icarus.',
+
   'welcome.title': 'Чем помочь сегодня?',
   'welcome.palette': 'Собери палитру для тёплой тёмной темы',
   'welcome.paletteHint': 'Тёмный фон и один акцент',

@@ -169,6 +169,21 @@ pub async fn find_user(
     app_user::Entity::find_by_id(id).one(db).await
 }
 
+/// Change a person's access level: `guest`, `user` or `admin`.
+pub async fn set_user_role(
+    db: &DatabaseConnection,
+    user_id: Uuid,
+    role: &str,
+) -> Result<app_user::Model, DbErr> {
+    let mut user: app_user::ActiveModel = app_user::Entity::find_by_id(user_id)
+        .one(db)
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("app_user".to_owned()))?
+        .into();
+    user.role = Set(role.to_owned());
+    user.update(db).await
+}
+
 pub async fn create_group(db: &DatabaseConnection, name: &str) -> Result<app_group::Model, DbErr> {
     app_group::ActiveModel {
         id: Set(Uuid::new_v4()),
