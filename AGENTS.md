@@ -22,6 +22,9 @@ obvious, ask the user: "who should have which access level for this feature?" Hi
 the panel is not a permission.
 
 - `PATCH /api/users/{id}` is the only way to change a level, and it is administrator-only.
+- Impersonation (`POST /api/impersonation/{id}`) is administrator-only. The middleware honors the
+  cookie only when the real person is an administrator and makes every handler see the target, so
+  the target's level applies; stopping needs no identity so a guest can leave the view.
 - The development config pins the local profile: `panel.devUser` requires `panel.devRole`
   (`guest`, `user` or `admin`), and the service re-applies it on every request.
 - The OpenAI-compatible `/v1` entry does not enforce panel levels yet: it has its own identity

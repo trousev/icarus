@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use axum::{
     Json,
     body::Bytes,
-    extract::State,
+    extract::{Extension, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -20,6 +20,7 @@ use crate::{
     chat_api::{current_user, safe_image_mime},
     entity::app_user,
     http::AppState,
+    impersonation::{Impersonating, Session},
     repo,
 };
 
@@ -38,15 +39,17 @@ pub struct UpdateProfile {
 pub async fn get(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Extension(session): Extension<Session>,
 ) -> Result<Json<Profile>, ApiError> {
     let user = current_user(&state, &headers).await?;
-    Ok(Json(profile(&user)))
+    Ok(Json(profile(&user, session.impersonating.as_ref())))
 }
 
 /// Save the interface language chosen in the settings.
 pub async fn update(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Extension(session): Extension<Session>,
     Json(update): Json<UpdateProfile>,
 ) -> Result<Json<Profile>, ApiError> {
     let user = access::member(&state, &headers).await?;
@@ -58,13 +61,14 @@ pub async fn update(
     let user = repo::set_user_ui_language(&state.db, user.id, &update.ui_language)
         .await
         .map_err(ApiError::db)?;
-    Ok(Json(profile(&user)))
+    Ok(Json(profile(&user, session.impersonating.as_ref())))
 }
 
 /// Replace the avatar. The body is the image itself; `Content-Type` names its format.
 pub async fn upload_avatar(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Extension(session): Extension<Session>,
     bytes: Bytes,
 ) -> Result<Json<Profile>, ApiError> {
     let mime = headers
@@ -116,7 +120,7 @@ pub async fn upload_avatar(
     let user = repo::set_user_avatar(&state.db, user.id, Some(&mime))
         .await
         .map_err(ApiError::db)?;
-    Ok(Json(profile(&user)))
+    Ok(Json(profile(&user, session.impersonating.as_ref())))
 }
 
 /// Serve the avatar. The URL carries a version, so it can be cached for good.
@@ -154,6 +158,7 @@ pub async fn avatar(
 pub async fn delete_avatar(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Extension(session): Extension<Session>,
 ) -> Result<Json<Profile>, ApiError> {
     let user = access::member(&state, &headers).await?;
     if let Err(error) = tokio::fs::remove_file(avatar_path(&state, user.id)).await
@@ -167,10 +172,10 @@ pub async fn delete_avatar(
     let user = repo::set_user_avatar(&state.db, user.id, None)
         .await
         .map_err(ApiError::db)?;
-    Ok(Json(profile(&user)))
+    Ok(Json(profile(&user, session.impersonating.as_ref())))
 }
 
-fn profile(user: &app_user::Model) -> Profile {
+fn profile(user: &app_user::Model, impersonating: Option<&Impersonating>) -> Profile {
     let avatar_url = user.avatar_mime.as_ref().map(|_| {
         let version = user
             .avatar_updated_at
@@ -187,6 +192,11 @@ fn profile(user: &app_user::Model) -> Profile {
         bot_language: user.bot_language.clone(),
         ui_language: user.ui_language.clone(),
         avatar_url,
+        impersonating: impersonating.map(|target| icarus_core::Impersonation {
+            id: target.id.to_string(),
+            login: target.login.clone(),
+            display_name: target.display_name.clone(),
+        }),
     }
 }
 

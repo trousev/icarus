@@ -24,6 +24,11 @@ const PROFILE = {
   botLanguage: 'ru',
   uiLanguage: 'ru',
   avatarUrl: null as string | null,
+  impersonating: null as {
+    id: string;
+    login: string;
+    displayName: string;
+  } | null,
 };
 
 function json(body: unknown, status = 200): Response {
@@ -1012,6 +1017,7 @@ test('a user reads people and groups but cannot change them', async () => {
   await openAdmin();
   expect(await screen.findByRole('heading', { name: 'Анна Морозова' })).toBeInTheDocument();
   expect(screen.queryByRole('group', { name: 'Уровень доступа' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Impersonate' })).not.toBeInTheDocument();
   expect(screen.queryByRole('button', { name: 'Добавить группу' })).not.toBeInTheDocument();
   expect(
     screen.queryByRole('button', { name: /^Действия с группой/ }),
@@ -1065,4 +1071,98 @@ test('an admin changes an access level', async () => {
     role: 'user',
   });
   expect(screen.getAllByText('anna · Пользователь').length).toBeGreaterThan(0);
+});
+
+
+test('an admin impersonates a user and comes back', async () => {
+  const admin = { ...PROFILE };
+  const profile = { ...admin };
+  route(
+    (url, init) => {
+      if (url === '/api/chats' || url === '/api/folders') return json([]);
+      if (url === '/api/users') {
+        return json([
+          { id: 'u1', externalId: 'a.morozova', displayName: 'Анна Морозова', role: 'admin' },
+          { id: 'u2', externalId: 'ivan', displayName: 'Иван Петров', role: 'user' },
+        ]);
+      }
+      if (url === '/api/groups') return json([]);
+      if (url === '/api/impersonation/u2' && init?.method === 'POST') {
+        Object.assign(profile, {
+          id: 'u2',
+          login: 'ivan',
+          displayName: 'Иван Петров',
+          role: 'user',
+          impersonating: { id: 'u2', login: 'ivan', displayName: 'Иван Петров' },
+        });
+        return json(null, 204);
+      }
+      if (url === '/api/impersonation' && init?.method === 'DELETE') {
+        Object.assign(profile, admin);
+        return json(null, 204);
+      }
+      throw new Error(`unexpected request ${url}`);
+    },
+    [],
+    profile,
+  );
+  render(<App />);
+
+  await openAdmin();
+  fireEvent.click(await screen.findByRole('button', { name: /Иван Петров/ }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Impersonate' }));
+
+  expect(
+    await screen.findByText("You're impersonating ivan"),
+  ).toBeInTheDocument();
+  expect(screen.queryByText('Пользователи и группы')).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Прекратить' }));
+  await waitFor(() =>
+    expect(screen.queryByText("You're impersonating ivan")).not.toBeInTheDocument(),
+  );
+
+  const methods = fetchMock.mock.calls
+    .filter(([url]) => String(url).startsWith('/api/impersonation'))
+    .map(([url, init]) => [String(url), (init as RequestInit | undefined)?.method]);
+  expect(methods).toEqual([
+    ['/api/impersonation/u2', 'POST'],
+    ['/api/impersonation', 'DELETE'],
+  ]);
+});
+
+test('a guest sees the impersonation banner and can stop it', async () => {
+  const admin = { ...PROFILE };
+  const profile = {
+    ...admin,
+    id: 'u3',
+    login: 'newbie',
+    displayName: 'Новичок',
+    role: 'guest',
+    impersonating: { id: 'u3', login: 'newbie', displayName: 'Новичок' },
+  };
+  route(
+    (url, init) => {
+      if (url === '/api/chats' || url === '/api/folders') return json([]);
+      if (url === '/api/impersonation' && init?.method === 'DELETE') {
+        Object.assign(profile, admin);
+        return json(null, 204);
+      }
+      throw new Error(`unexpected request ${url}`);
+    },
+    [],
+    profile,
+  );
+  render(<App />);
+
+  expect(await screen.findByText("You're impersonating newbie")).toBeInTheDocument();
+  expect(screen.getByText('Пока без доступа')).toBeInTheDocument();
+  expect(screen.queryByRole('heading', { name: 'Чем помочь сегодня?' })).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Прекратить' }));
+
+  expect(
+    await screen.findByRole('heading', { name: 'Чем помочь сегодня?' }),
+  ).toBeInTheDocument();
+  expect(screen.queryByText("You're impersonating newbie")).not.toBeInTheDocument();
 });
