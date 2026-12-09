@@ -1992,3 +1992,75 @@ body.lightbox-open { overflow: hidden; }
 @media (max-width: 720px) {
   .admin { padding: 24px 16px 48px; }
 }
+
+/* ---------- guests and access levels ---------- */
+.guest {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: var(--bg);
+}
+.guest-inner {
+  display: grid;
+  justify-items: center;
+  gap: 14px;
+  max-width: 430px;
+  text-align: center;
+}
+.guest-mark { display: block; color: var(--accent); }
+.guest-mark .icarus-mark { height: 56px; }
+.guest-inner h1 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-weight: 500;
+  font-size: clamp(26px, 3.4vw, 34px);
+  line-height: 1.1;
+  letter-spacing: -.02em;
+}
+.guest-inner p {
+  margin: 0;
+  font-size: 16px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+.admin-hint {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.segmented {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2px;
+  width: 100%;
+  max-width: 460px;
+  margin-top: 12px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) + 4px);
+  background: var(--surface);
+}
+.segmented-btn {
+  appearance: none;
+  width: 100%;
+  padding: 8px 6px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--font-ui);
+  font-weight: 500;
+  font-size: 13px;
+  line-height: 1.2;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  transition: background .16s var(--ease), color .16s var(--ease);
+}
+.segmented-btn:hover { color: var(--ink); }
+.segmented-btn.is-on { background: var(--ink); color: var(--bg); }

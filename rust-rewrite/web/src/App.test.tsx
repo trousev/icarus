@@ -741,8 +741,7 @@ test('opens users and groups from the profile menu', async () => {
 
 test('creates a group and selects it', async () => {
   const groups: { id: string; name: string; memberIds: string[] }[] = [];
-  fetchMock.mockImplementation((input: string, init?: RequestInit) => {
-    const url = String(input);
+  route((url, init) => {
     if (url === '/api/chats' || url === '/api/folders') return json([]);
     if (url === '/api/users') {
       return json([{ id: 'u1', externalId: 'anna', displayName: 'Анна Морозова', role: 'user' }]);
@@ -778,8 +777,7 @@ test('creates a group and selects it', async () => {
 
 test('adds and removes a group member', async () => {
   let memberIds: string[] = [];
-  fetchMock.mockImplementation((input: string, init?: RequestInit) => {
-    const url = String(input);
+  route((url, init) => {
     if (url === '/api/chats' || url === '/api/folders') return json([]);
     if (url === '/api/users') {
       return json([
@@ -924,4 +922,95 @@ test('uploads and removes the avatar', async () => {
 
   fireEvent.click(screen.getByRole('button', { name: 'Удалить аватар' }));
   await waitFor(() => expect(document.querySelector('.admin-avatar-lg img')).toBeNull());
+});
+
+test('shows the refusal screen to a guest', async () => {
+  route(() => json([]), [], { ...PROFILE, role: 'guest' });
+  render(<App />);
+
+  expect(
+    await screen.findByText('Простите, вам не дали доступа, но однажды обязательно дадут.'),
+  ).toBeInTheDocument();
+  expect(screen.queryByPlaceholderText(PLACEHOLDER)).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: /Локальный профиль/ })).not.toBeInTheDocument();
+  expect(
+    fetchMock.mock.calls.some(([url]) => String(url) === '/api/chats'),
+  ).toBe(false);
+});
+
+test('a user reads people and groups but cannot change them', async () => {
+  route(
+    (url) => {
+      if (url === '/api/users') {
+        return json([
+          { id: 'u1', externalId: 'anna', displayName: 'Анна Морозова', role: 'user' },
+          { id: 'u2', externalId: 'igor', displayName: 'Игорь Петров', role: 'guest' },
+        ]);
+      }
+      if (url === '/api/groups') {
+        return json([{ id: 'g1', name: 'Дизайн', memberIds: ['u2'] }]);
+      }
+      throw new Error(`unexpected request ${url}`);
+    },
+    [],
+    { ...PROFILE, role: 'user' },
+  );
+  render(<App />);
+
+  await openAdmin();
+  expect(await screen.findByRole('heading', { name: 'Анна Морозова' })).toBeInTheDocument();
+  expect(screen.queryByRole('group', { name: 'Уровень доступа' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Добавить группу' })).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole('button', { name: /^Действия с группой/ }),
+  ).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('button', { name: /^Дизайн/ }));
+  expect(await screen.findByRole('heading', { name: 'Дизайн' })).toBeInTheDocument();
+  expect(
+    screen.queryByRole('button', { name: 'Удалить Игорь Петров из группы' }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole('combobox', { name: 'Добавить участника' }),
+  ).not.toBeInTheDocument();
+});
+
+test('an admin changes an access level', async () => {
+  const anna = { id: 'u1', externalId: 'anna', displayName: 'Анна Морозова', role: 'guest' };
+  const igor = { id: 'u2', externalId: 'igor', displayName: 'Игорь Петров', role: 'user' };
+  route((url, init) => {
+    if (url === '/api/users/u1' && init?.method === 'PATCH') {
+      const body = JSON.parse(String(init.body)) as { role: string };
+      anna.role = body.role;
+      return json({ ...anna });
+    }
+    if (url === '/api/users') return json([anna, igor]);
+    if (url === '/api/groups') return json([]);
+    throw new Error(`unexpected request ${url}`);
+  });
+  render(<App />);
+
+  await openAdmin();
+  const level = await screen.findByRole('group', { name: 'Уровень доступа' });
+  expect(within(level).getByRole('button', { name: 'Гость' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+
+  fireEvent.click(within(level).getByRole('button', { name: 'Пользователь' }));
+  await waitFor(() =>
+    expect(within(level).getByRole('button', { name: 'Пользователь' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    ),
+  );
+
+  const patch = fetchMock.mock.calls.find(
+    ([url, init]) =>
+      String(url) === '/api/users/u1' && (init as RequestInit | undefined)?.method === 'PATCH',
+  );
+  expect(JSON.parse(String((patch?.[1] as RequestInit | undefined)?.body))).toEqual({
+    role: 'user',
+  });
+  expect(screen.getAllByText('anna · Пользователь').length).toBeGreaterThan(0);
 });

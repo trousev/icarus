@@ -6,13 +6,14 @@
 use axum::{
     Json,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
 };
 use icarus_core::{GroupSummary, UserSummary};
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{
+    access::{self, Access},
     api_error::ApiError,
     entity::{app_group, app_user},
     http::AppState,
@@ -25,12 +26,20 @@ pub struct NameRequest {
     name: String,
 }
 
-pub async fn users(State(state): State<AppState>) -> Result<Json<Vec<UserSummary>>, ApiError> {
+pub async fn users(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<UserSummary>>, ApiError> {
+    access::member(&state, &headers).await?;
     let users = repo::list_users(&state.db).await.map_err(ApiError::db)?;
     Ok(Json(users.iter().map(user_view).collect()))
 }
 
-pub async fn groups(State(state): State<AppState>) -> Result<Json<Vec<GroupSummary>>, ApiError> {
+pub async fn groups(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<GroupSummary>>, ApiError> {
+    access::member(&state, &headers).await?;
     let groups = repo::list_groups(&state.db).await.map_err(ApiError::db)?;
     Ok(Json(
         groups
@@ -42,8 +51,10 @@ pub async fn groups(State(state): State<AppState>) -> Result<Json<Vec<GroupSumma
 
 pub async fn create_group(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(request): Json<NameRequest>,
 ) -> Result<(StatusCode, Json<GroupSummary>), ApiError> {
+    access::admin(&state, &headers).await?;
     let name = clean_name(&request.name)?;
     let group = repo::create_group(&state.db, name)
         .await
@@ -53,9 +64,11 @@ pub async fn create_group(
 
 pub async fn rename_group(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<Uuid>,
     Json(request): Json<NameRequest>,
 ) -> Result<Json<GroupSummary>, ApiError> {
+    access::admin(&state, &headers).await?;
     let name = clean_name(&request.name)?;
     group_or_404(&state, id).await?;
     let group = repo::rename_group(&state.db, id, name)
@@ -69,8 +82,10 @@ pub async fn rename_group(
 
 pub async fn delete_group(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
+    access::admin(&state, &headers).await?;
     group_or_404(&state, id).await?;
     repo::delete_group(&state.db, id)
         .await
@@ -80,8 +95,10 @@ pub async fn delete_group(
 
 pub async fn add_member(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((group_id, user_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
+    access::admin(&state, &headers).await?;
     group_or_404(&state, group_id).await?;
     user_or_404(&state, user_id).await?;
     repo::add_group_member(&state.db, group_id, user_id)
@@ -92,14 +109,38 @@ pub async fn add_member(
 
 pub async fn remove_member(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((group_id, user_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
+    access::admin(&state, &headers).await?;
     group_or_404(&state, group_id).await?;
     user_or_404(&state, user_id).await?;
     repo::remove_group_member(&state.db, group_id, user_id)
         .await
         .map_err(ApiError::db)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The body of "change access level".
+#[derive(Deserialize)]
+pub struct RoleRequest {
+    role: String,
+}
+
+pub async fn update_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(request): Json<RoleRequest>,
+) -> Result<Json<UserSummary>, ApiError> {
+    access::admin(&state, &headers).await?;
+    let role = Access::parse(request.role.trim())
+        .ok_or_else(|| ApiError::bad_request("unknown access level"))?;
+    user_or_404(&state, id).await?;
+    let user = repo::set_user_role(&state.db, id, role.role())
+        .await
+        .map_err(ApiError::db)?;
+    Ok(Json(user_view(&user)))
 }
 
 fn clean_name(name: &str) -> Result<&str, ApiError> {

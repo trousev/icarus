@@ -165,11 +165,15 @@ For a local run without a proxy `./script/server` substitutes
 ```yaml
 panel:
   userHeader: Remote-User
-  devUser: trousev
+  devUser: local
+  devRole: admin
 ```
 
-`panel.devUser` is who counts as signed in, only when the header is missing entirely. Without the
-header and without `devUser` the panel answers 401. Production uses a `config.yaml` without `devUser`.
+`panel.devUser` is who counts as signed in, only when the header is missing entirely. `panel.devRole`
+is that person's access level (`guest`, `user` or `admin`); it is required with `devUser` — the
+service refuses to start without it — and it is re-applied on every request, so the development
+profile cannot be demoted by accident. Without the header and without `devUser` the panel answers
+401. Production uses a `config.yaml` without `devUser`.
 
 ## Localization
 
@@ -224,8 +228,36 @@ its memberships. `PUT /api/groups/{id}/members/{userId}` adds a person (already 
 error), `DELETE` of the same address removes them. An unknown group or user is 404; an empty name
 is 400.
 
-Groups are installation-wide for now; AI features will attach to them and to users later. The
-endpoints do not check the caller's role yet: there is no admin gate until authentication lands.
+Groups are installation-wide for now; AI features will attach to them and to users later. People
+appear here after the SSO proxy signs them in; an administrator promotes them from the user page.
+
+## Access levels
+
+Each person has exactly one level in `app_user.role`. `crates/icarus/src/access.rs` maps the level
+to rights and is the only place that compares roles.
+
+| Level | May do |
+|---|---|
+| `guest` | nothing in the panel: it shows the refusal screen, and every chat and admin endpoint answers 403. The profile endpoint stays readable so the panel knows the level and can render that screen. |
+| `user` | own chats: create, read, rename, folders and attachments. May read the users and groups lists. |
+| `admin` | everything, including groups, membership and other people's levels. |
+
+The API enforces the levels:
+
+- `GET /api/users`, `GET /api/groups` — `user`.
+- `POST /api/groups`, `PATCH`/`DELETE /api/groups/{id}`, member `PUT`/`DELETE` —
+  `admin`.
+- `/api/chats…` and `/api/folders` — `user`.
+- `GET /api/profile` and `GET /api/profile/avatar` — any signed-in person: a guest needs the
+  profile to render the refusal screen. Changing the avatar (`PUT`/`DELETE`) needs `user`.
+
+`PATCH /api/users/{id}` with `{role}` changes a level; only an administrator may call it, and an
+unknown level is 400. Hiding a button in the panel is a convenience, not a permission: the server
+checks every endpoint.
+
+The OpenAI-compatible `/v1` entry is outside this policy for now: it identifies callers by
+`x-icarus-user-id` and falls back to `anonymous`, and it has no panel identity. Decide its level
+model together with its authentication; do not assume it inherits the panel's.
 
 ## Profile and settings
 

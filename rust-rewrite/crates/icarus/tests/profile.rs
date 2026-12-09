@@ -65,7 +65,7 @@ async fn profile_names_the_signed_in_person(pool: sqlx::PgPool) {
 
     assert_eq!(profile["login"], "local");
     assert_eq!(profile["displayName"], "local");
-    assert_eq!(profile["role"], "guest");
+    assert_eq!(profile["role"], "admin");
     assert_eq!(profile["telegram"], Value::Null);
     assert_eq!(profile["botLanguage"], "ru");
     assert_eq!(profile["uiLanguage"], "ru");

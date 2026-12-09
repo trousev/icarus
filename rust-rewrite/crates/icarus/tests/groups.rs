@@ -213,9 +213,16 @@ async fn users_are_listed_by_name(pool: sqlx::PgPool) {
     assert_eq!(response.status(), StatusCode::OK);
     let users = body(response).await;
     let users = users.as_array().unwrap();
-    assert_eq!(users.len(), 2);
-    assert_eq!(users[0]["displayName"], "Alice");
-    assert_eq!(users[0]["externalId"], "alice");
-    assert_eq!(users[0]["role"], "guest");
-    assert_eq!(users[1]["displayName"], "Bob");
+    let position = |login: &str| {
+        users
+            .iter()
+            .position(|user| user["externalId"] == login)
+            .unwrap()
+    };
+    assert!(position("alice") < position("bob"));
+
+    let alice = &users[position("alice")];
+    assert_eq!(alice["displayName"], "Alice");
+    assert_eq!(alice["role"], "guest");
+    assert_eq!(users[position("bob")]["displayName"], "Bob");
 }

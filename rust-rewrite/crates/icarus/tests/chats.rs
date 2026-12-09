@@ -268,6 +268,14 @@ async fn detail_as(state: AppState, id: Uuid, user: Option<&str>) -> Response {
 #[sqlx::test(migrations = false)]
 async fn sso_header_names_the_user_and_hides_other_chats(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
+    for login in ["alice", "bob"] {
+        let user = repo::find_or_create_user(&fixture.db, login, login)
+            .await
+            .unwrap();
+        repo::set_user_role(&fixture.db, user.id, "user")
+            .await
+            .unwrap();
+    }
 
     let created = call(
         fixture.state.clone(),
@@ -337,6 +345,7 @@ async fn sso_header_names_the_user_and_hides_other_chats(pool: sqlx::PgPool) {
 async fn no_header_and_no_dev_user_is_401(pool: sqlx::PgPool) {
     let fixture = Fixture::with_config(pool, Vec::new(), |config| {
         config.panel_dev_user = None;
+        config.panel_dev_role = None;
     })
     .await;
 
@@ -356,6 +365,12 @@ async fn no_header_and_no_dev_user_is_401(pool: sqlx::PgPool) {
     assert!(message.contains("Remote-User"));
     assert!(message.contains("panel.devUser"));
 
+    let alice = repo::find_or_create_user(&fixture.db, "alice", "alice")
+        .await
+        .unwrap();
+    repo::set_user_role(&fixture.db, alice.id, "user")
+        .await
+        .unwrap();
     let named = call(
         fixture.state.clone(),
         with_user(Request::builder().uri("/api/chats"), Some("alice"))
@@ -639,6 +654,9 @@ async fn foreign_folder_and_chat_are_not_touched(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     let id = create_id(fixture.state.clone(), "Own chat").await;
     let bob = repo::find_or_create_user(&fixture.db, "bob", "Bob")
+        .await
+        .unwrap();
+    repo::set_user_role(&fixture.db, bob.id, "user")
         .await
         .unwrap();
     let folder = repo::create_folder(&fixture.db, bob.id, "Bob")

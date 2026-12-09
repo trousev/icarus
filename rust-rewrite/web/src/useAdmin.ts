@@ -12,6 +12,7 @@ import {
   listUsers,
   removeGroupMember,
   renameGroup,
+  updateUserRole,
   type GroupSummary,
   type UserSummary,
 } from './api';
@@ -34,6 +35,7 @@ export type AdminController = {
   deleteGroup: (id: string) => Promise<void>;
   addMember: (groupId: string, userId: string) => Promise<void>;
   removeMember: (groupId: string, userId: string) => Promise<void>;
+  setRole: (userId: string, role: string) => Promise<void>;
 };
 
 function messageOf(cause: unknown): string {
@@ -156,6 +158,13 @@ export function useAdmin(active: boolean): AdminController {
               ? { ...group, memberIds: group.memberIds.filter((id) => id !== userId) }
               : group,
           ),
+        );
+      }),
+    setRole: (userId, role) =>
+      run(async () => {
+        const updated = await updateUserRole(userId, role);
+        setUsers((prev) =>
+          prev.map((user) => (user.id === updated.id ? updated : user)),
         );
       }),
   };

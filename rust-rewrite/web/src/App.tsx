@@ -122,8 +122,10 @@ export default function App() {
   const busy = sending || uploading;
   const typing = pendingChatId !== null && pendingChatId === activeId;
   const anyWorking = chats.some((chat) => chat.working);
+  const signedIn = profile !== null && profile.role !== 'guest';
 
   useEffect(() => {
+    if (!signedIn) return;
     let cancelled = false;
     const request = ++loadRef.current;
     (async () => {
@@ -151,7 +153,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [signedIn]);
 
   useEffect(() => {
     let cancelled = false;
@@ -656,6 +658,15 @@ export default function App() {
     />
   );
 
+  if (profile !== null && !signedIn) {
+    return (
+      <>
+        <IcarusDefs />
+        <GuestScreen />
+      </>
+    );
+  }
+
   const appClass = ['app', collapsed ? 'nav-collapsed' : '', drawer ? 'drawer-open' : '']
     .filter(Boolean)
     .join(' ');
@@ -709,7 +720,13 @@ export default function App() {
             <span>{t('admin.back')}</span>
           </button>
 
-          {view === 'admin' && <AdminNav admin={admin} onNavigate={() => setDrawer(false)} />}
+          {view === 'admin' && (
+            <AdminNav
+              admin={admin}
+              role={profile?.role ?? 'guest'}
+              onNavigate={() => setDrawer(false)}
+            />
+          )}
 
           <nav
             className="chat-nav admin-nav"
@@ -869,7 +886,9 @@ export default function App() {
             <MenuIcon />
           </button>
 
-          {view === 'admin' && <AdminDetail admin={admin} />}
+          {view === 'admin' && (
+            <AdminDetail admin={admin} role={profile?.role ?? 'guest'} />
+          )}
 
           <div className="admin" id="settingsView" hidden={view !== 'settings'}>
             <div className="admin-inner">
@@ -931,11 +950,11 @@ export default function App() {
                             className="suggestion"
                             type="button"
                             key={suggestion.title}
-                            onClick={() => void send(suggestion.title)}
+                            onClick={() => void send(t(suggestion.title))}
                           >
                             <span className="sug-num">{String(index + 1).padStart(2, '0')}</span>
-                            <span className="sug-title">{suggestion.title}</span>
-                            <span className="sug-sub">{suggestion.sub}</span>
+                            <span className="sug-title">{t(suggestion.title)}</span>
+                            <span className="sug-sub">{t(suggestion.sub)}</span>
                           </button>
                         ))}
                       </div>
@@ -1006,6 +1025,20 @@ export default function App() {
         />
       )}
     </>
+  );
+}
+
+function GuestScreen() {
+  return (
+    <div className="guest">
+      <div className="guest-inner">
+        <span className="guest-mark" aria-hidden="true">
+          <IcarusMark />
+        </span>
+        <h1>{t('guest.title')}</h1>
+        <p>{t('guest.text')}</p>
+      </div>
+    </div>
   );
 }
 

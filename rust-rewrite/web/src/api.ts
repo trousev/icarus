@@ -62,6 +62,15 @@ export async function listUsers(): Promise<UserSummary[]> {
   return request<UserSummary[]>('/api/users');
 }
 
+/// Change a person's access level: `guest`, `user` or `admin`.
+export async function updateUserRole(id: string, role: string): Promise<UserSummary> {
+  return request<UserSummary>(`/api/users/${id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ role }),
+  });
+}
+
 export async function listGroups(): Promise<GroupSummary[]> {
   return request<GroupSummary[]>('/api/groups');
 }

@@ -153,6 +153,7 @@ impl Fixture {
             api_key: None,
             panel_user_header: "Remote-User".to_owned(),
             panel_dev_user: Some("local".to_owned()),
+            panel_dev_role: Some("admin".to_owned()),
         };
         configure(&mut config);
 
