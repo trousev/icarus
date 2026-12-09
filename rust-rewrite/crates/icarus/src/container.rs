@@ -34,7 +34,8 @@ pub struct ContainerSpec {
 }
 
 impl ContainerSpec {
-    /// Full `docker run` command line. It holds the provider key, so it is never logged.
+    /// Full `docker run` command line. Values are passed by name only (`-e NAME`), so this
+    /// string holds no secrets and can be logged.
     pub fn docker_args(&self) -> Vec<String> {
         let mut args: Vec<String> = [
             "run",
@@ -64,9 +65,9 @@ impl ContainerSpec {
         args.push(format!("{}:/sessions", self.sessions.display()));
         args.push("-v".to_owned());
         args.push(format!("{}:/agent", self.agent.display()));
-        for (key, value) in &self.env {
+        for (key, _) in &self.env {
             args.push("-e".to_owned());
-            args.push(format!("{key}={value}"));
+            args.push(key.clone());
         }
         args.push(self.image.clone());
         args.extend(self.args.iter().cloned());
@@ -96,6 +97,9 @@ impl ContainerRuntime for DockerRuntime {
         self.check_image(&spec.image).await?;
         Command::new("docker")
             .args(spec.docker_args())
+            // `-e NAME` takes the value from docker's own environment: a key set here shows
+            // up in /proc/<pid>/environ but never in argv, which `ps` shows to everyone.
+            .envs(spec.env.iter().cloned())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
