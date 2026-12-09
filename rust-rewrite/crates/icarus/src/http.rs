@@ -12,7 +12,7 @@ use axum::{
 use icarus_core::Health;
 use sea_orm::DatabaseConnection;
 
-use crate::{admin_api, chat_api, config::Config, openai, pi::Pi};
+use crate::{admin_api, chat_api, config::Config, openai, pi::Pi, profile_api};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -52,6 +52,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/groups/{id}/members/{user_id}",
             put(admin_api::add_member).delete(admin_api::remove_member),
+        )
+        .route("/api/profile", get(profile_api::get))
+        .route(
+            "/api/profile/avatar",
+            get(profile_api::avatar)
+                .put(profile_api::upload_avatar)
+                .delete(profile_api::delete_avatar)
+                .layer(DefaultBodyLimit::max(3 * 1024 * 1024)),
         )
         .route("/v1/models", get(openai::models))
         .route("/v1/chat/completions", post(openai::chat_completions))

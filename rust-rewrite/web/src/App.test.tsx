@@ -11,12 +11,23 @@ beforeEach(() => {
 
 const PLACEHOLDER = 'Напишите сообщение… Shift + Enter — новая строка';
 
+const PROFILE = {
+  id: 'u1',
+  login: 'a.morozova',
+  displayName: 'Анна Морозова',
+  role: 'admin',
+  telegram: 'anna_m',
+  botLanguage: 'ru',
+  uiLanguage: 'ru',
+  avatarUrl: null as string | null,
+};
+
 function json(body: unknown, status = 200): Response {
   return {
     ok: status < 400,
     status,
     statusText: '',
-    json: async () => body,
+    json: async () => JSON.parse(JSON.stringify(body)) as unknown,
   } as unknown as Response;
 }
 
@@ -50,9 +61,11 @@ function dragData(): DataTransfer {
 function route(
   handler: (url: string, init?: RequestInit) => Response | Promise<Response>,
   folders: { id: string; name: string }[] = [],
+  profile: typeof PROFILE = PROFILE,
 ): void {
   fetchMock.mockImplementation((input: string, init?: RequestInit) => {
     const url = String(input);
+    if (url === '/api/profile' && init?.method === undefined) return json(profile);
     if (url === '/api/folders' && init?.method === undefined) return json(folders);
     return handler(url, init);
   });
@@ -809,4 +822,106 @@ test('adds and removes a group member', async () => {
     .filter(([url]) => String(url) === '/api/groups/g1/members/u2')
     .map(([, init]) => (init as RequestInit | undefined)?.method);
   expect(methods).toEqual(['PUT', 'DELETE']);
+});
+
+async function openSettings(): Promise<void> {
+  fireEvent.click(await screen.findByRole('button', { name: /Локальный профиль/ }));
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Настройки' }));
+}
+
+test('opens the personal settings from the profile menu', async () => {
+  route((url) => {
+    if (url === '/api/chats') return json([]);
+    throw new Error(`unexpected request ${url}`);
+  });
+  render(<App />);
+
+  await screen.findByRole('heading', { name: 'Чем помочь сегодня?' });
+  await openSettings();
+
+  expect(screen.getByRole('heading', { name: 'Анна Морозова' })).toBeInTheDocument();
+  expect(screen.getAllByText('Личные настройки')).toHaveLength(2);
+  expect(screen.getByRole('button', { name: /Безопасность/ })).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'К чатам' })).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Новый чат' })).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('button', { name: /Безопасность/ }));
+  expect(screen.getByRole('heading', { name: 'Скоро' })).toBeInTheDocument();
+});
+
+test('changes the settings without saving them', async () => {
+  route((url) => {
+    if (url === '/api/chats') return json([]);
+    throw new Error(`unexpected request ${url}`);
+  });
+  render(<App />);
+
+  await screen.findByRole('heading', { name: 'Чем помочь сегодня?' });
+  await openSettings();
+
+  fireEvent.change(screen.getByLabelText('Telegram username'), {
+    target: { value: '@new_name' },
+  });
+  expect(screen.getByText('a.morozova · Администратор · @new_name')).toBeInTheDocument();
+
+  const bot = screen.getByRole('button', { name: 'Язык ответов бота' });
+  fireEvent.click(bot);
+  fireEvent.click(screen.getByRole('option', { name: /English/ }));
+  expect(bot).toHaveTextContent('English');
+
+  const ui = screen.getByRole('button', { name: 'Язык интерфейса' });
+  fireEvent.click(ui);
+  fireEvent.click(screen.getByRole('option', { name: /English/ }));
+  expect(ui).toHaveTextContent('English');
+
+  const writes = fetchMock.mock.calls.filter(
+    ([, init]) => (init as RequestInit | undefined)?.method !== undefined,
+  );
+  expect(writes).toEqual([]);
+});
+
+test('uploads and removes the avatar', async () => {
+  const profile = { ...PROFILE, avatarUrl: null as string | null };
+  route(
+    (url, init) => {
+      if (url === '/api/profile/avatar' && init?.method === 'PUT') {
+        profile.avatarUrl = '/api/profile/avatar?v=1';
+        return json(profile);
+      }
+      if (url === '/api/profile/avatar' && init?.method === 'DELETE') {
+        profile.avatarUrl = null;
+        return json(profile);
+      }
+      if (url === '/api/chats') return json([]);
+      throw new Error(`unexpected request ${url}`);
+    },
+    [],
+    profile,
+  );
+  render(<App />);
+
+  await screen.findByRole('heading', { name: 'Чем помочь сегодня?' });
+  await openSettings();
+
+  const input = document.querySelector(
+    '#settingsView input[type="file"]',
+  ) as HTMLInputElement;
+  const file = new File(['png'], 'avatar.png', { type: 'image/png' });
+  Object.defineProperty(input, 'files', { configurable: true, value: [file] });
+  fireEvent.change(input);
+
+  await waitFor(() =>
+    expect(document.querySelector('.admin-avatar-lg img')).toHaveAttribute(
+      'src',
+      '/api/profile/avatar?v=1',
+    ),
+  );
+  expect(document.querySelector('.account .avatar img')).toHaveAttribute(
+    'src',
+    '/api/profile/avatar?v=1',
+  );
+  expect(screen.getByRole('button', { name: 'Удалить аватар' })).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Удалить аватар' }));
+  await waitFor(() => expect(document.querySelector('.admin-avatar-lg img')).toBeNull());
 });

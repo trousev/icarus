@@ -1,0 +1,122 @@
+//! Profile API: who is signed in and the one setting that works in this PR — the avatar.
+
+mod common;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use axum::response::Response;
+use http_body_util::BodyExt;
+use icarus::http::{AppState, router};
+use serde_json::Value;
+use tower::ServiceExt;
+
+use common::Fixture;
+
+async fn call(state: AppState, request: Request<Body>) -> Response {
+    router(state).oneshot(request).await.unwrap()
+}
+
+async fn body(response: Response) -> Value {
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn profile(state: AppState) -> Value {
+    let request = Request::builder()
+        .uri("/api/profile")
+        .body(Body::empty())
+        .unwrap();
+    let response = call(state, request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    body(response).await
+}
+
+async fn put_avatar(state: AppState, mime: &str, bytes: &[u8]) -> Response {
+    let request = Request::builder()
+        .method("PUT")
+        .uri("/api/profile/avatar")
+        .header(header::CONTENT_TYPE, mime)
+        .body(Body::from(bytes.to_vec()))
+        .unwrap();
+    call(state, request).await
+}
+
+async fn get_avatar(state: AppState) -> Response {
+    let request = Request::builder()
+        .uri("/api/profile/avatar")
+        .body(Body::empty())
+        .unwrap();
+    call(state, request).await
+}
+
+async fn delete_avatar(state: AppState) -> Response {
+    let request = Request::builder()
+        .method("DELETE")
+        .uri("/api/profile/avatar")
+        .body(Body::empty())
+        .unwrap();
+    call(state, request).await
+}
+
+#[sqlx::test(migrations = false)]
+async fn profile_names_the_signed_in_person(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let profile = profile(fixture.state.clone()).await;
+
+    assert_eq!(profile["login"], "local");
+    assert_eq!(profile["displayName"], "local");
+    assert_eq!(profile["role"], "guest");
+    assert_eq!(profile["telegram"], Value::Null);
+    assert_eq!(profile["botLanguage"], "ru");
+    assert_eq!(profile["uiLanguage"], "ru");
+    assert_eq!(profile["avatarUrl"], Value::Null);
+}
+
+#[sqlx::test(migrations = false)]
+async fn avatar_is_uploaded_served_and_removed(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let png = b"\x89PNG\r\n\x1a\nnot-really-a-png";
+
+    let response = put_avatar(fixture.state.clone(), "image/png", png).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let profile = body(response).await;
+    let url = profile["avatarUrl"].as_str().unwrap();
+    assert!(url.starts_with("/api/profile/avatar?v="));
+    let id = profile["id"].as_str().unwrap();
+
+    let response = get_avatar(fixture.state.clone()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(bytes.as_ref(), png);
+    assert!(fixture.data_dir.join("avatars").join(id).exists());
+
+    let response = delete_avatar(fixture.state.clone()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body(response).await["avatarUrl"], Value::Null);
+    assert_eq!(
+        get_avatar(fixture.state.clone()).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert!(!fixture.data_dir.join("avatars").join(id).exists());
+}
+
+#[sqlx::test(migrations = false)]
+async fn avatar_must_be_an_image(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+
+    let response = put_avatar(fixture.state.clone(), "text/plain", b"hello").await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = put_avatar(fixture.state.clone(), "image/svg+xml", b"<svg/>").await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[sqlx::test(migrations = false)]
+async fn avatar_is_limited_to_two_megabytes(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let bytes = vec![0_u8; 2 * 1024 * 1024 + 1];
+
+    let response = put_avatar(fixture.state.clone(), "image/png", &bytes).await;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}

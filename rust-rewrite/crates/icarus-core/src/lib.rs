@@ -118,3 +118,23 @@ pub struct GroupSummary {
     pub name: String,
     pub member_ids: Vec<String>,
 }
+
+/// The signed-in person: the settings screen and the account button.
+#[derive(Debug, Serialize, TS)]
+#[ts(export, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
+pub struct Profile {
+    pub id: String,
+    /// The system login: `external_id`, given by the SSO proxy.
+    pub login: String,
+    pub display_name: String,
+    /// `guest`, `user` or `admin`.
+    pub role: String,
+    pub telegram: Option<String>,
+    /// `ru` or `en`: the language pi answers this person in.
+    pub bot_language: String,
+    /// `ru` or `en`: the panel language.
+    pub ui_language: String,
+    /// `None` until an avatar is uploaded.
+    pub avatar_url: Option<String>,
+}

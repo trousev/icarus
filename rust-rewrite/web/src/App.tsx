@@ -33,24 +33,29 @@ import {
 import { IcarusDefs, IcarusMark } from './Logo';
 import { formatBytes, formatTime, t, type MessageKey } from './i18n';
 import { renderMarkdown } from './markdown';
+import { Settings, type SettingsSection } from './Settings';
 import { AdminDetail, AdminNav } from './AdminView';
 import { useAdmin } from './useAdmin';
 import { SectionHeader } from './SectionHeader';
 import {
+  clearAvatar,
   createChat,
   createFolder,
   getChat,
+  getProfile,
   listChats,
   listFolders,
   markChatRead,
   streamMessage,
   updateChat,
   uploadAttachments,
+  uploadAvatar,
   type ChatAttachment,
   type ChatFolder,
   type ChatMessage,
   type ChatSummary,
   type ChatTool,
+  type Profile,
   type StreamEvent,
 } from './api';
 
@@ -58,6 +63,11 @@ const SUGGESTIONS: { title: MessageKey; sub: MessageKey }[] = [
   { title: 'welcome.palette', sub: 'welcome.paletteHint' },
   { title: 'welcome.components', sub: 'welcome.componentsHint' },
   { title: 'welcome.voice', sub: 'welcome.voiceHint' },
+];
+
+const SETTINGS_SECTIONS: { key: SettingsSection; label: MessageKey; soon?: boolean }[] = [
+  { key: 'personal', label: 'settings.personal' },
+  { key: 'security', label: 'settings.security', soon: true },
 ];
 
 /// The "Recent" heading — the same 34 characters and ellipsis as in the prototype.
@@ -95,8 +105,10 @@ export default function App() {
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set());
   const [draggedChatId, setDraggedChatId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
-  const [view, setView] = useState<'chat' | 'admin'>('chat');
+  const [view, setView] = useState<'chat' | 'admin' | 'settings'>('chat');
   const [profileMenu, setProfileMenu] = useState(false);
+  const [profile, setProfile] = useState<Profile | null>(null);
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('personal');
   const admin = useAdmin(view === 'admin');
 
   const activeRef = useRef<string | null>(null);
@@ -136,6 +148,20 @@ export default function App() {
         if (!cancelled) setError(messageOf(cause));
       }
     })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    getProfile()
+      .then((next) => {
+        if (!cancelled) setProfile(next);
+      })
+      .catch((cause: unknown) => {
+        if (!cancelled) setError(messageOf(cause));
+      });
     return () => {
       cancelled = true;
     };
@@ -277,9 +303,24 @@ export default function App() {
     setMenu(null);
   }
 
-  function exitAdmin() {
+  function enterSettings() {
+    setProfileMenu(false);
+    setView('settings');
+    setDrawer(false);
+    setMenu(null);
+  }
+
+  function backToChats() {
     setView('chat');
     setDrawer(false);
+  }
+
+  async function changeAvatar(file: File) {
+    setProfile(await uploadAvatar(file));
+  }
+
+  async function removeAvatar() {
+    setProfile(await clearAvatar());
   }
 
   async function openChat(id: string) {
@@ -594,6 +635,12 @@ export default function App() {
     [folders],
   );
   const menuChat = menu === null ? undefined : chats.find((chat) => chat.id === menu.chatId);
+  const accountAvatar =
+    profile === null || profile.avatarUrl === null ? (
+      t('account.you').charAt(0)
+    ) : (
+      <img src={profile.avatarUrl} alt="" />
+    );
 
   const renderRow = (chat: ChatSummary) => (
     <ChatRow
@@ -626,7 +673,7 @@ export default function App() {
               type="button"
               id="brandBtn"
               aria-label={t('nav.brand')}
-              onClick={view === 'admin' ? exitAdmin : newChat}
+              onClick={view === 'chat' ? newChat : backToChats}
             >
               <IcarusMark />
               <span className="brand-name">Icarus</span>
@@ -646,7 +693,7 @@ export default function App() {
             className="new-chat"
             type="button"
             id="newChatBtn"
-            hidden={view === 'admin'}
+            hidden={view !== 'chat'}
             onClick={newChat}
           >
             <PlusIcon />
@@ -655,8 +702,8 @@ export default function App() {
           <button
             className="new-chat admin-back"
             type="button"
-            hidden={view !== 'admin'}
-            onClick={exitAdmin}
+            hidden={view === 'chat'}
+            onClick={backToChats}
           >
             <ArrowLeftIcon />
             <span>{t('admin.back')}</span>
@@ -665,10 +712,40 @@ export default function App() {
           {view === 'admin' && <AdminNav admin={admin} onNavigate={() => setDrawer(false)} />}
 
           <nav
+            className="chat-nav admin-nav"
+            id="settingsNav"
+            aria-label={t('settings.nav')}
+            hidden={view !== 'settings'}
+          >
+            {SETTINGS_SECTIONS.map((section) => {
+              const active = settingsSection === section.key;
+              return (
+                <button
+                  className={`admin-row${active ? ' active' : ''}`}
+                  type="button"
+                  key={section.key}
+                  aria-current={active ? 'true' : undefined}
+                  onClick={() => {
+                    setSettingsSection(section.key);
+                    if (mobile) setDrawer(false);
+                  }}
+                >
+                  <span className="admin-row-text">
+                    <span className="admin-row-name">{t(section.label)}</span>
+                  </span>
+                  {section.soon === true && (
+                    <span className="menu-soon">{t('settings.soon')}</span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+
+          <nav
             className="chat-nav"
             id="chatNav"
             aria-label={t('nav.history')}
-            hidden={view === 'admin'}
+            hidden={view !== 'chat'}
           >
             {(pinnedChats.length > 0 || draggedChatId !== null) && (
               <section
@@ -747,7 +824,7 @@ export default function App() {
               }}
             >
               <span className="avatar" aria-hidden="true">
-                {t('account.you').charAt(0)}
+                {accountAvatar}
               </span>
               <span className="account-text">
                 <span className="account-name">{t('account.you')}</span>
@@ -760,7 +837,7 @@ export default function App() {
               <div className="profile-menu" id="profileMenu" role="menu" aria-label={t('account.menu')}>
                 <div className="menu-head">
                   <span className="avatar" aria-hidden="true">
-                    {t('account.you').charAt(0)}
+                    {accountAvatar}
                   </span>
                   <span className="menu-identity">
                     <span className="account-name">{t('account.you')}</span>
@@ -770,6 +847,9 @@ export default function App() {
                 <div className="menu-sep" role="separator" />
                 <button className="menu-item" type="button" role="menuitem" onClick={enterAdmin}>
                   {t('admin.menu')}
+                </button>
+                <button className="menu-item" type="button" role="menuitem" onClick={enterSettings}>
+                  {t('profile.settings')}
                 </button>
               </div>
             )}
@@ -791,7 +871,18 @@ export default function App() {
 
           {view === 'admin' && <AdminDetail admin={admin} />}
 
-          <div className="workspace" id="workspace" hidden={view === 'admin'}>
+          <div className="admin" id="settingsView" hidden={view !== 'settings'}>
+            <div className="admin-inner">
+              <Settings
+                profile={profile}
+                section={settingsSection}
+                onAvatarChange={changeAvatar}
+                onAvatarClear={removeAvatar}
+              />
+            </div>
+          </div>
+
+          <div className="workspace" id="workspace" hidden={view !== 'chat'}>
             <div
               className="chat-col"
               id="chatCol"

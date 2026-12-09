@@ -18,6 +18,7 @@ pub mod http;
 pub mod migration;
 pub mod openai;
 pub mod pi;
+pub mod profile_api;
 pub mod repo;
 
 /// Everything the server needs to live: settings and the database.
