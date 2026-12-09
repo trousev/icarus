@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Translates the panel: fills the missing entries of web/src/locales/<language>.json
+# from the English messages in the code. English is the source language.
+#
+#   ./script/translate          translate what is missing (needs DEEPSEEK_API_KEY)
+#   ./script/translate --check  fail if a translation is incomplete; no network
+#
+# The key comes from .env here or in the repository root; environment variables win.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+command -v node >/dev/null 2>&1 || {
+  printf '\033[31m[x]\033[0m node not found: >= 22.12 is required (see .nvmrc)\n' >&2
+  exit 1
+}
+
+exec node "$ROOT/script/translate.mjs" "$@"

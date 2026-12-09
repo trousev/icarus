@@ -14,7 +14,7 @@ command -v cargo >/dev/null 2>&1 || die 'cargo not found: ./script/update'
 [ -d web/node_modules ] || die 'no web/node_modules — run ./script/update first'
 
 say 'English only'
-# Russian is product text: it lives in the locale dictionary and in the tests that assert it.
+# Translation content and the tests that assert it may be in other languages.
 # Everything else — code, comments, docs, scripts — is English.
 python3 - <<'PY' || die 'Cyrillic outside the locale files'
 import pathlib
@@ -22,7 +22,6 @@ import re
 import sys
 
 ALLOWED = {
-    'web/src/locales/ru.ts',  # the Russian dictionary
     'web/src/i18n.test.ts',   # tests the Russian dictionary
     'web/src/App.test.tsx',   # asserts the Russian panel texts
 }
@@ -33,7 +32,7 @@ offenders = []
 for path in sorted(pathlib.Path('.').rglob('*')):
     if not path.is_file() or SKIP.intersection(path.parts):
         continue
-    if path.as_posix() in ALLOWED:
+    if path.as_posix() in ALLOWED or path.as_posix().startswith('web/src/locales/'):
         continue
     try:
         text = path.read_text(encoding='utf-8')
@@ -52,6 +51,9 @@ cargo fmt --all --check
 
 say 'cargo clippy'
 cargo clippy --workspace --all-targets -- -D warnings
+
+say 'translations'
+./script/translate --check
 
 say 'eslint'
 pnpm -C web lint

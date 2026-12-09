@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import App from './App';
+import { setLocale } from './i18n';
 
 // jsdom does not bring fetch: the tests set up the network themselves.
 const fetchMock = jest.fn();
@@ -8,6 +9,9 @@ beforeEach(() => {
   fetchMock.mockReset();
   globalThis.fetch = fetchMock as unknown as typeof fetch;
 });
+
+// Some tests switch the interface language; the rest assert the Russian panel.
+afterEach(() => setLocale('ru'));
 
 const PLACEHOLDER = 'Напишите сообщение… Shift + Enter — новая строка';
 
@@ -847,7 +851,7 @@ test('opens the personal settings from the profile menu', async () => {
   expect(screen.getByRole('heading', { name: 'Скоро' })).toBeInTheDocument();
 });
 
-test('changes the settings without saving them', async () => {
+test('keeps the prototype settings local', async () => {
   route((url) => {
     if (url === '/api/chats') return json([]);
     throw new Error(`unexpected request ${url}`);
@@ -867,15 +871,63 @@ test('changes the settings without saving them', async () => {
   fireEvent.click(screen.getByRole('option', { name: /English/ }));
   expect(bot).toHaveTextContent('English');
 
-  const ui = screen.getByRole('button', { name: 'Язык интерфейса' });
-  fireEvent.click(ui);
-  fireEvent.click(screen.getByRole('option', { name: /English/ }));
-  expect(ui).toHaveTextContent('English');
-
   const writes = fetchMock.mock.calls.filter(
     ([, init]) => (init as RequestInit | undefined)?.method !== undefined,
   );
   expect(writes).toEqual([]);
+});
+
+test('saves the interface language and applies it', async () => {
+  const profile = { ...PROFILE };
+  route(
+    (url, init) => {
+      if (url === '/api/profile' && init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body)) as { uiLanguage: string };
+        profile.uiLanguage = body.uiLanguage;
+        return json(profile);
+      }
+      if (url === '/api/chats') return json([]);
+      throw new Error(`unexpected request ${url}`);
+    },
+    [],
+    profile,
+  );
+  render(<App />);
+
+  await screen.findByRole('heading', { name: 'Чем помочь сегодня?' });
+  await openSettings();
+
+  const ui = screen.getByRole('button', { name: 'Язык интерфейса' });
+  fireEvent.click(ui);
+  fireEvent.click(screen.getByRole('option', { name: /English/ }));
+
+  const saved = await screen.findByRole('button', { name: 'Interface language' });
+  expect(saved).toHaveTextContent('English');
+  expect(document.documentElement.lang).toBe('en');
+
+  const patch = fetchMock.mock.calls.find(
+    ([url, init]) =>
+      String(url) === '/api/profile' && (init as RequestInit | undefined)?.method === 'PATCH',
+  );
+  expect(patch).toBeDefined();
+  expect(JSON.parse(String((patch?.[1] as RequestInit).body))).toEqual({ uiLanguage: 'en' });
+});
+
+test('opens in the language saved in the profile', async () => {
+  route(
+    (url) => {
+      if (url === '/api/chats') return json([]);
+      throw new Error(`unexpected request ${url}`);
+    },
+    [],
+    { ...PROFILE, uiLanguage: 'en' },
+  );
+  render(<App />);
+
+  expect(
+    await screen.findByRole('heading', { name: 'How can I help today?' }),
+  ).toBeInTheDocument();
+  expect(document.documentElement.lang).toBe('en');
 });
 
 test('uploads and removes the avatar', async () => {

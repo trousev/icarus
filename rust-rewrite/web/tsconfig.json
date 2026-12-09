@@ -13,6 +13,7 @@
     "skipLibCheck": true,
     "isolatedModules": true,
     "verbatimModuleSyntax": true,
+    "resolveJsonModule": true,
     "types": ["vite/client", "jest"]
   },
   "include": ["src", "vite.config.ts"]
