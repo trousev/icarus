@@ -44,14 +44,44 @@ pub async fn find_or_create_user(
     {
         return Ok(user);
     }
-    app_user::ActiveModel {
+    // Chats and the profile load at the same time: the loser of the insert race must
+    // find the row the winner created instead of failing the whole request.
+    app_user::Entity::insert(app_user::ActiveModel {
         id: Set(Uuid::new_v4()),
         external_id: Set(external_id.to_owned()),
         display_name: Set(display_name.to_owned()),
         ..Default::default()
-    }
-    .insert(db)
-    .await
+    })
+    .on_conflict(
+        OnConflict::column(app_user::Column::ExternalId)
+            .do_nothing()
+            .to_owned(),
+    )
+    .exec_without_returning(db)
+    .await?;
+
+    app_user::Entity::find()
+        .filter(app_user::Column::ExternalId.eq(external_id))
+        .one(db)
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("app_user".to_owned()))
+}
+
+/// Store the avatar MIME (and the moment it changed), or clear both.
+/// The image itself lives on disk: `<data>/avatars/<user_id>`.
+pub async fn set_user_avatar(
+    db: &DatabaseConnection,
+    user_id: Uuid,
+    mime: Option<&str>,
+) -> Result<app_user::Model, DbErr> {
+    let mut user: app_user::ActiveModel = app_user::Entity::find_by_id(user_id)
+        .one(db)
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("app_user".to_owned()))?
+        .into();
+    user.avatar_mime = Set(mime.map(str::to_owned));
+    user.avatar_updated_at = Set(mime.map(|_| Utc::now()));
+    user.update(db).await
 }
 
 /// Create a conversation. Messages are not written here — only the link between the owner and the pi session.

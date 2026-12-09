@@ -37,7 +37,9 @@ own instead of an ORM.
 Models (`crates/icarus/src/entity/`):
 
 - `app_user` — a person: `id`, `external_id` (the id from `x-icarus-user-id`, unique),
-  `display_name`, `role` (`guest`/`user`/`admin`, `guest` by default), `created_at`.
+  `display_name`, `role` (`guest`/`user`/`admin`, `guest` by default), `telegram`,
+  `bot_language` and `ui_language` (both `ru` by default), the avatar MIME and the moment it
+  changed, `created_at`. The image itself lives in `<data>/avatars/<user_id>`.
 - `chat` — conversation: `id`, `owner_id` → `app_user` (`ON DELETE CASCADE`),
   `conversation_id` (from `x-icarus-conversation-id`, unique), `pi_session_id` (unique),
   `title`, `unread`, `folder_id` → `chat_folder` (`ON DELETE SET NULL`), `pinned`,
@@ -58,8 +60,8 @@ Models (`crates/icarus/src/entity/`):
 Queries live in `crates/icarus/src/repo.rs`: find or create a user, create a chat, find a chat by
 `conversation_id`, list the owner's chats (newest first), update the title and `updated_at`,
 pin a chat, move it into a folder, create and list folders, list users, create/rename/delete a
-group and add/remove its members, replace the history snapshot, start/touch/stop a pi instance,
-read settings.
+group and add/remove its members, set the avatar MIME, replace the history snapshot,
+start/touch/stop a pi instance, read settings.
 
 Migrations are applied at start: `db::connect` opens a `DatabaseConnection` and calls
 `Migrator::up`. There is no separate install step, and a repeated run applies nothing twice.
@@ -224,6 +226,18 @@ is 400.
 
 Groups are installation-wide for now; AI features will attach to them and to users later. The
 endpoints do not check the caller's role yet: there is no admin gate until authentication lands.
+
+## Profile and settings
+
+`GET /api/profile` returns the signed-in person: login (`external_id`), display name, role,
+Telegram, the bot and interface languages, and `avatarUrl` (`null` until an avatar is set).
+`PUT /api/profile/avatar` takes the image itself with its `Content-Type` (png, jpeg, gif, webp
+or avif, up to 2 MB), `DELETE /api/profile/avatar` clears it, `GET /api/profile/avatar` serves
+it. The URL carries a version, so the panel caches it for good.
+
+The settings screen is a prototype step: only the avatar is wired. Telegram and both languages
+are editable in the panel and reset on reload; the profile columns are already there for the
+next PR.
 
 ## The Docker jail
 

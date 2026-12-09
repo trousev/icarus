@@ -8,6 +8,7 @@ mod m20261206_000003_create_pi_instance_and_service_setting;
 mod m20261208_000004_chat_unread_and_attachment;
 mod m20261208_000005_chat_folder_and_pin;
 mod m20261209_000006_create_app_group_and_member;
+mod m20261209_000007_app_user_profile;
 
 pub struct Migrator;
 
@@ -21,6 +22,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261208_000004_chat_unread_and_attachment::Migration),
             Box::new(m20261208_000005_chat_folder_and_pin::Migration),
             Box::new(m20261209_000006_create_app_group_and_member::Migration),
+            Box::new(m20261209_000007_app_user_profile::Migration),
         ]
     }
 }

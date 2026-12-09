@@ -784,7 +784,7 @@ fn attachment_path(state: &AppState, chat_id: Uuid, id: Uuid) -> PathBuf {
 
 /// SVG and other active content does not go into `image`: it is served as a file.
 /// Otherwise a direct link to the attachment would be an XSS in the panel origin.
-fn safe_image_mime(mime: &str) -> bool {
+pub(crate) fn safe_image_mime(mime: &str) -> bool {
     matches!(
         mime.split(';')
             .next()
@@ -811,7 +811,10 @@ fn clean_file_name(name: &str) -> String {
 
 /// The SSO proxy names the signed-in person. Without the header — `panel.devUser` from config.yaml,
 /// and only for a local run: in production there must be no direct access to the port.
-async fn current_user(state: &AppState, headers: &HeaderMap) -> Result<app_user::Model, ApiError> {
+pub(crate) async fn current_user(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<app_user::Model, ApiError> {
     let external_id = headers
         .get(state.config.panel_user_header.as_str())
         .and_then(|value| value.to_str().ok())

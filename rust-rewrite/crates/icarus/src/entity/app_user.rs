@@ -10,6 +10,12 @@ pub struct Model {
     pub external_id: String,
     pub display_name: String,
     pub role: String,
+    pub telegram: Option<String>,
+    pub bot_language: String,
+    pub ui_language: String,
+    /// MIME of the stored avatar; `None` means there is none.
+    pub avatar_mime: Option<String>,
+    pub avatar_updated_at: Option<DateTimeUtc>,
     pub created_at: DateTimeUtc,
 }
 

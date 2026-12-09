@@ -5,6 +5,7 @@ import type { ChatDetail } from './bindings/ChatDetail';
 import type { ChatFolder } from './bindings/ChatFolder';
 import type { ChatSummary } from './bindings/ChatSummary';
 import type { GroupSummary } from './bindings/GroupSummary';
+import type { Profile } from './bindings/Profile';
 import type { UserSummary } from './bindings/UserSummary';
 import { t } from './i18n';
 
@@ -15,6 +16,7 @@ export type { ChatMessage } from './bindings/ChatMessage';
 export type { ChatSummary } from './bindings/ChatSummary';
 export type { ChatTool } from './bindings/ChatTool';
 export type { GroupSummary } from './bindings/GroupSummary';
+export type { Profile } from './bindings/Profile';
 export type { UserSummary } from './bindings/UserSummary';
 
 export async function listChats(): Promise<ChatSummary[]> {
@@ -90,6 +92,26 @@ export async function addGroupMember(groupId: string, userId: string): Promise<v
 
 export async function removeGroupMember(groupId: string, userId: string): Promise<void> {
   await send(`/api/groups/${groupId}/members/${userId}`, { method: 'DELETE' });
+}
+
+/// The signed-in person: the account button and the settings screen.
+export async function getProfile(): Promise<Profile> {
+  return request<Profile>('/api/profile');
+}
+
+/// Replace the avatar. The body is the image itself; its type goes into `Content-Type`.
+export async function uploadAvatar(file: File): Promise<Profile> {
+  const response = await fetch('/api/profile/avatar', {
+    method: 'PUT',
+    headers: { 'Content-Type': file.type },
+    body: file,
+  });
+  if (!response.ok) throw new Error(await errorMessage(response));
+  return response.json() as Promise<Profile>;
+}
+
+export async function clearAvatar(): Promise<Profile> {
+  return request<Profile>('/api/profile/avatar', { method: 'DELETE' });
 }
 
 export async function getChat(id: string): Promise<ChatDetail> {

@@ -55,6 +55,32 @@ export const ru = {
     many: '{count} участников',
   },
 
+  'profile.settings': 'Настройки',
+
+  'settings.nav': 'Настройки',
+  'settings.personal': 'Личные настройки',
+  'settings.security': 'Безопасность',
+  'settings.soon': 'скоро',
+  'settings.user': 'Настройки пользователя',
+  'settings.login': 'Системный логин',
+  'settings.loginHint': 'Выдаётся системой и не может быть изменён.',
+  'settings.telegram': 'Telegram',
+  'settings.telegramHint': 'Аккаунт, к которому привязан доступ к боту.',
+  'settings.telegramLabel': 'Telegram username',
+  'settings.botLanguage': 'Язык ответов бота',
+  'settings.botLanguageHint': 'На каком языке бот отвечает этому пользователю.',
+  'settings.uiLanguage': 'Язык интерфейса',
+  'settings.uiLanguageHint': 'Язык интерфейса Icarus для этого пользователя.',
+  'settings.avatarChange': 'Сменить аватар',
+  'settings.avatarRemove': 'Удалить аватар',
+  'settings.avatarFailed': 'Не удалось изменить аватар: {message}',
+  'settings.securitySoonTitle': 'Скоро',
+  'settings.securityEmpty':
+    'Здесь появятся настройки безопасности: вход, сессии и управление доступом.',
+
+  'lang.ru': 'Русский',
+  'lang.en': 'English',
+
   'welcome.title': 'Чем помочь сегодня?',
   'welcome.palette': 'Собери палитру для тёплой тёмной темы',
   'welcome.paletteHint': 'Тёмный фон и один акцент',
