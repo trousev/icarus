@@ -1,17 +1,17 @@
-//! pi как harness: один контейнер на разговор, JSONL RPC по stdio.
+//! pi as the harness: one container per conversation, JSONL RPC over stdio.
 //!
-//! `Pi` — registry (`chat_id -> PiSession`). Первый ход запускает контейнер pi с
-//! `--session-id` и `--session-dir`; следующие ходы переиспользуют живой контейнер, а если он
-//! умер — поднимают новый с тем же id (история сессии лежит на диске и переживает рестарт).
-//! Один ход на разговор: `try_turn` не даёт второму запросу стартовать (409).
+//! `Pi` is a registry (`chat_id -> PiSession`). The first turn starts a pi container with
+//! `--session-id` and `--session-dir`; later turns reuse the live container, and if it has
+//! died they start a new one with the same id (the session history is on disk and survives a restart).
+//! One turn per conversation: `try_turn` does not let a second request start (409).
 //!
-//! Reader task читает stdout постоянно: `response` разносит по pending-запросам, остальные
-//! события — в broadcast. Снапшот истории пишет extension в `/sessions/history.json`, сервис
-//! читает его после `agent_settled` и сохраняет в PostgreSQL. Лимиты, idle-kill и уборка
-//! осиротевших контейнеров — в watchdog, а не на каждый HTTP-ход.
+//! The reader task reads stdout all the time: `response` routes to pending requests, the other
+//! events go to the broadcast. The extension writes a history snapshot to `/sessions/history.json`
+//! and the service reads it after `agent_settled` and saves it to PostgreSQL. Limits, idle-kill and
+//! cleanup of orphaned containers live in the watchdog, not on every HTTP turn.
 //!
-//! Контейнер запускается только через `ContainerRuntime`: в проде это Docker, в тестах —
-//! подделка. Фолбэка на запуск pi на хосте нет.
+//! The container is started only through `ContainerRuntime`: Docker in production,
+//! a fake in tests. There is no fallback to running pi on the host.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -42,8 +42,8 @@ use crate::{
     repo,
 };
 
-/// DeepInfra — OpenAI-совместимый хост, которого нет в каталоге pi. Его описание
-/// уезжает в `models.json` внутри контейнера (как в старом Икаре).
+/// DeepInfra is an OpenAI-compatible host that pi's catalog does not have. Its description
+/// goes into `models.json` inside the container (as in the old Icarus).
 const DEEPINFRA_BASE_URL: &str = "https://api.deepinfra.com/v1/openai";
 
 pub struct Pi {
@@ -53,17 +53,17 @@ pub struct Pi {
     provider: String,
     model: String,
     thinking: String,
-    /// Ключ провайдера уходит в контейнер как `api_key_env`; в логи не попадает.
+    /// The provider key goes into the container as `api_key_env`; it never reaches the logs.
     api_key: Option<String>,
     api_key_env: String,
-    /// Замок на разговор: пока идёт ход, второй запрос не запускает pi.
+    /// Per-conversation lock: while a turn runs, a second request does not start pi.
     turns: Mutex<HashMap<Uuid, Arc<Mutex<()>>>>,
     sessions: Mutex<HashMap<Uuid, Arc<PiSession>>>,
-    /// Замок на жизненный цикл: лимиты и запуск/остановка не должны обгонять друг друга.
+    /// Lifecycle lock: limits and start/stop must not overtake each other.
     lifecycle: Mutex<()>,
 }
 
-/// Расход токенов хода — из `get_session_stats`; нули, если pi их не отдал.
+/// Token usage of a turn — from `get_session_stats`; zeros when pi does not report it.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Usage {
     pub prompt_tokens: u64,
@@ -71,8 +71,8 @@ pub struct Usage {
     pub total_tokens: u64,
 }
 
-/// Что ход показывает панели по мере поступления. Текст — видимый ответ, thinking —
-/// размышления, Tool* — вызовы инструментов и их результаты.
+/// What a turn shows the panel as it arrives. Text is the visible answer, thinking is
+/// reasoning, Tool* are tool calls and their results.
 #[derive(Debug, Clone)]
 pub enum TurnEvent {
     Text(String),
@@ -89,14 +89,14 @@ pub enum TurnEvent {
     },
 }
 
-/// Картинка для vision-входа pi: base64 без data-префикса.
+/// An image for pi's vision input: base64 without the data prefix.
 #[derive(Debug, Clone)]
 pub struct ImageInput {
     pub data: String,
     pub mime_type: String,
 }
 
-/// Файл, который пишет extension: `{"sessionId": "...", "messages": [...]}`.
+/// The file the extension writes: `{"sessionId": "...", "messages": [...]}`.
 #[derive(Deserialize)]
 struct History {
     messages: Vec<Value>,
@@ -108,21 +108,21 @@ enum Event {
     Exited,
 }
 
-/// То, что reader task и команды делят между собой.
+/// What the reader task and the commands share.
 struct Shared {
     pending: Mutex<HashMap<String, oneshot::Sender<Value>>>,
     events: broadcast::Sender<Event>,
     dead: AtomicBool,
 }
 
-/// Живой контейнер pi для одного разговора.
+/// A live pi container for one conversation.
 pub struct PiSession {
     chat_id: Uuid,
     instance_id: Uuid,
     history_path: PathBuf,
     shared: Arc<Shared>,
     stdin: Mutex<ChildStdin>,
-    /// Держит процесс `docker run`: `kill_on_drop` гасит его вместе с сессией.
+    /// Keeps the `docker run` process: `kill_on_drop` kills it with the session.
     _child: Child,
 }
 
@@ -151,13 +151,13 @@ impl Pi {
         &self.provider
     }
 
-    /// Занять разговор на ход. `None` — ход уже идёт, вызывающий отвечает 409.
+    /// Take the conversation for a turn. `None` means a turn is already running and the caller answers 409.
     pub async fn try_turn(&self, chat_id: Uuid) -> Option<OwnedMutexGuard<()>> {
         let lock = self.turns.lock().await.entry(chat_id).or_default().clone();
         lock.try_lock_owned().ok()
     }
 
-    /// Идёт ли сейчас ход в этом чате. Нужно панели для мигающей точки.
+    /// Whether a turn is running in this chat. The panel needs it for the blinking dot.
     pub async fn is_busy(&self, chat_id: Uuid) -> bool {
         let lock = self.turns.lock().await.get(&chat_id).cloned();
         match lock {
@@ -166,8 +166,8 @@ impl Pi {
         }
     }
 
-    /// Живая сессия разговора; умерший контейнер заменяется новым с тем же session id.
-    /// Перед запуском проверяет лимиты и снимает самые давно активные инстансы.
+    /// The live session of a conversation; a dead container is replaced by a new one with the same session id.
+    /// Before starting it checks the limits and drops the longest idle instances.
     pub async fn session(
         &self,
         db: &DatabaseConnection,
@@ -177,14 +177,14 @@ impl Pi {
             return Ok(session);
         }
         let _lifecycle = self.lifecycle.lock().await;
-        // Пока ждали замок, сессию мог поднять другой ход этого разговора.
+        // While we waited for the lock another turn of this conversation could start the session.
         if let Some(session) = self.live(chat.id).await {
             return Ok(session);
         }
         self.drop_dead(db, chat.id).await;
 
         let settings = repo::settings(db).await?;
-        // Новый инстанс: место освобождаем, если уже ровно лимит.
+        // A new instance: free a slot if we are exactly at the limit.
         self.enforce_caps(db, &settings, Some(chat.owner_id), true)
             .await?;
 
@@ -193,20 +193,20 @@ impl Pi {
         Ok(session)
     }
 
-    /// Убрать контейнеры прошлого запуска и пометить его строки остановленными.
+    /// Remove the containers of the previous run and mark its rows as stopped.
     pub async fn cleanup_stale(&self, db: &DatabaseConnection) -> anyhow::Result<()> {
         self.runtime.remove_orphans(CONTAINER_PREFIX).await?;
         let stopped = repo::stop_running(db, "restart").await?;
         if stopped > 0 {
             tracing::info!(
                 count = stopped,
-                "pi-инстансы прошлого запуска помечены остановленными"
+                "pi instances of the previous run marked stopped"
             );
         }
         Ok(())
     }
 
-    /// Один тик watchdog: idle-kill, reconcile умерших контейнеров, лимиты.
+    /// One watchdog tick: idle-kill, reconcile dead containers, limits.
     pub async fn watchdog_once(&self, db: &DatabaseConnection) -> anyhow::Result<()> {
         let settings = repo::settings(db).await?;
         let idle_timeout = chrono::Duration::from_std(settings.idle_timeout)?;
@@ -220,7 +220,7 @@ impl Pi {
             if self.live(instance.chat_id).await.is_some() {
                 continue;
             }
-            // Строки нет в registry: контейнер мог умереть сам или остаться от сбоя.
+            // No row in the registry: the container could have died on its own or been left by a crash.
             match self.runtime.running(&instance.container_name).await {
                 Ok(true) => self.stop(db, &instance, "exited").await?,
                 Ok(false) => {
@@ -233,7 +233,7 @@ impl Pi {
             }
         }
 
-        // Watchdog: ровно лимит — это допустимо, убиваем только за его границей.
+        // Watchdog: exactly at the limit is fine, we kill only past it.
         self.enforce_caps(db, &settings, None, false).await
     }
 
@@ -245,7 +245,7 @@ impl Pi {
             .cloned()
     }
 
-    /// Снять из registry мёртвую сессию и закрыть её строку.
+    /// Drop a dead session from the registry and close its row.
     async fn drop_dead(&self, db: &DatabaseConnection, chat_id: Uuid) {
         let dead = {
             let mut sessions = self.sessions.lock().await;
@@ -257,12 +257,12 @@ impl Pi {
         if let Some(session) = dead
             && let Err(error) = repo::stop_instance(db, session.instance_id, "exited").await
         {
-            tracing::warn!(error = %error, "не смог пометить pi-инстанс остановленным");
+            tracing::warn!(error = %error, "could not mark the pi instance as stopped");
         }
     }
 
-    /// Уложиться в `max_instances` и `max_per_user`, убивая самые давние по `last_active_at`.
-    /// `owner` — человек, который запускает новый инстанс; `None` — проверка правил целиком.
+    /// Fit into `max_instances` and `max_per_user` by killing the oldest by `last_active_at`.
+    /// `owner` is the person starting a new instance; `None` checks all the rules.
     async fn enforce_caps(
         &self,
         db: &DatabaseConnection,
@@ -289,7 +289,7 @@ impl Pi {
             let victim = if over_total {
                 rows.first()
             } else if let Some(user) = owner {
-                // Новый ход не должен выдавливать чужие инстансы: за их лимитом следит watchdog.
+                // A new turn must not squeeze out other people's instances: the watchdog tracks their limit.
                 if over_user(user) {
                     rows.iter().find(|row| row.user_id == user)
                 } else {
@@ -308,7 +308,7 @@ impl Pi {
         Ok(())
     }
 
-    /// Снять контейнер, убрать сессию из registry и закрыть строку.
+    /// Remove the container, drop the session from the registry and close the row.
     async fn stop(
         &self,
         db: &DatabaseConnection,
@@ -316,15 +316,15 @@ impl Pi {
         reason: &str,
     ) -> anyhow::Result<()> {
         if let Err(error) = self.runtime.remove(&instance.container_name).await {
-            tracing::warn!(container = %instance.container_name, error = %error, "не смог снять контейнер pi");
+            tracing::warn!(container = %instance.container_name, error = %error, "could not remove the pi container");
         }
         self.sessions.lock().await.remove(&instance.chat_id);
         repo::stop_instance(db, instance.id, reason).await?;
-        tracing::info!(container = %instance.container_name, reason, "pi-инстанс остановлен");
+        tracing::info!(container = %instance.container_name, reason, "pi instance stopped");
         Ok(())
     }
 
-    /// Запустить контейнер разговора: каталоги, строка в `pi_instance`, `docker run`.
+    /// Start the conversation container: directories, the `pi_instance` row, `docker run`.
     async fn start(
         &self,
         db: &DatabaseConnection,
@@ -335,21 +335,21 @@ impl Pi {
         let workspace = dir.join("workspace");
         tokio::fs::create_dir_all(&sessions)
             .await
-            .with_context(|| format!("каталог сессий {}", sessions.display()))?;
-        // pi должен видеть в /workspace пустую папку: чистим хвосты прошлых запусков.
+            .with_context(|| format!("session directory {}", sessions.display()))?;
+        // pi must see an empty folder in /workspace: we clean the leftovers of previous runs.
         let _ = tokio::fs::remove_dir_all(&workspace).await;
         tokio::fs::create_dir_all(&workspace)
             .await
-            .with_context(|| format!("рабочий каталог {}", workspace.display()))?;
-        // Старый снапшот не должен пережить неудачный ход.
+            .with_context(|| format!("workspace {}", workspace.display()))?;
+        // The old snapshot must not survive a failed turn.
         let history = sessions.join("history.json");
         let _ = tokio::fs::remove_file(&history).await;
 
-        // Agent-каталог pi: models.json для DeepInfra и прочая конфигурация контейнера.
+        // pi's agent directory: models.json for DeepInfra and the rest of the container config.
         let agent = dir.join("agent");
         tokio::fs::create_dir_all(&agent)
             .await
-            .with_context(|| format!("каталог конфигурации pi {}", agent.display()))?;
+            .with_context(|| format!("pi configuration directory {}", agent.display()))?;
         self.write_models_json(&agent).await?;
 
         let restart = Uuid::new_v4().simple().to_string();
@@ -367,22 +367,22 @@ impl Pi {
         PiSession::start(chat.id, instance.id, history, child)
     }
 
-    /// Кастомный провайдер, которого pi не знает. DeepInfra описывается в models.json;
-    /// для встроенных провайдеров файла быть не должно, иначе он переживёт смену модели.
+    /// A custom provider pi does not know. DeepInfra is described in models.json;
+    /// a built-in provider must have no such file, otherwise it outlives a model change.
     async fn write_models_json(&self, agent: &Path) -> anyhow::Result<()> {
         let path = agent.join("models.json");
         if self.provider == "deepinfra" {
             tokio::fs::write(&path, deepinfra_models_json(&self.model, &self.api_key_env))
                 .await
-                .with_context(|| format!("models.json для {}", path.display()))?;
+                .with_context(|| format!("models.json for {}", path.display()))?;
         } else {
             let _ = tokio::fs::remove_file(&path).await;
         }
         Ok(())
     }
 
-    /// Всё, что отделяет pi от проекта: read-only workspace, сессии на запись,
-    /// agent-каталог с models.json, без MCP/скиллов/контекстных файлов и без `~/.pi` с хоста.
+    /// Everything that separates pi from the project: read-only workspace, writable sessions,
+    /// an agent directory with models.json, no MCP/skills/context files and no `~/.pi` from the host.
     fn spec(
         &self,
         chat: &chat::Model,
@@ -438,15 +438,15 @@ impl Pi {
     }
 }
 
-/// Фоновая задача: раз в `pi.watchdog_interval_seconds` (читается заново каждый тик)
-/// делает idle-kill, enforce caps и reconcile. Не на каждый HTTP-ход.
+/// Background task: every `pi.watchdog_interval_seconds` (re-read on each tick)
+/// it does idle-kill, enforces the caps and reconciles. Not on every HTTP turn.
 pub fn spawn_watchdog(pi: Arc<Pi>, db: DatabaseConnection) {
     tokio::spawn(async move {
         loop {
             let interval = match repo::settings(&db).await {
                 Ok(settings) => settings.watchdog_interval,
                 Err(error) => {
-                    tracing::error!(error = %error, "watchdog: настройки сервиса");
+                    tracing::error!(error = %error, "watchdog: service settings");
                     Duration::from_secs(60)
                 }
             };
@@ -465,8 +465,8 @@ impl PiSession {
         history_path: PathBuf,
         mut child: Child,
     ) -> anyhow::Result<Arc<Self>> {
-        let stdin = child.stdin.take().context("pi: нет stdin")?;
-        let stdout = child.stdout.take().context("pi: нет stdout")?;
+        let stdin = child.stdin.take().context("pi: no stdin")?;
+        let stdout = child.stdout.take().context("pi: no stdout")?;
         if let Some(stderr) = child.stderr.take() {
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
@@ -497,10 +497,10 @@ impl PiSession {
         self.shared.dead.load(Ordering::SeqCst)
     }
 
-    /// Отправить команду и дождаться `response` с тем же id.
+    /// Send a command and wait for the `response` with the same id.
     async fn request(&self, mut command: Value) -> anyhow::Result<Value> {
         if self.is_dead() {
-            bail!("контейнер pi завершился");
+            bail!("the pi container exited");
         }
         let id = Uuid::new_v4().to_string();
         let (sender, receiver) = oneshot::channel();
@@ -515,11 +515,11 @@ impl PiSession {
             self.shared.pending.lock().await.remove(&id);
             return Err(error);
         }
-        receiver.await.context("pi завершился, не ответив")
+        receiver.await.context("pi exited without answering")
     }
 
-    /// Провести ход: отправить последнюю реплику, стримить дельты в `on_event`,
-    /// дождаться `agent_settled`, сохранить снапшот истории. Контейнер остаётся жить.
+    /// Run a turn: send the last message, stream deltas into `on_event`,
+    /// wait for `agent_settled`, save the history snapshot. The container stays alive.
     pub async fn run_turn(
         &self,
         db: &DatabaseConnection,
@@ -527,10 +527,10 @@ impl PiSession {
         images: &[ImageInput],
         mut on_event: impl FnMut(TurnEvent),
     ) -> anyhow::Result<Usage> {
-        // Реплика принята — это и есть «кто написал последним».
+        // The message was accepted — that is what "who wrote last" means.
         repo::touch_instance(db, self.instance_id).await?;
 
-        // Подписка до prompt: быстрый ответ не должен потеряться.
+        // Subscribe before the prompt: a fast answer must not be lost.
         let mut events = self.shared.events.subscribe();
         let mut command = json!({"type": "prompt", "message": prompt});
         if !images.is_empty() {
@@ -549,7 +549,7 @@ impl PiSession {
         }
         let response = self.request(command).await?;
         if response["success"] != true {
-            bail!("pi отклонил запрос: {}", response["error"]);
+            bail!("pi rejected the request: {}", response["error"]);
         }
 
         loop {
@@ -589,16 +589,16 @@ impl PiSession {
                         }
                     }
                     Some("extension_error") => {
-                        tracing::warn!(error = %record["error"], "ошибка расширения pi");
+                        tracing::warn!(error = %record["error"], "pi extension error");
                     }
                     Some("agent_settled") => break,
                     _ => {}
                 },
-                Ok(Event::Exited) => bail!("контейнер pi завершился до agent_settled"),
+                Ok(Event::Exited) => bail!("the pi container exited before agent_settled"),
                 Err(broadcast::error::RecvError::Lagged(count)) => {
-                    bail!("потеряно {count} событий pi");
+                    bail!("{count} pi events lost");
                 }
-                Err(broadcast::error::RecvError::Closed) => bail!("канал событий pi закрыт"),
+                Err(broadcast::error::RecvError::Closed) => bail!("the pi event channel is closed"),
             }
         }
 
@@ -618,18 +618,18 @@ impl PiSession {
             .await
             .with_context(|| {
                 format!(
-                    "extension не записал историю {}",
+                    "the extension did not write the history {}",
                     self.history_path.display()
                 )
             })?;
-        let history: History = serde_json::from_str(&raw).context("разбор истории pi")?;
+        let history: History = serde_json::from_str(&raw).context("parsing the pi history")?;
         repo::save_history(db, self.chat_id, &history.messages).await?;
         repo::touch_instance(db, self.instance_id).await?;
         Ok(usage)
     }
 }
 
-/// Читает stdout непрерывно: `response` — в pending, остальное — в broadcast.
+/// Reads stdout continuously: `response` goes to pending, the rest to the broadcast.
 async fn read_stdout(stdout: ChildStdout, shared: Arc<Shared>) {
     let mut lines = BufReader::new(stdout).lines();
     while let Ok(Some(line)) = lines.next_line().await {
@@ -668,8 +668,8 @@ async fn write_json(stdin: &mut ChildStdin, value: Value) -> anyhow::Result<()> 
     Ok(())
 }
 
-/// Описание DeepInfra для `models.json`. Каталог повторяет старый Икар: метаданные
-/// известных моделей, для незнакомой — осторожные defaults (текст, без reasoning).
+/// The DeepInfra description for `models.json`. The catalog follows the old Icarus: metadata
+/// for known models, cautious defaults for an unknown one (text, no reasoning).
 fn deepinfra_models_json(model: &str, key_env: &str) -> String {
     let provider = json!({
         "name": "DeepInfra",
@@ -677,9 +677,9 @@ fn deepinfra_models_json(model: &str, key_env: &str) -> String {
         "api": "openai-completions",
         "apiKey": format!("${key_env}"),
         "compat": {
-            // DeepSeek на DeepInfra не принимает developer role.
+            // DeepSeek on DeepInfra does not accept the developer role.
             "supportsDeveloperRole": false,
-            // DeepInfra знает reasoning_effort, но не thinking:{type} из DeepSeek API.
+            // DeepInfra knows reasoning_effort, but not thinking:{type} from the DeepSeek API.
             "thinkingFormat": "openai",
             "supportsReasoningEffort": true
         },
@@ -689,8 +689,8 @@ fn deepinfra_models_json(model: &str, key_env: &str) -> String {
     serde_json::to_string_pretty(&file).unwrap_or_default() + "\n"
 }
 
-/// Метаданные одной модели DeepInfra: цены и лимиты с их страниц, для незнакомой —
-/// безопасный текст без reasoning.
+/// Metadata of one DeepInfra model: prices and limits from their pages, for an unknown one
+/// a safe text model without reasoning.
 fn deepinfra_model(id: &str) -> Value {
     let (name, reasoning, input, context, max, cost) = match id {
         "deepseek-ai/DeepSeek-V4.1-Flash" => (
@@ -766,8 +766,8 @@ fn deepinfra_model(id: &str) -> Value {
     model
 }
 
-/// Текст части сообщения pi: строка или массив частей. Общий для ленты и для
-/// аргументов инструментов: формат один и тот же.
+/// Text of a pi message part: a string or an array of parts. Shared by the feed and by
+/// tool arguments: the format is the same.
 pub(crate) fn content_text(content: &Value) -> String {
     match content {
         Value::String(text) => text.clone(),
@@ -779,8 +779,8 @@ pub(crate) fn content_text(content: &Value) -> String {
     }
 }
 
-/// Короткий аргумент для строки инструмента: путь, команда или первый осмысленный
-/// строковый аргумент. Всё остальное — компактный JSON.
+/// A short argument for the tool line: a path, a command or the first meaningful
+/// string argument. Everything else is compact JSON.
 pub(crate) fn tool_arg(name: &str, args: &Value) -> String {
     let raw = match name {
         "bash" => args["command"].as_str(),
@@ -814,8 +814,8 @@ fn preferred_arg(args: &Value) -> Option<&str> {
     object.values().find_map(Value::as_str)
 }
 
-/// Результат инструмента одной строкой для панели. pi отдаёт `content` или
-/// произвольный JSON; всё, что больше лимита, обрезается.
+/// A tool result as one line for the panel. pi returns `content` or
+/// arbitrary JSON; anything above the limit is truncated.
 pub(crate) fn tool_result_text(result: &Value) -> String {
     let text = match result {
         Value::String(text) => text.clone(),

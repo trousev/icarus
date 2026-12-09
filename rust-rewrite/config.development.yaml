@@ -1,11 +1,11 @@
-# Локальный запуск без SSO-прокси: ./script/server передаёт этот файл
-# сервису через ICARUS_CONFIG, и панель открывается от имени panel.devUser.
+# A local run without an SSO proxy: ./script/server passes this file
+# to the service through ICARUS_CONFIG, and the panel opens as panel.devUser.
 #
-# В проде рядом лежит config.yaml без devUser: вошедшего называет nginx с Authelia
-# заголовком Remote-User. Порт сервиса наружу не смотрит — кто дошёл до него напрямую,
-# назовёт себя любым заголовком.
+# In production a config.yaml without devUser sits next to it: nginx with Authelia names
+# the signed-in person with the Remote-User header. The service port is not exposed — whoever
+# reaches it directly can call themselves any header.
 panel:
   userHeader: Remote-User
-  # Локальный профиль. То же имя носил человек, от которого панель создавала
-  # чаты до появления SSO, — поэтому старая история остаётся на месте.
+  # A local profile. The same name belonged to the person the panel created
+  # chats for before SSO appeared, so the old history stays in place.
   devUser: local

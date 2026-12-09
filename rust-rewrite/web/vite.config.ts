@@ -5,10 +5,10 @@ import { defineConfig } from 'vite';
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   server: {
-    // Порт фиксирован: script/server печатает ссылку и проверяет его до запуска.
+    // The port is fixed: script/server prints the link and checks it before starting.
     port: 5173,
     strictPort: true,
-    // В разработке панель живёт на Vite, API — на Rust.
+    // In development the panel lives on Vite, the API on Rust.
     proxy: { '/api': 'http://127.0.0.1:8080' },
   },
 });

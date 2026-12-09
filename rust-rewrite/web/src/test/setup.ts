@@ -1,4 +1,4 @@
-// Матчеры jest-dom (`toBeInTheDocument` и остальные) для всех тестов панели.
+// jest-dom matchers (`toBeInTheDocument` and the rest) for all panel tests.
 import '@testing-library/jest-dom';
 import { ReadableStream } from 'node:stream/web';
 import { TextDecoder, TextEncoder } from 'node:util';
@@ -8,7 +8,7 @@ import { setLocale } from '../i18n';
 // `navigator.language` (en-US in jsdom) and does not flip when locales are added.
 setLocale('ru');
 
-// jsdom без визуального режима: панель использует matchMedia и rAF только для удобства.
+// jsdom without a visual mode: the panel uses matchMedia and rAF only for convenience.
 if (typeof window.matchMedia !== 'function') {
   Object.defineProperty(window, 'matchMedia', {
     writable: true,
@@ -30,7 +30,7 @@ if (typeof window.requestAnimationFrame !== 'function') {
     window.setTimeout(() => callback(performance.now()), 0);
 }
 
-// В jsdom нет ReadableStream/TextDecoder из Node: ими читается стрим SSE в тестах.
+// jsdom lacks Node's ReadableStream/TextDecoder: the tests read the SSE stream with them.
 if (typeof globalThis.ReadableStream !== 'function') {
   globalThis.ReadableStream = ReadableStream as unknown as typeof globalThis.ReadableStream;
 }
@@ -41,7 +41,7 @@ if (typeof globalThis.TextDecoder !== 'function') {
   globalThis.TextDecoder = TextDecoder as unknown as typeof globalThis.TextDecoder;
 }
 
-// jsdom не умеет object URL для превью вложений.
+// jsdom does not do object URLs for attachment previews.
 if (typeof URL.createObjectURL !== 'function') {
   URL.createObjectURL = () => 'blob:mock';
   URL.revokeObjectURL = () => undefined;

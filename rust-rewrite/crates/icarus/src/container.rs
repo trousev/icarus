@@ -1,8 +1,8 @@
-//! Запуск pi в контейнере: описание того, что монтируется и как изолируется,
-//! и runtime, который это исполняет.
+//! Running pi in a container: what gets mounted, how it is isolated,
+//! and the runtime that carries it out.
 //!
-//! `DockerRuntime` — прод: один `docker run` на разговор. `ContainerRuntime` —
-//! единственная точка подмены: тесты подставляют свой runtime и не требуют Docker.
+//! `DockerRuntime` is production: one `docker run` per conversation. `ContainerRuntime` is
+//! the single substitution point: tests plug in their own runtime and need no Docker.
 
 use std::{path::PathBuf, process::Stdio};
 
@@ -10,31 +10,31 @@ use anyhow::{Context, bail};
 use async_trait::async_trait;
 use tokio::process::{Child, Command};
 
-/// Префикс имени контейнера: по нему убираются осиротевшие контейнеры после падения сервиса.
+/// Container name prefix: orphaned containers are removed by it after a service crash.
 pub const CONTAINER_PREFIX: &str = "icarus-pi-";
 
-/// Путь расширения истории внутри образа (лежит там через `COPY`).
+/// Path of the history extension inside the image (it gets there through `COPY`).
 pub const EXTENSION_PATH: &str = "/opt/icarus/extensions/icarus-history.ts";
 
-/// Что нужно контейнеру pi: хостовые каталоги, окружение и аргументы pi.
+/// What the pi container needs: host directories, environment and pi arguments.
 #[derive(Debug, Clone)]
 pub struct ContainerSpec {
     pub name: String,
     pub image: String,
-    /// Пустой рабочий каталог чата. В контейнер монтируется только чтение в `/workspace`.
+    /// Empty chat workspace. Mounted read-only into `/workspace`.
     pub workspace: PathBuf,
-    /// Каталог сессий на хосте. В контейнер монтируется на запись в `/sessions`.
+    /// Host session directory. Mounted read-write into `/sessions`.
     pub sessions: PathBuf,
-    /// Каталог конфигурации pi: `models.json` для кастомного провайдера и настройки.
+    /// pi configuration directory: `models.json` for the custom provider and the settings.
     pub agent: PathBuf,
-    /// Переменные окружения контейнера: ключ провайдера и путь истории.
+    /// Container environment: the provider key and the history path.
     pub env: Vec<(String, String)>,
-    /// Аргументы самого pi — после имени образа.
+    /// pi's own arguments — after the image name.
     pub args: Vec<String>,
 }
 
 impl ContainerSpec {
-    /// Полная командная строка `docker run`. Содержит ключ провайдера, поэтому не логируется.
+    /// Full `docker run` command line. It holds the provider key, so it is never logged.
     pub fn docker_args(&self) -> Vec<String> {
         let mut args: Vec<String> = [
             "run",
@@ -74,20 +74,20 @@ impl ContainerSpec {
     }
 }
 
-/// Чем запускается контейнер. Прод — Docker, тесты — подделка без Docker.
+/// What starts the container. Production is Docker, tests are a fake without Docker.
 #[async_trait]
 pub trait ContainerRuntime: Send + Sync {
-    /// Запустить контейнер и отдать его stdio. Ошибка — docker или образ недоступны.
+    /// Start the container and hand out its stdio. An error means docker or the image is unavailable.
     async fn run(&self, spec: &ContainerSpec) -> anyhow::Result<Child>;
-    /// Снять контейнер. Идемпотентно: уже удалённый — не ошибка.
+    /// Remove the container. Idempotent: an already removed one is not an error.
     async fn remove(&self, name: &str) -> anyhow::Result<()>;
-    /// Работает ли контейнер с таким именем.
+    /// Whether a container with this name is running.
     async fn running(&self, name: &str) -> anyhow::Result<bool>;
-    /// Снести все контейнеры с префиксом имени (уборка после падения сервиса).
+    /// Remove every container with the name prefix (cleanup after a service crash).
     async fn remove_orphans(&self, prefix: &str) -> anyhow::Result<()>;
 }
 
-/// Прод: `docker` из PATH, один контейнер на разговор.
+/// Production: `docker` from PATH, one container per conversation.
 pub struct DockerRuntime;
 
 #[async_trait]
@@ -101,7 +101,7 @@ impl ContainerRuntime for DockerRuntime {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .context("запуск docker: docker не установлен или не запущен")
+            .context("running docker: docker is not installed or not running")
     }
 
     async fn remove(&self, name: &str) -> anyhow::Result<()> {
@@ -148,30 +148,30 @@ impl ContainerRuntime for DockerRuntime {
         }
         let mut command = Command::new("docker");
         command.args(["rm", "-f"]).args(&names);
-        let output = command.output().await.context("запуск docker rm")?;
+        let output = command.output().await.context("running docker rm")?;
         if !output.status.success() {
             bail!(
                 "docker rm: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
             );
         }
-        tracing::info!(count = names.len(), "снял осиротевшие контейнеры pi");
+        tracing::info!(count = names.len(), "removed orphaned pi containers");
         Ok(())
     }
 }
 
 impl DockerRuntime {
-    /// Образ должен быть собран заранее: без него `docker run` начинает тянуть его из сети
-    /// и падает невнятно. Поэтому проверяем явно и отвечаем 503 с подсказкой.
+    /// The image must be built beforehand: without it `docker run` starts pulling it from the
+    /// network and fails obscurely. So we check explicitly and answer 503 with a hint.
     async fn check_image(&self, image: &str) -> anyhow::Result<()> {
         let output = docker(&["image", "inspect", "--format", "{{.Id}}", image])
             .await
-            .context("docker не отвечает — запусти демон Docker")?;
+            .context("docker is not responding — start the Docker daemon")?;
         if output.status.success() {
             return Ok(());
         }
         bail!(
-            "образ {image} не найден: собери его ./script/pi-image ({})",
+            "image {image} not found: build it with ./script/pi-image ({})",
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
@@ -182,5 +182,5 @@ async fn docker(args: &[&str]) -> anyhow::Result<std::process::Output> {
         .args(args)
         .output()
         .await
-        .context("запуск docker: docker не установлен")
+        .context("running docker: docker is not installed")
 }

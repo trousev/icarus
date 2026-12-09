@@ -1,5 +1,5 @@
-//! Запущенный (или уже остановленный) контейнер pi. Один разговор может иметь
-//! несколько строк — по одной на перезапуск.
+//! A started (or already stopped) pi container. One conversation may have
+//! several rows — one per restart.
 
 use sea_orm::entity::prelude::*;
 
@@ -10,7 +10,7 @@ pub struct Model {
     pub id: Uuid,
     pub chat_id: Uuid,
     pub user_id: Uuid,
-    /// Имя docker-контейнера. После перезапуска другое, поэтому не уникально.
+    /// Docker container name. It changes after a restart, so it is not unique.
     pub container_name: String,
     pub session_id: String,
     pub started_at: DateTimeUtc,

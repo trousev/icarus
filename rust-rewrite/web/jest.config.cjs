@@ -16,6 +16,6 @@ module.exports = {
       },
     ],
   },
-  // CSS в тестах не нужен: Tailwind-директивы Jest всё равно не разберёт.
+  // CSS is not needed in tests: Jest would not parse the Tailwind directives anyway.
   moduleNameMapper: { '\\.css$': '<rootDir>/src/test/styleStub.cjs' },
 };

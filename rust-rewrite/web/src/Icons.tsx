@@ -1,4 +1,4 @@
-// Иконки из прототипа: те же viewBox, толщина и геометрия.
+// Icons from the prototype: the same viewBox, stroke width and geometry.
 
 export function ChevronLeftIcon() {
   return (

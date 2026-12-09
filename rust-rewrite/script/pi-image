@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Собирает образ pi версии из pi.version и печатает его тег.
+# Builds the pi image of the version from pi.version and prints its tag.
 #
-#   ./script/pi-image           # идемпотентно: если образ уже есть, не пересобирает
-#   ./script/pi-image --force   # пересобрать
+#   ./script/pi-image           # idempotent: does not rebuild an existing image
+#   ./script/pi-image --force   # rebuild
 #   PI_IMAGE="$(./script/pi-image)"
 #
-# На stdout — только тег: его удобно подставлять в ICARUS_PI_IMAGE. Прогресс — в stderr.
+# On stdout only the tag: it is handy for ICARUS_PI_IMAGE. Progress goes to stderr.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -18,28 +18,28 @@ FORCE=0
 for arg in "$@"; do
   case "$arg" in
   --force) FORCE=1 ;;
-  *) die "неизвестный аргумент: $arg (можно --force)" ;;
+  *) die "unknown argument: $arg (--force is the only one)" ;;
   esac
 done
 
 VERSION="$(tr -d '[:space:]' <pi.version)"
-[ -n "$VERSION" ] || die 'pi.version пуст'
+[ -n "$VERSION" ] || die 'pi.version is empty'
 IMAGE="icarus-pi:$VERSION"
 
-command -v docker >/dev/null 2>&1 || die 'не нашёл docker'
-docker info >/dev/null 2>&1 || die 'docker не отвечает — запусти демон'
+command -v docker >/dev/null 2>&1 || die 'docker not found'
+docker info >/dev/null 2>&1 || die 'docker is not responding — start the daemon'
 
 if [ "$FORCE" = 0 ] && docker image inspect "$IMAGE" >/dev/null 2>&1; then
-  say "образ $IMAGE уже есть"
+  say "image $IMAGE already exists"
   printf '%s\n' "$IMAGE"
   exit 0
 fi
 
-say "собираю $IMAGE (pi $VERSION)"
+say "building $IMAGE (pi $VERSION)"
 docker build \
   --file docker/pi/Dockerfile \
   --build-arg "PI_VERSION=$VERSION" \
   --tag "$IMAGE" \
   . >&2
-say "готово: $IMAGE"
+say "done: $IMAGE"
 printf '%s\n' "$IMAGE"

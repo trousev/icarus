@@ -1,4 +1,4 @@
-//! Снапшот истории pi по разговору. Пишется целиком после каждого хода.
+//! Snapshot of the pi history for a conversation. Written whole after every turn.
 
 use sea_orm::entity::prelude::*;
 

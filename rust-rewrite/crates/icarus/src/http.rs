@@ -1,4 +1,4 @@
-//! HTTP: API для панели, OpenAI-совместимый вход и раздача самого SPA из бинарника.
+//! HTTP: the panel API, the OpenAI-compatible entry and serving the SPA from the binary.
 
 use std::sync::Arc;
 
@@ -61,12 +61,12 @@ async fn health(State(state): State<AppState>) -> Response {
     (status, Json(health)).into_response()
 }
 
-/// Панель: `web/dist` вшит на этапе компиляции.
+/// The panel: `web/dist` is embedded at compile time.
 #[derive(rust_embed::RustEmbed)]
 #[folder = "../../web/dist"]
 struct Assets;
 
-/// Всё, чего нет в `dist`, отдаём `index.html`; для `/api` и `/v1` — честный 404.
+/// Anything missing from `dist` gets `index.html`; for `/api` and `/v1` a plain 404.
 async fn asset(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     if path.starts_with("api/") || path.starts_with("v1/") {

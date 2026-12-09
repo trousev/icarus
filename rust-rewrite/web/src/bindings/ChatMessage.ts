@@ -3,22 +3,22 @@ import type { ChatAttachment } from "./ChatAttachment";
 import type { ChatTool } from "./ChatTool";
 
 /**
- * Одна реплика в ленте. `ts` — миллисекунды Unix.
+ * One message in the feed. `ts` is Unix milliseconds.
  */
 export type ChatMessage = { role: string, text: string, ts: number, 
 /**
- * Размышления модели за ход; показываются свёрнутой группой.
+ * The model's reasoning for the turn; shown as a collapsed group.
  */
 thinking: string | null, 
 /**
- * Сколько длился ход до последнего токена; только для подписи у thinking.
+ * How long the turn took until the last token; only for the thinking caption.
  */
 thinkingSeconds: number | null, 
 /**
- * Вызовы инструментов за ход: имя, аргумент, результат.
+ * Tool calls of the turn: name, argument, result.
  */
 tools: Array<ChatTool>, 
 /**
- * Картинки и файлы, приложенные к реплике.
+ * Images and files attached to the message.
  */
 attachments: Array<ChatAttachment>, };

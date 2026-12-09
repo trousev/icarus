@@ -1,23 +1,23 @@
-//! То, без чего инсталляция не начнётся (спека §13). Всё остальное живёт в панели.
+//! What an installation cannot start without (spec §13). Everything else lives in the panel.
 
 use std::{env, path::Path, path::PathBuf};
 
 use anyhow::Context;
 use serde::Deserialize;
 
-/// Версия pi из `pi.version`: тот же тег у образа `icarus-pi:<версия>`.
+/// The pi version from `pi.version`: the same tag for the `icarus-pi:<version>` image.
 const PI_VERSION: &str = include_str!("../../../pi.version");
 
-/// Провайдер по умолчанию — DeepInfra, как в старом Икаре.
+/// The default provider is DeepInfra, as in the old Icarus.
 pub const DEFAULT_PI_PROVIDER: &str = "deepinfra";
 pub const DEFAULT_PI_MODEL: &str = "deepseek-ai/DeepSeek-V4.1-Flash";
 pub const DEFAULT_PI_API_KEY_ENV: &str = "DEEPINFRA_API_KEY";
 
-/// Заголовок, которым SSO-прокси называет вошедшего (Authelia/nginx — `Remote-User`).
+/// The header the SSO proxy uses to name the signed-in person (Authelia/nginx — `Remote-User`).
 pub const DEFAULT_PANEL_USER_HEADER: &str = "Remote-User";
 
-/// Переменная с ключом для встроенных провайдеров pi. Для неизвестного/кастомного
-/// провайдера остаётся `DEEPINFRA_API_KEY`; имя можно переопределить `ICARUS_PI_API_KEY_ENV`.
+/// The variable holding the key for pi's built-in providers. For an unknown or custom
+/// provider it stays `DEEPINFRA_API_KEY`; the name can be overridden with `ICARUS_PI_API_KEY_ENV`.
 pub fn default_api_key_env(provider: &str) -> &'static str {
     match provider {
         "deepseek" => "DEEPSEEK_API_KEY",
@@ -32,30 +32,30 @@ pub fn default_api_key_env(provider: &str) -> &'static str {
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Строка подключения к PostgreSQL.
+    /// PostgreSQL connection string.
     pub database_url: String,
-    /// Где слушать HTTP. Порт по умолчанию — из `compose.yaml`.
+    /// Where to listen for HTTP. The default port comes from `compose.yaml`.
     pub addr: String,
-    /// Данные инсталляции: сессии pi, рабочие каталоги чатов, снапшоты истории.
+    /// Installation data: pi sessions, chat workspaces, history snapshots.
     pub data_dir: PathBuf,
-    /// Образ pi. Собирается `./script/pi-image`, тег — `icarus-pi:<pi.version>`.
+    /// The pi image. Built by `./script/pi-image`, tagged `icarus-pi:<pi.version>`.
     pub pi_image: String,
     pub pi_provider: String,
     pub pi_model: String,
     pub pi_thinking: String,
-    /// Ключ провайдера: уходит в контейнер как `pi_api_key_env`. Не логируется.
+    /// Provider key: goes into the container as `pi_api_key_env`. Never logged.
     pub pi_api_key: Option<String>,
-    /// Имя переменной окружения, в которую кладётся ключ (по умолчанию `DEEPINFRA_API_KEY`).
+    /// Name of the environment variable holding the key (default `DEEPINFRA_API_KEY`).
     pub pi_api_key_env: String,
-    /// Если задан — `/v1` требует `Authorization: Bearer <ключ>`.
+    /// When set, `/v1` requires `Authorization: Bearer <key>`.
     pub api_key: Option<String>,
-    /// Заголовок, которым SSO-прокси называет вошедшего в панель.
+    /// The header the SSO proxy uses to name the person signed into the panel.
     pub panel_user_header: String,
-    /// Кого считать вошедшим, если заголовка нет. Только для локального запуска без прокси.
+    /// Who counts as signed in when the header is missing. Local runs without a proxy only.
     pub panel_dev_user: Option<String>,
 }
 
-/// Часть `config.yaml`, которая нужна сервису сейчас. Остальное появится вместе с панелью.
+/// The part of `config.yaml` the service needs now. The rest arrives with the panel.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct FileConfig {
@@ -73,13 +73,13 @@ impl Config {
     pub fn from_env() -> anyhow::Result<Self> {
         let file = load_file()?;
         let database_url = env::var("DATABASE_URL")
-            .map_err(|_| anyhow::anyhow!("DATABASE_URL не задан: см. compose.yaml"))?;
+            .map_err(|_| anyhow::anyhow!("DATABASE_URL is not set: see compose.yaml"))?;
         let pi_provider =
             env::var("ICARUS_PI_PROVIDER").unwrap_or_else(|_| DEFAULT_PI_PROVIDER.to_owned());
         let pi_api_key_env = env::var("ICARUS_PI_API_KEY_ENV")
             .unwrap_or_else(|_| default_api_key_env(&pi_provider).to_owned());
-        // ICARUS_PI_API_KEY — общий override; иначе берём ключ из переменной провайдера
-        // (DEEPINFRA_API_KEY по умолчанию), чтобы не заставлять дублировать экспорт.
+        // ICARUS_PI_API_KEY is the general override; otherwise the key comes from the provider's
+        // variable (DEEPINFRA_API_KEY by default), so nobody has to export it twice.
         let pi_api_key = env::var("ICARUS_PI_API_KEY")
             .ok()
             .filter(|key| !key.is_empty())
@@ -115,7 +115,7 @@ impl Config {
     }
 }
 
-/// `ICARUS_CONFIG`, иначе `config.yaml` рядом с запуском. Без файла сервис живёт на env.
+/// `ICARUS_CONFIG`, otherwise `config.yaml` next to the run. Without the file the service lives on env.
 fn load_file() -> anyhow::Result<FileConfig> {
     let configured = env::var("ICARUS_CONFIG")
         .ok()
@@ -125,15 +125,15 @@ fn load_file() -> anyhow::Result<FileConfig> {
         .unwrap_or_else(|| "config.yaml".to_owned());
     if !Path::new(&path).exists() {
         if configured.is_some() {
-            anyhow::bail!("ICARUS_CONFIG указывает на несуществующий файл: {path}");
+            anyhow::bail!("ICARUS_CONFIG points to a missing file: {path}");
         }
         return Ok(FileConfig::default());
     }
-    let raw = std::fs::read_to_string(&path).with_context(|| format!("чтение {path}"))?;
+    let raw = std::fs::read_to_string(&path).with_context(|| format!("reading {path}"))?;
     if raw.trim().is_empty() {
         return Ok(FileConfig::default());
     }
-    serde_yaml::from_str(&raw).with_context(|| format!("разбор {path}"))
+    serde_yaml::from_str(&raw).with_context(|| format!("parsing {path}"))
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! Модели «пользователь и его чат»: схема, связи и репозиторные запросы.
+//! The "user and their chat" models: schema, relations and repository queries.
 
 mod common;
 
@@ -11,7 +11,7 @@ use sea_orm_migration::SchemaManager;
 use uuid::Uuid;
 
 async fn user(db: &sea_orm::DatabaseConnection, external_id: &str) -> app_user::Model {
-    repo::find_or_create_user(db, external_id, "Человек")
+    repo::find_or_create_user(db, external_id, "Person")
         .await
         .unwrap()
 }
@@ -30,18 +30,18 @@ async fn migration_creates_tables(pool: sqlx::PgPool) {
 async fn user_is_created_and_found_by_external_id(pool: sqlx::PgPool) {
     let db = common::migrate(pool).await.unwrap();
 
-    let created = repo::find_or_create_user(&db, "alice", "Алиса")
+    let created = repo::find_or_create_user(&db, "alice", "Alice")
         .await
         .unwrap();
     assert_eq!(created.external_id, "alice");
-    assert_eq!(created.display_name, "Алиса");
+    assert_eq!(created.display_name, "Alice");
     assert_eq!(created.role, "guest");
 
-    let found = repo::find_or_create_user(&db, "alice", "Другое имя")
+    let found = repo::find_or_create_user(&db, "alice", "Another name")
         .await
         .unwrap();
     assert_eq!(found.id, created.id);
-    assert_eq!(found.display_name, "Алиса");
+    assert_eq!(found.display_name, "Alice");
 }
 
 #[sqlx::test(migrations = false)]
@@ -49,11 +49,11 @@ async fn chat_is_linked_to_its_owner(pool: sqlx::PgPool) {
     let db = common::migrate(pool).await.unwrap();
     let alice = user(&db, "alice").await;
 
-    let created = repo::create_chat(&db, alice.id, "conv-1", "pi-1", Some("Первый"))
+    let created = repo::create_chat(&db, alice.id, "conv-1", "pi-1", Some("First"))
         .await
         .unwrap();
     assert_eq!(created.owner_id, alice.id);
-    assert_eq!(created.title.as_deref(), Some("Первый"));
+    assert_eq!(created.title.as_deref(), Some("First"));
 
     let found = repo::find_chat_by_conversation_id(&db, "conv-1")
         .await
@@ -81,7 +81,7 @@ async fn external_and_chat_ids_are_unique(pool: sqlx::PgPool) {
     let duplicate_user = app_user::ActiveModel {
         id: Set(Uuid::new_v4()),
         external_id: Set("alice".to_owned()),
-        display_name: Set("Двойник".to_owned()),
+        display_name: Set("Twin".to_owned()),
         ..Default::default()
     }
     .insert(&db)
@@ -148,16 +148,16 @@ async fn deleting_user_cascades_to_chats(pool: sqlx::PgPool) {
 async fn chat_title_and_updated_at_are_updated(pool: sqlx::PgPool) {
     let db = common::migrate(pool).await.unwrap();
     let alice = user(&db, "alice").await;
-    let created = repo::create_chat(&db, alice.id, "conv-1", "pi-1", Some("Старый"))
+    let created = repo::create_chat(&db, alice.id, "conv-1", "pi-1", Some("Old"))
         .await
         .unwrap();
 
     tokio::time::sleep(Duration::from_millis(2)).await;
-    let updated = repo::update_chat_title(&db, created.id, Some("Новый"))
+    let updated = repo::update_chat_title(&db, created.id, Some("New"))
         .await
         .unwrap();
 
-    assert_eq!(updated.title.as_deref(), Some("Новый"));
+    assert_eq!(updated.title.as_deref(), Some("New"));
     assert!(updated.updated_at > created.updated_at);
     assert_eq!(updated.created_at, created.created_at);
 }
@@ -166,7 +166,7 @@ async fn chat_title_and_updated_at_are_updated(pool: sqlx::PgPool) {
 async fn folder_deletion_keeps_the_chat(pool: sqlx::PgPool) {
     let db = common::migrate(pool).await.unwrap();
     let alice = user(&db, "alice").await;
-    let folder = repo::create_folder(&db, alice.id, "Дизайн").await.unwrap();
+    let folder = repo::create_folder(&db, alice.id, "Design").await.unwrap();
     let chat = repo::create_chat(&db, alice.id, "conv-1", "pi-1", None)
         .await
         .unwrap();

@@ -1,4 +1,4 @@
-//! Первая схема: человек и его разговор.
+//! First schema: a person and their conversation.
 
 use sea_orm_migration::{prelude::*, schema::*};
 

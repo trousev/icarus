@@ -1,5 +1,5 @@
-# Панель — отдельный корень: фронту не нужны зависимости legacy-сервиса,
-# а сервису — фронта. Своё дерево и свой lock-файл.
+# The panel is a separate root: the frontend needs no legacy service dependencies,
+# and the service needs no frontend. It has its own tree and its own lock file.
 packages: []
 allowBuilds:
   '@parcel/watcher': true

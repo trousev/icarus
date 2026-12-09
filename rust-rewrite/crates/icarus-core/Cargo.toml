@@ -1,6 +1,6 @@
 [package]
 name = "icarus-core"
-description = "Типы контракта: сервер и панель видят один и тот же Rust"
+description = "Contract types: the server and the panel see the same Rust"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

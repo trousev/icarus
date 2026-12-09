@@ -1,4 +1,4 @@
-//! Непрочитанные чаты и файлы, приложенные к реплике.
+//! Unread chats and files attached to a message.
 
 use sea_orm_migration::{prelude::*, schema::*};
 

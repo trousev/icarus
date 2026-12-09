@@ -1,7 +1,7 @@
-//! OpenAI-совместимый вход: `/v1/chat/completions` (stream и non-stream) и `/v1/models`.
+//! OpenAI-compatible entry: `/v1/chat/completions` (stream and non-stream) and `/v1/models`.
 //!
-//! Разговор определяется только заголовком `x-icarus-conversation-id`. Из `messages`
-//! берётся только последняя реплика пользователя: история живёт в pi, а не в запросе.
+//! A conversation is identified only by the `x-icarus-conversation-id` header. Of `messages`
+//! only the last user message is taken: the history lives in pi, not in the request.
 
 use std::{convert::Infallible, sync::Arc};
 
@@ -95,7 +95,7 @@ pub async fn models(
     })))
 }
 
-/// SSE: роль, дельты `text_delta` из pi, финальный чанк с `finish_reason: "stop"` и usage.
+/// SSE: the role, `text_delta` deltas from pi, the final chunk with `finish_reason: "stop"` and usage.
 fn stream(
     state: AppState,
     session: Arc<PiSession>,
@@ -138,7 +138,7 @@ fn stream(
                 let _ = tx.send("[DONE]".to_owned());
             }
             Err(error) => {
-                tracing::error!(error = %error, "ход pi");
+                tracing::error!(error = %error, "pi turn");
                 let _ = tx.send(
                     json!({"error": {"message": format!("{error:#}"), "type": "server_error", "param": null, "code": null}})
                         .to_string(),
@@ -195,7 +195,7 @@ fn completion_id() -> String {
     format!("chatcmpl-{}", Uuid::new_v4().simple())
 }
 
-/// Найти чат по заголовку разговора или завести его (первая реплика задаёт тайтл).
+/// Find the chat by the conversation header or create it (the first message sets the title).
 async fn resolve_chat(
     state: &AppState,
     headers: &HeaderMap,
@@ -251,7 +251,7 @@ fn last_user_message(messages: &[Value]) -> Option<String> {
         .filter(|text| !text.trim().is_empty())
 }
 
-/// Содержимое сообщения: строка или массив частей (у частей берём `text`).
+/// Message content: a string or an array of parts (for parts we take `text`).
 fn text(content: &Value) -> Option<String> {
     match content {
         Value::String(text) => Some(text.clone()),
@@ -283,13 +283,13 @@ fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
         Err(ApiError {
             status: StatusCode::UNAUTHORIZED,
             kind: "authentication_error",
-            message: "неверный или отсутствующий Authorization: Bearer".to_owned(),
+            message: "invalid or missing Authorization: Bearer".to_owned(),
             code: Some("invalid_api_key"),
         })
     }
 }
 
-/// Ошибка в формате OpenAI: `{"error":{"message","type","param","code"}}`.
+/// An error in the OpenAI format: `{"error":{"message","type","param","code"}}`.
 pub struct ApiError {
     status: StatusCode,
     kind: &'static str,
@@ -302,7 +302,7 @@ impl ApiError {
         Self {
             status: StatusCode::BAD_REQUEST,
             kind: "invalid_request_error",
-            message: format!("нужен заголовок {CONVERSATION_HEADER}"),
+            message: format!("missing the {CONVERSATION_HEADER} header"),
             code: Some("missing_conversation_id"),
         }
     }
@@ -311,7 +311,7 @@ impl ApiError {
         Self {
             status: StatusCode::BAD_REQUEST,
             kind: "invalid_request_error",
-            message: "в messages нет последней реплики пользователя".to_owned(),
+            message: "messages has no last user message".to_owned(),
             code: Some("missing_user_message"),
         }
     }
@@ -320,13 +320,13 @@ impl ApiError {
         Self {
             status: StatusCode::CONFLICT,
             kind: "invalid_request_error",
-            message: "в этом разговоре уже идёт ответ".to_owned(),
+            message: "a reply is already running in this conversation".to_owned(),
             code: Some("chat_busy"),
         }
     }
 
     fn db(error: sea_orm::DbErr) -> Self {
-        tracing::error!(error = %error, "база");
+        tracing::error!(error = %error, "database");
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             kind: "server_error",
@@ -336,7 +336,7 @@ impl ApiError {
     }
 
     fn pi(error: anyhow::Error) -> Self {
-        tracing::error!(error = %error, "ход pi");
+        tracing::error!(error = %error, "pi turn");
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             kind: "server_error",
@@ -345,10 +345,10 @@ impl ApiError {
         }
     }
 
-    /// Контейнер pi не запустился: нет Docker или образа. Фолбэка на хост нет,
-    /// поэтому честная 503, а не 500.
+    /// The pi container did not start: no Docker or no image. There is no host fallback,
+    /// so an honest 503 instead of 500.
     fn pi_unavailable(error: anyhow::Error) -> Self {
-        tracing::error!(error = %error, "запуск контейнера pi");
+        tracing::error!(error = %error, "starting the pi container");
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
             kind: "server_error",

@@ -1,4 +1,4 @@
-/* Панель чата. Стили — из прототипа icarus-design-0.1, без переосмысления. */
+/* Chat panel. Styles come from the icarus-design-0.1 prototype, without rethinking. */
 
 :root {
   --bg: #ffffff;
@@ -838,7 +838,7 @@ a { color: inherit; }
   .suggestion:hover { transform: none; }
 }
 
-/* ---------- thinking и вызовы инструментов ---------- */
+/* ---------- thinking and tool calls ---------- */
 .tool-group {
   width: fit-content;
   max-width: min(100%, 66ch);
@@ -966,7 +966,7 @@ a { color: inherit; }
 .tool-sub .tool-call-name { font-size: 11.5px; }
 .tool-sub .tool-call-arg { font-size: 11px; }
 
-/* ---------- markdown ответа ---------- */
+/* ---------- answer markdown ---------- */
 .msg-body.markdown { white-space: normal; }
 .msg-body.markdown > :first-child { margin-top: 0; }
 .msg-body.markdown > :last-child { margin-bottom: 0; }
@@ -1074,7 +1074,7 @@ a { color: inherit; }
 }
 .msg-body.markdown del { color: var(--muted); }
 
-/* ---------- статусы чатов ---------- */
+/* ---------- chat statuses ---------- */
 .chat-dot.is-unread { opacity: 1; }
 .chat-dot.is-working {
   opacity: 1;
@@ -1085,7 +1085,7 @@ a { color: inherit; }
   50% { opacity: .2; transform: scale(.75); }
 }
 
-/* ---------- вложения в композере ---------- */
+/* ---------- attachments in the composer ---------- */
 .composer-attach { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
 .attach-tile {
   position: relative;
@@ -1187,7 +1187,7 @@ a { color: inherit; }
 }
 .drop-overlay-inner svg { width: 22px; height: 22px; color: var(--accent); flex: none; }
 
-/* ---------- вложения в сообщении ---------- */
+/* ---------- attachments in a message ---------- */
 .msg-attachments { display: flex; flex-wrap: wrap; gap: 8px; width: min(82%, 560px); }
 .msg-tile {
   position: relative;
@@ -1241,7 +1241,7 @@ a { color: inherit; }
 .msg-tile-download:hover { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
 .msg-tile-download svg { width: 15px; height: 15px; }
 
-/* ---------- просмотр изображений ---------- */
+/* ---------- image viewer ---------- */
 .msg-tile-image { cursor: zoom-in; }
 .msg-tile-image:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 body.lightbox-open { overflow: hidden; }

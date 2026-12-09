@@ -1,4 +1,4 @@
-//! Человек. `external_id` — id из заголовка `x-icarus-user-id`.
+//! A person. `external_id` is the id from the `x-icarus-user-id` header.
 
 use sea_orm::entity::prelude::*;
 

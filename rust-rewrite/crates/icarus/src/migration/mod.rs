@@ -1,4 +1,4 @@
-//! Миграции SeaORM: версионированные файлы, `Migrator` накатывает их по порядку.
+//! SeaORM migrations: versioned files, `Migrator` applies them in order.
 
 use sea_orm_migration::prelude::*;
 

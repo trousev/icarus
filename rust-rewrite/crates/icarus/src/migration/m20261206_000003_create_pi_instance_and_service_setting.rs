@@ -1,5 +1,5 @@
-//! Инстансы pi и настройки сервиса. Дефолты лимитов и watchdog засеваются здесь,
-//! чтобы сервис стартовал с осмысленными значениями на пустой базе.
+//! pi instances and service settings. The limit and watchdog defaults are seeded here
+//! so the service starts with sensible values on an empty database.
 
 use sea_orm_migration::{prelude::*, schema::*};
 

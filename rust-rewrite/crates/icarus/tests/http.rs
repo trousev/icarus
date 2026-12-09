@@ -1,7 +1,7 @@
-//! Контракт HTTP: что видят панель и внешние клиенты.
+//! HTTP contract: what the panel and external clients see.
 //!
-//! `#[sqlx::test]` сам создаёт временную базу, миграции накатывает SeaORM.
-//! Поэтому нужен живой PostgreSQL: локально его поднимает `./script/test`, в CI — сервис-контейнер.
+//! `#[sqlx::test]` creates a temporary database itself, SeaORM applies the migrations.
+//! So a live PostgreSQL is needed: locally `./script/test` starts one, in CI a service container.
 
 mod common;
 

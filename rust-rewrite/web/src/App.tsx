@@ -56,7 +56,7 @@ const SUGGESTIONS: { title: MessageKey; sub: MessageKey }[] = [
   { title: 'welcome.voice', sub: 'welcome.voiceHint' },
 ];
 
-/// Заголовок «Недавних» — те же 34 знака и многоточие, что в прототипе.
+/// The "Recent" heading — the same 34 characters and ellipsis as in the prototype.
 function makeTitle(text: string): string {
   let clean = text.replace(/\s+/g, ' ').trim();
   if (clean.length > 34) clean = clean.slice(0, 34).replace(/[\s,.:;!?—-]+$/, '') + '…';
@@ -172,8 +172,8 @@ export default function App() {
     [],
   );
 
-  // Пока pi работает, раз в три секунды обновляем статусы; заодно снимаем
-  // непрочитанное с открытого чата, если ответ пришёл, пока мы на нём.
+  // While pi works, the statuses are refreshed every three seconds; at the same time
+  // the unread mark is cleared from the open chat if the answer arrived while we were on it.
   useEffect(() => {
     if (!anyWorking) return;
     const timer = window.setInterval(() => {
@@ -188,7 +188,7 @@ export default function App() {
           }
           setChats(list);
         } catch {
-          // Следующий тик попробует снова.
+          // The next tick will try again.
         }
       })();
     }, 3000);
@@ -1220,9 +1220,9 @@ function DraftTile({ draft, onRemove }: { draft: DraftAttachment; onRemove: () =
 }
 
 
-/// Стрим приходит не одним текстом: thinking и вызовы инструментов складываются
-/// в одну реплику ассистента. Текст, накопленный до tool_start, — комментарий
-/// к инструменту, поэтому уезжает в thinking.
+/// The stream does not arrive as one text: thinking and tool calls are folded
+/// into one assistant message. The text accumulated before tool_start is a comment
+/// on the tool, so it moves into thinking.
 function applyStreamEvent(prev: ChatMessage[], event: StreamEvent): ChatMessage[] {
   const next = [...prev];
   let index = next.length - 1;

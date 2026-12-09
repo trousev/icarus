@@ -1,4 +1,4 @@
-// Клиент API панели: «Недавние», история и стрим одного хода.
+// Panel API client: "Recent", the history and the stream of one turn.
 
 import type { ChatAttachment } from './bindings/ChatAttachment';
 import type { ChatDetail } from './bindings/ChatDetail';
@@ -83,7 +83,7 @@ export type StreamEvent =
   | { type: 'done' }
   | { type: 'error'; message: string };
 
-/// Один ход pi: события уходят в `onEvent`, конец — возврат, ошибка — исключение.
+/// One pi turn: events go into `onEvent`, the end is a return, an error is an exception.
 export async function streamMessage(
   chatId: string,
   text: string,

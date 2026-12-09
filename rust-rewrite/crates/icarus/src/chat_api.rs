@@ -1,7 +1,7 @@
-//! Панель чата: «Недавние», лента разговора и один ход pi со стримом.
+//! Chat panel: "Recent", the conversation feed and one pi turn with a stream.
 //!
-//! Пока живёт один локальный человек: панель не спрашивает, кто он. Это единственное
-//! место, где панель касается базы напрямую; историю по-прежнему пишет `pi::run_turn`.
+//! For now there is one local person: the panel does not ask who they are. This is the only
+//! place where the panel touches the database directly; the history is still written by `pi::run_turn`.
 
 use std::{collections::HashMap, convert::Infallible, path::PathBuf};
 
@@ -30,10 +30,10 @@ use crate::{
     repo,
 };
 
-/// Длина заголовка в «Недавних» — как у прототипа.
+/// Title length in "Recent" — as in the prototype.
 const TITLE_LIMIT: usize = 34;
 
-/// Служебная приписка к prompt: pi видит пути файлов, панель — нет.
+/// Service note appended to the prompt: pi sees file paths, the panel does not.
 const ATTACHMENT_NOTE: &str = "[icarus:attachments]";
 
 #[derive(Deserialize)]
@@ -47,7 +47,7 @@ pub struct CreateChatRequest {
 pub struct SendMessageRequest {
     #[serde(default)]
     text: String,
-    /// Файлы, загруженные до отправки; привяжутся к этой реплике.
+    /// Files uploaded before sending; they get attached to this message.
     #[serde(default)]
     attachment_ids: Vec<Uuid>,
 }
@@ -114,7 +114,7 @@ pub async fn create_folder(
 ) -> Result<Response, ApiError> {
     let name = request.name.trim();
     if name.is_empty() {
-        return Err(ApiError::bad_request("пустое название папки"));
+        return Err(ApiError::bad_request("empty folder name"));
     }
     let user = current_user(&state, &headers).await?;
     let chat = match request.chat_id {
@@ -145,7 +145,7 @@ pub async fn update(
     if let Some(title) = request.title {
         let title = title.trim();
         if title.is_empty() {
-            return Err(ApiError::bad_request("пустое название чата"));
+            return Err(ApiError::bad_request("empty chat name"));
         }
         chat = repo::update_chat_title(&state.db, chat.id, Some(title))
             .await
@@ -157,7 +157,7 @@ pub async fn update(
                 .await
                 .map_err(ApiError::db)?
                 .filter(|folder| folder.owner_id == user.id)
-                .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "папка не найдена"))?;
+                .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "folder not found"))?;
         }
         chat = repo::set_chat_folder(&state.db, chat.id, folder_id)
             .await
@@ -215,7 +215,7 @@ pub async fn detail(
     }))
 }
 
-/// Один ход: дельты текста и финальное `done` уезжают событиями SSE.
+/// One turn: text deltas and the final `done` leave as SSE events.
 pub async fn send(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -224,7 +224,7 @@ pub async fn send(
 ) -> Result<Response, ApiError> {
     let text = request.text.trim().to_owned();
     if text.is_empty() && request.attachment_ids.is_empty() {
-        return Err(ApiError::bad_request("пустое сообщение"));
+        return Err(ApiError::bad_request("empty message"));
     }
     let user = current_user(&state, &headers).await?;
     let chat = chat_or_404(&state, id, user.id).await?;
@@ -242,7 +242,7 @@ pub async fn send(
             attachments
                 .first()
                 .map(|attachment| attachment.name.as_str())
-                .unwrap_or("Вложение")
+                .unwrap_or("Attachment")
         } else {
             &text
         };
@@ -257,7 +257,7 @@ pub async fn send(
         let path = attachment_path(&state, chat.id, attachment.id);
         if attachment.kind == "image" {
             let bytes = tokio::fs::read(&path).await.map_err(|error| {
-                ApiError::new(StatusCode::BAD_REQUEST, format!("файл вложения: {error}"))
+                ApiError::new(StatusCode::BAD_REQUEST, format!("attachment file: {error}"))
             })?;
             images.push(ImageInput {
                 data: BASE64.encode(bytes),
@@ -280,16 +280,17 @@ pub async fn send(
         prompt.push_str(&files.join("\n"));
     }
 
-    let turn = state
-        .pi
-        .try_turn(chat.id)
-        .await
-        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "в этом чате уже идёт ответ"))?;
+    let turn = state.pi.try_turn(chat.id).await.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "a reply is already running in this chat",
+        )
+    })?;
     let session = state.pi.session(&state.db, &chat).await.map_err(|error| {
-        tracing::error!(error = %error, "запуск контейнера pi");
+        tracing::error!(error = %error, "starting the pi container");
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            format!("контейнер pi не запустился: {error:#}"),
+            format!("the pi container did not start: {error:#}"),
         )
     })?;
     Ok(stream(
@@ -344,20 +345,22 @@ fn stream(
                     if let Err(error) =
                         repo::bind_attachments(&state.db, chat_id, &attachment_ids, seq).await
                     {
-                        tracing::error!(error = %error, "привязка вложений к реплике");
+                        tracing::error!(error = %error, "attaching files to the message");
                     }
                 }
                 Ok(None) => {}
-                Err(error) => tracing::error!(error = %error, "seq реплики с вложениями"),
+                Err(error) => {
+                    tracing::error!(error = %error, "seq of the message with attachments")
+                }
             }
         }
-        // Отпускаем ход до `done`: панель после ответа сразу спросит список
-        // чатов и не должна увидеть себя «в работе».
+        // Release the turn before `done`: after the answer the panel immediately asks for the
+        // chat list and must not see itself as "busy".
         drop(turn);
         let event = match result {
             Ok(_) => ChatEvent::Done,
             Err(error) => {
-                tracing::error!(error = %error, "ход pi");
+                tracing::error!(error = %error, "pi turn");
                 ChatEvent::Error {
                     message: format!("{error:#}"),
                 }
@@ -398,12 +401,12 @@ fn title_of_chat(chat: &chat::Model) -> String {
         .as_deref()
         .map(str::trim)
         .filter(|title| !title.is_empty())
-        .unwrap_or("Новый чат")
+        .unwrap_or("New chat")
         .to_owned()
 }
 
-/// Собрать ленту из снапшота pi: каждый ход — одна реплика ассистента с
-/// размышлениями и вызовами инструментов, а не пачка отдельных сообщений.
+/// Build the feed from the pi snapshot: each turn is one assistant message with
+/// reasoning and tool calls, not a pile of separate messages.
 fn history(
     rows: &[chat_message::Model],
     attachments: &[chat_attachment::Model],
@@ -455,13 +458,13 @@ fn history(
     messages
 }
 
-/// Один ход между репликами пользователя.
+/// One turn between user messages.
 struct Turn {
     first_ts: i64,
     last_ts: i64,
-    /// Тексты отдельных assistant-сообщений; последний — финальный ответ.
+    /// Texts of the individual assistant messages; the last one is the final answer.
     texts: Vec<String>,
-    /// Настоящие thinking-части от модели.
+    /// Real thinking parts from the model.
     thoughts: Vec<String>,
     tools: Vec<ChatTool>,
     tool_index: HashMap<String, usize>,
@@ -539,7 +542,7 @@ impl Turn {
         tool.status = if is_error { "error" } else { "ok" }.to_owned();
         if is_error {
             tool.error = Some(if text.trim().is_empty() {
-                "ошибка".to_owned()
+                "error".to_owned()
             } else {
                 shorten(&text, 4000)
             });
@@ -556,8 +559,8 @@ fn flush(messages: &mut Vec<ChatMessage>, turn: Option<Turn>) {
     if turn.texts.is_empty() && turn.thoughts.is_empty() && turn.tools.is_empty() {
         return;
     }
-    // Финальный ответ — текст последнего assistant-сообщения; всё, что было
-    // до него, — комментарии по ходу инструментов, их прячем в thinking.
+    // The final answer is the text of the last assistant message; everything that came
+    // before it comments the tool calls, so we hide it in thinking.
     let final_text = turn.texts.pop().unwrap_or_default();
     let mut thinking_parts = turn.thoughts;
     if !turn.texts.is_empty() {
@@ -575,7 +578,7 @@ fn flush(messages: &mut Vec<ChatMessage>, turn: Option<Turn>) {
     for tool in &mut turn.tools {
         if tool.status == "running" {
             tool.status = "error".to_owned();
-            tool.error = Some("инструмент не завершился".to_owned());
+            tool.error = Some("the tool did not finish".to_owned());
         }
     }
     messages.push(ChatMessage {
@@ -600,7 +603,7 @@ fn attachment_view(attachment: &chat_attachment::Model) -> ChatAttachment {
     }
 }
 
-/// Убрать служебную приписку с путями файлов из текста реплики.
+/// Strip the service note with file paths from the message text.
 fn strip_attachment_note(text: &str) -> String {
     text.split(ATTACHMENT_NOTE)
         .next()
@@ -616,7 +619,7 @@ fn timestamp(row: &chat_message::Model) -> i64 {
         .unwrap_or_else(|| row.created_at.timestamp_millis())
 }
 
-/// pi может отдать секунды вместо миллисекунд — приводим к миллисекундам.
+/// pi may report seconds instead of milliseconds — we normalize to milliseconds.
 fn normalize_timestamp(timestamp: i64) -> i64 {
     if timestamp < 1_000_000_000_000 {
         timestamp * 1000
@@ -637,7 +640,7 @@ fn title_of(prompt: &str) -> String {
     title
 }
 
-/// Загрузить файлы в чат. К реплике они привяжутся при отправке.
+/// Upload files into the chat. They are attached to the message on send.
 pub async fn upload(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -650,7 +653,7 @@ pub async fn upload(
     tokio::fs::create_dir_all(&dir).await.map_err(|error| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("каталог вложений: {error}"),
+            format!("attachment directory: {error}"),
         )
     })?;
 
@@ -660,7 +663,7 @@ pub async fn upload(
         .await
         .map_err(|error| ApiError::bad_request(format!("multipart: {error}")))?
     {
-        let name = clean_file_name(field.file_name().unwrap_or("файл"));
+        let name = clean_file_name(field.file_name().unwrap_or("file"));
         let mime = field
             .content_type()
             .map(str::to_owned)
@@ -669,7 +672,7 @@ pub async fn upload(
         let bytes = field
             .bytes()
             .await
-            .map_err(|error| ApiError::bad_request(format!("файл {name}: {error}")))?;
+            .map_err(|error| ApiError::bad_request(format!("file {name}: {error}")))?;
         if bytes.is_empty() {
             continue;
         }
@@ -679,7 +682,7 @@ pub async fn upload(
             .map_err(|error| {
                 ApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("сохранение вложения: {error}"),
+                    format!("saving the attachment: {error}"),
                 )
             })?;
         let kind = if safe_image_mime(&mime) {
@@ -701,12 +704,12 @@ pub async fn upload(
         out.push(attachment_view(&attachment));
     }
     if out.is_empty() {
-        return Err(ApiError::bad_request("не пришло ни одного файла"));
+        return Err(ApiError::bad_request("no files came in"));
     }
     Ok(Json(out))
 }
 
-/// Отдать файл вложения. Картинки — inline, остальное — на скачивание.
+/// Serve an attachment file. Images inline, the rest as a download.
 pub async fn download(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -716,15 +719,17 @@ pub async fn download(
     let attachment = repo::find_attachment(&state.db, id)
         .await
         .map_err(ApiError::db)?
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "вложение не найдено"))?;
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "attachment not found"))?;
     repo::find_chat(&state.db, attachment.chat_id)
         .await
         .map_err(ApiError::db)?
         .filter(|chat| chat.owner_id == user.id)
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "вложение не найдено"))?;
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "attachment not found"))?;
     let bytes = tokio::fs::read(attachment_path(&state, attachment.chat_id, attachment.id))
         .await
-        .map_err(|error| ApiError::new(StatusCode::NOT_FOUND, format!("файл вложения: {error}")))?;
+        .map_err(|error| {
+            ApiError::new(StatusCode::NOT_FOUND, format!("attachment file: {error}"))
+        })?;
     let content_type = HeaderValue::from_str(&attachment.mime)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
     let disposition = if attachment.kind == "image" {
@@ -750,7 +755,7 @@ pub async fn download(
         .into_response())
 }
 
-/// Открыли чат — ответ больше не непрочитанный.
+/// The chat was opened — the reply is no longer unread.
 pub async fn mark_read(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -778,8 +783,8 @@ fn attachment_path(state: &AppState, chat_id: Uuid, id: Uuid) -> PathBuf {
     attachment_dir(state, chat_id).join(id.to_string())
 }
 
-/// SVG и прочий активный контент не пускаем в `image`: он поедет файлом.
-/// Иначе прямая ссылка на вложение станет XSS в origin панели.
+/// SVG and other active content does not go into `image`: it is served as a file.
+/// Otherwise a direct link to the attachment would be an XSS in the panel origin.
 fn safe_image_mime(mime: &str) -> bool {
     matches!(
         mime.split(';')
@@ -799,14 +804,14 @@ fn clean_file_name(name: &str) -> String {
         .unwrap_or(name)
         .trim();
     if base.is_empty() {
-        "файл".to_owned()
+        "file".to_owned()
     } else {
         shorten(base, 180)
     }
 }
 
-/// Вошедшего называет SSO-прокси. Без заголовка — `panel.devUser` из config.yaml,
-/// и только для локального запуска: в проде прямого доступа к порту быть не должно.
+/// The SSO proxy names the signed-in person. Without the header — `panel.devUser` from config.yaml,
+/// and only for a local run: in production there must be no direct access to the port.
 async fn current_user(state: &AppState, headers: &HeaderMap) -> Result<app_user::Model, ApiError> {
     let external_id = headers
         .get(state.config.panel_user_header.as_str())
@@ -819,7 +824,7 @@ async fn current_user(state: &AppState, headers: &HeaderMap) -> Result<app_user:
             ApiError::new(
                 StatusCode::UNAUTHORIZED,
                 format!(
-                    "SSO-прокси не передал заголовок {}; для локального запуска задайте panel.devUser",
+                    "the SSO proxy passed no {} header; for a local run set panel.devUser",
                     state.config.panel_user_header
                 ),
             )
@@ -834,7 +839,7 @@ async fn chat_or_404(state: &AppState, id: Uuid, owner_id: Uuid) -> Result<chat:
         .await
         .map_err(ApiError::db)?
         .filter(|chat| chat.owner_id == owner_id)
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "чат не найден"))
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "chat not found"))
 }
 
 #[derive(Serialize)]
@@ -880,10 +885,10 @@ impl ApiError {
     }
 
     fn db(error: DbErr) -> Self {
-        tracing::error!(error = %error, "база");
+        tracing::error!(error = %error, "database");
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("ошибка базы: {error}"),
+            format!("database error: {error}"),
         )
     }
 }
