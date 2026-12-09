@@ -77,6 +77,16 @@ async fn a_guest_sees_the_refusal_screen_and_nothing_else(pool: sqlx::PgPool) {
     .await;
     assert_eq!(created.status(), StatusCode::FORBIDDEN);
 
+    let language = call(
+        state.clone(),
+        "PATCH",
+        "/api/profile",
+        Some("newcomer"),
+        Some(json!({ "uiLanguage": "en" })),
+    )
+    .await;
+    assert_eq!(language.status(), StatusCode::FORBIDDEN);
+
     let avatar = Request::builder()
         .method("PUT")
         .uri("/api/profile/avatar")

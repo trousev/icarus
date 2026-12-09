@@ -7,7 +7,7 @@ import type { ChatSummary } from './bindings/ChatSummary';
 import type { GroupSummary } from './bindings/GroupSummary';
 import type { Profile } from './bindings/Profile';
 import type { UserSummary } from './bindings/UserSummary';
-import { t } from './i18n';
+import { tr } from './i18n';
 
 export type { ChatAttachment } from './bindings/ChatAttachment';
 export type { ChatDetail } from './bindings/ChatDetail';
@@ -108,6 +108,15 @@ export async function getProfile(): Promise<Profile> {
   return request<Profile>('/api/profile');
 }
 
+/// Save the interface language. Only `ru` and `en` are supported.
+export async function updateProfile(changes: { uiLanguage: string }): Promise<Profile> {
+  return request<Profile>('/api/profile', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(changes),
+  });
+}
+
 /// Replace the avatar. The body is the image itself; its type goes into `Content-Type`.
 export async function uploadAvatar(file: File): Promise<Profile> {
   const response = await fetch('/api/profile/avatar', {
@@ -166,7 +175,7 @@ export async function streamMessage(
     body: JSON.stringify({ text, attachmentIds }),
   });
   if (!response.ok) throw new Error(await errorMessage(response));
-  if (response.body === null) throw new Error(t('error.noStream'));
+  if (response.body === null) throw new Error(tr('the server did not return a response stream'));
 
   const reader = response.body.getReader();
   const decoder = new TextDecoder();

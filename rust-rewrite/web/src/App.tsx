@@ -31,7 +31,7 @@ import {
   XIcon,
 } from './Icons';
 import { IcarusDefs, IcarusMark } from './Logo';
-import { formatBytes, formatTime, t, type MessageKey } from './i18n';
+import { formatBytes, formatTime, hasLocaleOverride, isLocale, setLocale, tr, trn } from './i18n';
 import { renderMarkdown } from './markdown';
 import { Settings, type SettingsSection } from './Settings';
 import { AdminDetail, AdminNav } from './AdminView';
@@ -48,6 +48,7 @@ import {
   markChatRead,
   streamMessage,
   updateChat,
+  updateProfile,
   uploadAttachments,
   uploadAvatar,
   type ChatAttachment,
@@ -59,22 +60,32 @@ import {
   type StreamEvent,
 } from './api';
 
-const SUGGESTIONS: { title: MessageKey; sub: MessageKey }[] = [
-  { title: 'welcome.palette', sub: 'welcome.paletteHint' },
-  { title: 'welcome.components', sub: 'welcome.componentsHint' },
-  { title: 'welcome.voice', sub: 'welcome.voiceHint' },
+// The suggestions become the prompt, so they are translated when the card is rendered.
+const SUGGESTIONS: { title: () => string; sub: () => string }[] = [
+  {
+    title: () => tr('Put together a palette for a warm dark theme'),
+    sub: () => tr('A dark background and one accent'),
+  },
+  {
+    title: () => tr('Suggest a minimal set of components'),
+    sub: () => tr('For a chat interface'),
+  },
+  {
+    title: () => tr('How to describe the voice of Icarus'),
+    sub: () => tr('Tone, vocabulary and examples'),
+  },
 ];
 
-const SETTINGS_SECTIONS: { key: SettingsSection; label: MessageKey; soon?: boolean }[] = [
-  { key: 'personal', label: 'settings.personal' },
-  { key: 'security', label: 'settings.security', soon: true },
+const SETTINGS_SECTIONS: { key: SettingsSection; label: () => string; soon?: boolean }[] = [
+  { key: 'personal', label: () => tr('Personal settings') },
+  { key: 'security', label: () => tr('Security'), soon: true },
 ];
 
 /// The "Recent" heading — the same 34 characters and ellipsis as in the prototype.
 function makeTitle(text: string): string {
   let clean = text.replace(/\s+/g, ' ').trim();
   if (clean.length > 34) clean = clean.slice(0, 34).replace(/[\s,.:;!?—-]+$/, '') + '…';
-  return clean || t('chat.untitled');
+  return clean || tr('New chat');
 }
 
 function messageOf(cause: unknown): string {
@@ -159,7 +170,9 @@ export default function App() {
     let cancelled = false;
     getProfile()
       .then((next) => {
-        if (!cancelled) setProfile(next);
+        if (cancelled) return;
+        if (!hasLocaleOverride() && isLocale(next.uiLanguage)) setLocale(next.uiLanguage);
+        setProfile(next);
       })
       .catch((cause: unknown) => {
         if (!cancelled) setError(messageOf(cause));
@@ -323,6 +336,13 @@ export default function App() {
 
   async function removeAvatar() {
     setProfile(await clearAvatar());
+  }
+
+  async function changeUiLanguage(language: string) {
+    if (!isLocale(language)) return;
+    const next = await updateProfile({ uiLanguage: language });
+    setLocale(language);
+    setProfile(next);
   }
 
   async function openChat(id: string) {
@@ -546,7 +566,7 @@ export default function App() {
     setError(null);
     try {
       if (chatId === null) {
-        const title = makeTitle(text || drafts[0]?.file.name || t('chat.attachment'));
+        const title = makeTitle(text || drafts[0]?.file.name || tr('Attachment'));
         const chat = await createChat(title);
         chatId = chat.id;
         activeRef.current = chat.id;
@@ -639,7 +659,7 @@ export default function App() {
   const menuChat = menu === null ? undefined : chats.find((chat) => chat.id === menu.chatId);
   const accountAvatar =
     profile === null || profile.avatarUrl === null ? (
-      t('account.you').charAt(0)
+      tr('You').charAt(0)
     ) : (
       <img src={profile.avatarUrl} alt="" />
     );
@@ -677,13 +697,13 @@ export default function App() {
       <div className={appClass} id="app">
         {drawer && <div className="scrim" onClick={() => setDrawer(false)} />}
 
-        <aside className="sidebar" id="sidebar" aria-label={t('nav.label')}>
+        <aside className="sidebar" id="sidebar" aria-label={tr('Sidebar')}>
           <div className="sidebar-head">
             <button
               className="brand"
               type="button"
               id="brandBtn"
-              aria-label={t('nav.brand')}
+              aria-label={tr('Icarus — new chat')}
               onClick={view === 'chat' ? newChat : backToChats}
             >
               <IcarusMark />
@@ -693,7 +713,7 @@ export default function App() {
               className="icon-btn"
               type="button"
               id="collapseBtn"
-              aria-label={t('nav.collapse')}
+              aria-label={tr('Collapse sidebar')}
               onClick={() => (mobile ? setDrawer(false) : setCollapsed(true))}
             >
               <ChevronLeftIcon />
@@ -708,7 +728,7 @@ export default function App() {
             onClick={newChat}
           >
             <PlusIcon />
-            {t('nav.newChat')}
+            {tr('New chat')}
           </button>
           <button
             className="new-chat admin-back"
@@ -717,7 +737,7 @@ export default function App() {
             onClick={backToChats}
           >
             <ArrowLeftIcon />
-            <span>{t('admin.back')}</span>
+            <span>{tr('Back to chats')}</span>
           </button>
 
           {view === 'admin' && (
@@ -731,7 +751,7 @@ export default function App() {
           <nav
             className="chat-nav admin-nav"
             id="settingsNav"
-            aria-label={t('settings.nav')}
+            aria-label={tr('Settings')}
             hidden={view !== 'settings'}
           >
             {SETTINGS_SECTIONS.map((section) => {
@@ -748,10 +768,10 @@ export default function App() {
                   }}
                 >
                   <span className="admin-row-text">
-                    <span className="admin-row-name">{t(section.label)}</span>
+                    <span className="admin-row-name">{section.label()}</span>
                   </span>
                   {section.soon === true && (
-                    <span className="menu-soon">{t('settings.soon')}</span>
+                    <span className="menu-soon">{tr('soon')}</span>
                   )}
                 </button>
               );
@@ -761,7 +781,7 @@ export default function App() {
           <nav
             className="chat-nav"
             id="chatNav"
-            aria-label={t('nav.history')}
+            aria-label={tr('Chat history')}
             hidden={view !== 'chat'}
           >
             {(pinnedChats.length > 0 || draggedChatId !== null) && (
@@ -772,7 +792,7 @@ export default function App() {
                 onDrop={(event) => dropChat(event, 'pinned')}
               >
                 <SectionHeader
-                  label={t('nav.pinned')}
+                  label={tr('Pinned')}
                   collapsed={pinnedCollapsed}
                   onToggle={() => setPinnedCollapsed((value) => !value)}
                   dropActive={dropTarget === 'pinned'}
@@ -804,7 +824,7 @@ export default function App() {
                     (folderChats.length > 0 ? (
                       folderChats.map(renderRow)
                     ) : (
-                      <div className="folder-empty">{t('folder.empty')}</div>
+                      <div className="folder-empty">{tr('The folder is empty')}</div>
                     ))}
                 </section>
               );
@@ -820,7 +840,7 @@ export default function App() {
                 <div
                   className={`chat-group-label${dropTarget === 'recent' ? ' drop-target' : ''}`}
                 >
-                  {t('nav.recent')}
+                  {tr('Recent')}
                 </div>
                 {recentChats.map(renderRow)}
               </section>
@@ -844,29 +864,29 @@ export default function App() {
                 {accountAvatar}
               </span>
               <span className="account-text">
-                <span className="account-name">{t('account.you')}</span>
-                <span className="account-meta">{t('account.local')}</span>
+                <span className="account-name">{tr('You')}</span>
+                <span className="account-meta">{tr('Local profile')}</span>
               </span>
               <ChevronUpIcon />
             </button>
 
             {profileMenu && (
-              <div className="profile-menu" id="profileMenu" role="menu" aria-label={t('account.menu')}>
+              <div className="profile-menu" id="profileMenu" role="menu" aria-label={tr('Profile menu')}>
                 <div className="menu-head">
                   <span className="avatar" aria-hidden="true">
                     {accountAvatar}
                   </span>
                   <span className="menu-identity">
-                    <span className="account-name">{t('account.you')}</span>
-                    <span className="account-meta">{t('account.local')}</span>
+                    <span className="account-name">{tr('You')}</span>
+                    <span className="account-meta">{tr('Local profile')}</span>
                   </span>
                 </div>
                 <div className="menu-sep" role="separator" />
                 <button className="menu-item" type="button" role="menuitem" onClick={enterAdmin}>
-                  {t('admin.menu')}
+                  {tr('Users and groups')}
                 </button>
                 <button className="menu-item" type="button" role="menuitem" onClick={enterSettings}>
-                  {t('profile.settings')}
+                  {tr('Settings')}
                 </button>
               </div>
             )}
@@ -878,7 +898,7 @@ export default function App() {
             className="menu-btn"
             type="button"
             id="menuBtn"
-            aria-label={t('nav.open')}
+            aria-label={tr('Open the chat list')}
             aria-controls="sidebar"
             aria-expanded={mobile ? drawer : !collapsed}
             onClick={() => (mobile ? setDrawer((open) => !open) : setCollapsed(false))}
@@ -897,6 +917,7 @@ export default function App() {
                 section={settingsSection}
                 onAvatarChange={changeAvatar}
                 onAvatarClear={removeAvatar}
+                onUiLanguageChange={changeUiLanguage}
               />
             </div>
           </div>
@@ -913,14 +934,14 @@ export default function App() {
                 <div className="drop-overlay" id="dropOverlay">
                   <div className="drop-overlay-inner">
                     <AttachIcon />
-                    <span>{t('composer.drop')}</span>
+                    <span>{tr('Drop files to attach them')}</span>
                   </div>
                 </div>
               )}
               <section
                 className="thread"
                 id="thread"
-                aria-label={t('thread.label')}
+                aria-label={tr('Conversation')}
                 ref={threadRef}
               >
                 <div className="thread-inner">
@@ -929,7 +950,7 @@ export default function App() {
                       <div className="welcome-mark">
                         <IcarusMark />
                       </div>
-                      <h2>{t('welcome.title')}</h2>
+                      <h2>{tr('How can I help today?')}</h2>
                       <div className="hero-composer" id="heroComposer">
                         <Composer
                           hero
@@ -945,18 +966,23 @@ export default function App() {
                         />
                       </div>
                       <div className="suggestions" id="suggestions">
-                        {SUGGESTIONS.map((suggestion, index) => (
-                          <button
-                            className="suggestion"
-                            type="button"
-                            key={suggestion.title}
-                            onClick={() => void send(t(suggestion.title))}
-                          >
-                            <span className="sug-num">{String(index + 1).padStart(2, '0')}</span>
-                            <span className="sug-title">{t(suggestion.title)}</span>
-                            <span className="sug-sub">{t(suggestion.sub)}</span>
-                          </button>
-                        ))}
+                        {SUGGESTIONS.map((suggestion, index) => {
+                          const title = suggestion.title();
+                          return (
+                            <button
+                              className="suggestion"
+                              type="button"
+                              key={index}
+                              onClick={() => void send(title)}
+                            >
+                              <span className="sug-num">
+                                {String(index + 1).padStart(2, '0')}
+                              </span>
+                              <span className="sug-title">{title}</span>
+                              <span className="sug-sub">{suggestion.sub()}</span>
+                            </button>
+                          );
+                        })}
                       </div>
                     </div>
                   ) : (
@@ -1035,8 +1061,8 @@ function GuestScreen() {
         <span className="guest-mark" aria-hidden="true">
           <IcarusMark />
         </span>
-        <h1>{t('guest.title')}</h1>
-        <p>{t('guest.text')}</p>
+        <h1>{tr('No access yet')}</h1>
+        <p>{tr('Sorry, you have not been given access yet — but one day you certainly will be.')}</p>
       </div>
     </div>
   );
@@ -1088,7 +1114,7 @@ function ChatRow({
       <button
         className="chat-more"
         type="button"
-        aria-label={t('chat.actions', { name: chat.title })}
+        aria-label={tr('Chat actions: {name}', { name: chat.title })}
         aria-haspopup="menu"
         aria-expanded={menuOpen}
         onClick={onMenu}
@@ -1145,11 +1171,11 @@ function ChatMenu({
             type="text"
             value={title}
             maxLength={80}
-            aria-label={t('chat.renameLabel')}
+            aria-label={tr('New title')}
             autoFocus
             onChange={(event) => setTitle(event.target.value)}
           />
-          <button type="submit">{t('chat.renameSubmit')}</button>
+          <button type="submit">{tr('Save')}</button>
         </form>
       </div>
     );
@@ -1171,12 +1197,12 @@ function ChatMenu({
         onClick={() => setMode('rename')}
       >
         <PencilIcon />
-        <span className="chat-menu-label">{t('chat.rename')}</span>
+        <span className="chat-menu-label">{tr('Rename')}</span>
       </button>
       <button className="chat-menu-item" type="button" role="menuitem" onClick={onPin}>
         <PinIcon />
         <span className="chat-menu-label">
-          {chat.pinned ? t('chat.unpin') : t('chat.pin')}
+          {chat.pinned ? tr('Unpin') : tr('Pin')}
         </span>
       </button>
       <button
@@ -1191,7 +1217,7 @@ function ChatMenu({
         }}
       >
         <FolderIcon />
-        <span className="chat-menu-label">{t('folder.move')}</span>
+        <span className="chat-menu-label">{tr('Move to a folder')}</span>
         <span className="chat-menu-caret" aria-hidden="true">
           <ChevronRightIcon />
         </span>
@@ -1203,13 +1229,13 @@ function ChatMenu({
               <input
                 type="text"
                 value={folderName}
-                placeholder={t('folder.name')}
+                placeholder={tr('Folder name')}
                 maxLength={60}
-                aria-label={t('folder.nameLabel')}
+                aria-label={tr('New folder name')}
                 autoFocus
                 onChange={(event) => setFolderName(event.target.value)}
               />
-              <button type="submit">{t('folder.createSubmit')}</button>
+              <button type="submit">{tr('Create')}</button>
             </form>
           ) : (
             <>
@@ -1246,7 +1272,7 @@ function ChatMenu({
                 <span className="chat-sub-icon" aria-hidden="true">
                   <PlusIcon />
                 </span>
-                <span className="chat-sub-name">{t('folder.create')}</span>
+                <span className="chat-sub-name">{tr('Create a new one…')}</span>
               </button>
             </>
           )}
@@ -1260,7 +1286,7 @@ function ChatMenu({
           onClick={onRemoveFromFolder}
         >
           <FolderMinusIcon />
-          <span className="chat-menu-label">{t('folder.remove')}</span>
+          <span className="chat-menu-label">{tr('Remove from the folder')}</span>
         </button>
       )}
     </div>
@@ -1308,14 +1334,14 @@ function Composer({
           </div>
         )}
         <label className="sr-only" htmlFor="prompt">
-          {t('composer.label')}
+          {tr('Message')}
         </label>
         <div className="composer-box">
           <button
             className="attach-btn"
             type="button"
-            aria-label={t('composer.attach')}
-            title={t('composer.attach')}
+            aria-label={tr('Attach a file')}
+            title={tr('Attach a file')}
             disabled={disabled}
             onClick={() => fileInputRef.current?.click()}
           >
@@ -1325,7 +1351,7 @@ function Composer({
             ref={textareaRef}
             id="prompt"
             rows={1}
-            placeholder={t('composer.placeholder')}
+            placeholder={tr('Write a message… Shift + Enter for a new line')}
             autoComplete="off"
             value={value}
             onChange={(event) => onChange(event.target.value)}
@@ -1340,7 +1366,7 @@ function Composer({
             className="send-btn"
             type="button"
             id="sendBtn"
-            aria-label={t('composer.send')}
+            aria-label={tr('Send message')}
             disabled={disabled || (value.trim() === '' && attachments.length === 0)}
             onClick={onSend}
           >
@@ -1385,7 +1411,7 @@ function DraftTile({ draft, onRemove }: { draft: DraftAttachment; onRemove: () =
       <button
         className="attach-tile-remove"
         type="button"
-        aria-label={t('composer.remove')}
+        aria-label={tr('Remove attachment')}
         onClick={onRemove}
       >
         <XIcon />
@@ -1451,7 +1477,7 @@ function applyStreamEvent(prev: ChatMessage[], event: StreamEvent): ChatMessage[
               ...tool,
               status: event.is_error ? 'error' : 'ok',
               result: event.is_error ? null : value,
-              error: event.is_error ? (value ?? t('tool.error')) : null,
+              error: event.is_error ? (value ?? tr('error')) : null,
             }
           : tool,
       ),
@@ -1479,7 +1505,7 @@ function Message({
             <IcarusMark />
           </span>
         )}
-        <span className="msg-name">{user ? t('account.you') : 'Icarus'}</span>
+        <span className="msg-name">{user ? tr('You') : 'Icarus'}</span>
         <span className="msg-time">{formatTime(message.ts)}</span>
       </div>
       {attachments.length > 0 && (
@@ -1535,8 +1561,8 @@ function MessageTile({
       className="msg-tile-download"
       href={attachment.url}
       download={attachment.name}
-      aria-label={t('attach.downloadNamed', { name: attachment.name })}
-      title={t('attach.download')}
+      aria-label={tr('Download {name}', { name: attachment.name })}
+      title={tr('Download')}
       onClick={(event) => event.stopPropagation()}
       onKeyDown={(event) => event.stopPropagation()}
     >
@@ -1549,7 +1575,7 @@ function MessageTile({
         className="msg-tile msg-tile-image"
         role="button"
         tabIndex={0}
-        aria-label={t('attach.openImage', { name: attachment.name })}
+        aria-label={tr('Open image: {name}', { name: attachment.name })}
         onClick={() => onImageClick(attachment)}
         onKeyDown={(event) => {
           if (event.key === 'Enter' || event.key === ' ') {
@@ -1599,7 +1625,7 @@ function Lightbox({
       id="lightbox"
       role="dialog"
       aria-modal="true"
-      aria-label={t('lightbox.title')}
+      aria-label={tr('Image viewer')}
       onClick={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
@@ -1607,8 +1633,8 @@ function Lightbox({
       <button
         className="lightbox-btn lightbox-close"
         type="button"
-        aria-label={t('lightbox.closeLabel')}
-        title={t('lightbox.close')}
+        aria-label={tr('Close the viewer')}
+        title={tr('Close')}
         onClick={onClose}
         autoFocus
       >
@@ -1618,7 +1644,7 @@ function Lightbox({
         <button
           className="lightbox-btn lightbox-nav lightbox-prev"
           type="button"
-          aria-label={t('lightbox.prev')}
+          aria-label={tr('Previous image')}
           onClick={() => onStep(-1)}
         >
           <ChevronLeftIcon />
@@ -1637,7 +1663,7 @@ function Lightbox({
         <button
           className="lightbox-btn lightbox-nav lightbox-next"
           type="button"
-          aria-label={t('lightbox.next')}
+          aria-label={tr('Next image')}
           onClick={() => onStep(1)}
         >
           <ChevronRightIcon />
@@ -1665,7 +1691,7 @@ function ToolGroup({
     entries.push({
       id: 'thinking',
       name: 'thinking',
-      arg: thinkingSeconds === null ? '' : t('tool.seconds', { count: thinkingSeconds }),
+      arg: thinkingSeconds === null ? '' : tr('{count}s', { count: thinkingSeconds }),
       status: 'ok',
       result: thinking,
       error: null,
@@ -1673,7 +1699,7 @@ function ToolGroup({
   }
   entries.push(...tools);
   const count = tools.length;
-  const counts = count > 0 ? t('tool.count', { count }) : '';
+  const counts = count > 0 ? trn('{count} tool', '{count} tools', count) : '';
 
   return (
     <details className="tool-group">
@@ -1682,7 +1708,7 @@ function ToolGroup({
           <ReasonIcon />
         </span>
         <span className="tool-group-title">
-          {running ? t('tool.groupActive') : t('tool.group')}
+          {running ? tr('Thinking…') : tr('Thinking')}
         </span>
         {counts !== '' && <span className="tool-group-count">{counts}</span>}
         <span className="tool-group-chev">
@@ -1706,12 +1732,12 @@ function ToolRow({ tool }: { tool: ChatTool }) {
     <details className={`tool-call${failed ? ' is-error' : running ? '' : ' is-ok'}`}>
       <summary>
         {failed && (
-          <span className="tool-call-ic is-error" aria-label={t('tool.failed')}>
+          <span className="tool-call-ic is-error" aria-label={tr('Failed')}>
             <XIcon />
           </span>
         )}
         {running && (
-          <span className="tool-call-ic is-running" aria-label={t('tool.running')}>
+          <span className="tool-call-ic is-running" aria-label={tr('Running')}>
             <SpinnerIcon />
           </span>
         )}
@@ -1734,7 +1760,7 @@ function Typing() {
       <span className="msg-avatar" aria-hidden="true">
         <IcarusMark />
       </span>
-      <span className="typing-label">{t('message.typing')}</span>
+      <span className="typing-label">{tr('Icarus is typing')}</span>
       <span className="dots" aria-hidden="true">
         <i />
         <i />

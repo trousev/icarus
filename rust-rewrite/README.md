@@ -177,21 +177,34 @@ profile cannot be demoted by accident. Without the header and without `devUser` 
 
 ## Localization
 
-Panel texts live outside the components, in `web/src/locales/<language>.ts`: flat keys
-(`nav.newChat`) and `{name}` parameters. `web/src/i18n.ts` provides `t('key', { params })`,
-plurals via `Intl.PluralRules`, and size/time formatting for the locale. The language is picked
-at load: `?lang=en`, else `navigator.language`, else Russian; the same module sets `<html lang>`
-and the tab title.
+English is the source language. A developer writes the text where it is used and wraps it:
 
-`LOCALES` holds a single locale for now — Russian, because nothing is translated yet. To add one:
+```tsx
+<button>{tr('New chat')}</button>
+<span>{tr('Download {name}', { name })}</span>
+<span>{trn('{count} member', '{count} members', count)}</span>
+```
 
-1. copy `web/src/locales/ru.ts` to `web/src/locales/<language>.ts`, translate the values and
-   declare `export const en: Messages = { … }` (the type comes from `i18n.ts`);
-2. add it to `LOCALES` in `web/src/i18n.ts`.
+`web/src/i18n.ts` provides `tr()`, `trn()` for plurals, and size/time formatting for the
+locale. The English text is the key, so English needs no file and a missing translation falls
+back to the source. Every other language is `web/src/locales/<language>.json`, mapping those
+keys to a string or, for plurals, to the CLDR forms the language uses. The language is picked
+at load: `?lang=ru` wins, then the language saved in the profile, then
+`navigator.language`, then Russian; the module sets `<html lang>` and the tab title.
 
-`Messages` mirrors the Russian keys and plural forms: a missing or extra key does not compile,
-`tsc` names it. Plurals are CLDR forms (`one`, `few`, `many`, `other`), and each language needs
-its own set: Russian `one`/`few`/`many`, English `one`/`other`.
+`./script/translate` fills the catalogs from the code. It reads `DEEPSEEK_API_KEY` from `.env`
+here or in the repository root, translates only what is missing or invalid, drops entries whose
+English text is gone, keeps `{name}`/`{count}` parameters and writes the file after each batch.
+A rerun continues where the previous one stopped; a translated entry is never translated again.
+To add a language, create `web/src/locales/<language>.json` with `{}`, import it in
+`web/src/i18n.ts` and add it to `LOCALES`; `LANGUAGES` and the settings selector pick it up from
+there. Add the code to `UI_LANGUAGES` in `crates/icarus/src/profile_api.rs`, which validates the
+saved setting, then run `./script/translate`.
+
+`./script/translate --check` verifies every catalog without the network: a missing or stale
+entry, a broken parameter, a missing plural form or a `tr()` call with a variable instead of a
+string literal fails it. `./script/lint` runs this check, so an incomplete translation does not
+pass.
 
 Server messages (`crates/icarus/src/*.rs`) are not localized: the panel shows them as is.
 
@@ -249,7 +262,8 @@ The API enforces the levels:
   `admin`.
 - `/api/chats…` and `/api/folders` — `user`.
 - `GET /api/profile` and `GET /api/profile/avatar` — any signed-in person: a guest needs the
-  profile to render the refusal screen. Changing the avatar (`PUT`/`DELETE`) needs `user`.
+  profile to render the refusal screen. Changing the profile (`PATCH /api/profile`) and the
+  avatar (`PUT`/`DELETE`) needs `user`.
 
 `PATCH /api/users/{id}` with `{role}` changes a level; only an administrator may call it, and an
 unknown level is 400. Hiding a button in the panel is a convenience, not a permission: the server
@@ -263,13 +277,15 @@ model together with its authentication; do not assume it inherits the panel's.
 
 `GET /api/profile` returns the signed-in person: login (`external_id`), display name, role,
 Telegram, the bot and interface languages, and `avatarUrl` (`null` until an avatar is set).
+`PATCH /api/profile` with `{uiLanguage}` saves the interface language (`ru` or `en`); the panel
+applies it at load and after the change, and `?lang=` overrides the saved profile.
 `PUT /api/profile/avatar` takes the image itself with its `Content-Type` (png, jpeg, gif, webp
 or avif, up to 2 MB), `DELETE /api/profile/avatar` clears it, `GET /api/profile/avatar` serves
 it. The URL carries a version, so the panel caches it for good.
 
-The settings screen is a prototype step: only the avatar is wired. Telegram and both languages
-are editable in the panel and reset on reload; the profile columns are already there for the
-next PR.
+The settings screen is still partly a prototype: the avatar and the interface language work,
+while Telegram and the bot language are editable in the panel and reset on reload. The profile
+columns for them are already there for the next PR.
 
 ## The Docker jail
 
@@ -407,8 +423,9 @@ does not come from it but from the Docker image — and in both places it is exa
 ## Checks
 
 ```sh
-./script/lint    # rustfmt, clippy -D warnings, eslint, tsc
-./script/test    # cargo test (needs a database — starts one itself) and jest
+./script/lint       # rustfmt, clippy -D warnings, translation check, eslint, tsc
+./script/test       # cargo test (needs a database — starts one itself) and jest
+./script/translate  # fill missing panel translations (needs DEEPSEEK_API_KEY)
 ```
 
 The service tests are integration tests: `#[sqlx::test(migrations = false)]` creates a temporary

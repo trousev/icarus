@@ -54,7 +54,10 @@ pub fn router(state: AppState) -> Router {
             "/api/groups/{id}/members/{user_id}",
             put(admin_api::add_member).delete(admin_api::remove_member),
         )
-        .route("/api/profile", get(profile_api::get))
+        .route(
+            "/api/profile",
+            get(profile_api::get).patch(profile_api::update),
+        )
         .route(
             "/api/profile/avatar",
             get(profile_api::avatar)

@@ -1,5 +1,5 @@
-//! The signed-in person's profile: the settings header and the one setting that already
-//! works — the avatar.
+//! The signed-in person's profile: the settings header and the settings that already
+//! work — the avatar and the interface language.
 
 use std::path::PathBuf;
 
@@ -11,6 +11,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use icarus_core::Profile;
+use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{
@@ -25,11 +26,38 @@ use crate::{
 /// An avatar is not a conversation asset: it stays small.
 const AVATAR_LIMIT: usize = 2 * 1024 * 1024;
 
+/// The panel's languages; keep in step with `LANGUAGES` in `web/src/i18n.ts`.
+const UI_LANGUAGES: &[&str] = &["ru", "en"];
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProfile {
+    pub ui_language: String,
+}
+
 pub async fn get(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Profile>, ApiError> {
     let user = current_user(&state, &headers).await?;
+    Ok(Json(profile(&user)))
+}
+
+/// Save the interface language chosen in the settings.
+pub async fn update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(update): Json<UpdateProfile>,
+) -> Result<Json<Profile>, ApiError> {
+    let user = access::member(&state, &headers).await?;
+    if !UI_LANGUAGES.contains(&update.ui_language.as_str()) {
+        return Err(ApiError::bad_request(
+            "the interface language must be ru or en",
+        ));
+    }
+    let user = repo::set_user_ui_language(&state.db, user.id, &update.ui_language)
+        .await
+        .map_err(ApiError::db)?;
     Ok(Json(profile(&user)))
 }
 
