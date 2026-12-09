@@ -4,6 +4,8 @@ import type { ChatAttachment } from './bindings/ChatAttachment';
 import type { ChatDetail } from './bindings/ChatDetail';
 import type { ChatFolder } from './bindings/ChatFolder';
 import type { ChatSummary } from './bindings/ChatSummary';
+import type { GroupSummary } from './bindings/GroupSummary';
+import type { UserSummary } from './bindings/UserSummary';
 import { t } from './i18n';
 
 export type { ChatAttachment } from './bindings/ChatAttachment';
@@ -12,6 +14,8 @@ export type { ChatFolder } from './bindings/ChatFolder';
 export type { ChatMessage } from './bindings/ChatMessage';
 export type { ChatSummary } from './bindings/ChatSummary';
 export type { ChatTool } from './bindings/ChatTool';
+export type { GroupSummary } from './bindings/GroupSummary';
+export type { UserSummary } from './bindings/UserSummary';
 
 export async function listChats(): Promise<ChatSummary[]> {
   return request<ChatSummary[]>('/api/chats');
@@ -52,13 +56,48 @@ export async function createChat(title: string): Promise<ChatSummary> {
   });
 }
 
+export async function listUsers(): Promise<UserSummary[]> {
+  return request<UserSummary[]>('/api/users');
+}
+
+export async function listGroups(): Promise<GroupSummary[]> {
+  return request<GroupSummary[]>('/api/groups');
+}
+
+export async function createGroup(name: string): Promise<GroupSummary> {
+  return request<GroupSummary>('/api/groups', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name }),
+  });
+}
+
+export async function renameGroup(id: string, name: string): Promise<GroupSummary> {
+  return request<GroupSummary>(`/api/groups/${id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name }),
+  });
+}
+
+export async function deleteGroup(id: string): Promise<void> {
+  await send(`/api/groups/${id}`, { method: 'DELETE' });
+}
+
+export async function addGroupMember(groupId: string, userId: string): Promise<void> {
+  await send(`/api/groups/${groupId}/members/${userId}`, { method: 'PUT' });
+}
+
+export async function removeGroupMember(groupId: string, userId: string): Promise<void> {
+  await send(`/api/groups/${groupId}/members/${userId}`, { method: 'DELETE' });
+}
+
 export async function getChat(id: string): Promise<ChatDetail> {
   return request<ChatDetail>(`/api/chats/${id}`);
 }
 
 export async function markChatRead(id: string): Promise<void> {
-  const response = await fetch(`/api/chats/${id}/read`, { method: 'POST' });
-  if (!response.ok) throw new Error(await errorMessage(response));
+  await send(`/api/chats/${id}/read`, { method: 'POST' });
 }
 
 export async function uploadAttachments(
@@ -126,6 +165,12 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, init);
   if (!response.ok) throw new Error(await errorMessage(response));
   return response.json() as Promise<T>;
+}
+
+/// A request whose reply is not read: the status decides.
+async function send(url: string, init?: RequestInit): Promise<void> {
+  const response = await fetch(url, init);
+  if (!response.ok) throw new Error(await errorMessage(response));
 }
 
 async function errorMessage(response: Response): Promise<string> {

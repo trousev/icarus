@@ -10,6 +10,7 @@ import {
 } from 'react';
 import {
   AttachIcon,
+  ArrowLeftIcon,
   CheckIcon,
   ChevronDownIcon,
   ChevronLeftIcon,
@@ -32,6 +33,9 @@ import {
 import { IcarusDefs, IcarusMark } from './Logo';
 import { formatBytes, formatTime, t, type MessageKey } from './i18n';
 import { renderMarkdown } from './markdown';
+import { AdminDetail, AdminNav } from './AdminView';
+import { useAdmin } from './useAdmin';
+import { SectionHeader } from './SectionHeader';
 import {
   createChat,
   createFolder,
@@ -91,6 +95,9 @@ export default function App() {
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set());
   const [draggedChatId, setDraggedChatId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
+  const [view, setView] = useState<'chat' | 'admin'>('chat');
+  const [profileMenu, setProfileMenu] = useState(false);
+  const admin = useAdmin(view === 'admin');
 
   const activeRef = useRef<string | null>(null);
   const loadRef = useRef(0);
@@ -248,6 +255,32 @@ export default function App() {
       window.removeEventListener('resize', onResize);
     };
   }, [menu]);
+
+  useEffect(() => {
+    if (!profileMenu) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setProfileMenu(false);
+    };
+    const onClick = () => setProfileMenu(false);
+    document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('click', onClick);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('click', onClick);
+    };
+  }, [profileMenu]);
+
+  function enterAdmin() {
+    setProfileMenu(false);
+    setView('admin');
+    setDrawer(false);
+    setMenu(null);
+  }
+
+  function exitAdmin() {
+    setView('chat');
+    setDrawer(false);
+  }
 
   async function openChat(id: string) {
     const request = ++loadRef.current;
@@ -593,7 +626,7 @@ export default function App() {
               type="button"
               id="brandBtn"
               aria-label={t('nav.brand')}
-              onClick={newChat}
+              onClick={view === 'admin' ? exitAdmin : newChat}
             >
               <IcarusMark />
               <span className="brand-name">Icarus</span>
@@ -609,12 +642,34 @@ export default function App() {
             </button>
           </div>
 
-          <button className="new-chat" type="button" id="newChatBtn" onClick={newChat}>
+          <button
+            className="new-chat"
+            type="button"
+            id="newChatBtn"
+            hidden={view === 'admin'}
+            onClick={newChat}
+          >
             <PlusIcon />
             {t('nav.newChat')}
           </button>
+          <button
+            className="new-chat admin-back"
+            type="button"
+            hidden={view !== 'admin'}
+            onClick={exitAdmin}
+          >
+            <ArrowLeftIcon />
+            <span>{t('admin.back')}</span>
+          </button>
 
-          <nav className="chat-nav" id="chatNav" aria-label={t('nav.history')}>
+          {view === 'admin' && <AdminNav admin={admin} onNavigate={() => setDrawer(false)} />}
+
+          <nav
+            className="chat-nav"
+            id="chatNav"
+            aria-label={t('nav.history')}
+            hidden={view === 'admin'}
+          >
             {(pinnedChats.length > 0 || draggedChatId !== null) && (
               <section
                 className={`chat-section${dropTarget === 'pinned' ? ' drop-active' : ''}`}
@@ -684,8 +739,12 @@ export default function App() {
               type="button"
               id="profileBtn"
               aria-haspopup="menu"
-              aria-expanded="false"
+              aria-expanded={profileMenu}
               aria-controls="profileMenu"
+              onClick={(event) => {
+                event.stopPropagation();
+                setProfileMenu((open) => !open);
+              }}
             >
               <span className="avatar" aria-hidden="true">
                 {t('account.you').charAt(0)}
@@ -696,6 +755,24 @@ export default function App() {
               </span>
               <ChevronUpIcon />
             </button>
+
+            {profileMenu && (
+              <div className="profile-menu" id="profileMenu" role="menu" aria-label={t('account.menu')}>
+                <div className="menu-head">
+                  <span className="avatar" aria-hidden="true">
+                    {t('account.you').charAt(0)}
+                  </span>
+                  <span className="menu-identity">
+                    <span className="account-name">{t('account.you')}</span>
+                    <span className="account-meta">{t('account.local')}</span>
+                  </span>
+                </div>
+                <div className="menu-sep" role="separator" />
+                <button className="menu-item" type="button" role="menuitem" onClick={enterAdmin}>
+                  {t('admin.menu')}
+                </button>
+              </div>
+            )}
           </div>
         </aside>
 
@@ -712,7 +789,9 @@ export default function App() {
             <MenuIcon />
           </button>
 
-          <div className="workspace" id="workspace">
+          {view === 'admin' && <AdminDetail admin={admin} />}
+
+          <div className="workspace" id="workspace" hidden={view === 'admin'}>
             <div
               className="chat-col"
               id="chatCol"
@@ -836,34 +915,6 @@ export default function App() {
         />
       )}
     </>
-  );
-}
-
-function SectionHeader({
-  label,
-  collapsed,
-  onToggle,
-  dropActive = false,
-}: {
-  label: string;
-  collapsed: boolean;
-  onToggle: () => void;
-  dropActive?: boolean;
-}) {
-  return (
-    <button
-      className={`chat-group-label section-toggle${collapsed ? ' collapsed' : ''}${
-        dropActive ? ' drop-target' : ''
-      }`}
-      type="button"
-      aria-expanded={!collapsed}
-      onClick={onToggle}
-    >
-      <span className="section-chevron" aria-hidden="true">
-        <ChevronRightIcon />
-      </span>
-      <span className="section-name">{label}</span>
-    </button>
   );
 }
 

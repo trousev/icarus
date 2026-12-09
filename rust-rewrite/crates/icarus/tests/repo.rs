@@ -24,6 +24,8 @@ async fn migration_creates_tables(pool: sqlx::PgPool) {
     assert!(manager.has_table("chat").await.unwrap());
     assert!(manager.has_table("chat_folder").await.unwrap());
     assert!(manager.has_table("chat_message").await.unwrap());
+    assert!(manager.has_table("app_group").await.unwrap());
+    assert!(manager.has_table("group_member").await.unwrap());
 }
 
 #[sqlx::test(migrations = false)]
@@ -187,4 +189,52 @@ async fn folder_deletion_keeps_the_chat(pool: sqlx::PgPool) {
     let found = repo::find_chat(&db, chat.id).await.unwrap().unwrap();
     assert_eq!(found.folder_id, None);
     assert!(found.pinned);
+}
+
+#[sqlx::test(migrations = false)]
+async fn group_members_are_added_and_removed(pool: sqlx::PgPool) {
+    let db = common::migrate(pool).await.unwrap();
+    let alice = user(&db, "alice").await;
+    let bob = user(&db, "bob").await;
+    let group = repo::create_group(&db, "Design").await.unwrap();
+
+    repo::add_group_member(&db, group.id, alice.id)
+        .await
+        .unwrap();
+    // Adding the same person twice is not an error: the pair is already a member.
+    repo::add_group_member(&db, group.id, bob.id).await.unwrap();
+    repo::add_group_member(&db, group.id, bob.id).await.unwrap();
+
+    let groups = repo::list_groups(&db).await.unwrap();
+    assert_eq!(groups.len(), 1);
+    let (listed, members) = &groups[0];
+    assert_eq!(listed.id, group.id);
+    let mut names: Vec<&str> = members
+        .iter()
+        .map(|user| user.external_id.as_str())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["alice", "bob"]);
+
+    repo::remove_group_member(&db, group.id, bob.id)
+        .await
+        .unwrap();
+    let members = repo::group_members(&db, group.id).await.unwrap();
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].id, alice.id);
+}
+
+#[sqlx::test(migrations = false)]
+async fn deleting_a_group_removes_its_members(pool: sqlx::PgPool) {
+    let db = common::migrate(pool).await.unwrap();
+    let alice = user(&db, "alice").await;
+    let group = repo::create_group(&db, "Design").await.unwrap();
+    repo::add_group_member(&db, group.id, alice.id)
+        .await
+        .unwrap();
+
+    repo::delete_group(&db, group.id).await.unwrap();
+
+    assert!(repo::list_groups(&db).await.unwrap().is_empty());
+    assert!(repo::find_group(&db, group.id).await.unwrap().is_none());
 }

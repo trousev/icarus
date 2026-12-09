@@ -43,6 +43,9 @@ Models (`crates/icarus/src/entity/`):
   `title`, `unread`, `folder_id` → `chat_folder` (`ON DELETE SET NULL`), `pinned`,
   `created_at`, `updated_at`.
 - `chat_folder` — chat folder: `id`, `owner_id` → `app_user` (cascade), `name`, `created_at`.
+- `app_group` — a group of people: `id`, `name`, `created_at`. AI features will attach to groups later.
+- `group_member` — membership: `group_id` → `app_group` (cascade), `user_id` → `app_user` (cascade),
+  the pair is the primary key, so adding a member twice is a no-op.
 - `chat_message` — snapshot of the pi history: `id bigserial`, `chat_id` → `chat` (`ON DELETE CASCADE`),
   `seq`, `role`, `payload jsonb`, `created_at`, a unique pair `(chat_id, seq)`. Rows are not
   appended, they are replaced whole after every turn.
@@ -54,8 +57,9 @@ Models (`crates/icarus/src/entity/`):
 
 Queries live in `crates/icarus/src/repo.rs`: find or create a user, create a chat, find a chat by
 `conversation_id`, list the owner's chats (newest first), update the title and `updated_at`,
-pin a chat, move it into a folder, create and list folders, replace the history snapshot,
-start/touch/stop a pi instance, read settings.
+pin a chat, move it into a folder, create and list folders, list users, create/rename/delete a
+group and add/remove its members, replace the history snapshot, start/touch/stop a pi instance,
+read settings.
 
 Migrations are applied at start: `db::connect` opens a `DatabaseConnection` and calls
 `Migrator::up`. There is no separate install step, and a repeated run applies nothing twice.
@@ -205,6 +209,21 @@ changes `title`, `pinned` and `folderId` (`null` removes the chat from its folde
 field leaves it alone). `GET /api/chats` includes `pinned` and `folderId`, and the panel groups
 chats into "Pinned", folders and "Recent". A chat can be moved through the `⋯` menu or dragged
 onto the target section. Moving a chat into a folder unpins it, as in the mockup.
+
+## Users and groups
+
+The admin screen is reached from the profile menu at the bottom of the sidebar. The service stores
+everyone the SSO proxy signs in (`x-icarus-user-id`); the panel lists them and groups them.
+
+`GET /api/users` returns everyone in display-name order (`id`, `externalId`, `displayName`, `role`).
+`GET /api/groups` returns the groups with `memberIds`, in name order. `POST /api/groups` with
+`{name}` creates one, `PATCH /api/groups/{id}` renames it, `DELETE /api/groups/{id}` removes it and
+its memberships. `PUT /api/groups/{id}/members/{userId}` adds a person (already a member — no
+error), `DELETE` of the same address removes them. An unknown group or user is 404; an empty name
+is 400.
+
+Groups are installation-wide for now; AI features will attach to them and to users later. The
+endpoints do not check the caller's role yet: there is no admin gate until authentication lands.
 
 ## The Docker jail
 

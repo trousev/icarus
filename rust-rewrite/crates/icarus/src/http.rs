@@ -7,12 +7,12 @@ use axum::{
     extract::{DefaultBodyLimit, State},
     http::{StatusCode, Uri, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, patch, post, put},
 };
 use icarus_core::Health;
 use sea_orm::DatabaseConnection;
 
-use crate::{chat_api, config::Config, openai, pi::Pi};
+use crate::{admin_api, chat_api, config::Config, openai, pi::Pi};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -40,6 +40,19 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/chats/{id}/messages", post(chat_api::send))
         .route("/api/attachments/{id}", get(chat_api::download))
+        .route("/api/users", get(admin_api::users))
+        .route(
+            "/api/groups",
+            get(admin_api::groups).post(admin_api::create_group),
+        )
+        .route(
+            "/api/groups/{id}",
+            patch(admin_api::rename_group).delete(admin_api::delete_group),
+        )
+        .route(
+            "/api/groups/{id}/members/{user_id}",
+            put(admin_api::add_member).delete(admin_api::remove_member),
+        )
         .route("/v1/models", get(openai::models))
         .route("/v1/chat/completions", post(openai::chat_completions))
         .fallback(asset)
