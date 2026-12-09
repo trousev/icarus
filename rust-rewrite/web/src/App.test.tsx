@@ -694,3 +694,119 @@ test('drags a chat into Pinned', async () => {
     pinned: true,
   });
 });
+
+async function openAdmin(): Promise<void> {
+  fireEvent.click(await screen.findByRole('button', { name: /Локальный профиль/ }));
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Пользователи и группы' }));
+}
+
+test('opens users and groups from the profile menu', async () => {
+  fetchMock.mockImplementation((input: string) => {
+    const url = String(input);
+    if (url === '/api/chats' || url === '/api/folders') return json([]);
+    if (url === '/api/users') {
+      return json([
+        { id: 'u1', externalId: 'anna', displayName: 'Анна Морозова', role: 'admin' },
+        { id: 'u2', externalId: 'igor', displayName: 'Игорь Петров', role: 'guest' },
+      ]);
+    }
+    if (url === '/api/groups') return json([{ id: 'g1', name: 'Дизайн', memberIds: ['u1'] }]);
+    throw new Error(`unexpected request ${url}`);
+  });
+  render(<App />);
+
+  await openAdmin();
+
+  expect(await screen.findByRole('heading', { name: 'Анна Морозова' })).toBeInTheDocument();
+  expect(screen.getAllByText('anna · Администратор').length).toBeGreaterThan(0);
+  expect(screen.getAllByRole('button', { name: /^Дизайн/ }).length).toBeGreaterThan(0);
+  expect(screen.queryByText('Недавние')).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('button', { name: 'К чатам' }));
+  expect(await screen.findByRole('heading', { name: 'Чем помочь сегодня?' })).toBeInTheDocument();
+});
+
+test('creates a group and selects it', async () => {
+  const groups: { id: string; name: string; memberIds: string[] }[] = [];
+  fetchMock.mockImplementation((input: string, init?: RequestInit) => {
+    const url = String(input);
+    if (url === '/api/chats' || url === '/api/folders') return json([]);
+    if (url === '/api/users') {
+      return json([{ id: 'u1', externalId: 'anna', displayName: 'Анна Морозова', role: 'user' }]);
+    }
+    if (url === '/api/groups' && init?.method === 'POST') {
+      const body = JSON.parse(String(init.body)) as { name: string };
+      const group = { id: 'g1', name: body.name, memberIds: [] };
+      groups.push(group);
+      return json(group, 201);
+    }
+    if (url === '/api/groups') return json(groups);
+    throw new Error(`unexpected request ${url}`);
+  });
+  render(<App />);
+
+  await openAdmin();
+  fireEvent.click(await screen.findByRole('button', { name: 'Добавить группу' }));
+  fireEvent.change(screen.getByRole('textbox', { name: 'Название новой группы' }), {
+    target: { value: 'Дизайн' },
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'Создать' }));
+
+  expect(await screen.findByRole('heading', { name: 'Дизайн' })).toBeInTheDocument();
+  expect(screen.getAllByText('0 участников').length).toBeGreaterThan(0);
+  const post = fetchMock.mock.calls.find(
+    ([url, init]) =>
+      String(url) === '/api/groups' && (init as RequestInit | undefined)?.method === 'POST',
+  );
+  expect(JSON.parse(String((post?.[1] as RequestInit | undefined)?.body))).toEqual({
+    name: 'Дизайн',
+  });
+});
+
+test('adds and removes a group member', async () => {
+  let memberIds: string[] = [];
+  fetchMock.mockImplementation((input: string, init?: RequestInit) => {
+    const url = String(input);
+    if (url === '/api/chats' || url === '/api/folders') return json([]);
+    if (url === '/api/users') {
+      return json([
+        { id: 'u1', externalId: 'anna', displayName: 'Анна Морозова', role: 'user' },
+        { id: 'u2', externalId: 'igor', displayName: 'Игорь Петров', role: 'guest' },
+      ]);
+    }
+    if (url === '/api/groups') {
+      return json([{ id: 'g1', name: 'Дизайн', memberIds: [...memberIds] }]);
+    }
+    if (url === '/api/groups/g1/members/u2' && init?.method === 'PUT') {
+      memberIds = ['u2'];
+      return json(null, 204);
+    }
+    if (url === '/api/groups/g1/members/u2' && init?.method === 'DELETE') {
+      memberIds = [];
+      return json(null, 204);
+    }
+    throw new Error(`unexpected request ${url}`);
+  });
+  render(<App />);
+
+  await openAdmin();
+  fireEvent.click(await screen.findByRole('button', { name: /^Дизайн/ }));
+  expect(await screen.findByText('В группе пока нет участников.')).toBeInTheDocument();
+
+  const picker = screen.getByRole('combobox', { name: 'Добавить участника' });
+  fireEvent.focus(picker);
+  fireEvent.change(picker, { target: { value: 'Игорь' } });
+  fireEvent.click(await screen.findByRole('option', { name: /Игорь Петров/ }));
+
+  fireEvent.click(
+    await screen.findByRole('button', { name: 'Удалить Игорь Петров из группы' }),
+  );
+  await waitFor(() =>
+    expect(screen.getByText('В группе пока нет участников.')).toBeInTheDocument(),
+  );
+
+  const methods = fetchMock.mock.calls
+    .filter(([url]) => String(url) === '/api/groups/g1/members/u2')
+    .map(([, init]) => (init as RequestInit | undefined)?.method);
+  expect(methods).toEqual(['PUT', 'DELETE']);
+});

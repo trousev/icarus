@@ -39,7 +39,6 @@ pub struct ChatFolder {
     pub id: String,
     pub name: String,
 }
-
 /// A conversation with its feed, as the panel shows it.
 #[derive(Debug, Serialize, TS)]
 #[ts(export)]
@@ -95,4 +94,27 @@ pub struct ChatTool {
     pub status: String,
     pub result: Option<String>,
     pub error: Option<String>,
+}
+
+/// A person in the admin panel.
+#[derive(Debug, Serialize, TS)]
+#[ts(export, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
+pub struct UserSummary {
+    pub id: String,
+    /// The id from the `x-icarus-user-id` header; the panel shows it as the login.
+    pub external_id: String,
+    pub display_name: String,
+    /// `guest`, `user` or `admin`.
+    pub role: String,
+}
+
+/// A group and the people in it.
+#[derive(Debug, Serialize, TS)]
+#[ts(export, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
+pub struct GroupSummary {
+    pub id: String,
+    pub name: String,
+    pub member_ids: Vec<String>,
 }

@@ -16,14 +16,13 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use icarus_core::{ChatAttachment, ChatDetail, ChatFolder, ChatMessage, ChatSummary, ChatTool};
-use sea_orm::DbErr;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::json;
 use tokio::sync::{OwnedMutexGuard, mpsc};
 use tokio_stream::{StreamExt, wrappers::UnboundedReceiverStream};
 use uuid::Uuid;
 
 use crate::{
+    api_error::ApiError,
     entity::{app_user, chat, chat_attachment, chat_folder, chat_message},
     http::AppState,
     pi::{ImageInput, PiSession, TurnEvent, content_text, shorten, tool_arg},
@@ -865,40 +864,4 @@ enum ChatEvent {
     Error {
         message: String,
     },
-}
-
-pub struct ApiError {
-    status: StatusCode,
-    message: String,
-}
-
-impl ApiError {
-    fn new(status: StatusCode, message: impl Into<String>) -> Self {
-        Self {
-            status,
-            message: message.into(),
-        }
-    }
-
-    fn bad_request(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, message)
-    }
-
-    fn db(error: DbErr) -> Self {
-        tracing::error!(error = %error, "database");
-        Self::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("database error: {error}"),
-        )
-    }
-}
-
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        (
-            self.status,
-            Json(json!({"error": {"message": self.message}})),
-        )
-            .into_response()
-    }
 }

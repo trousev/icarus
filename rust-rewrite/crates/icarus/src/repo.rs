@@ -5,13 +5,14 @@ use std::time::Duration;
 use chrono::Utc;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set, TransactionTrait,
+    QuerySelect, Set, TransactionTrait, sea_query::OnConflict,
 };
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::entity::{
-    app_user, chat, chat_attachment, chat_folder, chat_message, pi_instance, service_setting,
+    app_group, app_user, chat, chat_attachment, chat_folder, chat_message, group_member,
+    pi_instance, service_setting,
 };
 
 /// Setting keys. The same defaults were seeded by migration `000003`.
@@ -120,6 +121,115 @@ pub async fn find_folder(
     id: Uuid,
 ) -> Result<Option<chat_folder::Model>, DbErr> {
     chat_folder::Entity::find_by_id(id).one(db).await
+}
+
+/// Everyone the service has seen, in display-name order. A person appears here when the
+/// SSO proxy signs them in.
+pub async fn list_users(db: &DatabaseConnection) -> Result<Vec<app_user::Model>, DbErr> {
+    app_user::Entity::find()
+        .order_by_asc(app_user::Column::DisplayName)
+        .all(db)
+        .await
+}
+
+pub async fn find_user(
+    db: &DatabaseConnection,
+    id: Uuid,
+) -> Result<Option<app_user::Model>, DbErr> {
+    app_user::Entity::find_by_id(id).one(db).await
+}
+
+pub async fn create_group(db: &DatabaseConnection, name: &str) -> Result<app_group::Model, DbErr> {
+    app_group::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        name: Set(name.to_owned()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+}
+
+/// The groups with their members, in name order.
+pub async fn list_groups(
+    db: &DatabaseConnection,
+) -> Result<Vec<(app_group::Model, Vec<app_user::Model>)>, DbErr> {
+    app_group::Entity::find()
+        .find_with_related(app_user::Entity)
+        .order_by_asc(app_group::Column::Name)
+        .all(db)
+        .await
+}
+
+pub async fn find_group(
+    db: &DatabaseConnection,
+    id: Uuid,
+) -> Result<Option<app_group::Model>, DbErr> {
+    app_group::Entity::find_by_id(id).one(db).await
+}
+
+/// The people in a group.
+pub async fn group_members(
+    db: &DatabaseConnection,
+    group_id: Uuid,
+) -> Result<Vec<app_user::Model>, DbErr> {
+    Ok(app_group::Entity::find_by_id(group_id)
+        .find_with_related(app_user::Entity)
+        .all(db)
+        .await?
+        .pop()
+        .map(|(_, members)| members)
+        .unwrap_or_default())
+}
+
+pub async fn rename_group(
+    db: &DatabaseConnection,
+    id: Uuid,
+    name: &str,
+) -> Result<app_group::Model, DbErr> {
+    let mut group: app_group::ActiveModel = find_group(db, id)
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("app_group".to_owned()))?
+        .into();
+    group.name = Set(name.to_owned());
+    group.update(db).await
+}
+
+pub async fn delete_group(db: &DatabaseConnection, id: Uuid) -> Result<(), DbErr> {
+    app_group::Entity::delete_by_id(id).exec(db).await?;
+    Ok(())
+}
+
+/// Add a person to a group. Already a member — nothing to do.
+pub async fn add_group_member(
+    db: &DatabaseConnection,
+    group_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), DbErr> {
+    group_member::Entity::insert(group_member::ActiveModel {
+        group_id: Set(group_id),
+        user_id: Set(user_id),
+    })
+    .on_conflict(
+        OnConflict::columns([group_member::Column::GroupId, group_member::Column::UserId])
+            .do_nothing()
+            .to_owned(),
+    )
+    .exec_without_returning(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn remove_group_member(
+    db: &DatabaseConnection,
+    group_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), DbErr> {
+    group_member::Entity::delete_many()
+        .filter(group_member::Column::GroupId.eq(group_id))
+        .filter(group_member::Column::UserId.eq(user_id))
+        .exec(db)
+        .await?;
+    Ok(())
 }
 
 /// The owner's conversations: the most recently touched first. The panel groups
