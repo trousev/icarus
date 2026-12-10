@@ -31,6 +31,29 @@ the panel is not a permission.
   header and an `anonymous` fallback. Classify it together with its authentication before
   relying on it.
 
+## Working on the panel
+
+The panel is a wasm bundle (`rust-rewrite/crates/panel`), built into `crates/panel/dist` and
+embedded into the service binary at compile time. There is no hot reload of its own, so pick the
+build that matches the question:
+
+- `./script/server` builds the release bundle (1.3 MB): looks, behavior and real timings — this is
+  what people see.
+- `./script/server --debug` serves the debug bundle (~62 MB, a second or two of a blank page per
+  reload) with readable names, panic messages and Leptos warnings; use it when the console has to
+  explain something. Those warnings exist only in debug builds (`debug_assertions`).
+- Tight loop: keep the service running and start `cd crates/panel && trunk serve` — it rebuilds on
+  save, listens on `:5173` and proxies `/api` and `/v1` to the service on `:8080`.
+- The bundle is embedded into the service at compile time, so after a panel change the service
+  needs `./script/panel --release` (or the next `./script/server`) before it serves the new one.
+- `cd crates/panel && cargo test` covers the pure logic (routing, markdown, titles, the stream
+  folding, the catalog); `./script/lint` adds formatting, clippy for the wasm target and the
+  translation check.
+- Text goes through `tr()`/`trp()`/`trn()` with string literals, in English; the Russian catalog is
+  `crates/panel/locales/ru.json`. A signal read outside a `view!` closure or an effect has to be
+  `get_untracked()` — `tr()` picks that itself — or Leptos warns about a read outside a tracking
+  context.
+
 ## Language
 
 The project language is English: code, identifiers, comments, doc comments, test names,

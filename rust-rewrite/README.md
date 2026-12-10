@@ -437,7 +437,8 @@ old Icarus). Already set environment variables beat the files; the local `.env` 
 In `.env` you can put the key and the provider choice, for example for DeepSeek:
 `DEEPSEEK_API_KEY=...`, `ICARUS_PI_PROVIDER=deepseek`, `ICARUS_PI_MODEL=deepseek-flash`.
 
-- panel: `http://127.0.0.1:8080` (the service serves it)
+- panel: `http://127.0.0.1:8080` (the service serves it; `./script/server --debug` serves the debug
+  bundle instead — readable names and console warnings, 62 MB of WASM)
 - panel development with live rebuild: `cd crates/panel && trunk serve` — `http://127.0.0.1:5173`, proxies `/api`
 - API: `http://127.0.0.1:8080/api/health`
 - database: `127.0.0.1:55432` — deliberately not 5432: a packaged PostgreSQL may sit on the standard

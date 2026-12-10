@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Dev environment: PostgreSQL in a container and the Rust service with the panel built into it.
 #
-#   ./script/server
+#   ./script/server            the panel as it ships: the release bundle
+#   ./script/server --debug    the panel in debug: readable names and panic messages, ~62 MB of
+#                              WASM and a second or two of blank page on every reload
 #
 # Ctrl+C stops the service and the database container. The data stays in the volume.
 # The panel is built into crates/panel/dist before the service starts; for a fast panel loop run
@@ -47,6 +49,18 @@ DATABASE_URL="postgres://icarus:icarus@127.0.0.1:${PG_PORT}/icarus"
 say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m[!]\033[0m %s\n' "$*" >&2; }
 die() { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
+
+PANEL_PROFILE=release
+PANEL_ARGS=(--release)
+for argument in "$@"; do
+  case "$argument" in
+  --debug)
+    PANEL_PROFILE=debug
+    PANEL_ARGS=()
+    ;;
+  *) die "unknown argument: $argument (the only one is --debug)" ;;
+  esac
+done
 
 API_PID=''
 cleanup() {
@@ -145,10 +159,8 @@ if [ -z "${ICARUS_PI_API_KEY:-}" ] && [ -z "${!KEY_ENV:-}" ]; then
 fi
 
 # --- service -------------------------------------------------------------------
-# A debug panel is 62 MB of WASM and takes a second or two to start; the served panel is
-# the release one, and a fast panel loop is `cd crates/panel && trunk serve`.
 say 'building the panel'
-./script/panel --release
+./script/panel "${PANEL_ARGS[@]}"
 
 say 'building the service'
 cargo build --package icarus
@@ -189,7 +201,7 @@ done
 printf '\n'
 
 echo
-say "panel:   http://127.0.0.1:$API_PORT"
+say "panel:   http://127.0.0.1:$API_PORT ($PANEL_PROFILE build)"
 say "API:     http://127.0.0.1:$API_PORT/api/health"
 say "db:      postgres://icarus@127.0.0.1:$PG_PORT/icarus"
 say "pi:      $PI_IMAGE (docker)"
