@@ -68,8 +68,9 @@ Migrations are applied at start: `db::connect` opens a `DatabaseConnection` and 
 
 The schema assumes an empty database: the baseline migrations do not use `IF NOT EXISTS` and fail on a
 conflict instead of silently leaving old tables behind. A database from the old skeleton is not
-supported — it has to be recreated: `docker compose down -v postgres`, then `./script/server` applies
-the schema from scratch.
+supported — it has to be recreated: remove the cluster (`~/.icarus/data/pg` for the embedded one,
+`docker compose down -v postgres` for the container) and `./script/server` applies the schema from
+scratch.
 
 How to add a migration:
 
@@ -122,7 +123,7 @@ Config besides `DATABASE_URL` and `ICARUS_ADDR`:
 
 | Variable | Default | What it is |
 |---|---|---|
-| `ICARUS_DATA_DIR` | `./data` | pi sessions, chat workspaces, the master key file |
+| `ICARUS_DATA_DIR` | `./data`; `~/.icarus/data` from `./script/server` | pi sessions, chat workspaces, the master key file |
 | `ICARUS_PI_IMAGE` | `icarus-pi:<pi.version>` | the pi image |
 | `ICARUS_PI_THINKING` | `off` | thinking level |
 | `ICARUS_API_KEY` | not set | when set, `/v1` requires `Authorization: Bearer` |
@@ -397,11 +398,12 @@ died on its own, `restart` — left over from a previous service run.
 
 ## Consequences
 
-- `compose.yaml` starts PostgreSQL for development; two scripts are the whole work cycle:
-  `./script/update` installs the dependencies, `./script/server` builds the panel and starts the
-  database and the service.
-- Desktop mode (Tauri) — either a thin client to the server or (later) an embedded PostgreSQL through
-  `postgresql_embedded`. To be decided when the window appears.
+- Two scripts are the whole work cycle: `./script/update` installs the dependencies, `./script/server`
+  builds the panel and starts the service with PostgreSQL embedded. `compose.yaml` keeps the container
+  for `./script/test`, which needs a server of its own; `ICARUS_DATABASE=external` runs the service
+  against it.
+- Desktop mode (Tauri) — either a thin client to the server or the same `--embedded` server inside the
+  app: the database is a child postmaster, not a container.
 - An installation backup = `pg_dump` + the files of memory, skills and artifacts (they stay on disk).
 - Migrations — `sea-orm-migration`, versioned files; the working path is forward only, a rollback is a
   restore from a dump.
@@ -425,7 +427,7 @@ From this folder — two commands:
 ```sh
 ./script/update    # Rust crates, the wasm32 target, the panel crates
 export DEEPINFRA_API_KEY=...   # the key of the default provider (DeepInfra)
-./script/server    # builds the panel, then pi image + PostgreSQL + service; Ctrl+C stops everything
+./script/server    # builds the panel, then pi image + service with PostgreSQL embedded; Ctrl+C stops everything
 ```
 
 `./script/server` calls `./script/pi-image`: if the `icarus-pi:<pi.version>` image is missing, it gets
@@ -444,9 +446,19 @@ In `.env` you can put the key and the provider choice, for example for DeepSeek:
 - database: `127.0.0.1:55432` — deliberately not 5432: a packaged PostgreSQL may sit on the standard
   one. The port changes with a single variable: `ICARUS_PG_PORT=55433 ./script/server`.
 
+`./script/server` keeps the data in `~/.icarus/data` and creates it when it is missing: pi sessions,
+chat workspaces and the master key are the same for every worktree, so they are not copied around.
+`ICARUS_DATA_DIR` overrides the path; the service itself still defaults to `./data`.
+
+The database is the service's own PostgreSQL (`--embedded`, the binaries come from the crate), so no
+container is started for it. `ICARUS_DATABASE=external ./script/server` brings back the one from
+`compose.yaml`; `./script/test` starts a container for itself either way.
+
 Migrations are applied at start.
 
 ### Without a container: `--embedded`
+
+`./script/server` runs this way by default; the flag is for a manual run of the binary:
 
 ```sh
 cargo run -p icarus -- --embedded      # the cluster lives in $ICARUS_DATA_DIR/pg
