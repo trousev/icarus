@@ -20,7 +20,7 @@ use crate::i18n::{tr, trn, trp};
 use crate::icons::{
     ChevronDownIcon, DotsIcon, PencilIcon, PlusIcon, SearchIcon, TrashIcon, UsersIcon, XIcon,
 };
-use crate::parts::{HeadText, RowText};
+use crate::parts::{Avatar, HeadText, RowText};
 use crate::section_header::SectionHeader;
 
 const ACCESS_LEVELS: [&str; 3] = ["guest", "user", "admin"];
@@ -515,9 +515,7 @@ fn user_row(admin: AdminController, user: UserSummary, on_navigate: Callback<()>
                 on_navigate.run(());
             }
         >
-            <span class="admin-avatar" aria-hidden="true">
-                {avatar}
-            </span>
+            <Avatar class="admin-avatar">{avatar}</Avatar>
             <RowText name=display_name>{move || user_sub(&user)}</RowText>
         </button>
     }
@@ -631,9 +629,9 @@ fn group_row(
                     on_navigate.run(());
                 }
             >
-                <span class="admin-avatar is-group" aria-hidden="true">
+                <Avatar class="admin-avatar" group=true>
                     <UsersIcon />
-                </span>
+                </Avatar>
                 <RowText name=display_name>
                     {move || trn("{count} member", "{count} members", member_count)}
                 </RowText>
@@ -898,9 +896,9 @@ fn GroupPanel(admin: AdminController, group_id: String, can_manage: bool) -> imp
             Some(
                 view! {
                     <header class="admin-head">
-                        <span class="admin-avatar-lg is-group" aria-hidden="true">
+                        <Avatar class="admin-avatar-lg" group=true>
                             <UsersIcon />
-                        </span>
+                        </Avatar>
                         <HeadText
                             name=Signal::derive(move || name.get())
                             meta=Signal::derive(move || {
@@ -967,9 +965,7 @@ fn member_row(
 
     view! {
         <div class="member-row">
-            <span class="admin-avatar" aria-hidden="true">
-                {avatar}
-            </span>
+            <Avatar class="admin-avatar">{avatar}</Avatar>
             <RowText name=display_name>{move || user_sub(&member)}</RowText>
             {can_manage.then(|| view! {
                 <button
@@ -1068,9 +1064,9 @@ fn UserPanel(admin: AdminController, user_id: String, is_admin: bool) -> impl In
             Some(
                 view! {
                     <header class="admin-head">
-                        <span class="admin-avatar-lg" aria-hidden="true">
+                        <Avatar class="admin-avatar-lg">
                             {move || initials(&name.get())}
-                        </span>
+                        </Avatar>
                         <HeadText
                             name=Signal::derive(move || name.get())
                             meta=Signal::derive(move || sub.get())
@@ -1238,15 +1234,10 @@ fn UserPicker(admin: AdminController, group_id: String, id: &'static str) -> imp
                                                 open.set(false);
                                             }
                                         >
-                                            <span class="admin-avatar" aria-hidden="true">
-                                                {avatar}
-                                            </span>
-                                            <span class="combo-option-text">
-                                                <span class="combo-option-name">{display_name}</span>
-                                                <span class="combo-option-sub">
-                                                    {move || user_sub(&user)}
-                                                </span>
-                                            </span>
+                                            <Avatar class="admin-avatar">{avatar}</Avatar>
+                                            <RowText name=display_name>
+                                                {move || user_sub(&user)}
+                                            </RowText>
                                         </button>
                                     }
                                     .into_any()

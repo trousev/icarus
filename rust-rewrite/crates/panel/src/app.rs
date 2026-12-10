@@ -17,6 +17,7 @@ use crate::i18n::{has_locale_override, is_locale, set_locale, tr};
 use crate::icons::{ArrowLeftIcon, AttachIcon, ChevronLeftIcon, ChevronUpIcon, MenuIcon, PlusIcon};
 use crate::js;
 use crate::logo::{IcarusDefs, IcarusMark};
+use crate::parts::{tr_signal, RowText};
 use crate::providers::Providers;
 use crate::route::{self, Route, SettingsSection, ADMIN_PATH, NEW_CHAT_PATH, PROVIDERS_PATH};
 use crate::section_header::SectionHeader;
@@ -1118,9 +1119,7 @@ pub fn App() -> impl IntoView {
                                                         }
                                                     }
                                                 >
-                                                    <span class="admin-row-text">
-                                                        <span class="admin-row-name">{move || label()}</span>
-                                                    </span>
+                                                    <RowText name=Signal::derive(label)/>
                                                     {soon
                                                         .then(|| {
                                                             view! {
@@ -1150,9 +1149,7 @@ pub fn App() -> impl IntoView {
                                             }
                                         }
                                     >
-                                        <span class="admin-row-text">
-                                            <span class="admin-row-name">{move || tr("Providers")}</span>
-                                        </span>
+                                        <RowText name=tr_signal("Providers")/>
                                     </button>
                                     <div class="chat-group-label">{move || tr("MCP")}</div>
                                     <div class="folder-empty">{move || tr("soon")}</div>

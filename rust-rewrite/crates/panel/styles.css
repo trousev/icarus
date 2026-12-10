@@ -1451,8 +1451,8 @@ body.lightbox-open { overflow: hidden; }
 }
 .admin-row:hover { background: var(--bg); border-color: var(--border); }
 .admin-row.active { background: var(--bg); border-color: var(--border); }
-.admin-row-text { display: grid; gap: 1px; min-width: 0; flex: 1; }
-.admin-row-name {
+.row-text { display: grid; gap: 1px; min-width: 0; flex: 1; }
+.row-name {
   font-weight: 600;
   font-size: 13.5px;
   line-height: 1.25;
@@ -1460,7 +1460,7 @@ body.lightbox-open { overflow: hidden; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.admin-row-sub {
+.row-sub {
   font-family: var(--font-mono);
   font-size: 10px;
   letter-spacing: .01em;
@@ -1689,24 +1689,6 @@ body.lightbox-open { overflow: hidden; }
   cursor: pointer;
 }
 .combo-option:hover { background: var(--hover); }
-.combo-option-text { display: grid; gap: 1px; min-width: 0; flex: 1; }
-.combo-option-name {
-  font-weight: 600;
-  font-size: 13.5px;
-  line-height: 1.25;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.combo-option-sub {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  letter-spacing: .01em;
-  color: var(--muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .combo-empty {
   padding: 12px;
   font-family: var(--font-body);

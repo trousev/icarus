@@ -10,7 +10,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use crate::format::{initials, role_label};
 use crate::i18n::{tr, trp, LANGUAGES};
 use crate::icons::{CheckIcon, ChevronDownIcon, PencilIcon, ShieldIcon, XIcon};
-use crate::parts::{tr_signal, HeadText, SettingRow};
+use crate::parts::{tr_signal, HeadText, RowText, SettingRow};
 use crate::route::SettingsSection;
 
 #[component]
@@ -438,14 +438,9 @@ fn LanguageCombo(
                                     on:mousedown=move |event| event.prevent_default()
                                     on:click=move |_| choose(index)
                                 >
-                                    <span class="combo-option-text">
-                                        <span class="combo-option-name">
-                                            {language_name(language)}
-                                        </span>
-                                        <span class="combo-option-sub">
-                                            {language.to_uppercase()}
-                                        </span>
-                                    </span>
+                                    <RowText name=Signal::derive(move || language_name(language))>
+                                        {move || language.to_uppercase()}
+                                    </RowText>
                                     <span class="combo-check" aria-hidden="true">
                                         <CheckIcon />
                                     </span>

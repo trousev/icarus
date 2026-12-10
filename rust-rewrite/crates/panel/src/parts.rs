@@ -27,13 +27,37 @@ pub fn SettingRow(
     }
 }
 
-/// The two lines of a row: the name and the line under it.
+/// The two lines of a row: the name and, when there is one, the line under it.
 #[component]
-pub fn RowText(name: String, children: Children) -> impl IntoView {
+pub fn RowText(
+    #[prop(into)] name: Signal<String>,
+    #[prop(optional)] children: Option<Children>,
+) -> impl IntoView {
     view! {
-        <span class="admin-row-text">
-            <span class="admin-row-name">{name}</span>
-            <span class="admin-row-sub">{children()}</span>
+        <span class="row-text">
+            <span class="row-name">{move || name.get()}</span>
+            {children.map(|children| view! { <span class="row-sub">{children()}</span> })}
+        </span>
+    }
+}
+
+/// The circle before a row's text: initials, an icon for a group, or a photo.
+#[component]
+pub fn Avatar(
+    /// "admin-avatar" in a row, "admin-avatar-lg" in a header.
+    #[prop(into)]
+    class: String,
+    #[prop(optional)] group: bool,
+    children: Children,
+) -> impl IntoView {
+    let class = if group {
+        format!("{class} is-group")
+    } else {
+        class
+    };
+    view! {
+        <span class=class aria-hidden="true">
+            {children()}
         </span>
     }
 }
