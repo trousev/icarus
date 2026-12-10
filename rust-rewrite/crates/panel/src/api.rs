@@ -473,37 +473,17 @@ pub fn assistant_message() -> ChatMessage {
 
 /// The title of a new chat from the first line of the prompt.
 pub fn make_title(text: &str) -> String {
-    let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut title = if clean.chars().count() > 34 {
-        let cut: String = clean.chars().take(34).collect();
-        let trimmed = cut.trim_end_matches([' ', ',', '.', ':', ';', '!', '?', '—', '-']);
-        format!("{trimmed}…")
-    } else {
-        clean
-    };
+    let title = icarus_core::title_of(text);
     if title.is_empty() {
-        title = crate::i18n::tr("New chat");
+        crate::i18n::tr("New chat")
+    } else {
+        title
     }
-    title
 }
 
 #[cfg(test)]
 mod tests {
     use super::make_title;
-
-    #[test]
-    fn the_title_is_the_first_thirty_four_characters() {
-        assert_eq!(make_title("hello"), "hello");
-        assert_eq!(make_title("  hello   world  "), "hello world");
-        let long = "a".repeat(40);
-        assert_eq!(make_title(&long), format!("{}…", "a".repeat(34)));
-    }
-
-    #[test]
-    fn a_cut_title_does_not_end_with_punctuation() {
-        let text = format!("{}! tail", "a".repeat(33));
-        assert_eq!(make_title(&text), format!("{}…", "a".repeat(33)));
-    }
 
     #[test]
     fn an_empty_prompt_falls_back_to_the_new_chat_name() {

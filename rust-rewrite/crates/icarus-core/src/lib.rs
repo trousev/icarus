@@ -1,6 +1,34 @@
-//! Types shared by the server and the panel: the API contract in one place.
+//! Types shared by the server and the panel: the API contract in one place, plus the few
+//! rules both sides have to agree on — the languages and how a chat title is made.
 
 use serde::{Deserialize, Serialize};
+
+/// Every language the panel shows; the settings screen offers the same list, and the service
+/// accepts exactly these as `ui_language`.
+pub const LANGUAGES: [&str; 2] = ["ru", "en"];
+
+/// Whether a saved or requested value names a language the panel has.
+pub fn is_locale(value: &str) -> bool {
+    LANGUAGES.contains(&value)
+}
+
+/// Title length in "Recent" — as in the prototype.
+const TITLE_LIMIT: usize = 34;
+
+/// The title of a chat from the first line of the prompt: whitespace collapsed, cut at
+/// [`TITLE_LIMIT`] characters, the cut marked with an ellipsis instead of trailing punctuation.
+/// An empty prompt gives an empty title; the caller decides what to call the chat then.
+pub fn title_of(prompt: &str) -> String {
+    let clean = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut title: String = clean.chars().take(TITLE_LIMIT).collect();
+    if clean.chars().count() > TITLE_LIMIT {
+        while title.ends_with(|c: char| c.is_whitespace() || ",.:;!?—-".contains(c)) {
+            title.pop();
+        }
+        title.push('…');
+    }
+    title
+}
 
 /// Response of `GET /api/health`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -153,4 +181,36 @@ pub struct ProviderSummary {
     pub active: bool,
     /// The model pi uses from this provider; only for the active one.
     pub model: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_locale, title_of};
+
+    #[test]
+    fn the_title_is_the_first_thirty_four_characters() {
+        assert_eq!(title_of("hello"), "hello");
+        assert_eq!(title_of("  hello   world  "), "hello world");
+        let long = "a".repeat(40);
+        assert_eq!(title_of(&long), format!("{}…", "a".repeat(34)));
+    }
+
+    #[test]
+    fn a_cut_title_does_not_end_with_punctuation() {
+        let text = format!("{}! tail", "a".repeat(33));
+        assert_eq!(title_of(&text), format!("{}…", "a".repeat(33)));
+    }
+
+    #[test]
+    fn an_empty_prompt_has_no_title() {
+        assert_eq!(title_of(""), "");
+    }
+
+    #[test]
+    fn only_the_panel_languages_are_locales() {
+        assert!(is_locale("ru"));
+        assert!(is_locale("en"));
+        assert!(!is_locale("de"));
+        assert!(!is_locale(""));
+    }
 }

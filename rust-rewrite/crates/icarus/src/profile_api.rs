@@ -10,7 +10,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use icarus_core::Profile;
+use icarus_core::{Profile, is_locale};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -26,9 +26,6 @@ use crate::{
 
 /// An avatar is not a conversation asset: it stays small.
 const AVATAR_LIMIT: usize = 2 * 1024 * 1024;
-
-/// The panel's languages; keep in step with `LANGUAGES` in `crates/panel/src/i18n.rs`.
-const UI_LANGUAGES: &[&str] = &["ru", "en"];
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,7 +50,7 @@ pub async fn update(
     Json(update): Json<UpdateProfile>,
 ) -> Result<Json<Profile>, ApiError> {
     let user = access::member(&state, &headers).await?;
-    if !UI_LANGUAGES.contains(&update.ui_language.as_str()) {
+    if !is_locale(&update.ui_language) {
         return Err(ApiError::bad_request(
             "the interface language must be ru or en",
         ));

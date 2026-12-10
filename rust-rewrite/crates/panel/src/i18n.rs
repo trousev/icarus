@@ -9,8 +9,8 @@ use leptos::prelude::{Get, GetUntracked, RwSignal, Set};
 use leptos::reactive::graph::Observer;
 use wasm_bindgen::JsValue;
 
-/// Every language the panel can show; the settings screen offers the same list.
-pub const LANGUAGES: [&str; 2] = ["ru", "en"];
+/// Every language the panel can show; the service accepts the same list as `ui_language`.
+pub use icarus_core::{is_locale, LANGUAGES};
 
 const RU: &str = include_str!("../locales/ru.json");
 
@@ -45,11 +45,6 @@ pub fn set_locale(language: &str) {
 fn apply(language: &str) {
     crate::js::set_document_lang(language);
     crate::js::set_title(&tr("Icarus — chat"));
-}
-
-/// Whether a profile value names a language the panel has.
-pub fn is_locale(value: &str) -> bool {
-    LANGUAGES.contains(&value)
 }
 
 /// `?lang=` pins the language for this load and beats the saved profile.
