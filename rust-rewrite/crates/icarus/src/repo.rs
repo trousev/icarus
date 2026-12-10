@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set, TransactionTrait, sea_query::OnConflict,
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait, sea_query::OnConflict,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -275,6 +275,20 @@ pub async fn remove_group_member(
         .exec(db)
         .await?;
     Ok(())
+}
+
+/// Whether the person is in the group. A group key is readable by its members.
+pub async fn is_group_member(
+    db: &DatabaseConnection,
+    group_id: Uuid,
+    user_id: Uuid,
+) -> Result<bool, DbErr> {
+    let found = group_member::Entity::find()
+        .filter(group_member::Column::GroupId.eq(group_id))
+        .filter(group_member::Column::UserId.eq(user_id))
+        .count(db)
+        .await?;
+    Ok(found > 0)
 }
 
 /// The owner's conversations: the most recently touched first. The panel groups

@@ -12,13 +12,14 @@ use axum::{
 use icarus_core::Health;
 use sea_orm::DatabaseConnection;
 
-use crate::{admin_api, chat_api, config::Config, openai, pi::Pi, profile_api};
+use crate::{admin_api, chat_api, config::Config, keys::Vault, openai, pi::Pi, profile_api};
 
 #[derive(Clone)]
 pub struct AppState {
     pub db: DatabaseConnection,
     pub config: Config,
     pub pi: Arc<Pi>,
+    pub keys: Arc<Vault>,
 }
 
 pub fn router(state: AppState) -> Router {

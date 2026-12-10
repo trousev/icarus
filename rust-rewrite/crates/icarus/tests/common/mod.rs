@@ -18,8 +18,10 @@ use icarus::{
     config::Config,
     container::{ContainerRuntime, ContainerSpec},
     http::AppState,
+    keys::Vault,
     migration::Migrator,
     pi::Pi,
+    secrets::Secrets,
 };
 use sea_orm::{DatabaseConnection, DbErr};
 use sea_orm_migration::MigratorTrait;
@@ -159,11 +161,14 @@ impl Fixture {
 
         let runtime = Arc::new(FakeRuntime::new(FAKE_PI.into(), log.clone(), env));
         let pi = Arc::new(Pi::new(&config, runtime.clone()));
+        let secrets = Secrets::load_or_create(&data_dir).unwrap();
+        let keys = Arc::new(Vault::new(db.clone(), secrets));
         Self {
             state: AppState {
                 db: db.clone(),
                 config,
                 pi,
+                keys,
             },
             db,
             data_dir,

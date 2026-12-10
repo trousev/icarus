@@ -38,7 +38,7 @@ pub struct Config {
     pub database_url: String,
     /// Where to listen for HTTP. The default port comes from `compose.yaml`.
     pub addr: String,
-    /// Installation data: pi sessions, chat workspaces, history snapshots.
+    /// Installation data: pi sessions, chat workspaces, history snapshots, `.secrets`.
     pub data_dir: PathBuf,
     /// The pi image. Built by `./script/pi-image`, tagged `icarus-pi:<pi.version>`.
     pub pi_image: String,

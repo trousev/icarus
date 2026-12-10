@@ -11,7 +11,9 @@ anyhow = "1"
 async-trait = "0.1"
 axum = { version = "0.8.9", features = ["multipart"] }
 base64 = "0.22"
+chacha20poly1305 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+getrandom = "0.4"
 icarus-core = { path = "../icarus-core" }
 mime_guess = "2"
 rust-embed = "8.14"
@@ -25,6 +27,7 @@ tokio-stream = "0.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
+zeroize = "1"
 
 [dev-dependencies]
 http-body-util = "0.1"

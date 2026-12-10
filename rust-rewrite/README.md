@@ -122,7 +122,7 @@ Config besides `DATABASE_URL` and `ICARUS_ADDR`:
 
 | Variable | Default | What it is |
 |---|---|---|
-| `ICARUS_DATA_DIR` | `./data` | pi sessions, chat workspaces |
+| `ICARUS_DATA_DIR` | `./data` | pi sessions, chat workspaces, the master key file |
 | `ICARUS_PI_IMAGE` | `icarus-pi:<pi.version>` | the pi image |
 | `ICARUS_PI_PROVIDER` | `deepinfra` | pi provider; for built-in ones — `deepseek` and so on |
 | `ICARUS_PI_MODEL` | `deepseek-ai/DeepSeek-V4.1-Flash` | the pi model |
@@ -131,6 +131,12 @@ Config besides `DATABASE_URL` and `ICARUS_ADDR`:
 | `ICARUS_PI_THINKING` | `off` | thinking level |
 | `ICARUS_API_KEY` | not set | when set, `/v1` requires `Authorization: Bearer` |
 | `ICARUS_CONFIG` | `config.yaml` | the YAML config of the service; `./script/server` substitutes `config.development.yaml` |
+
+Stored keys (providers, search, MCP) live in the database, sealed with the installation master key
+`<data>/.secrets`. The service generates that file on the first run, mode 600, and has no environment
+override for it: a broken file stops the service instead of silently making every stored key
+unreadable. **Back up `.secrets` together with the database** — without it the keys are lost, and
+replacing it means re-entering every key.
 
 The default provider is **DeepInfra**, as in the old Icarus: `api.deepinfra.com/v1/openai`, the key
 `DEEPINFRA_API_KEY`, the model `deepseek-ai/DeepSeek-V4.1-Flash`. DeepInfra is not in pi's catalog, so

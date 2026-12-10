@@ -26,6 +26,8 @@ async fn migration_creates_tables(pool: sqlx::PgPool) {
     assert!(manager.has_table("chat_message").await.unwrap());
     assert!(manager.has_table("app_group").await.unwrap());
     assert!(manager.has_table("group_member").await.unwrap());
+    assert!(manager.has_table("api_key").await.unwrap());
+    assert!(manager.has_table("key_use").await.unwrap());
 }
 
 #[sqlx::test(migrations = false)]
