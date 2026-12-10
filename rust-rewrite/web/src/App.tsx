@@ -8,6 +8,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type RefObject,
 } from 'react';
+import { useNavigate } from 'react-router';
 import {
   AttachIcon,
   ArrowLeftIcon,
@@ -38,6 +39,14 @@ import { AdminDetail, AdminNav } from './AdminView';
 import { Providers } from './Providers';
 import { useAdmin } from './useAdmin';
 import { SectionHeader } from './SectionHeader';
+import {
+  ADMIN_PATH,
+  NEW_CHAT_PATH,
+  PROVIDERS_PATH,
+  chatPath,
+  settingsPath,
+  useRoute,
+} from './route';
 import {
   clearAvatar,
   createChat,
@@ -100,9 +109,14 @@ type LightboxState = { images: ChatAttachment[]; index: number };
 type ChatMenuState = { chatId: string; right: number; top: number; bottom: number };
 
 export default function App() {
+  const navigate = useNavigate();
+  const route = useRoute();
+  const view = route.view;
+  const activeId = route.view === 'chat' ? route.chatId : null;
+  const settingsSection: SettingsSection =
+    route.view === 'settings' ? route.section : 'personal';
   const [chats, setChats] = useState<ChatSummary[]>([]);
   const [folders, setFolders] = useState<ChatFolder[]>([]);
-  const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [draft, setDraft] = useState('');
   const [pendingChatId, setPendingChatId] = useState<string | null>(null);
@@ -119,10 +133,8 @@ export default function App() {
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set());
   const [draggedChatId, setDraggedChatId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
-  const [view, setView] = useState<'chat' | 'admin' | 'settings' | 'providers'>('chat');
   const [profileMenu, setProfileMenu] = useState(false);
   const [profile, setProfile] = useState<Profile | null>(null);
-  const [settingsSection, setSettingsSection] = useState<SettingsSection>('personal');
   const [identityVersion, setIdentityVersion] = useState(0);
   const admin = useAdmin(view === 'admin', adoptIdentity);
 
@@ -132,7 +144,9 @@ export default function App() {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const draftsRef = useRef<DraftAttachment[]>([]);
 
-  const empty = messages.length === 0;
+  // The welcome screen is the panel root and a chat without messages; the thread of a chat that is
+  // not open stays in memory but is not drawn.
+  const welcome = activeId === null || messages.length === 0;
   const sending = pendingChatId !== null;
   const busy = sending || uploading;
   const typing = pendingChatId !== null && pendingChatId === activeId;
@@ -142,25 +156,15 @@ export default function App() {
   useEffect(() => {
     if (!signedIn) return;
     let cancelled = false;
-    const request = ++loadRef.current;
     (async () => {
       try {
         const [list, folderList] = await Promise.all([listChats(), listFolders()]);
         if (cancelled) return;
-        setChats(list);
+        // The chat the URL names is being read, whatever the list still says about it.
+        setChats(
+          list.map((chat) => (chat.id === activeRef.current ? { ...chat, unread: false } : chat)),
+        );
         setFolders(folderList);
-        if (list[0] === undefined) return;
-        const chat = await getChat(list[0].id);
-        if (cancelled || request !== loadRef.current) return;
-        activeRef.current = chat.id;
-        setActiveId(chat.id);
-        setMessages(chat.messages);
-        if (list[0].unread) {
-          void markChatRead(chat.id).catch(() => undefined);
-          setChats((prev) =>
-            prev.map((item) => (item.id === chat.id ? { ...item, unread: false } : item)),
-          );
-        }
       } catch (cause) {
         if (!cancelled) setError(messageOf(cause));
       }
@@ -169,6 +173,42 @@ export default function App() {
       cancelled = true;
     };
   }, [signedIn, identityVersion]);
+
+  // The URL names the open chat; a chat created by the composer is already in memory, so it
+  // marks itself open before navigating and this effect leaves its stream alone.
+  useEffect(() => {
+    if (!signedIn || view !== 'chat') return;
+    if (activeId === null) {
+      activeRef.current = null;
+      loadRef.current += 1;
+      return;
+    }
+    if (activeRef.current === activeId) return;
+    const id = activeId;
+    activeRef.current = id;
+    const request = ++loadRef.current;
+    (async () => {
+      try {
+        const chat = await getChat(id);
+        if (request !== loadRef.current) return;
+        setMessages(chat.messages);
+        setChats((prev) =>
+          prev.map((item) =>
+            item.id === chat.id ? { ...item, title: chat.title, unread: false } : item,
+          ),
+        );
+        void markChatRead(chat.id).catch(() => undefined);
+        setError(null);
+      } catch (cause) {
+        if (request === loadRef.current) setError(messageOf(cause));
+      }
+    })();
+  }, [signedIn, view, activeId]);
+
+  // A path the panel does not know is not worth keeping in the address bar.
+  useEffect(() => {
+    if (route.view === 'unknown') navigate(NEW_CHAT_PATH, { replace: true });
+  }, [route.view, navigate]);
 
   useEffect(() => {
     let cancelled = false;
@@ -317,38 +357,38 @@ export default function App() {
 
   function enterAdmin() {
     setProfileMenu(false);
-    setView('admin');
+    navigate(ADMIN_PATH);
     setDrawer(false);
     setMenu(null);
   }
 
   function enterSettings() {
     setProfileMenu(false);
-    setView('settings');
+    navigate(settingsPath('personal'));
     setDrawer(false);
     setMenu(null);
   }
 
   function enterProviders() {
     setProfileMenu(false);
-    setView('providers');
+    navigate(PROVIDERS_PATH);
     setDrawer(false);
     setMenu(null);
   }
 
+  // Back from the sidelong screens to the chat they were opened from.
   function backToChats() {
-    setView('chat');
+    const last = activeRef.current;
+    navigate(last === null ? NEW_CHAT_PATH : chatPath(last));
     setDrawer(false);
   }
 
   /// The impersonation cookie changed: everything the panel shows belongs to the other person.
   async function adoptIdentity() {
-    setView('chat');
+    navigate(NEW_CHAT_PATH);
     setProfileMenu(false);
     setMenu(null);
     setChats([]);
-    setActiveId(null);
-    setMessages([]);
     setDraft('');
     setProfile(await getProfile());
     setIdentityVersion((version) => version + 1);
@@ -378,33 +418,13 @@ export default function App() {
     setProfile(next);
   }
 
-  async function openChat(id: string) {
-    const request = ++loadRef.current;
-    const wasUnread = chats.find((item) => item.id === id)?.unread ?? false;
-    try {
-      const chat = await getChat(id);
-      if (request !== loadRef.current) return;
-      activeRef.current = chat.id;
-      setActiveId(chat.id);
-      setMessages(chat.messages);
-      setChats((prev) =>
-        prev.map((item) =>
-          item.id === chat.id ? { ...item, title: chat.title, unread: false } : item,
-        ),
-      );
-      if (wasUnread) void markChatRead(chat.id).catch(() => undefined);
-      setError(null);
-      setDrawer(false);
-    } catch (cause) {
-      if (request === loadRef.current) setError(messageOf(cause));
-    }
+  function openChat(id: string) {
+    navigate(chatPath(id));
+    setDrawer(false);
   }
 
   function newChat() {
-    loadRef.current += 1;
-    activeRef.current = null;
-    setActiveId(null);
-    setMessages([]);
+    navigate(NEW_CHAT_PATH);
     setDraft('');
     for (const draft of drafts) URL.revokeObjectURL(draft.url);
     setDrafts([]);
@@ -603,9 +623,9 @@ export default function App() {
         const chat = await createChat(title);
         chatId = chat.id;
         activeRef.current = chat.id;
-        setActiveId(chat.id);
         setChats((prev) => [chat, ...prev]);
         setMessages([]);
+        navigate(chatPath(chat.id));
       }
       const id: string = chatId;
 
@@ -808,7 +828,7 @@ export default function App() {
                   key={section.key}
                   aria-current={active ? 'true' : undefined}
                   onClick={() => {
-                    setSettingsSection(section.key);
+                    navigate(settingsPath(section.key));
                     if (mobile) setDrawer(false);
                   }}
                 >
@@ -1033,7 +1053,7 @@ export default function App() {
                 ref={threadRef}
               >
                 <div className="thread-inner">
-                  {empty ? (
+                  {welcome ? (
                     <div className="welcome" id="welcome">
                       <div className="welcome-mark">
                         <IcarusMark />
@@ -1086,7 +1106,7 @@ export default function App() {
                 </div>
               </section>
 
-              {!empty && (
+              {!welcome && (
                 <Composer
                   value={draft}
                   disabled={busy}
