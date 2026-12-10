@@ -134,7 +134,10 @@ fi
 # ICARUS_PI_API_KEY is the general override; without a key pi cannot call the provider,
 # so we warn honestly instead of failing.
 PI_IMAGE="$(./script/pi-image)"
-ICARUS_DATA_DIR="${ICARUS_DATA_DIR:-$ROOT/data}"
+# The data lives outside the worktree: pi sessions, chat workspaces and the master key are the same
+# for every branch, and copying them between worktrees is not part of a development cycle.
+ICARUS_DATA_DIR="${ICARUS_DATA_DIR:-${HOME:?HOME is not set}/.icarus/data}"
+mkdir -p "$ICARUS_DATA_DIR" || die "cannot create the data directory: $ICARUS_DATA_DIR"
 PROVIDER="${ICARUS_PI_PROVIDER:-deepinfra}"
 case "$PROVIDER" in
 deepinfra) DEFAULT_KEY_ENV=DEEPINFRA_API_KEY ;;

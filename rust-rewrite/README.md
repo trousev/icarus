@@ -122,7 +122,7 @@ Config besides `DATABASE_URL` and `ICARUS_ADDR`:
 
 | Variable | Default | What it is |
 |---|---|---|
-| `ICARUS_DATA_DIR` | `./data` | pi sessions, chat workspaces, the master key file |
+| `ICARUS_DATA_DIR` | `./data`; `~/.icarus/data` from `./script/server` | pi sessions, chat workspaces, the master key file |
 | `ICARUS_PI_IMAGE` | `icarus-pi:<pi.version>` | the pi image |
 | `ICARUS_PI_THINKING` | `off` | thinking level |
 | `ICARUS_API_KEY` | not set | when set, `/v1` requires `Authorization: Bearer` |
@@ -437,6 +437,10 @@ In `.env` you can put the key and the provider choice, for example for DeepSeek:
 - API: `http://127.0.0.1:8080/api/health`
 - database: `127.0.0.1:55432` — deliberately not 5432: a packaged PostgreSQL may sit on the standard
   one. The port changes with a single variable: `ICARUS_PG_PORT=55433 ./script/server`.
+
+`./script/server` keeps the data in `~/.icarus/data` and creates it when it is missing: pi sessions,
+chat workspaces and the master key are the same for every worktree, so they are not copied around.
+`ICARUS_DATA_DIR` overrides the path; the service itself still defaults to `./data`.
 
 Migrations are applied at start.
 
