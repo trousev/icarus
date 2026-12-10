@@ -13,10 +13,19 @@ const PI_VERSION: &str = include_str!("../../../pi.version");
 /// The header the SSO proxy uses to name the signed-in person (Authelia/nginx — `Remote-User`).
 pub const DEFAULT_PANEL_USER_HEADER: &str = "Remote-User";
 
+/// Where the schema lives. Both are the same PostgreSQL, so migrations and queries do not care.
+#[derive(Debug, Clone)]
+pub enum DatabaseSource {
+    /// `DATABASE_URL`: a server of its own, as `compose.yaml` starts it for development.
+    External(String),
+    /// `--embedded`: a server the service starts itself, from the bundled binaries.
+    Embedded,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// PostgreSQL connection string.
-    pub database_url: String,
+    /// A server of its own or one the service starts; see [`DatabaseSource`].
+    pub database: DatabaseSource,
     /// Where to listen for HTTP. The default port comes from `compose.yaml`.
     pub addr: String,
     /// Installation data: pi sessions, chat workspaces, history snapshots, `.secrets`.
@@ -50,10 +59,16 @@ struct PanelConfig {
 }
 
 impl Config {
-    pub fn from_env() -> anyhow::Result<Self> {
+    /// `embedded` — start PostgreSQL inside this process instead of connecting to `DATABASE_URL`.
+    pub fn from_env(embedded: bool) -> anyhow::Result<Self> {
         let file = load_file()?;
-        let database_url = env::var("DATABASE_URL")
-            .map_err(|_| anyhow::anyhow!("DATABASE_URL is not set: see compose.yaml"))?;
+        let database = if embedded {
+            DatabaseSource::Embedded
+        } else {
+            DatabaseSource::External(env::var("DATABASE_URL").map_err(|_| {
+                anyhow::anyhow!("DATABASE_URL is not set: see compose.yaml, or run with --embedded")
+            })?)
+        };
         let panel_dev_user = file
             .panel
             .dev_user
@@ -76,7 +91,7 @@ impl Config {
             anyhow::bail!("panel.devRole must be guest, user or admin, not {role}");
         }
         Ok(Self {
-            database_url,
+            database,
             addr: env::var("ICARUS_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_owned()),
             data_dir: env::var("ICARUS_DATA_DIR")
                 .unwrap_or_else(|_| "./data".to_owned())

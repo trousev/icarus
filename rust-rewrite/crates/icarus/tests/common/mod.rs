@@ -15,7 +15,7 @@ use std::{
 
 use async_trait::async_trait;
 use icarus::{
-    config::Config,
+    config::{Config, DatabaseSource},
     container::{ContainerRuntime, ContainerSpec},
     entity::{ai_provider, app_user},
     http::AppState,
@@ -159,7 +159,7 @@ impl Fixture {
         let log = data_dir.join("fake-pi.log");
 
         let mut config = Config {
-            database_url: String::new(),
+            database: DatabaseSource::External(String::new()),
             addr: String::new(),
             data_dir: data_dir.clone(),
             pi_image: "icarus-pi:test".to_owned(),
