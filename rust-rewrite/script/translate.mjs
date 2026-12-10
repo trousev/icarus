@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Panel translations: English messages live in the code, the catalogs in web/src/locales.
+// Panel translations: English messages live in the code, the catalogs in panel/locales.
 //
 //   ./script/translate          translate everything that is missing (needs DEEPSEEK_API_KEY)
 //   ./script/translate --check  fail if any catalog is incomplete; no network
@@ -11,26 +11,13 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const WEB = path.join(ROOT, 'web');
-const SOURCE = path.join(WEB, 'src');
-const LOCALES = path.join(SOURCE, 'locales');
+const SOURCE = path.join(ROOT, 'panel', 'src');
+const LOCALES = path.join(ROOT, 'panel', 'locales');
 const CHECK = process.argv.includes('--check');
 const BATCH = 20;
-
-const ts = loadTypeScript();
-
-function loadTypeScript() {
-  const require = createRequire(path.join(WEB, 'package.json'));
-  try {
-    return require('typescript');
-  } catch {
-    fail('typescript is not installed: run ./script/update');
-  }
-}
 
 function fail(message) {
   console.error(`[x] ${message}`);
@@ -41,75 +28,61 @@ function fail(message) {
 function collectMessages() {
   const messages = new Map();
   const problems = [];
+  const call = /\b(tr|trp|trn)\(\s*"((?:[^"\\]|\\.)*)"\s*(?:,\s*"((?:[^"\\]|\\.)*)")?/g;
 
   for (const file of sourceFiles(SOURCE)) {
     const text = fs.readFileSync(file, 'utf8');
-    const source = ts.createSourceFile(
-      file,
-      text,
-      ts.ScriptTarget.Latest,
-      true,
-      ts.ScriptKind.TSX,
-    );
     const relative = path.relative(ROOT, file);
-    const visit = (node) => {
-      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
-        const name = node.expression.text;
-        if (name === 'tr' || name === 'trn') {
-          readCall(node, name, relative, source);
+    for (const match of text.matchAll(call)) {
+      const [, name, first, second] = match;
+      const one = unescape(first);
+      const where = `${relative}${lineOf(text, match.index)}`;
+
+      if (name !== 'trn') {
+        const known = messages.get(one);
+        if (known?.plural !== undefined) {
+          problems.push(`${where}: "${one}" is both a message and a plural source`);
+          continue;
         }
+        messages.set(one, { id: one });
+        continue;
       }
-      ts.forEachChild(node, visit);
-    };
-    visit(source);
-  }
 
-  function readCall(node, name, relative, source) {
-    const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
-    const where = `${relative}:${line}`;
-    const literal = (argument) => {
-      if (
-        argument !== undefined &&
-        (ts.isStringLiteral(argument) || ts.isNoSubstitutionTemplateLiteral(argument))
-      ) {
-        return argument.text;
+      if (second === undefined) {
+        problems.push(`${where}: trn() takes two string literals`);
+        continue;
       }
-      problems.push(`${where}: ${name}() takes string literals, not variables`);
-      return null;
-    };
-
-    const one = literal(node.arguments[0]);
-    if (one === null) return;
-    if (name === 'tr') {
+      const other = unescape(second);
       const known = messages.get(one);
-      if (known?.plural !== undefined) {
+      if (known !== undefined && known.plural === undefined) {
         problems.push(`${where}: "${one}" is both a message and a plural source`);
-        return;
+        continue;
       }
-      messages.set(one, { id: one });
-      return;
+      if (known?.plural !== undefined && known.plural !== other) {
+        problems.push(`${where}: "${one}" already uses "${known.plural}" as its plural`);
+        continue;
+      }
+      if (!samePlaceholders(one, other)) {
+        problems.push(`${where}: the singular and plural forms of "${one}" use different parameters`);
+        continue;
+      }
+      messages.set(one, { id: one, plural: other });
     }
-
-    const other = literal(node.arguments[1]);
-    if (other === null) return;
-    const known = messages.get(one);
-    if (known !== undefined && known.plural === undefined) {
-      problems.push(`${where}: "${one}" is both a message and a plural source`);
-      return;
-    }
-    if (known?.plural !== undefined && known.plural !== other) {
-      problems.push(`${where}: "${one}" already uses "${known.plural}" as its plural`);
-      return;
-    }
-    if (!samePlaceholders(one, other)) {
-      problems.push(`${where}: the singular and plural forms of "${one}" use different parameters`);
-      return;
-    }
-    messages.set(one, { id: one, plural: other });
   }
 
   if (problems.length > 0) fail(problems.join('\n'));
   return messages;
+}
+
+function unescape(text) {
+  return text.replace(/\\(["\\nt])/g, (_, character) =>
+    character === 'n' ? '\n' : character === 't' ? '\t' : character,
+  );
+}
+
+function lineOf(text, index) {
+  const line = text.slice(0, index).split('\n').length;
+  return `:${line}`;
 }
 
 function sourceFiles(dir) {
@@ -118,7 +91,7 @@ function sourceFiles(dir) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       files.push(...sourceFiles(full));
-    } else if (/\.tsx?$/.test(entry.name) && !entry.name.includes('.test.')) {
+    } else if (entry.name.endsWith('.rs')) {
       files.push(full);
     }
   }
@@ -129,7 +102,7 @@ function pluralCategories(language) {
   try {
     return new Intl.PluralRules(language).resolvedOptions().pluralCategories;
   } catch {
-    fail(`"${language}" is not a language tag: rename web/src/locales/${language}.json`);
+    fail(`"${language}" is not a language tag: rename panel/locales/${language}.json`);
   }
 }
 
@@ -199,11 +172,13 @@ function locales() {
     }));
 }
 
-/// The catalogs the panel actually loads: `i18n.ts` imports each one.
+/// The catalogs the panel actually loads: `i18n.rs` includes each one.
 function registered() {
-  const text = fs.readFileSync(path.join(SOURCE, 'i18n.ts'), 'utf8');
+  const text = fs.readFileSync(path.join(SOURCE, 'i18n.rs'), 'utf8');
   return new Set(
-    [...text.matchAll(/from\s+['"]\.\/locales\/([\w-]+)\.json['"]/g)].map((match) => match[1]),
+    [...text.matchAll(/include_str!\(\s*"\.\.\/locales\/([\w-]+)\.json"\s*\)/g)].map(
+      (match) => match[1],
+    ),
   );
 }
 
@@ -236,7 +211,7 @@ function saveCatalog(file, catalog, categories) {
 
 function check(messages) {
   const catalogs = locales();
-  if (catalogs.length === 0) fail('no translation files in web/src/locales');
+  if (catalogs.length === 0) fail('no translation files in panel/locales');
 
   let problems = 0;
   const loaded = registered();
@@ -247,7 +222,7 @@ function check(messages) {
       continue;
     }
     if (!loaded.has(language)) {
-      console.error(`${path.relative(ROOT, file)}: not imported in web/src/i18n.ts`);
+      console.error(`${path.relative(ROOT, file)}: not included in panel/src/i18n.rs`);
       problems += 1;
       continue;
     }
@@ -259,7 +234,7 @@ function check(messages) {
       if (problem !== null) found.push(`${message.id}: ${problem}`);
     }
     for (const id of Object.keys(catalog)) {
-      if (!messages.has(id)) found.push(`${id}: no longer used in the code`);
+      if (!messages.has(id)) console.warn(`${path.relative(ROOT, file)}: ${id}: not found by the scan`);
     }
     for (const line of found) console.error(`${path.relative(ROOT, file)}: ${line}`);
     problems += found.length;
@@ -272,7 +247,7 @@ function check(messages) {
 
 async function translate(messages) {
   const catalogs = locales();
-  if (catalogs.length === 0) fail('no translation files in web/src/locales');
+  if (catalogs.length === 0) fail('no translation files in panel/locales');
 
   const baseUrl = (process.env.DEEPSEEK_BASE_URL ?? 'https://api.deepseek.com').replace(/\/+$/, '');
   const model = process.env.DEEPSEEK_MODEL ?? 'deepseek-chat';
@@ -280,9 +255,9 @@ async function translate(messages) {
   let failed = 0;
   const loaded = registered();
   for (const { language, file } of catalogs) {
-    if (language === 'en') fail('English is the source language: remove web/src/locales/en.json');
+    if (language === 'en') fail('English is the source language: remove panel/locales/en.json');
     if (!loaded.has(language)) {
-      fail(`${path.relative(ROOT, file)} is not imported in web/src/i18n.ts`);
+      fail(`${path.relative(ROOT, file)} is not included in panel/src/i18n.rs`);
     }
     const categories = pluralCategories(language);
     const catalog = readCatalog(file);

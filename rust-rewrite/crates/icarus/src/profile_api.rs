@@ -27,7 +27,7 @@ use crate::{
 /// An avatar is not a conversation asset: it stays small.
 const AVATAR_LIMIT: usize = 2 * 1024 * 1024;
 
-/// The panel's languages; keep in step with `LANGUAGES` in `web/src/i18n.ts`.
+/// The panel's languages; keep in step with `LANGUAGES` in `panel/src/i18n.rs`.
 const UI_LANGUAGES: &[&str] = &["ru", "en"];
 
 #[derive(Deserialize)]

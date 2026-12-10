@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Builds the panel into panel/dist; the service embeds that directory at compile time.
+#
+#   ./script/panel
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT/panel"
+
+command -v trunk >/dev/null 2>&1 || {
+  printf '\033[31m[x]\033[0m trunk not found: cargo install trunk --locked (see ./script/update)\n' >&2
+  exit 1
+}
+
+exec trunk build "$@"

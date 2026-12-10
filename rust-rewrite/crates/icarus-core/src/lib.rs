@@ -1,14 +1,9 @@
-//! Types shared by the server and the panel.
-//!
-//! `cargo test -p icarus-core` regenerates `web/src/bindings` (the path is set in `.cargo/config.toml`).
-//! After the tests CI checks that the generated files did not drift from the sources.
+//! Types shared by the server and the panel: the API contract in one place.
 
-use serde::Serialize;
-use ts_rs::TS;
+use serde::{Deserialize, Serialize};
 
 /// Response of `GET /api/health`.
-#[derive(Debug, Serialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Health {
     pub ok: bool,
     pub version: String,
@@ -16,8 +11,7 @@ pub struct Health {
 }
 
 /// A chat row in the panel.
-#[derive(Debug, Serialize, TS)]
-#[ts(export, rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatSummary {
     pub id: String,
@@ -33,15 +27,13 @@ pub struct ChatSummary {
 }
 
 /// A folder that groups chats.
-#[derive(Debug, Serialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatFolder {
     pub id: String,
     pub name: String,
 }
 /// A conversation with its feed, as the panel shows it.
-#[derive(Debug, Serialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatDetail {
     pub id: String,
     pub title: String,
@@ -49,13 +41,11 @@ pub struct ChatDetail {
 }
 
 /// One message in the feed. `ts` is Unix milliseconds.
-#[derive(Debug, Serialize, TS)]
-#[ts(export, rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatMessage {
     pub role: String,
     pub text: String,
-    #[ts(type = "number")]
     pub ts: i64,
     /// The model's reasoning for the turn; shown as a collapsed group.
     pub thinking: Option<String>,
@@ -68,23 +58,20 @@ pub struct ChatMessage {
 }
 
 /// A file attached to a message. `url` is the address the service serves it at.
-#[derive(Debug, Serialize, TS)]
-#[ts(export, rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatAttachment {
     pub id: String,
     /// `image` or `file`.
     pub kind: String,
     pub name: String,
-    #[ts(type = "number")]
     pub size: i64,
     pub mime: String,
     pub url: String,
 }
 
 /// A tool call inside a turn.
-#[derive(Debug, Serialize, TS)]
-#[ts(export, rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatTool {
     pub id: String,
@@ -97,8 +84,7 @@ pub struct ChatTool {
 }
 
 /// A person in the admin panel.
-#[derive(Debug, Serialize, TS)]
-#[ts(export, rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserSummary {
     pub id: String,
@@ -110,8 +96,7 @@ pub struct UserSummary {
 }
 
 /// A group and the people in it.
-#[derive(Debug, Serialize, TS)]
-#[ts(export, rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupSummary {
     pub id: String,
@@ -120,8 +105,7 @@ pub struct GroupSummary {
 }
 
 /// A person an administrator is currently viewing the panel as.
-#[derive(Debug, Serialize, TS)]
-#[ts(export, rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Impersonation {
     pub id: String,
@@ -131,8 +115,7 @@ pub struct Impersonation {
 }
 
 /// The signed-in person: the settings screen and the account button.
-#[derive(Debug, Serialize, TS)]
-#[ts(export, rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Profile {
     pub id: String,
@@ -154,8 +137,7 @@ pub struct Profile {
 
 /// An AI provider the panel manages: the address pi may talk to and the models it may use.
 /// The key never leaves the service — only its last four characters do.
-#[derive(Debug, Serialize, TS)]
-#[ts(export, rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderSummary {
     /// The provider's address inside the service: derived from the URL once, never changed.

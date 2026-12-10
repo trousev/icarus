@@ -109,9 +109,9 @@ async fn health(State(state): State<AppState>) -> Response {
     (status, Json(health)).into_response()
 }
 
-/// The panel: `web/dist` is embedded at compile time.
+/// The panel: `panel/dist` is embedded at compile time.
 #[derive(rust_embed::RustEmbed)]
-#[folder = "../../web/dist"]
+#[folder = "../../panel/dist"]
 struct Assets;
 
 /// Anything missing from `dist` gets `index.html`; for `/api` and `/v1` a plain 404.

@@ -15,14 +15,12 @@ die() { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 
 command -v cargo >/dev/null 2>&1 || die 'cargo not found'
 command -v tar >/dev/null 2>&1 || die 'tar not found'
-command -v pnpm >/dev/null 2>&1 || die 'pnpm not found — run ./script/update first'
-[ -d web/node_modules ] || die 'no web/node_modules — run ./script/update first'
-[ -x web/node_modules/.bin/vite ] || die 'no vite in web/node_modules — run ./script/update first'
+command -v trunk >/dev/null 2>&1 || die 'trunk not found — run ./script/update first'
 
 ./script/pi >/dev/null
 
 say 'building the panel'
-pnpm -C web build
+./script/panel --release
 
 say 'building the release binary'
 cargo build --release --package icarus
