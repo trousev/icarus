@@ -440,6 +440,23 @@ In `.env` you can put the key and the provider choice, for example for DeepSeek:
 
 Migrations are applied at start.
 
+### Without a container: `--embedded`
+
+```sh
+cargo run -p icarus -- --embedded      # the cluster lives in $ICARUS_DATA_DIR/pg
+```
+
+`--embedded` replaces `DATABASE_URL`: the service starts PostgreSQL 17.5 from the bundled binaries
+(`pglite-rs`) in the same data directory as `.secrets`, and applies the same migrations. One thing to
+run, one directory to back up; the postmaster is a child process, stopped on SIGTERM together with the
+service. A `kill -9` leaves it behind — the next start reports the locked cluster instead of guessing.
+
+Two notes. The bundled server is 17.5 while `compose.yaml` gives 18; the schema uses nothing newer.
+The binaries are unpacked once per version into `PGLITE_RUNTIME_DIR` (a temporary directory by
+default, some 18 MB); the database itself lives in the data directory. And the library also has a
+single-process mode (one connection, no child process): it is not used here, because it exits with
+code 100 whenever stdout is not a pipe or a terminal, which a service cannot promise.
+
 A repeated run starts with cleanup: `script/server` stops the container of the previous run and kills
 its own processes on the ports. It does not touch anyone else's processes — it says who took the port.
 

@@ -6,5 +6,7 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
-    App::new(Config::from_env()?).await?.serve().await
+    // `--embedded` starts PostgreSQL from the bundled binaries; without it DATABASE_URL is needed.
+    let embedded = std::env::args().skip(1).any(|arg| arg == "--embedded");
+    App::new(Config::from_env(embedded)?).await?.serve().await
 }
