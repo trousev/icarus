@@ -47,6 +47,20 @@ say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m[!]\033[0m %s\n' "$*" >&2; }
 die() { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 
+# The development database. Embedded is the service's own PostgreSQL from the bundled binaries: no
+# container, the data in $ICARUS_DATA_DIR/pg. `external` brings the compose.yaml container back —
+# ./script/test starts one for itself anyway, so it is mostly for comparing with 18.
+DATABASE="${ICARUS_DATABASE:-embedded}"
+case "$DATABASE" in
+embedded | external) ;;
+*) die "ICARUS_DATABASE must be embedded or external, not $DATABASE" ;;
+esac
+
+# The data lives outside the worktree: pi sessions, chat workspaces, the master key and the embedded
+# cluster are the same for every branch, so they are not copied between worktrees.
+ICARUS_DATA_DIR="${ICARUS_DATA_DIR:-${HOME:?HOME is not set}/.icarus/data}"
+mkdir -p "$ICARUS_DATA_DIR" || die "cannot create the data directory: $ICARUS_DATA_DIR"
+
 API_PID=''
 WEB_PID=''
 cleanup() {
@@ -54,8 +68,10 @@ cleanup() {
   [ -z "$WEB_PID" ] || kill "$WEB_PID" 2>/dev/null || true
   [ -z "$API_PID" ] || kill "$API_PID" 2>/dev/null || true
   wait 2>/dev/null || true
-  say 'stopping the database'
-  docker compose down --remove-orphans --timeout 5 >/dev/null 2>&1 || true
+  if [ "$DATABASE" = external ]; then
+    say 'stopping the database'
+    docker compose down --remove-orphans --timeout 5 >/dev/null 2>&1 || true
+  fi
   say 'stopped'
 }
 trap 'cleanup; exit 130' INT
@@ -64,8 +80,10 @@ trap cleanup EXIT
 
 # --- what is needed ------------------------------------------------------------
 command -v docker >/dev/null 2>&1 || die 'docker not found'
-docker compose version >/dev/null 2>&1 || die 'docker compose v2 not found'
 docker info >/dev/null 2>&1 || die 'docker is not responding — start the daemon'
+if [ "$DATABASE" = external ]; then
+  docker compose version >/dev/null 2>&1 || die 'docker compose v2 not found'
+fi
 command -v cargo >/dev/null 2>&1 || die 'cargo not found: ./script/update'
 command -v ss >/dev/null 2>&1 || die 'ss not found (iproute2)'
 command -v curl >/dev/null 2>&1 || die 'curl not found'
@@ -104,28 +122,34 @@ free_port() {
 }
 
 # --- cleaning up the previous run ----------------------------------------------
-say 'removing the container of the previous run'
+say 'removing the leftovers of the previous run'
 docker compose down --remove-orphans --timeout 5 >/dev/null 2>&1 || true
 
-# The port is not freed instantly after down — give it a second or two.
-for _ in $(seq 1 20); do
-  port_busy "$PG_PORT" || break
-  sleep 0.1
-done
-if port_busy "$PG_PORT"; then
-  die "port $PG_PORT is taken: a foreign PostgreSQL seems to be left over.
+if [ "$DATABASE" = external ]; then
+  # The port is not freed instantly after down — give it a second or two.
+  for _ in $(seq 1 20); do
+    port_busy "$PG_PORT" || break
+    sleep 0.1
+  done
+  if port_busy "$PG_PORT"; then
+    die "port $PG_PORT is taken: a foreign PostgreSQL seems to be left over.
      Look: docker ps --filter publish=$PG_PORT
      If a host database holds the port — run with another one: ICARUS_PG_PORT=55433 ./script/server"
+  fi
 fi
 
 free_port "$API_PORT"
 free_port "$WEB_PORT"
 
 # --- database ------------------------------------------------------------------
-say "starting PostgreSQL on 127.0.0.1:$PG_PORT"
-if ! docker compose up -d --wait --wait-timeout 90 postgres; then
-  docker compose logs --tail 40 postgres || true
-  die 'the database did not start'
+if [ "$DATABASE" = external ]; then
+  say "starting PostgreSQL on 127.0.0.1:$PG_PORT"
+  if ! docker compose up -d --wait --wait-timeout 90 postgres; then
+    docker compose logs --tail 40 postgres || true
+    die 'the database did not start'
+  fi
+else
+  say "PostgreSQL: embedded, $ICARUS_DATA_DIR/pg"
 fi
 
 # --- pi ------------------------------------------------------------------------
@@ -134,10 +158,6 @@ fi
 # ICARUS_PI_API_KEY is the general override; without a key pi cannot call the provider,
 # so we warn honestly instead of failing.
 PI_IMAGE="$(./script/pi-image)"
-# The data lives outside the worktree: pi sessions, chat workspaces and the master key are the same
-# for every branch, and copying them between worktrees is not part of a development cycle.
-ICARUS_DATA_DIR="${ICARUS_DATA_DIR:-${HOME:?HOME is not set}/.icarus/data}"
-mkdir -p "$ICARUS_DATA_DIR" || die "cannot create the data directory: $ICARUS_DATA_DIR"
 PROVIDER="${ICARUS_PI_PROVIDER:-deepinfra}"
 case "$PROVIDER" in
 deepinfra) DEFAULT_KEY_ENV=DEEPINFRA_API_KEY ;;
@@ -162,12 +182,17 @@ ICARUS_CONFIG="${ICARUS_CONFIG:-$ROOT/config.development.yaml}"
 
 say 'starting the service'
 SERVICE_ENV=(
-  "DATABASE_URL=$DATABASE_URL"
   "ICARUS_ADDR=127.0.0.1:$API_PORT"
   "ICARUS_DATA_DIR=$ICARUS_DATA_DIR"
   "ICARUS_PI_IMAGE=$PI_IMAGE"
   "ICARUS_CONFIG=$ICARUS_CONFIG"
 )
+SERVICE_ARGS=()
+if [ "$DATABASE" = external ]; then
+  SERVICE_ENV+=("DATABASE_URL=$DATABASE_URL")
+else
+  SERVICE_ARGS+=(--embedded)
+fi
 # The key and the name of its variable are passed explicitly: otherwise "the key is exported, but the service does not see it".
 if [ -n "${ICARUS_PI_API_KEY:-}" ]; then
   SERVICE_ENV+=("ICARUS_PI_API_KEY=$ICARUS_PI_API_KEY")
@@ -178,7 +203,7 @@ fi
 if [ -n "${!KEY_ENV:-}" ]; then
   SERVICE_ENV+=("$KEY_ENV=${!KEY_ENV}")
 fi
-env "${SERVICE_ENV[@]}" ./target/debug/icarus &
+env "${SERVICE_ENV[@]}" ./target/debug/icarus "${SERVICE_ARGS[@]}" &
 API_PID=$!
 
 deadline=$((SECONDS + 300))
@@ -198,7 +223,11 @@ WEB_PID=$!
 echo
 say "panel:   http://127.0.0.1:$WEB_PORT"
 say "API:     http://127.0.0.1:$API_PORT/api/health"
-say "db:      postgres://icarus@127.0.0.1:$PG_PORT/icarus"
+if [ "$DATABASE" = external ]; then
+  say "db:      postgres://icarus@127.0.0.1:$PG_PORT/icarus"
+else
+  say "db:      embedded, $ICARUS_DATA_DIR/pg"
+fi
 say "pi:      $PI_IMAGE (docker)"
 say "data:    $ICARUS_DATA_DIR"
 say "config:  $ICARUS_CONFIG"
