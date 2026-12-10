@@ -180,6 +180,10 @@ profile cannot be demoted by accident. Without the header and without `devUser` 
 
 ## Panel screens
 
+The panel is `crates/panel`: a workspace of its own, because it builds for wasm32 with a release
+profile tuned for it. `./script/panel` writes the bundle to `crates/panel/dist`, which
+`crates/icarus` embeds at compile time.
+
 The address bar names the screen, so a reload keeps it and a link can be shared:
 
 | URL | Screen |
@@ -190,7 +194,7 @@ The address bar names the screen, so a reload keeps it and a link can be shared:
 | `/settings/security` | the security section, still a placeholder |
 | `/admin` | people and groups |
 
-Anything else is replaced with `/chats`. `panel/src/route.rs` parses the path and owns the
+Anything else is replaced with `/chats`. `crates/panel/src/route.rs` parses the path and owns the
 history; the service answers a path that is not a file with `index.html`, so a deep link
 works before the panel starts. The admin screen keeps its selection in memory only: `/admin`
 always opens the first person or group.
@@ -205,9 +209,9 @@ view! { <span>{move || trp("Download {name}", &[("name", &name)])}</span> }
 view! { <span>{move || trn("{count} member", "{count} members", count)}</span> }
 ```
 
-`panel/src/i18n.rs` provides `tr()`, `trn()` for plurals, and size/time formatting for the
+`crates/panel/src/i18n.rs` provides `tr()`, `trn()` for plurals, and size/time formatting for the
 locale. The English text is the key, so English needs no file and a missing translation falls
-back to the source. Every other language is `panel/locales/<language>.json`, mapping those
+back to the source. Every other language is `crates/panel/locales/<language>.json`, mapping those
 keys to a string or, for plurals, to the CLDR forms the language uses. The language is picked
 at load: `?lang=ru` wins, then the language saved in the profile, then
 `navigator.language`, then Russian; the module sets `<html lang>` and the tab title.
@@ -216,8 +220,9 @@ at load: `?lang=ru` wins, then the language saved in the profile, then
 here or in the repository root, translates only what is missing or invalid, drops entries whose
 English text is gone, keeps `{name}`/`{count}` parameters and writes the file after each batch.
 A rerun continues where the previous one stopped; a translated entry is never translated again.
-To add a language, create `panel/locales/<language>.json` with `{}` and include it from
-`panel/src/i18n.rs`; `LANGUAGES` and the settings selector pick it up from there. Add the code to `UI_LANGUAGES` in `crates/icarus/src/profile_api.rs`, which validates the
+To add a language, create `crates/panel/locales/<language>.json` with `{}` and include it from
+`crates/panel/src/i18n.rs`; `LANGUAGES` and the settings selector pick it up from there. Add the
+code to `UI_LANGUAGES` in `crates/icarus/src/profile_api.rs`, which validates the
 saved setting, then run `./script/translate`.
 
 `./script/translate --check` verifies every catalog without the network: a missing or stale
@@ -433,7 +438,7 @@ In `.env` you can put the key and the provider choice, for example for DeepSeek:
 `DEEPSEEK_API_KEY=...`, `ICARUS_PI_PROVIDER=deepseek`, `ICARUS_PI_MODEL=deepseek-flash`.
 
 - panel: `http://127.0.0.1:8080` (the service serves it)
-- panel development with live rebuild: `cd panel && trunk serve` — `http://127.0.0.1:5173`, proxies `/api`
+- panel development with live rebuild: `cd crates/panel && trunk serve` — `http://127.0.0.1:5173`, proxies `/api`
 - API: `http://127.0.0.1:8080/api/health`
 - database: `127.0.0.1:55432` — deliberately not 5432: a packaged PostgreSQL may sit on the standard
   one. The port changes with a single variable: `ICARUS_PG_PORT=55433 ./script/server`.
@@ -468,7 +473,7 @@ does not come from it but from the Docker image — and in both places it is exa
 The service tests are integration tests: `#[sqlx::test(migrations = false)]` creates a temporary
 database, then `Migrator::up` applies the SeaORM schema. pi in tests is the fake process
 `tests/fake_pi` (Python 3, JSONL RPC without network). The panel tests cover the pure logic —
-routing, markdown, titles and the stream folding — and run with `cargo test` in `panel/`.
+routing, markdown, titles and the stream folding — and run with `cargo test` in `crates/panel/`.
 
 A single binary with the panel inside: `./script/panel --release && cargo build --release`.
 

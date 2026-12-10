@@ -30,7 +30,7 @@ say 'cargo fetch'
 cargo fetch
 
 say 'panel crates'
-( cd panel && cargo fetch )
+( cd crates/panel && cargo fetch )
 
 # --- docker -------------------------------------------------------------------
 # Not required for the install itself, but without it ./script/server cannot start the database.

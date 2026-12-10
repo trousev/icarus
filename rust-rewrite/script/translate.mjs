@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Panel translations: English messages live in the code, the catalogs in panel/locales.
+// Panel translations: English messages live in the code, the catalogs in crates/panel/locales.
 //
 //   ./script/translate          translate everything that is missing (needs DEEPSEEK_API_KEY)
 //   ./script/translate --check  fail if any catalog is incomplete; no network
@@ -14,8 +14,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const SOURCE = path.join(ROOT, 'panel', 'src');
-const LOCALES = path.join(ROOT, 'panel', 'locales');
+const SOURCE = path.join(ROOT, 'crates', 'panel', 'src');
+const LOCALES = path.join(ROOT, 'crates', 'panel', 'locales');
 const CHECK = process.argv.includes('--check');
 const BATCH = 20;
 
@@ -102,7 +102,7 @@ function pluralCategories(language) {
   try {
     return new Intl.PluralRules(language).resolvedOptions().pluralCategories;
   } catch {
-    fail(`"${language}" is not a language tag: rename panel/locales/${language}.json`);
+    fail(`"${language}" is not a language tag: rename crates/panel/locales/${language}.json`);
   }
 }
 
@@ -211,7 +211,7 @@ function saveCatalog(file, catalog, categories) {
 
 function check(messages) {
   const catalogs = locales();
-  if (catalogs.length === 0) fail('no translation files in panel/locales');
+  if (catalogs.length === 0) fail('no translation files in crates/panel/locales');
 
   let problems = 0;
   const loaded = registered();
@@ -222,7 +222,7 @@ function check(messages) {
       continue;
     }
     if (!loaded.has(language)) {
-      console.error(`${path.relative(ROOT, file)}: not included in panel/src/i18n.rs`);
+      console.error(`${path.relative(ROOT, file)}: not included in crates/panel/src/i18n.rs`);
       problems += 1;
       continue;
     }
@@ -247,7 +247,7 @@ function check(messages) {
 
 async function translate(messages) {
   const catalogs = locales();
-  if (catalogs.length === 0) fail('no translation files in panel/locales');
+  if (catalogs.length === 0) fail('no translation files in crates/panel/locales');
 
   const baseUrl = (process.env.DEEPSEEK_BASE_URL ?? 'https://api.deepseek.com').replace(/\/+$/, '');
   const model = process.env.DEEPSEEK_MODEL ?? 'deepseek-chat';
@@ -255,9 +255,9 @@ async function translate(messages) {
   let failed = 0;
   const loaded = registered();
   for (const { language, file } of catalogs) {
-    if (language === 'en') fail('English is the source language: remove panel/locales/en.json');
+    if (language === 'en') fail('English is the source language: remove crates/panel/locales/en.json');
     if (!loaded.has(language)) {
-      fail(`${path.relative(ROOT, file)} is not included in panel/src/i18n.rs`);
+      fail(`${path.relative(ROOT, file)} is not included in crates/panel/src/i18n.rs`);
     }
     const categories = pluralCategories(language);
     const catalog = readCatalog(file);

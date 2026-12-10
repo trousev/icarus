@@ -4,8 +4,8 @@
 #   ./script/server
 #
 # Ctrl+C stops the service and the database container. The data stays in the volume.
-# The panel is built into panel/dist before the service starts; for a fast panel loop run
-# `trunk serve` in panel/ next to it — it proxies /api to the service.
+# The panel is built into crates/panel/dist before the service starts; for a fast panel loop run
+# `trunk serve` in crates/panel next to it — it proxies /api to the service.
 # A repeated run starts by cleaning up the leftovers of the previous one (container and our processes on the ports).
 set -euo pipefail
 
@@ -146,7 +146,7 @@ fi
 
 # --- service -------------------------------------------------------------------
 # A debug panel is 62 MB of WASM and takes a second or two to start; the served panel is
-# the release one, and a fast panel loop is `cd panel && trunk serve`.
+# the release one, and a fast panel loop is `cd crates/panel && trunk serve`.
 say 'building the panel'
 ./script/panel --release
 

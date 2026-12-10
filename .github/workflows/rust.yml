@@ -57,9 +57,9 @@ jobs:
           tool: trunk
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: rust-rewrite/panel
+          workspaces: rust-rewrite/crates/panel
       - name: Tests
-        run: cd panel && cargo test
+        run: cd crates/panel && cargo test
       - name: Build
         run: ./script/panel --release
 

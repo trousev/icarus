@@ -40,4 +40,4 @@ say 'cargo test'
 DATABASE_URL="$DATABASE_URL" cargo test --workspace
 
 say 'panel tests'
-( cd panel && cargo test )
+( cd crates/panel && cargo test )

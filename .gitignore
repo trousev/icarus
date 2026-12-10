@@ -32,5 +32,5 @@ config.yaml
 
 # Rust
 /rust-rewrite/target/
-/rust-rewrite/panel/dist/
-/rust-rewrite/panel/target/
+/rust-rewrite/crates/panel/dist/
+/rust-rewrite/crates/panel/target/

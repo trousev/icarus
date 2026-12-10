@@ -28,7 +28,7 @@ offenders = []
 for path in sorted(pathlib.Path('.').rglob('*')):
     if not path.is_file() or SKIP.intersection(path.parts):
         continue
-    if path.as_posix().startswith('panel/locales/'):
+    if path.as_posix().startswith('crates/panel/locales/'):
         continue
     try:
         text = path.read_text(encoding='utf-8')
@@ -46,13 +46,13 @@ say 'cargo fmt --check'
 cargo fmt --all --check
 
 say 'panel fmt --check'
-( cd panel && cargo fmt --check )
+( cd crates/panel && cargo fmt --check )
 
 say 'cargo clippy'
 cargo clippy --workspace --all-targets -- -D warnings
 
 say 'panel clippy'
-( cd panel && cargo clippy --target wasm32-unknown-unknown -- -D warnings )
+( cd crates/panel && cargo clippy --target wasm32-unknown-unknown -- -D warnings )
 
 say 'translations'
 ./script/translate --check
