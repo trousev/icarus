@@ -24,11 +24,11 @@ function fail(message) {
   process.exit(1);
 }
 
-/// Every `tr()`/`trn()` call in the panel source, keyed by its English text.
+/// Every `tr()`/`trp()`/`trn()`/`tr_signal()` call in the panel source, keyed by its English text.
 function collectMessages() {
   const messages = new Map();
   const problems = [];
-  const call = /\b(tr|trp|trn)\(\s*"((?:[^"\\]|\\.)*)"\s*(?:,\s*"((?:[^"\\]|\\.)*)")?/g;
+  const call = /\b(tr|trp|trn|tr_signal)\(\s*"((?:[^"\\]|\\.)*)"\s*(?:,\s*"((?:[^"\\]|\\.)*)")?/g;
 
   for (const file of sourceFiles(SOURCE)) {
     const text = fs.readFileSync(file, 'utf8');

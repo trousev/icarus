@@ -8,6 +8,7 @@ use leptos::prelude::*;
 use crate::api;
 use crate::i18n::{tr, trn, trp};
 use crate::icons::{CheckIcon, ChevronDownIcon, PlusIcon, SearchIcon, XIcon};
+use crate::parts::{tr_signal, BlockTitle, SettingRow};
 
 #[derive(Clone, Copy)]
 struct Template {
@@ -464,29 +465,22 @@ pub fn Providers() -> impl IntoView {
                 .then(|| {
                     view! {
                         <div class="provider-editor">
-                            <div class="settings-row-head">
-                                <div class="settings-row-title">
-                                    {move || {
-                                        let adding = draft
-                                            .get()
-                                            .map(|current| current.slug.is_none())
-                                            .unwrap_or(true);
-                                        if adding {
-                                            tr("New provider")
-                                        } else {
-                                            tr("Edit the provider")
-                                        }
-                                    }}
-                                </div>
-                            </div>
+                            <BlockTitle title=Signal::derive(move || {
+                                let adding = draft
+                                    .get()
+                                    .map(|current| current.slug.is_none())
+                                    .unwrap_or(true);
+                                if adding {
+                                    tr("New provider")
+                                } else {
+                                    tr("Edit the provider")
+                                }
+                            })/>
 
-                            <div class="settings-row">
-                                <div class="settings-row-head">
-                                    <div class="settings-row-title">{move || tr("API address")}</div>
-                                    <div class="settings-row-desc">
-                                        {move || tr("Pick a known provider or type your own URL.")}
-                                    </div>
-                                </div>
+                            <SettingRow
+                                title=tr_signal("API address")
+                                description=tr_signal("Pick a known provider or type your own URL.")
+                            >
                                 <div class="select-wrap">
                                     <select
                                         node_ref=select_ref
@@ -538,25 +532,22 @@ pub fn Providers() -> impl IntoView {
                                             </label>
                                         }
                                     })}
-                            </div>
+                            </SettingRow>
 
-                            <div class="settings-row">
-                                <div class="settings-row-head">
-                                    <div class="settings-row-title">{move || tr("API key")}</div>
-                                    <div class="settings-row-desc">
-                                        {move || {
-                                            let adding = draft
-                                                .get()
-                                                .map(|current| current.slug.is_none())
-                                                .unwrap_or(true);
-                                            if adding {
-                                                tr("The key is stored sealed in the database.")
-                                            } else {
-                                                tr("The key is stored: type a new one to replace it.")
-                                            }
-                                        }}
-                                    </div>
-                                </div>
+                            <SettingRow
+                                title=tr_signal("API key")
+                                description=Signal::derive(move || {
+                                    let adding = draft
+                                        .get()
+                                        .map(|current| current.slug.is_none())
+                                        .unwrap_or(true);
+                                    if adding {
+                                        tr("The key is stored sealed in the database.")
+                                    } else {
+                                        tr("The key is stored: type a new one to replace it.")
+                                    }
+                                })
+                            >
                                 <label class="field">
                                     <input
                                         type="password"
@@ -579,17 +570,14 @@ pub fn Providers() -> impl IntoView {
                                         }
                                     />
                                 </label>
-                            </div>
+                            </SettingRow>
 
-                            <div class="settings-row">
-                                <div class="settings-row-head">
-                                    <div class="settings-row-title">{move || tr("Models")}</div>
-                                    <div class="settings-row-desc">
-                                        {move || tr("Choose the models pi may use.")}
-                                    </div>
-                                </div>
+                            <SettingRow
+                                title=tr_signal("Models")
+                                description=tr_signal("Choose the models pi may use.")
+                            >
                                 <ModelPicker draft=draft />
-                            </div>
+                            </SettingRow>
 
                             <p class=move || {
                                 let invalid = draft
@@ -635,9 +623,7 @@ pub fn Providers() -> impl IntoView {
         }}
 
         <div class="providers-block">
-            <div class="settings-row-head">
-                <div class="settings-row-title">{move || tr("Connected providers")}</div>
-            </div>
+            <BlockTitle title=tr_signal("Connected providers")/>
             {move || {
                 match list_state.get() {
                     None => ().into_any(),

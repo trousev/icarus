@@ -7,8 +7,10 @@ use leptos::prelude::*;
 use leptos::{ev, html};
 use wasm_bindgen::{JsCast, JsValue};
 
+use crate::format::{initials, role_label};
 use crate::i18n::{tr, trp, LANGUAGES};
 use crate::icons::{CheckIcon, ChevronDownIcon, PencilIcon, ShieldIcon, XIcon};
+use crate::parts::{tr_signal, HeadText, SettingRow};
 use crate::route::SettingsSection;
 
 #[component]
@@ -208,12 +210,10 @@ fn UserPanel(
                         })
                 }}
             </div>
-            <div class="admin-head-text">
-                <h1>{move || person.get().display_name}</h1>
-                <p class="admin-head-meta">
-                    {move || meta_line(&person.get(), &telegram.get())}
-                </p>
-            </div>
+            <HeadText
+                name=Signal::derive(move || person.get().display_name)
+                meta=Signal::derive(move || meta_line(&person.get(), &telegram.get()))
+            />
         </header>
 
         {move || {
@@ -225,13 +225,10 @@ fn UserPanel(
         <section class="admin-block">
             <h2 class="admin-label">{move || tr("User settings")}</h2>
             <div class="settings-list">
-                <div class="settings-row">
-                    <div class="settings-row-head">
-                        <div class="settings-row-title">{move || tr("System login")}</div>
-                        <div class="settings-row-desc">
-                            {move || tr("Provided by the system and cannot be changed.")}
-                        </div>
-                    </div>
+                <SettingRow
+                    title=tr_signal("System login")
+                    description=tr_signal("Provided by the system and cannot be changed.")
+                >
                     <div class="field is-readonly">
                         <input
                             type="text"
@@ -241,15 +238,12 @@ fn UserPanel(
                             aria-label=move || tr("System login")
                         />
                     </div>
-                </div>
+                </SettingRow>
 
-                <div class="settings-row">
-                    <div class="settings-row-head">
-                        <div class="settings-row-title">{move || tr("Telegram")}</div>
-                        <div class="settings-row-desc">
-                            {move || tr("The account the bot access is linked to.")}
-                        </div>
-                    </div>
+                <SettingRow
+                    title=tr_signal("Telegram")
+                    description=tr_signal("The account the bot access is linked to.")
+                >
                     <div class="field">
                         <span class="field-prefix">@</span>
                         <input
@@ -264,35 +258,29 @@ fn UserPanel(
                             }
                         />
                     </div>
-                </div>
+                </SettingRow>
 
-                <div class="settings-row">
-                    <div class="settings-row-head">
-                        <div class="settings-row-title">{move || tr("Bot reply language")}</div>
-                        <div class="settings-row-desc">
-                            {move || tr("The language the bot answers this person in.")}
-                        </div>
-                    </div>
+                <SettingRow
+                    title=tr_signal("Bot reply language")
+                    description=tr_signal("The language the bot answers this person in.")
+                >
                     <LanguageCombo
                         value=bot_language
                         label="Bot reply language"
                         on_change=Callback::new(move |language: String| bot_language.set(language))
                     />
-                </div>
+                </SettingRow>
 
-                <div class="settings-row">
-                    <div class="settings-row-head">
-                        <div class="settings-row-title">{move || tr("Interface language")}</div>
-                        <div class="settings-row-desc">
-                            {move || tr("The Icarus interface language for this person.")}
-                        </div>
-                    </div>
+                <SettingRow
+                    title=tr_signal("Interface language")
+                    description=tr_signal("The Icarus interface language for this person.")
+                >
                     <LanguageCombo
                         value=ui_language
                         label="Interface language"
                         on_change=Callback::new(move |language: String| change_language(language))
                     />
-                </div>
+                </SettingRow>
             </div>
         </section>
     }
@@ -516,28 +504,6 @@ fn meta_line(person: &Profile, telegram: &str) -> String {
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" · ")
-}
-
-fn role_label(role: &str) -> String {
-    match role {
-        "admin" => tr("Administrator"),
-        "user" => tr("User"),
-        _ => tr("Guest"),
-    }
-}
-
-fn initials(name: &str) -> String {
-    let letters: String = name
-        .split_whitespace()
-        .take(2)
-        .filter_map(|part| part.chars().next())
-        .collect();
-    let letters = letters.to_uppercase();
-    if letters.is_empty() {
-        "?".to_owned()
-    } else {
-        letters
-    }
 }
 
 /// The `@` and any whitespace are dropped as they are typed, as the React input does.

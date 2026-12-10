@@ -15,10 +15,12 @@ use wasm_bindgen::{JsCast, JsValue};
 
 type PortalCleanup = Rc<RefCell<Option<Box<dyn FnOnce()>>>>;
 
+use crate::format::{initials, role_label};
 use crate::i18n::{tr, trn, trp};
 use crate::icons::{
     ChevronDownIcon, DotsIcon, PencilIcon, PlusIcon, SearchIcon, TrashIcon, UsersIcon, XIcon,
 };
+use crate::parts::{HeadText, RowText};
 use crate::section_header::SectionHeader;
 
 const ACCESS_LEVELS: [&str; 3] = ["guest", "user", "admin"];
@@ -271,27 +273,6 @@ fn matches(haystack: &[&str], query: &str) -> bool {
     haystack.join(" ").to_lowercase().contains(query)
 }
 
-fn initials(name: &str) -> String {
-    let mut parts = name.split_whitespace();
-    let first = parts.next().and_then(|part| part.chars().next());
-    let second = parts.next().and_then(|part| part.chars().next());
-    match (first, second) {
-        (Some(first), Some(second)) => format!("{first}{second}").to_uppercase(),
-        (Some(first), None) => first.to_uppercase().to_string(),
-        _ => String::new(),
-    }
-}
-
-fn role_label(role: &str) -> String {
-    if role == "admin" {
-        tr("Administrator")
-    } else if role == "user" {
-        tr("User")
-    } else {
-        tr("Guest")
-    }
-}
-
 fn user_sub(user: &UserSummary) -> String {
     format!("{} · {}", user.external_id, role_label(&user.role))
 }
@@ -537,10 +518,7 @@ fn user_row(admin: AdminController, user: UserSummary, on_navigate: Callback<()>
             <span class="admin-avatar" aria-hidden="true">
                 {avatar}
             </span>
-            <span class="admin-row-text">
-                <span class="admin-row-name">{display_name}</span>
-                <span class="admin-row-sub">{move || user_sub(&user)}</span>
-            </span>
+            <RowText name=display_name>{move || user_sub(&user)}</RowText>
         </button>
     }
     .into_any()
@@ -656,12 +634,9 @@ fn group_row(
                 <span class="admin-avatar is-group" aria-hidden="true">
                     <UsersIcon />
                 </span>
-                <span class="admin-row-text">
-                    <span class="admin-row-name">{display_name}</span>
-                    <span class="admin-row-sub">
-                        {move || trn("{count} member", "{count} members", member_count)}
-                    </span>
-                </span>
+                <RowText name=display_name>
+                    {move || trn("{count} member", "{count} members", member_count)}
+                </RowText>
             </button>
             {is_admin.then(|| view! {
                 <button
@@ -926,12 +901,12 @@ fn GroupPanel(admin: AdminController, group_id: String, can_manage: bool) -> imp
                         <span class="admin-avatar-lg is-group" aria-hidden="true">
                             <UsersIcon />
                         </span>
-                        <div class="admin-head-text">
-                            <h1>{move || name.get()}</h1>
-                            <p class="admin-head-meta">
-                                {move || trn("{count} member", "{count} members", members.get().len())}
-                            </p>
-                        </div>
+                        <HeadText
+                            name=Signal::derive(move || name.get())
+                            meta=Signal::derive(move || {
+                                trn("{count} member", "{count} members", members.get().len())
+                            })
+                        />
                     </header>
 
                     <section class="admin-block">
@@ -995,10 +970,7 @@ fn member_row(
             <span class="admin-avatar" aria-hidden="true">
                 {avatar}
             </span>
-            <span class="admin-row-text">
-                <span class="admin-row-name">{display_name}</span>
-                <span class="admin-row-sub">{move || user_sub(&member)}</span>
-            </span>
+            <RowText name=display_name>{move || user_sub(&member)}</RowText>
             {can_manage.then(|| view! {
                 <button
                     class="member-remove"
@@ -1099,10 +1071,10 @@ fn UserPanel(admin: AdminController, user_id: String, is_admin: bool) -> impl In
                         <span class="admin-avatar-lg" aria-hidden="true">
                             {move || initials(&name.get())}
                         </span>
-                        <div class="admin-head-text">
-                            <h1>{move || name.get()}</h1>
-                            <p class="admin-head-meta">{move || sub.get()}</p>
-                        </div>
+                        <HeadText
+                            name=Signal::derive(move || name.get())
+                            meta=Signal::derive(move || sub.get())
+                        />
                         {is_admin.then(|| view! {
                             <button
                                 class="admin-impersonate"
@@ -1150,12 +1122,9 @@ fn UserPanel(admin: AdminController, user_id: String, is_admin: bool) -> impl In
                                                     <span class="admin-avatar is-group" aria-hidden="true">
                                                         <UsersIcon />
                                                     </span>
-                                                    <span class="admin-row-text">
-                                                        <span class="admin-row-name">{group.name}</span>
-                                                        <span class="admin-row-sub">
-                                                            {move || trn("{count} member", "{count} members", group.member_ids.len())}
-                                                        </span>
-                                                    </span>
+                                                    <RowText name=group.name.clone()>
+                                                        {move || trn("{count} member", "{count} members", group.member_ids.len())}
+                                                    </RowText>
                                                 </button>
                                             }
                                             .into_any()
