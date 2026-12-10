@@ -21,4 +21,8 @@ tools: Array<ChatTool>,
 /**
  * Images and files attached to the message.
  */
-attachments: Array<ChatAttachment>, };
+attachments: Array<ChatAttachment>, 
+/**
+ * Why the provider refused the turn; the panel shows it instead of an answer.
+ */
+error: string | null, };

@@ -438,6 +438,7 @@ fn history(
                         thinking_seconds: None,
                         tools: Vec::new(),
                         attachments: files,
+                        error: None,
                     });
                 }
             }
@@ -468,6 +469,8 @@ struct Turn {
     thoughts: Vec<String>,
     tools: Vec<ChatTool>,
     tool_index: HashMap<String, usize>,
+    /// Why the provider refused the turn, if it did.
+    error: Option<String>,
 }
 
 impl Turn {
@@ -479,6 +482,7 @@ impl Turn {
             thoughts: Vec::new(),
             tools: Vec::new(),
             tool_index: HashMap::new(),
+            error: None,
         }
     }
 
@@ -489,6 +493,10 @@ impl Turn {
 
     fn add_assistant(&mut self, row: &chat_message::Model, ts: i64) {
         self.touch(ts);
+        // A refused turn has no content, only the reason the provider gave.
+        if let Some(error) = row.payload["errorMessage"].as_str() {
+            self.error = Some(error.to_owned());
+        }
         let Some(parts) = row.payload["content"].as_array() else {
             return;
         };
@@ -556,7 +564,11 @@ fn flush(messages: &mut Vec<ChatMessage>, turn: Option<Turn>) {
     let Some(mut turn) = turn else {
         return;
     };
-    if turn.texts.is_empty() && turn.thoughts.is_empty() && turn.tools.is_empty() {
+    if turn.texts.is_empty()
+        && turn.thoughts.is_empty()
+        && turn.tools.is_empty()
+        && turn.error.is_none()
+    {
         return;
     }
     // The final answer is the text of the last assistant message; everything that came
@@ -589,6 +601,7 @@ fn flush(messages: &mut Vec<ChatMessage>, turn: Option<Turn>) {
         thinking_seconds,
         tools: turn.tools,
         attachments: Vec::new(),
+        error: turn.error,
     });
 }
 

@@ -628,6 +628,19 @@ impl PiSession {
         let history: History = serde_json::from_str(&raw).context("parsing the pi history")?;
         repo::save_history(db, self.chat_id, &history.messages).await?;
         repo::touch_instance(db, self.instance_id).await?;
+
+        // pi settles the turn even when the provider refused it: the reason is on the last
+        // assistant message. Without it a refused turn would reach the panel as an empty answer.
+        let failure = history
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message["role"] == "assistant")
+            .filter(|message| message["stopReason"] == "error")
+            .and_then(|message| message["errorMessage"].as_str());
+        if let Some(failure) = failure {
+            bail!("{failure}");
+        }
         Ok(usage)
     }
 }
