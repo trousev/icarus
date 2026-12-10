@@ -38,6 +38,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust-rewrite
+      # pglite-rs unpacks the PostgreSQL runtime here and records the path in the cached build
+      # script output: a warm target with a missing directory cannot rebuild, only re-download.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pglite-rs
+          key: pglite-rs-0.2.7-${{ runner.os }}-${{ runner.arch }}
       - name: Checks
         run: ./script/lint
 
@@ -98,5 +104,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust-rewrite
+      # pglite-rs unpacks the PostgreSQL runtime here and records the path in the cached build
+      # script output: a warm target with a missing directory cannot rebuild, only re-download.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pglite-rs
+          key: pglite-rs-0.2.7-${{ runner.os }}-${{ runner.arch }}
       - name: Tests
         run: cargo test --workspace
