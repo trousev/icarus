@@ -37,8 +37,8 @@ The panel is a wasm bundle (`rust-rewrite/crates/panel`), built into `crates/pan
 embedded into the service binary at compile time. There is no hot reload of its own, so pick the
 build that matches the question:
 
-- `./script/server` builds the release bundle (1.3 MB): looks, behavior and real timings — this is
-  what people see.
+- `./script/server` builds the release bundle (1.2 MB of WASM, 458 KB on the wire): looks, behavior
+  and real timings — this is what people see.
 - `./script/server --debug` serves the debug bundle (~62 MB, a second or two of a blank page per
   reload) with readable names, panic messages and Leptos warnings; use it when the console has to
   explain something. Those warnings exist only in debug builds (`debug_assertions`).

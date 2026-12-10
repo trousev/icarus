@@ -64,9 +64,11 @@ features = [
   "Window",
 ]
 
+# No `strip = true`: it drops the `target_features` section that wasm-bindgen reads.
+# Trunk's wasm-opt (`data-wasm-opt = "z"` in index.html) strips the debug info and shrinks the
+# bundle instead — 1.21 MB against 1.33 MB with strip and without wasm-opt.
 [profile.release]
 opt-level = "z"
 lto = true
 codegen-units = 1
 panic = "abort"
-strip = true
