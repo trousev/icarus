@@ -595,6 +595,11 @@ pub fn MessageView(
                         }
                     })
             }}
+            {move || {
+                messages
+                    .with(|list| list.get(index).and_then(|message| message.error.clone()))
+                    .map(|error| view! { <div class="msg-error" role="alert">{error}</div> })
+            }}
         </article>
     }
     .into_any()
@@ -982,6 +987,7 @@ mod tests {
             thinking_seconds: None,
             tools: Vec::new(),
             attachments: Vec::new(),
+            error: None,
         }
     }
 

@@ -83,6 +83,8 @@ pub struct ChatMessage {
     pub tools: Vec<ChatTool>,
     /// Images and files attached to the message.
     pub attachments: Vec<ChatAttachment>,
+    /// Why the provider refused the turn; the panel shows it instead of an answer.
+    pub error: Option<String>,
 }
 
 /// A file attached to a message. `url` is the address the service serves it at.

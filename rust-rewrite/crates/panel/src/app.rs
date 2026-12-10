@@ -882,6 +882,7 @@ pub fn App() -> impl IntoView {
                     thinking_seconds: None,
                     tools: Vec::new(),
                     attachments: uploaded.clone(),
+                    error: None,
                 })
             });
             chats.update(|list| {
@@ -898,6 +899,7 @@ pub fn App() -> impl IntoView {
             });
 
             let mut finished = false;
+            let mut failure: Option<String> = None;
             let attachment_ids: Vec<String> = uploaded.iter().map(|item| item.id.clone()).collect();
             {
                 let stream_id = id.clone();
@@ -909,7 +911,10 @@ pub fn App() -> impl IntoView {
                 })
                 .await;
                 match result {
-                    Ok(()) => finished = true,
+                    Ok(reason) => {
+                        finished = true;
+                        failure = reason;
+                    }
                     Err(cause) => error.set(Some(cause)),
                 }
             }
@@ -939,7 +944,14 @@ pub fn App() -> impl IntoView {
                 if active_ref.get_value().as_deref() == Some(id.as_str()) {
                     if let Ok(chat) = api::get_chat(&id).await {
                         if active_ref.get_value().as_deref() == Some(id.as_str()) {
+                            // A turn that died before its history was saved has no message to show it.
+                            let shown = chat.messages.iter().any(|message| message.error.is_some());
                             messages.set(chat.messages);
+                            if let Some(reason) = failure.take() {
+                                if !shown {
+                                    error.set(Some(reason));
+                                }
+                            }
                         }
                     }
                 }

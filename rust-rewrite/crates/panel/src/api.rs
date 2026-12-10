@@ -261,13 +261,14 @@ pub async fn upload_attachments(
     json(response).await
 }
 
-/// One pi turn: events go into `on_event`, the end is a return, an error is an `Err`.
+/// One pi turn: events go into `on_event`, `done` ends it. A refused turn ends it too and returns
+/// the reason: the feed has it as a message, unless the turn died before the history was saved.
 pub async fn stream_message(
     chat_id: &str,
     text: &str,
     attachment_ids: &[String],
     mut on_event: impl FnMut(StreamEvent),
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let body = SendMessageRequest {
         text,
         attachment_ids,
@@ -309,7 +310,7 @@ pub async fn stream_message(
             .and_then(|value| value.as_bool())
             .unwrap_or(false);
         if done {
-            return Ok(());
+            return Ok(None);
         }
         let value = js_sys::Reflect::get(&chunk, &JsValue::from_str("value"))
             .map_err(|error| format!("{error:?}"))?;
@@ -330,8 +331,8 @@ pub async fn stream_message(
                     continue;
                 };
                 match event {
-                    StreamEvent::Error { message } => return Err(message),
-                    StreamEvent::Done => return Ok(()),
+                    StreamEvent::Error { message } => return Ok(Some(message)),
+                    StreamEvent::Done => return Ok(None),
                     event => on_event(event),
                 }
             }
@@ -468,6 +469,7 @@ pub fn assistant_message() -> ChatMessage {
         thinking_seconds: None,
         tools: Vec::new(),
         attachments: Vec::new(),
+        error: None,
     }
 }
 
