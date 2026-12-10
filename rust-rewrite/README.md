@@ -98,7 +98,7 @@ service. When Docker is unavailable or the image is missing, `POST /v1/chat/comp
 API (`crates/icarus/src/openai.rs`):
 
 - `POST /v1/chat/completions` — stream (`data: {...}` + `data: [DONE]`) and non-stream;
-- `GET /v1/models` — the model from the config.
+- `GET /v1/models` — the models of the provider in use.
 
 A conversation is identified only by the `x-icarus-conversation-id` header; without it (or with an
 empty one) — 400 in the OpenAI format, without fallbacks to the history or the body. Of `messages`
