@@ -11,8 +11,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::entity::{
-    app_group, app_user, chat, chat_attachment, chat_folder, chat_message, group_member,
-    pi_instance, service_setting,
+    ai_provider, app_group, app_user, chat, chat_attachment, chat_folder, chat_message,
+    group_member, pi_instance, service_setting,
 };
 
 /// Setting keys. The same defaults were seeded by migration `000003`.
@@ -573,6 +573,130 @@ pub async fn set_setting(db: &DatabaseConnection, key: &str, value: Value) -> Re
             .await?;
         }
     }
+    Ok(())
+}
+
+/// The active AI provider and the model pi uses.
+pub const AI_PROVIDER_KEY: &str = "ai.provider";
+pub const AI_MODEL_KEY: &str = "ai.model";
+
+/// What pi must talk to: the provider row and one of its models.
+#[derive(Debug, Clone)]
+pub struct ActiveProvider {
+    pub provider: ai_provider::Model,
+    pub model: String,
+}
+
+/// A service setting that holds a string. `None` means unset or not a string.
+pub async fn setting_text(db: &DatabaseConnection, key: &str) -> Result<Option<String>, DbErr> {
+    Ok(service_setting::Entity::find_by_id(key.to_owned())
+        .one(db)
+        .await?
+        .and_then(|row| row.value.as_str().map(str::to_owned)))
+}
+
+pub async fn list_providers(db: &DatabaseConnection) -> Result<Vec<ai_provider::Model>, DbErr> {
+    ai_provider::Entity::find()
+        .order_by_asc(ai_provider::Column::CreatedAt)
+        .all(db)
+        .await
+}
+
+pub async fn find_provider(
+    db: &DatabaseConnection,
+    slug: &str,
+) -> Result<Option<ai_provider::Model>, DbErr> {
+    ai_provider::Entity::find_by_id(slug.to_owned())
+        .one(db)
+        .await
+}
+
+/// The provider pi must use: the active one, or the first created when nobody chose yet.
+/// A model that is not on the provider's list falls back to its first one.
+pub async fn active_provider(db: &DatabaseConnection) -> Result<Option<ActiveProvider>, DbErr> {
+    let chosen = match setting_text(db, AI_PROVIDER_KEY).await? {
+        Some(slug) => find_provider(db, &slug).await?,
+        None => None,
+    };
+    let provider = match chosen {
+        Some(provider) => Some(provider),
+        None => list_providers(db).await?.into_iter().next(),
+    };
+    let Some(provider) = provider else {
+        return Ok(None);
+    };
+    let models = provider.models();
+    let model = setting_text(db, AI_MODEL_KEY)
+        .await?
+        .filter(|model| models.contains(model))
+        .or_else(|| models.first().cloned());
+    Ok(model.map(|model| ActiveProvider { provider, model }))
+}
+
+pub async fn create_provider(
+    db: &DatabaseConnection,
+    slug: &str,
+    name: &str,
+    kind: &str,
+    base_url: &str,
+    models: &[String],
+) -> Result<ai_provider::Model, DbErr> {
+    ai_provider::Entity::insert(ai_provider::ActiveModel {
+        slug: Set(slug.to_owned()),
+        name: Set(name.to_owned()),
+        kind: Set(kind.to_owned()),
+        base_url: Set(base_url.to_owned()),
+        models: Set(serde_json::json!(models)),
+        ..Default::default()
+    })
+    .exec_with_returning(db)
+    .await
+}
+
+pub async fn save_provider(
+    db: &DatabaseConnection,
+    provider: ai_provider::Model,
+    name: &str,
+    kind: &str,
+    base_url: &str,
+    models: &[String],
+) -> Result<ai_provider::Model, DbErr> {
+    let mut row: ai_provider::ActiveModel = provider.into();
+    row.name = Set(name.to_owned());
+    row.kind = Set(kind.to_owned());
+    row.base_url = Set(base_url.to_owned());
+    row.models = Set(serde_json::json!(models));
+    row.update(db).await
+}
+
+pub async fn delete_provider(db: &DatabaseConnection, slug: &str) -> Result<(), DbErr> {
+    ai_provider::Entity::delete_by_id(slug.to_owned())
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+/// Make the provider the one pi uses; its first model becomes the model of the installation.
+pub async fn activate_provider(
+    db: &DatabaseConnection,
+    provider: &ai_provider::Model,
+) -> Result<(), DbErr> {
+    set_setting(db, AI_PROVIDER_KEY, serde_json::json!(provider.slug)).await?;
+    if let Some(model) = provider.models().first() {
+        set_setting(db, AI_MODEL_KEY, serde_json::json!(model)).await?;
+    }
+    Ok(())
+}
+
+pub async fn set_active_model(db: &DatabaseConnection, model: &str) -> Result<(), DbErr> {
+    set_setting(db, AI_MODEL_KEY, serde_json::json!(model)).await
+}
+
+pub async fn clear_active_provider(db: &DatabaseConnection) -> Result<(), DbErr> {
+    service_setting::Entity::delete_many()
+        .filter(service_setting::Column::Key.is_in([AI_PROVIDER_KEY, AI_MODEL_KEY]))
+        .exec(db)
+        .await?;
     Ok(())
 }
 

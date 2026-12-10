@@ -5,8 +5,9 @@
 //! journal (`key_use`) and in the key's own last-use fields. The journal is the recent detail
 //! and lives 14 days; the key remembers its last use forever.
 
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
+use axum::http::StatusCode;
 use chrono::{TimeDelta, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
@@ -17,6 +18,7 @@ use zeroize::Zeroize;
 
 use crate::{
     access::{self, Access},
+    api_error::ApiError,
     entity::{api_key, app_user, key_use},
     repo,
     secrets::Secrets,
@@ -162,6 +164,20 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl From<Error> for ApiError {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Forbidden => Self::forbidden("this key is not for you"),
+            Error::NotFound => Self::new(StatusCode::NOT_FOUND, "no such key"),
+            Error::Unreadable => Self::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the key cannot be decrypted: is the master key the one the database was written with?",
+            ),
+            Error::Db(error) => Self::db(error),
+        }
+    }
+}
+
 /// The vault itself: the database and the master key.
 pub struct Vault {
     db: DatabaseConnection,
@@ -283,6 +299,32 @@ impl Vault {
             .await?
             .rows_affected;
         Ok(deleted > 0)
+    }
+
+    /// Forget every key of a door, whatever its owner: the door itself is gone.
+    pub async fn forget(&self, feature: Feature, object: &str) -> Result<u64, Error> {
+        Ok(api_key::Entity::delete_many()
+            .filter(api_key::Column::Feature.eq(feature.slug()))
+            .filter(api_key::Column::Object.eq(object))
+            .exec(&self.db)
+            .await?
+            .rows_affected)
+    }
+
+    /// The last four characters of the keys of one owner, by object. Nothing is decrypted:
+    /// the panel shows the hints and never the keys.
+    pub async fn hints(
+        &self,
+        feature: Feature,
+        owner: Owner,
+    ) -> Result<HashMap<String, String>, Error> {
+        let rows = api_key::Entity::find()
+            .filter(api_key::Column::Feature.eq(feature.slug()))
+            .filter(api_key::Column::OwnerKind.eq(owner.kind()))
+            .filter(api_key::Column::OwnerId.eq(owner.id()))
+            .all(&self.db)
+            .await?;
+        Ok(rows.into_iter().map(|row| (row.object, row.hint)).collect())
     }
 
     async fn allow_read(&self, actor: Actor<'_>, owner: Owner) -> Result<(), Error> {

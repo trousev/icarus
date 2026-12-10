@@ -22,7 +22,7 @@ async fn person(db: &DatabaseConnection, external_id: &str, role: &str) -> app_u
 
 #[sqlx::test(migrations = false)]
 async fn a_system_key_is_sealed_and_journaled(pool: sqlx::PgPool) {
-    let fixture = common::Fixture::new(pool).await;
+    let fixture = common::Fixture::bare(pool).await;
     let db = &fixture.db;
     let vault = fixture.state.keys.clone();
     let admin = person(db, "root", "admin").await;
@@ -68,7 +68,7 @@ async fn a_system_key_is_sealed_and_journaled(pool: sqlx::PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn a_second_put_rotates_and_forgets_the_last_use(pool: sqlx::PgPool) {
-    let fixture = common::Fixture::new(pool).await;
+    let fixture = common::Fixture::bare(pool).await;
     let db = &fixture.db;
     let vault = fixture.state.keys.clone();
     let admin = person(db, "root", "admin").await;
@@ -130,7 +130,7 @@ async fn a_second_put_rotates_and_forgets_the_last_use(pool: sqlx::PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn a_person_reads_only_their_own_key(pool: sqlx::PgPool) {
-    let fixture = common::Fixture::new(pool).await;
+    let fixture = common::Fixture::bare(pool).await;
     let db = &fixture.db;
     let vault = fixture.state.keys.clone();
     let admin = person(db, "root", "admin").await;
@@ -192,7 +192,7 @@ async fn a_person_reads_only_their_own_key(pool: sqlx::PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn a_group_key_is_for_its_members_only(pool: sqlx::PgPool) {
-    let fixture = common::Fixture::new(pool).await;
+    let fixture = common::Fixture::bare(pool).await;
     let db = &fixture.db;
     let vault = fixture.state.keys.clone();
     let admin = person(db, "root", "admin").await;
@@ -255,7 +255,7 @@ async fn a_group_key_is_for_its_members_only(pool: sqlx::PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn the_service_reads_the_installation_keys(pool: sqlx::PgPool) {
-    let fixture = common::Fixture::new(pool).await;
+    let fixture = common::Fixture::bare(pool).await;
     let db = &fixture.db;
     let vault = fixture.state.keys.clone();
     let admin = person(db, "root", "admin").await;
@@ -290,7 +290,7 @@ async fn the_service_reads_the_installation_keys(pool: sqlx::PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn a_person_writes_only_their_own_key(pool: sqlx::PgPool) {
-    let fixture = common::Fixture::new(pool).await;
+    let fixture = common::Fixture::bare(pool).await;
     let db = &fixture.db;
     let vault = fixture.state.keys.clone();
     let alice = person(db, "alice", "user").await;
@@ -334,7 +334,7 @@ async fn a_person_writes_only_their_own_key(pool: sqlx::PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn a_missing_key_is_not_found(pool: sqlx::PgPool) {
-    let fixture = common::Fixture::new(pool).await;
+    let fixture = common::Fixture::bare(pool).await;
     let vault = fixture.state.keys.clone();
     let admin = person(&fixture.db, "root", "admin").await;
 
@@ -354,7 +354,7 @@ async fn a_missing_key_is_not_found(pool: sqlx::PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn revoking_a_key_takes_its_journal(pool: sqlx::PgPool) {
-    let fixture = common::Fixture::new(pool).await;
+    let fixture = common::Fixture::bare(pool).await;
     let db = &fixture.db;
     let vault = fixture.state.keys.clone();
     let admin = person(db, "root", "admin").await;
@@ -411,7 +411,7 @@ async fn revoking_a_key_takes_its_journal(pool: sqlx::PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn the_journal_is_purged_after_its_ttl(pool: sqlx::PgPool) {
-    let fixture = common::Fixture::new(pool).await;
+    let fixture = common::Fixture::bare(pool).await;
     let db = &fixture.db;
     let vault = fixture.state.keys.clone();
     let admin = person(db, "root", "admin").await;
@@ -458,7 +458,7 @@ async fn the_journal_is_purged_after_its_ttl(pool: sqlx::PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn one_door_holds_one_key_per_owner(pool: sqlx::PgPool) {
-    let fixture = common::Fixture::new(pool).await;
+    let fixture = common::Fixture::bare(pool).await;
     let db = &fixture.db;
     let vault = fixture.state.keys.clone();
     let admin = person(db, "root", "admin").await;
@@ -489,7 +489,7 @@ async fn one_door_holds_one_key_per_owner(pool: sqlx::PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn the_database_guards_the_door(pool: sqlx::PgPool) {
-    let fixture = common::Fixture::new(pool).await;
+    let fixture = common::Fixture::bare(pool).await;
     let db = &fixture.db;
     let vault = fixture.state.keys.clone();
     let admin = person(db, "root", "admin").await;

@@ -22,6 +22,8 @@ pub mod migration;
 pub mod openai;
 pub mod pi;
 pub mod profile_api;
+pub mod providers;
+pub mod providers_api;
 pub mod repo;
 pub mod secrets;
 
@@ -57,6 +59,7 @@ impl App {
         let pi = Arc::new(pi::Pi::new(
             &self.config,
             Arc::new(container::DockerRuntime),
+            self.keys.clone(),
         ));
         // After a crash pi containers keep running: we remove them and close their rows in the
         // database so the watchdog does not count them as alive.

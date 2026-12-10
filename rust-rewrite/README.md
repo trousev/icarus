@@ -98,7 +98,7 @@ service. When Docker is unavailable or the image is missing, `POST /v1/chat/comp
 API (`crates/icarus/src/openai.rs`):
 
 - `POST /v1/chat/completions` — stream (`data: {...}` + `data: [DONE]`) and non-stream;
-- `GET /v1/models` — the model from the config.
+- `GET /v1/models` — the models of the provider in use.
 
 A conversation is identified only by the `x-icarus-conversation-id` header; without it (or with an
 empty one) — 400 in the OpenAI format, without fallbacks to the history or the body. Of `messages`
@@ -124,10 +124,6 @@ Config besides `DATABASE_URL` and `ICARUS_ADDR`:
 |---|---|---|
 | `ICARUS_DATA_DIR` | `./data` | pi sessions, chat workspaces, the master key file |
 | `ICARUS_PI_IMAGE` | `icarus-pi:<pi.version>` | the pi image |
-| `ICARUS_PI_PROVIDER` | `deepinfra` | pi provider; for built-in ones — `deepseek` and so on |
-| `ICARUS_PI_MODEL` | `deepseek-ai/DeepSeek-V4.1-Flash` | the pi model |
-| `ICARUS_PI_API_KEY` | not set | the general key override; otherwise the provider's variable is used |
-| `ICARUS_PI_API_KEY_ENV` | `DEEPINFRA_API_KEY` | the name of the variable holding the key that goes into the container |
 | `ICARUS_PI_THINKING` | `off` | thinking level |
 | `ICARUS_API_KEY` | not set | when set, `/v1` requires `Authorization: Bearer` |
 | `ICARUS_CONFIG` | `config.yaml` | the YAML config of the service; `./script/server` substitutes `config.development.yaml` |
@@ -138,21 +134,22 @@ override for it: a broken file stops the service instead of silently making ever
 unreadable. **Back up `.secrets` together with the database** — without it the keys are lost, and
 replacing it means re-entering every key.
 
-The default provider is **DeepInfra**, as in the old Icarus: `api.deepinfra.com/v1/openai`, the key
-`DEEPINFRA_API_KEY`, the model `deepseek-ai/DeepSeek-V4.1-Flash`. DeepInfra is not in pi's catalog, so
-the service generates `<data>/chats/<chat_id>/agent/models.json` (baseUrl, `openai-completions`, model
-metadata, `reasoning_effort`) and sets `PI_CODING_AGENT_DIR=/agent`. DeepSeek is a built-in provider,
-and for local development it can be enabled explicitly:
+### Providers
 
-```sh
-export ICARUS_PI_PROVIDER=deepseek
-export ICARUS_PI_MODEL=deepseek-flash
-export ICARUS_PI_API_KEY="$(pi auth print-api-key --provider deepseek)"
-```
+pi talks to an **AI provider**: an API address, a key and a list of models. Providers live in the
+database and are managed in the panel under *AI capabilities → Providers*. The provider marked as
+in use is the one a container starts with; there is no provider in the environment, so a fresh
+installation has none and a chat answers `503` until an administrator adds one.
 
-`ICARUS_PI_API_KEY_ENV` is not needed then: for `deepseek` the service takes `DEEPSEEK_API_KEY` itself,
-for `deepinfra` — `DEEPINFRA_API_KEY`. Setting it explicitly is worth it only for an unknown custom
-provider.
+`kind` is either a provider pi knows itself — `openai`, `anthropic`, `google`, `mistral`,
+`openrouter`, `deepseek` — or `deepinfra` / `custom`, which the service describes for pi in
+`<data>/chats/<chat_id>/agent/models.json` (baseUrl, `openai-completions`, the models) and sets
+`PI_CODING_AGENT_DIR=/agent`. The key reaches the container through the variable of its kind
+(`OPENAI_API_KEY` and so on); a described provider gets `ICARUS_PROVIDER_KEY`.
+
+The provider's `slug` comes from its API URL once, at creation (`https://api.openai.com/v1` →
+`apiopenaicomv1`), and never changes: the key is stored under `ai_provider`/`<slug>`, and pi
+addresses a described provider by it.
 
 Production no longer reads `ICARUS_PI` and `ICARUS_PI_EXTENSION`: there is no host run. `./script/pi`
 remains a release-delivery step (the pi tree in the bundle), and the extension path is fixed in the

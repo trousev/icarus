@@ -8,11 +8,13 @@ export type PanelRoute =
   | { view: 'chat'; chatId: string | null }
   | { view: 'settings'; section: SettingsSection }
   | { view: 'admin' }
+  | { view: 'providers' }
   | { view: 'unknown' };
 
 /// `/` and `/chats` are the new chat screen, `/chats/{id}` an open chat.
 export const NEW_CHAT_PATH = '/chats';
 export const ADMIN_PATH = '/admin';
+export const PROVIDERS_PATH = '/providers';
 
 export function chatPath(id: string): string {
   return `/chats/${id}`;
@@ -25,6 +27,7 @@ export function settingsPath(section: SettingsSection): string {
 export function parseRoute(pathname: string): PanelRoute {
   if (pathname === '/' || pathname === NEW_CHAT_PATH) return { view: 'chat', chatId: null };
   if (pathname === ADMIN_PATH) return { view: 'admin' };
+  if (pathname === PROVIDERS_PATH) return { view: 'providers' };
   if (pathname === '/settings') return { view: 'settings', section: 'personal' };
   if (pathname === settingsPath('personal')) return { view: 'settings', section: 'personal' };
   if (pathname === settingsPath('security')) return { view: 'settings', section: 'security' };

@@ -36,9 +36,17 @@ import { formatBytes, formatTime, hasLocaleOverride, isLocale, setLocale, tr, tr
 import { renderMarkdown } from './markdown';
 import { Settings, type SettingsSection } from './Settings';
 import { AdminDetail, AdminNav } from './AdminView';
+import { Providers } from './Providers';
 import { useAdmin } from './useAdmin';
 import { SectionHeader } from './SectionHeader';
-import { ADMIN_PATH, NEW_CHAT_PATH, chatPath, settingsPath, useRoute } from './route';
+import {
+  ADMIN_PATH,
+  NEW_CHAT_PATH,
+  PROVIDERS_PATH,
+  chatPath,
+  settingsPath,
+  useRoute,
+} from './route';
 import {
   clearAvatar,
   createChat,
@@ -357,6 +365,13 @@ export default function App() {
   function enterSettings() {
     setProfileMenu(false);
     navigate(settingsPath('personal'));
+    setDrawer(false);
+    setMenu(null);
+  }
+
+  function enterProviders() {
+    setProfileMenu(false);
+    navigate(PROVIDERS_PATH);
     setDrawer(false);
     setMenu(null);
   }
@@ -829,6 +844,31 @@ export default function App() {
           </nav>
 
           <nav
+            className="chat-nav admin-nav"
+            id="providersNav"
+            aria-label={tr('AI capabilities')}
+            hidden={view !== 'providers'}
+          >
+            <div className="chat-group-label">{tr('General')}</div>
+            <button
+              className="admin-row active"
+              type="button"
+              aria-current="true"
+              onClick={() => {
+                if (mobile) setDrawer(false);
+              }}
+            >
+              <span className="admin-row-text">
+                <span className="admin-row-name">{tr('Providers')}</span>
+              </span>
+            </button>
+            <div className="chat-group-label">{tr('MCP')}</div>
+            <div className="folder-empty">{tr('soon')}</div>
+            <div className="chat-group-label">{tr('Modules')}</div>
+            <div className="folder-empty">{tr('soon')}</div>
+          </nav>
+
+          <nav
             className="chat-nav"
             id="chatNav"
             aria-label={tr('Chat history')}
@@ -932,6 +972,16 @@ export default function App() {
                   </span>
                 </div>
                 <div className="menu-sep" role="separator" />
+                {profile?.role === 'admin' && (
+                  <button
+                    className="menu-item"
+                    type="button"
+                    role="menuitem"
+                    onClick={enterProviders}
+                  >
+                    {tr('AI capabilities')}
+                  </button>
+                )}
                 <button className="menu-item" type="button" role="menuitem" onClick={enterAdmin}>
                   {tr('Users and groups')}
                 </button>
@@ -958,6 +1008,14 @@ export default function App() {
 
           {view === 'admin' && (
             <AdminDetail admin={admin} role={profile?.role ?? 'guest'} />
+          )}
+
+          {view === 'providers' && (
+            <div className="admin" id="providersView">
+              <div className="admin-inner">
+                <Providers />
+              </div>
+            </div>
           )}
 
           <div className="admin" id="settingsView" hidden={view !== 'settings'}>

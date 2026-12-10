@@ -15,6 +15,7 @@ use sea_orm::DatabaseConnection;
 
 use crate::{
     admin_api, chat_api, config::Config, impersonation, keys::Vault, openai, pi::Pi, profile_api,
+    providers_api,
 };
 
 #[derive(Clone)]
@@ -60,6 +61,18 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/impersonation/{id}", post(impersonation::start))
         .route("/api/impersonation", delete(impersonation::stop))
+        .route(
+            "/api/providers",
+            get(providers_api::list).post(providers_api::create),
+        )
+        .route(
+            "/api/providers/{slug}",
+            patch(providers_api::update).delete(providers_api::delete),
+        )
+        .route(
+            "/api/providers/{slug}/activate",
+            post(providers_api::activate),
+        )
         .route(
             "/api/profile",
             get(profile_api::get).patch(profile_api::update),
