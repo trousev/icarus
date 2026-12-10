@@ -6,13 +6,14 @@ use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, State},
     http::{StatusCode, Uri, header},
+    middleware,
     response::{IntoResponse, Response},
-    routing::{get, patch, post, put},
+    routing::{delete, get, patch, post, put},
 };
 use icarus_core::Health;
 use sea_orm::DatabaseConnection;
 
-use crate::{admin_api, chat_api, config::Config, openai, pi::Pi, profile_api};
+use crate::{admin_api, chat_api, config::Config, impersonation, openai, pi::Pi, profile_api};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -54,6 +55,8 @@ pub fn router(state: AppState) -> Router {
             "/api/groups/{id}/members/{user_id}",
             put(admin_api::add_member).delete(admin_api::remove_member),
         )
+        .route("/api/impersonation/{id}", post(impersonation::start))
+        .route("/api/impersonation", delete(impersonation::stop))
         .route(
             "/api/profile",
             get(profile_api::get).patch(profile_api::update),
@@ -68,6 +71,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/models", get(openai::models))
         .route("/v1/chat/completions", post(openai::chat_completions))
         .fallback(asset)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            impersonation::middleware,
+        ))
         .with_state(state)
 }
 

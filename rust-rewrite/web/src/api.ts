@@ -16,6 +16,7 @@ export type { ChatMessage } from './bindings/ChatMessage';
 export type { ChatSummary } from './bindings/ChatSummary';
 export type { ChatTool } from './bindings/ChatTool';
 export type { GroupSummary } from './bindings/GroupSummary';
+export type { Impersonation } from './bindings/Impersonation';
 export type { Profile } from './bindings/Profile';
 export type { UserSummary } from './bindings/UserSummary';
 
@@ -69,6 +70,16 @@ export async function updateUserRole(id: string, role: string): Promise<UserSumm
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ role }),
   });
+}
+
+/// View the panel as another person; an administrator-only call.
+export async function startImpersonation(userId: string): Promise<void> {
+  await send(`/api/impersonation/${userId}`, { method: 'POST' });
+}
+
+/// Leave the impersonated person's view.
+export async function stopImpersonation(): Promise<void> {
+  await send('/api/impersonation', { method: 'DELETE' });
 }
 
 export async function listGroups(): Promise<GroupSummary[]> {

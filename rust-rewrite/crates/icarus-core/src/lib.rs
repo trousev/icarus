@@ -119,6 +119,17 @@ pub struct GroupSummary {
     pub member_ids: Vec<String>,
 }
 
+/// A person an administrator is currently viewing the panel as.
+#[derive(Debug, Serialize, TS)]
+#[ts(export, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
+pub struct Impersonation {
+    pub id: String,
+    /// The system login: the name in the banner.
+    pub login: String,
+    pub display_name: String,
+}
+
 /// The signed-in person: the settings screen and the account button.
 #[derive(Debug, Serialize, TS)]
 #[ts(export, rename_all = "camelCase")]
@@ -137,4 +148,6 @@ pub struct Profile {
     pub ui_language: String,
     /// `None` until an avatar is uploaded.
     pub avatar_url: Option<String>,
+    /// Set while an administrator views the panel as this person; the panel shows the banner.
+    pub impersonating: Option<Impersonation>,
 }

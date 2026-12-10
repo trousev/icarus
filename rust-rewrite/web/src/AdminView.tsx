@@ -464,6 +464,15 @@ function UserPanel({
           <h1>{user.displayName}</h1>
           <p className="admin-head-meta">{userSub(user)}</p>
         </div>
+        {isAdmin && (
+          <button
+            className="admin-impersonate"
+            type="button"
+            onClick={() => void admin.impersonate(user.id)}
+          >
+            {tr('Impersonate')}
+          </button>
+        )}
       </header>
 
       {isAdmin && (

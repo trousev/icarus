@@ -46,6 +46,7 @@ import {
   listChats,
   listFolders,
   markChatRead,
+  stopImpersonation,
   streamMessage,
   updateChat,
   updateProfile,
@@ -56,6 +57,7 @@ import {
   type ChatMessage,
   type ChatSummary,
   type ChatTool,
+  type Impersonation,
   type Profile,
   type StreamEvent,
 } from './api';
@@ -120,7 +122,8 @@ export default function App() {
   const [profileMenu, setProfileMenu] = useState(false);
   const [profile, setProfile] = useState<Profile | null>(null);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('personal');
-  const admin = useAdmin(view === 'admin');
+  const [identityVersion, setIdentityVersion] = useState(0);
+  const admin = useAdmin(view === 'admin', adoptIdentity);
 
   const activeRef = useRef<string | null>(null);
   const loadRef = useRef(0);
@@ -164,7 +167,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [signedIn]);
+  }, [signedIn, identityVersion]);
 
   useEffect(() => {
     let cancelled = false;
@@ -328,6 +331,28 @@ export default function App() {
   function backToChats() {
     setView('chat');
     setDrawer(false);
+  }
+
+  /// The impersonation cookie changed: everything the panel shows belongs to the other person.
+  async function adoptIdentity() {
+    setView('chat');
+    setProfileMenu(false);
+    setMenu(null);
+    setChats([]);
+    setActiveId(null);
+    setMessages([]);
+    setDraft('');
+    setProfile(await getProfile());
+    setIdentityVersion((version) => version + 1);
+  }
+
+  async function leaveImpersonation() {
+    try {
+      await stopImpersonation();
+      await adoptIdentity();
+    } catch (cause) {
+      setError(messageOf(cause));
+    }
   }
 
   async function changeAvatar(file: File) {
@@ -657,6 +682,11 @@ export default function App() {
     [folders],
   );
   const menuChat = menu === null ? undefined : chats.find((chat) => chat.id === menu.chatId);
+  const impersonating = profile?.impersonating ?? null;
+  const banner =
+    impersonating === null ? null : (
+      <ImpersonationBanner impersonating={impersonating} onStop={() => void leaveImpersonation()} />
+    );
   const accountAvatar =
     profile === null || profile.avatarUrl === null ? (
       tr('You').charAt(0)
@@ -682,18 +712,25 @@ export default function App() {
     return (
       <>
         <IcarusDefs />
-        <GuestScreen />
+        {banner}
+        <GuestScreen withBanner={impersonating !== null} />
       </>
     );
   }
 
-  const appClass = ['app', collapsed ? 'nav-collapsed' : '', drawer ? 'drawer-open' : '']
+  const appClass = [
+    'app',
+    collapsed ? 'nav-collapsed' : '',
+    drawer ? 'drawer-open' : '',
+    impersonating === null ? '' : 'with-banner',
+  ]
     .filter(Boolean)
     .join(' ');
 
   return (
     <>
       <IcarusDefs />
+      {banner}
       <div className={appClass} id="app">
         {drawer && <div className="scrim" onClick={() => setDrawer(false)} />}
 
@@ -1054,9 +1091,26 @@ export default function App() {
   );
 }
 
-function GuestScreen() {
+function ImpersonationBanner({
+  impersonating,
+  onStop,
+}: {
+  impersonating: Impersonation;
+  onStop: () => void;
+}) {
   return (
-    <div className="guest">
+    <div className="impersonation-banner" role="status">
+      <span>{tr("You're impersonating {name}", { name: impersonating.login })}</span>
+      <button type="button" onClick={onStop}>
+        {tr('Stop impersonating')}
+      </button>
+    </div>
+  );
+}
+
+function GuestScreen({ withBanner }: { withBanner: boolean }) {
+  return (
+    <div className={`guest${withBanner ? ' with-banner' : ''}`}>
       <div className="guest-inner">
         <span className="guest-mark" aria-hidden="true">
           <IcarusMark />

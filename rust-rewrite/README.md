@@ -269,9 +269,26 @@ The API enforces the levels:
 unknown level is 400. Hiding a button in the panel is a convenience, not a permission: the server
 checks every endpoint.
 
+### Impersonation
+
+An administrator can view the panel as another person without a second session.
+`POST /api/impersonation/{userId}` sets an `icarus_impersonate` cookie (HttpOnly, SameSite=Lax).
+On every `/api` request the middleware in `crates/icarus/src/impersonation.rs` checks that the real
+person — named by the SSO header or `panel.devUser` — is an administrator, then rewrites the
+identity header to the target. Every handler therefore sees the target, and the target's level
+applies: impersonating a guest shows the refusal screen.
+
+`DELETE /api/impersonation` clears the cookie and needs no identity, so an administrator can leave
+even from a guest. While the cookie is set, `GET /api/profile` carries `impersonating` (`id`,
+`login`, `displayName`) and the panel shows a red "You're impersonating <login>" banner with a
+stop button. The start and stop endpoints always see the real person: they are excluded from the
+identity rewrite. The button is hidden from non-administrators in the panel, and the server checks
+the real level on start.
+
 The OpenAI-compatible `/v1` entry is outside this policy for now: it identifies callers by
 `x-icarus-user-id` and falls back to `anonymous`, and it has no panel identity. Decide its level
-model together with its authentication; do not assume it inherits the panel's.
+model together with its authentication; do not assume it inherits the panel's, and note that
+impersonation does not apply there (the middleware only touches `/api`).
 
 ## Profile and settings
 

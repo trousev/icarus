@@ -12,6 +12,7 @@ import {
   listUsers,
   removeGroupMember,
   renameGroup,
+  startImpersonation,
   updateUserRole,
   type GroupSummary,
   type UserSummary,
@@ -36,6 +37,7 @@ export type AdminController = {
   addMember: (groupId: string, userId: string) => Promise<void>;
   removeMember: (groupId: string, userId: string) => Promise<void>;
   setRole: (userId: string, role: string) => Promise<void>;
+  impersonate: (userId: string) => Promise<void>;
 };
 
 function messageOf(cause: unknown): string {
@@ -58,7 +60,12 @@ function sortGroups(groups: GroupSummary[]): GroupSummary[] {
 }
 
 /// Loads the users and groups when the admin screen opens; `null` means it stays closed.
-export function useAdmin(active: boolean): AdminController {
+/// `onIdentityChange` is called after the panel starts impersonating somebody, so the app can
+/// swap the profile and the chats for the target.
+export function useAdmin(
+  active: boolean,
+  onIdentityChange: () => Promise<void>,
+): AdminController {
   const [users, setUsers] = useState<UserSummary[]>([]);
   const [groups, setGroups] = useState<GroupSummary[]>([]);
   const [selection, setSelection] = useState<AdminSelection | null>(null);
@@ -166,6 +173,11 @@ export function useAdmin(active: boolean): AdminController {
         setUsers((prev) =>
           prev.map((user) => (user.id === updated.id ? updated : user)),
         );
+      }),
+    impersonate: (userId) =>
+      run(async () => {
+        await startImpersonation(userId);
+        await onIdentityChange();
       }),
   };
 }
