@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { MemoryRouter, useLocation } from 'react-router';
 import App from './App';
 import { setLocale } from './i18n';
 
@@ -80,9 +81,25 @@ function route(
   });
 }
 
+/// Renders the panel at a URL, the way a reload or a shared link opens it.
+function renderPanel(path = '/'): { pathname: () => string } {
+  const shown = { pathname: path };
+  function Watch() {
+    shown.pathname = useLocation().pathname;
+    return null;
+  }
+  render(
+    <MemoryRouter initialEntries={[path]}>
+      <App />
+      <Watch />
+    </MemoryRouter>,
+  );
+  return { pathname: () => shown.pathname };
+}
+
 test('shows the welcome screen and a disabled send button on an empty database', async () => {
   route(() => json([]));
-  render(<App />);
+  renderPanel();
 
   expect(await screen.findByRole('heading', { name: 'Чем помочь сегодня?' })).toBeInTheDocument();
   expect(screen.getByPlaceholderText(PLACEHOLDER)).toBeInTheDocument();
@@ -90,7 +107,82 @@ test('shows the welcome screen and a disabled send button on an empty database',
   expect(screen.queryByText('Недавние')).not.toBeInTheDocument();
 });
 
-test('loads a recent chat and its feed', async () => {
+test('shows the personal settings a link names', async () => {
+  route((url) => {
+    if (url === '/api/chats') return json([]);
+    throw new Error(`unexpected request ${url}`);
+  });
+  const panel = renderPanel('/settings/personal');
+
+  expect(await screen.findByRole('heading', { name: 'Анна Морозова' })).toBeInTheDocument();
+  expect(screen.getAllByText('Личные настройки')).toHaveLength(2);
+  expect(panel.pathname()).toBe('/settings/personal');
+});
+
+test('shows the security section a link names', async () => {
+  route((url) => {
+    if (url === '/api/chats') return json([]);
+    throw new Error(`unexpected request ${url}`);
+  });
+  renderPanel('/settings/security');
+
+  expect(await screen.findByRole('heading', { name: 'Скоро' })).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: /Безопасность/ })).toHaveAttribute(
+    'aria-current',
+    'true',
+  );
+});
+
+test('puts the chat a click opens into the URL', async () => {
+  route((url) => {
+    if (url === '/api/chats') return json([{ id: 'c1', title: 'Дизайн-система Icarus' }]);
+    if (url === '/api/chats/c1') {
+      return json({ id: 'c1', title: 'Дизайн-система Icarus', messages: [] });
+    }
+    if (url === '/api/chats/c1/read') return json({}, 204);
+    throw new Error(`unexpected request ${url}`);
+  });
+  const panel = renderPanel();
+
+  fireEvent.click(await screen.findByRole('button', { name: 'Дизайн-система Icarus' }));
+  await waitFor(() => expect(panel.pathname()).toBe('/chats/c1'));
+});
+
+test('lands on the new chat screen for a path it does not know', async () => {
+  route((url) => {
+    if (url === '/api/chats') return json([]);
+    throw new Error(`unexpected request ${url}`);
+  });
+  const panel = renderPanel('/no-such-screen');
+
+  expect(await screen.findByRole('heading', { name: 'Чем помочь сегодня?' })).toBeInTheDocument();
+  expect(panel.pathname()).toBe('/chats');
+});
+
+test('goes back to the new chat screen from a chat', async () => {
+  route((url) => {
+    if (url === '/api/chats') return json([{ id: 'c1', title: 'Дизайн-система Icarus' }]);
+    if (url === '/api/chats/c1') {
+      return json({
+        id: 'c1',
+        title: 'Дизайн-система Icarus',
+        messages: [{ role: 'user', text: 'С чего начать?', ts: Date.now() }],
+      });
+    }
+    if (url === '/api/chats/c1/read') return json({}, 204);
+    throw new Error(`unexpected request ${url}`);
+  });
+  const panel = renderPanel('/chats/c1');
+
+  expect(await screen.findByText('С чего начать?')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Новый чат' }));
+
+  await waitFor(() => expect(panel.pathname()).toBe('/chats'));
+  expect(screen.getByRole('heading', { name: 'Чем помочь сегодня?' })).toBeInTheDocument();
+  expect(screen.queryByText('С чего начать?')).not.toBeInTheDocument();
+});
+
+test('opens the chat a link names, with its feed', async () => {
   route((url) => {
     if (url === '/api/chats') return json([{ id: 'c1', title: 'Дизайн-система Icarus' }]);
     if (url === '/api/chats/c1') {
@@ -105,7 +197,7 @@ test('loads a recent chat and its feed', async () => {
     }
     throw new Error(`unexpected request ${url}`);
   });
-  render(<App />);
+  renderPanel('/chats/c1');
 
   expect(await screen.findByText('С чего начать?')).toBeInTheDocument();
   expect(screen.getByText('Начните с палитры.')).toBeInTheDocument();
@@ -141,7 +233,7 @@ test('creates a chat from the first message and shows the answer', async () => {
     }
     throw new Error(`unexpected request ${url}`);
   });
-  render(<App />);
+  const panel = renderPanel();
 
   await screen.findByRole('heading', { name: 'Чем помочь сегодня?' });
   fireEvent.change(screen.getByPlaceholderText(PLACEHOLDER), { target: { value: 'привет' } });
@@ -152,6 +244,7 @@ test('creates a chat from the first message and shows the answer', async () => {
   expect(await screen.findByText('echo: привет')).toBeInTheDocument();
   await waitFor(() => expect(screen.getByRole('button', { name: 'Отправить сообщение' })).toBeDisabled());
   expect(screen.getByRole('button', { name: 'привет' })).toBeInTheDocument();
+  expect(panel.pathname()).toBe('/chats/c1');
 });
 
 test('folds thinking and tools into one message', async () => {
@@ -208,7 +301,7 @@ test('folds thinking and tools into one message', async () => {
     }
     throw new Error(`unexpected request ${url}`);
   });
-  render(<App />);
+  renderPanel();
 
   await screen.findByRole('heading', { name: 'Чем помочь сегодня?' });
   fireEvent.change(screen.getByPlaceholderText(PLACEHOLDER), { target: { value: 'проверь' } });
@@ -252,7 +345,7 @@ test('renders the answer markdown, not raw text', async () => {
     }
     throw new Error(`unexpected request ${url}`);
   });
-  render(<App />);
+  renderPanel('/chats/c1');
 
   expect(await screen.findByRole('heading', { name: 'Заголовок', level: 2 })).toBeInTheDocument();
   expect(screen.getByText('жирный').tagName).toBe('STRONG');
@@ -279,7 +372,7 @@ test('marks an unread and a working chat with different dots', async () => {
     }
     throw new Error(`unexpected request ${url}`);
   });
-  render(<App />);
+  renderPanel();
 
   await screen.findByText('Непрочитанный');
   const working = document.querySelector('[data-chat-id="c1"] .chat-dot');
@@ -338,7 +431,7 @@ test('draws attachments and opens an image in the viewer', async () => {
     if (url === '/api/chats/c1/read') return json({}, 204);
     throw new Error(`unexpected request ${url}`);
   });
-  render(<App />);
+  renderPanel('/chats/c1');
 
   expect(await screen.findByText('note.txt')).toBeInTheDocument();
   expect(screen.getByText('5 Б')).toBeInTheDocument();
@@ -417,7 +510,7 @@ test('uploads a file from the composer and shows it in the message', async () =>
     }
     throw new Error(`unexpected request ${url}`);
   });
-  render(<App />);
+  renderPanel();
 
   await screen.findByRole('heading', { name: 'Чем помочь сегодня?' });
   const input = document.querySelector('input[type="file"]') as HTMLInputElement;
@@ -452,7 +545,7 @@ test('groups chats into pinned, folders and recent', async () => {
     },
     [{ id: 'f1', name: 'Дизайн' }],
   );
-  render(<App />);
+  renderPanel();
 
   expect(await screen.findByText('Закреплённый')).toBeInTheDocument();
   expect(screen.getByText('Закреплённые')).toBeInTheDocument();
@@ -483,7 +576,7 @@ test('pins a chat from the menu', async () => {
     if (url === '/api/chats/c1') return json({ id: 'c1', title: 'Чат', messages: [] });
     throw new Error(`unexpected request ${url}`);
   });
-  render(<App />);
+  renderPanel();
 
   await screen.findByRole('button', { name: 'Чат' });
   fireEvent.click(screen.getByRole('button', { name: 'Действия с чатом: Чат' }));
@@ -517,7 +610,7 @@ test('creates a folder from the menu and moves a chat into it', async () => {
     if (url === '/api/chats/c1') return json({ id: 'c1', title: 'Чат', messages: [] });
     throw new Error(`unexpected request ${url}`);
   });
-  render(<App />);
+  renderPanel();
 
   await screen.findByRole('button', { name: 'Чат' });
   fireEvent.click(screen.getByRole('button', { name: 'Действия с чатом: Чат' }));
@@ -563,7 +656,7 @@ test('moves a chat into a folder and removes it from the folder', async () => {
     },
     [{ id: 'f1', name: 'Дизайн' }],
   );
-  render(<App />);
+  renderPanel();
 
   await screen.findByRole('button', { name: 'Чат' });
   fireEvent.click(screen.getByRole('button', { name: 'Действия с чатом: Чат' }));
@@ -610,7 +703,7 @@ test('drags a chat into a folder', async () => {
     },
     [{ id: 'f1', name: 'Дизайн' }],
   );
-  render(<App />);
+  renderPanel();
 
   const row = await screen.findByRole('button', { name: 'Чат' });
   const data = dragData();
@@ -655,7 +748,7 @@ test('drags a chat from a folder into Recent', async () => {
     },
     [{ id: 'f1', name: 'Дизайн' }],
   );
-  render(<App />);
+  renderPanel();
 
   const row = await screen.findByRole('button', { name: 'Чат' });
   const data = dragData();
@@ -696,7 +789,7 @@ test('drags a chat into Pinned', async () => {
     if (url === '/api/chats/c1') return json({ id: 'c1', title: 'Чат', messages: [] });
     throw new Error(`unexpected request ${url}`);
   });
-  render(<App />);
+  renderPanel();
 
   const row = await screen.findByRole('button', { name: 'Чат' });
   const data = dragData();
@@ -735,7 +828,7 @@ test('opens users and groups from the profile menu', async () => {
     if (url === '/api/groups') return json([{ id: 'g1', name: 'Дизайн', memberIds: ['u1'] }]);
     throw new Error(`unexpected request ${url}`);
   });
-  render(<App />);
+  renderPanel();
 
   await openAdmin();
 
@@ -764,7 +857,7 @@ test('creates a group and selects it', async () => {
     if (url === '/api/groups') return json(groups);
     throw new Error(`unexpected request ${url}`);
   });
-  render(<App />);
+  renderPanel();
 
   await openAdmin();
   fireEvent.click(await screen.findByRole('button', { name: 'Добавить группу' }));
@@ -807,7 +900,7 @@ test('adds and removes a group member', async () => {
     }
     throw new Error(`unexpected request ${url}`);
   });
-  render(<App />);
+  renderPanel();
 
   await openAdmin();
   fireEvent.click(await screen.findByRole('button', { name: /^Дизайн/ }));
@@ -841,7 +934,7 @@ test('opens the personal settings from the profile menu', async () => {
     if (url === '/api/chats') return json([]);
     throw new Error(`unexpected request ${url}`);
   });
-  render(<App />);
+  const panel = renderPanel();
 
   await screen.findByRole('heading', { name: 'Чем помочь сегодня?' });
   await openSettings();
@@ -851,9 +944,35 @@ test('opens the personal settings from the profile menu', async () => {
   expect(screen.getByRole('button', { name: /Безопасность/ })).toBeInTheDocument();
   expect(screen.getByRole('button', { name: 'К чатам' })).toBeInTheDocument();
   expect(screen.queryByRole('button', { name: 'Новый чат' })).not.toBeInTheDocument();
+  expect(panel.pathname()).toBe('/settings/personal');
 
   fireEvent.click(screen.getByRole('button', { name: /Безопасность/ }));
   expect(screen.getByRole('heading', { name: 'Скоро' })).toBeInTheDocument();
+  expect(panel.pathname()).toBe('/settings/security');
+});
+
+test('returns from the settings to the chat they were opened from', async () => {
+  route((url) => {
+    if (url === '/api/chats') return json([{ id: 'c1', title: 'Дизайн-система Icarus' }]);
+    if (url === '/api/chats/c1') {
+      return json({
+        id: 'c1',
+        title: 'Дизайн-система Icarus',
+        messages: [{ role: 'user', text: 'С чего начать?', ts: Date.now() }],
+      });
+    }
+    if (url === '/api/chats/c1/read') return json({}, 204);
+    throw new Error(`unexpected request ${url}`);
+  });
+  const panel = renderPanel('/chats/c1');
+
+  expect(await screen.findByText('С чего начать?')).toBeInTheDocument();
+  await openSettings();
+  expect(await screen.findByRole('heading', { name: 'Анна Морозова' })).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('button', { name: 'К чатам' }));
+  await waitFor(() => expect(panel.pathname()).toBe('/chats/c1'));
+  expect(screen.getByText('С чего начать?')).toBeInTheDocument();
 });
 
 test('keeps the prototype settings local', async () => {
@@ -861,7 +980,7 @@ test('keeps the prototype settings local', async () => {
     if (url === '/api/chats') return json([]);
     throw new Error(`unexpected request ${url}`);
   });
-  render(<App />);
+  renderPanel();
 
   await screen.findByRole('heading', { name: 'Чем помочь сегодня?' });
   await openSettings();
@@ -897,7 +1016,7 @@ test('saves the interface language and applies it', async () => {
     [],
     profile,
   );
-  render(<App />);
+  renderPanel();
 
   await screen.findByRole('heading', { name: 'Чем помочь сегодня?' });
   await openSettings();
@@ -927,7 +1046,7 @@ test('opens in the language saved in the profile', async () => {
     [],
     { ...PROFILE, uiLanguage: 'en' },
   );
-  render(<App />);
+  renderPanel();
 
   expect(
     await screen.findByRole('heading', { name: 'How can I help today?' }),
@@ -953,7 +1072,7 @@ test('uploads and removes the avatar', async () => {
     [],
     profile,
   );
-  render(<App />);
+  renderPanel();
 
   await screen.findByRole('heading', { name: 'Чем помочь сегодня?' });
   await openSettings();
@@ -983,7 +1102,7 @@ test('uploads and removes the avatar', async () => {
 
 test('shows the refusal screen to a guest', async () => {
   route(() => json([]), [], { ...PROFILE, role: 'guest' });
-  render(<App />);
+  renderPanel();
 
   expect(
     await screen.findByText('Простите, вам не дали доступа, но однажды обязательно дадут.'),
@@ -1012,7 +1131,7 @@ test('a user reads people and groups but cannot change them', async () => {
     [],
     { ...PROFILE, role: 'user' },
   );
-  render(<App />);
+  renderPanel();
 
   await openAdmin();
   expect(await screen.findByRole('heading', { name: 'Анна Морозова' })).toBeInTheDocument();
@@ -1046,7 +1165,7 @@ test('an admin changes an access level', async () => {
     if (url === '/api/groups') return json([]);
     throw new Error(`unexpected request ${url}`);
   });
-  render(<App />);
+  renderPanel();
 
   await openAdmin();
   const level = await screen.findByRole('group', { name: 'Уровень доступа' });
@@ -1106,7 +1225,7 @@ test('an admin impersonates a user and comes back', async () => {
     [],
     profile,
   );
-  render(<App />);
+  renderPanel();
 
   await openAdmin();
   fireEvent.click(await screen.findByRole('button', { name: /Иван Петров/ }));
@@ -1153,7 +1272,7 @@ test('a guest sees the impersonation banner and can stop it', async () => {
     [],
     profile,
   );
-  render(<App />);
+  renderPanel();
 
   expect(await screen.findByText("You're impersonating newbie")).toBeInTheDocument();
   expect(screen.getByText('Пока без доступа')).toBeInTheDocument();

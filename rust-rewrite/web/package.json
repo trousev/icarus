@@ -13,7 +13,8 @@
   "dependencies": {
     "markdown-it": "^15.0.3",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "react-router": "^7.18.7"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
