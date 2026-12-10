@@ -285,8 +285,9 @@ pub fn App() -> impl IntoView {
         let _ = messages.get();
         let _ = pending_chat_id.get();
         let thread = thread_ref;
+        // The frame callback scrolls once and has nothing to track.
         js::request_animation_frame(move || {
-            if let Some(section) = thread.get() {
+            if let Some(section) = thread.get_untracked() {
                 section.set_scroll_top(section.scroll_height());
             }
         });

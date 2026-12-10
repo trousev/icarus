@@ -145,8 +145,10 @@ if [ -z "${ICARUS_PI_API_KEY:-}" ] && [ -z "${!KEY_ENV:-}" ]; then
 fi
 
 # --- service -------------------------------------------------------------------
+# A debug panel is 62 MB of WASM and takes a second or two to start; the served panel is
+# the release one, and a fast panel loop is `cd panel && trunk serve`.
 say 'building the panel'
-./script/panel
+./script/panel --release
 
 say 'building the service'
 cargo build --package icarus

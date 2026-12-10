@@ -5,7 +5,8 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use leptos::prelude::{Get, RwSignal, Set};
+use leptos::prelude::{Get, GetUntracked, RwSignal, Set};
+use leptos::reactive::graph::Observer;
 use wasm_bindgen::JsValue;
 
 /// Every language the panel can show; the settings screen offers the same list.
@@ -56,10 +57,18 @@ pub fn has_locale_override() -> bool {
     crate::js::search().contains("lang=")
 }
 
+/// The language: a tracked read where something can be notified (a `view!` closure, an effect),
+/// an untracked one otherwise — `tr()` is called from event handlers and async code too, where
+/// subscribing would only make Leptos warn about a read outside a tracking context.
 pub fn current() -> String {
-    LOCALE
-        .with(|slot| slot.borrow().map(|signal| signal.get()))
-        .unwrap_or_else(|| "ru".to_owned())
+    let Some(signal) = LOCALE.with(|slot| *slot.borrow()) else {
+        return "ru".to_owned();
+    };
+    if Observer::get().is_some() {
+        signal.get()
+    } else {
+        signal.get_untracked()
+    }
 }
 
 /// A message by its English text: `tr("Download {name}")` with a parameter map.
