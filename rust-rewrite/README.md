@@ -181,6 +181,23 @@ service refuses to start without it — and it is re-applied on every request, s
 profile cannot be demoted by accident. Without the header and without `devUser` the panel answers
 401. Production uses a `config.yaml` without `devUser`.
 
+## Panel screens
+
+The address bar names the screen, so a reload keeps it and a link can be shared:
+
+| URL | Screen |
+|---|---|
+| `/`, `/chats` | a new chat — the welcome screen |
+| `/chats/{id}` | a chat and its feed |
+| `/settings/personal`, `/settings` | personal settings |
+| `/settings/security` | the security section, still a placeholder |
+| `/admin` | people and groups |
+
+Anything else is replaced with `/chats`. `web/src/route.ts` parses the path and `react-router`
+owns the history; the service answers a path that is not a file with `index.html`, so a deep link
+works before any JavaScript runs. The admin screen keeps its selection in memory only: `/admin`
+always opens the first person or group.
+
 ## Localization
 
 English is the source language. A developer writes the text where it is used and wraps it:
