@@ -655,6 +655,7 @@ export default function App() {
           thinkingSeconds: null,
           tools: [],
           attachments: uploaded,
+          error: null,
         },
       ]);
       setChats((prev) =>
@@ -664,11 +665,17 @@ export default function App() {
       requestAnimationFrame(() => textareaRef.current?.focus());
 
       let finished = false;
+      let failure: string | null = null;
       try {
-        await streamMessage(id, text, uploaded.map((attachment) => attachment.id), (event) => {
-          if (activeRef.current !== id) return;
-          setMessages((prev) => applyStreamEvent(prev, event));
-        });
+        failure = await streamMessage(
+          id,
+          text,
+          uploaded.map((attachment) => attachment.id),
+          (event) => {
+            if (activeRef.current !== id) return;
+            setMessages((prev) => applyStreamEvent(prev, event));
+          },
+        );
         finished = true;
       } catch (cause) {
         setError(messageOf(cause));
@@ -688,7 +695,13 @@ export default function App() {
         setChats(await listChats());
         if (activeRef.current === id) {
           const chat = await getChat(id);
-          if (activeRef.current === id) setMessages(chat.messages);
+          if (activeRef.current === id) {
+            setMessages(chat.messages);
+            // A turn that died before its history was saved has no message to show it.
+            if (failure !== null && !chat.messages.some((message) => message.error !== null)) {
+              setError(failure);
+            }
+          }
         }
       }
     } catch (cause) {
@@ -1561,6 +1574,7 @@ function applyStreamEvent(prev: ChatMessage[], event: StreamEvent): ChatMessage[
       thinkingSeconds: null,
       tools: [],
       attachments: [],
+      error: null,
     });
     index = next.length - 1;
   }
@@ -1645,6 +1659,11 @@ function Message({
         ) : (
           <Markdown text={message.text} />
         ))}
+      {message.error && (
+        <div className="msg-error" role="alert">
+          {message.error}
+        </div>
+      )}
     </article>
   );
 }

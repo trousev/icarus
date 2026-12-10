@@ -175,13 +175,14 @@ export type StreamEvent =
   | { type: 'done' }
   | { type: 'error'; message: string };
 
-/// One pi turn: events go into `onEvent`, the end is a return, an error is an exception.
+/// One pi turn: events go into `onEvent`, `done` ends it. A refused turn ends it too and returns
+/// the reason: the feed has it as a message, unless the turn died before the history was saved.
 export async function streamMessage(
   chatId: string,
   text: string,
   attachmentIds: string[],
   onEvent: (event: StreamEvent) => void,
-): Promise<void> {
+): Promise<string | null> {
   const response = await fetch(`/api/chats/${chatId}/messages`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -195,7 +196,7 @@ export async function streamMessage(
   let buffer = '';
   for (;;) {
     const { done, value } = await reader.read();
-    if (done) return;
+    if (done) return null;
     buffer += decoder.decode(value, { stream: true });
     let boundary = buffer.indexOf('\n\n');
     while (boundary !== -1) {
@@ -205,8 +206,8 @@ export async function streamMessage(
         const line = rawLine.replace(/\r$/, '');
         if (!line.startsWith('data: ')) continue;
         const event = JSON.parse(line.slice('data: '.length)) as StreamEvent;
-        if (event.type === 'error') throw new Error(event.message);
-        if (event.type === 'done') return;
+        if (event.type === 'error') return event.message;
+        if (event.type === 'done') return null;
         onEvent(event);
       }
       boundary = buffer.indexOf('\n\n');

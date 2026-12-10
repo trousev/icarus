@@ -664,6 +664,20 @@ a { color: inherit; }
   border-radius: var(--radius);
   background: var(--surface);
 }
+/* A refused turn: the provider's reason stands where the answer would have been. */
+.msg-error {
+  max-width: 66ch;
+  padding: 12px 16px;
+  border: 1px solid color-mix(in srgb, #b23a1f 30%, var(--border));
+  border-radius: var(--radius);
+  background: color-mix(in srgb, #b23a1f 6%, var(--surface));
+  color: #b23a1f;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 
 .typing {
   display: flex;

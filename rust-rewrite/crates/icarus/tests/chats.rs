@@ -183,6 +183,29 @@ async fn send_streams_deltas_and_persists_visible_messages(pool: sqlx::PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn refused_turn_is_an_error_message_in_the_feed(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let id = create_id(fixture.state.clone(), "Broken key").await;
+
+    let response = send(fixture.state.clone(), id, "[[error]] hello").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let events = events(&text(response).await);
+    // The stream still ends with `error`: that is how the panel knows the turn is over.
+    assert_eq!(events.last().unwrap()["type"], "error");
+    assert!(content(&events).is_empty());
+
+    // The refusal is a message of the feed: red text instead of an answer.
+    let chat = detail(fixture.state.clone(), id).await;
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[0]["text"], "[[error]] hello");
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(messages[1]["text"], "");
+    assert_eq!(messages[1]["error"], "401: the provider rejected the key");
+}
+
+#[sqlx::test(migrations = false)]
 async fn next_message_continues_the_same_chat(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     let id = create_id(fixture.state.clone(), "Conversation").await;

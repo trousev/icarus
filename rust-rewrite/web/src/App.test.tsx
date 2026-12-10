@@ -248,6 +248,42 @@ test('creates a chat from the first message and shows the answer', async () => {
   expect(panel.pathname()).toBe('/chats/c1');
 });
 
+test('shows a refused turn as an error message in the feed', async () => {
+  const chats: { id: string; title: string }[] = [];
+  const now = Date.UTC(2026, 0, 1, 20, 19);
+  route((url, init) => {
+    if (url === '/api/chats' && init?.method === 'POST') {
+      chats.push({ id: 'c1', title: 'ключ' });
+      return json(chats[0], 201);
+    }
+    if (url === '/api/chats') return json(chats);
+    if (url === '/api/chats/c1/messages') {
+      return sse('data: {"type":"error","message":"401: the key is invalid"}\n\n');
+    }
+    if (url === '/api/chats/c1/read') return json({}, 204);
+    if (url === '/api/chats/c1') {
+      return json({
+        id: 'c1',
+        title: 'ключ',
+        messages: [
+          { role: 'user', text: 'привет', ts: now, error: null },
+          { role: 'assistant', text: '', ts: now + 1000, error: '401: the key is invalid' },
+        ],
+      });
+    }
+    throw new Error(`unexpected request ${url}`);
+  });
+  renderPanel();
+
+  await screen.findByRole('heading', { name: 'Чем помочь сегодня?' });
+  fireEvent.change(screen.getByPlaceholderText(PLACEHOLDER), { target: { value: 'привет' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Отправить сообщение' }));
+
+  const failure = await screen.findByRole('alert');
+  expect(failure).toHaveTextContent('401: the key is invalid');
+  expect(failure).toHaveClass('msg-error');
+});
+
 test('folds thinking and tools into one message', async () => {
   const chats: { id: string; title: string }[] = [];
   const now = Date.UTC(2026, 0, 1, 20, 19);
@@ -496,6 +532,7 @@ test('uploads a file from the composer and shows it in the message', async () =>
                 url: '/api/attachments/a1',
               },
             ],
+            error: null,
           },
           {
             role: 'assistant',
@@ -505,6 +542,7 @@ test('uploads a file from the composer and shows it in the message', async () =>
             thinkingSeconds: null,
             tools: [],
             attachments: [],
+            error: null,
           },
         ],
       });

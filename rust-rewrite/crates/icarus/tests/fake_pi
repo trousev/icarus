@@ -121,6 +121,18 @@ def handle_prompt(command):
         send({"type": "message_update", "assistantMessageEvent":
               {"type": "text_delta", "contentIndex": 0, "delta": "Done: file.txt."}})
         answer_message = messages[-1]
+    elif "[[error]]" in message:
+        # The provider refused the request: pi settles the turn with a failed assistant
+        # message instead of an answer.
+        messages = load_session() + [
+            {"role": "user", "content": message, "timestamp": timestamp},
+            {"role": "assistant", "content": [], "stopReason": "error",
+             "errorMessage": "401: the provider rejected the key", "timestamp": timestamp},
+        ]
+        save_session(messages)
+
+        send({"type": "agent_start"})
+        answer_message = messages[-1]
     else:
         answer = "echo: " + message + (f" [images:{len(images)}]" if images else "")
         messages = load_session() + [
