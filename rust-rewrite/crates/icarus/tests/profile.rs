@@ -1,4 +1,4 @@
-//! Profile API: who is signed in and the one setting that works in this PR — the avatar.
+//! Profile API: who is signed in, the avatar and the interface language.
 
 mod common;
 
@@ -54,6 +54,16 @@ async fn delete_avatar(state: AppState) -> Response {
         .method("DELETE")
         .uri("/api/profile/avatar")
         .body(Body::empty())
+        .unwrap();
+    call(state, request).await
+}
+
+async fn patch_profile(state: AppState, body: &str) -> Response {
+    let request = Request::builder()
+        .method("PATCH")
+        .uri("/api/profile")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_owned()))
         .unwrap();
     call(state, request).await
 }
@@ -119,4 +129,23 @@ async fn avatar_is_limited_to_two_megabytes(pool: sqlx::PgPool) {
 
     let response = put_avatar(fixture.state.clone(), "image/png", &bytes).await;
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[sqlx::test(migrations = false)]
+async fn interface_language_is_saved(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+
+    let response = patch_profile(fixture.state.clone(), r#"{"uiLanguage":"en"}"#).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body(response).await["uiLanguage"], "en");
+    assert_eq!(profile(fixture.state.clone()).await["uiLanguage"], "en");
+}
+
+#[sqlx::test(migrations = false)]
+async fn interface_language_is_validated(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+
+    let response = patch_profile(fixture.state.clone(), r#"{"uiLanguage":"de"}"#).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(profile(fixture.state.clone()).await["uiLanguage"], "ru");
 }

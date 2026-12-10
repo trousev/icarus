@@ -16,6 +16,7 @@ pub mod container;
 pub mod db;
 pub mod entity;
 pub mod http;
+pub mod impersonation;
 pub mod keys;
 pub mod migration;
 pub mod openai;

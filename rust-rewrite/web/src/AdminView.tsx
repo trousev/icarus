@@ -16,15 +16,11 @@ import {
   XIcon,
 } from './Icons';
 import { SectionHeader } from './SectionHeader';
-import { t, type MessageKey } from './i18n';
+import { tr, trn } from './i18n';
 import type { GroupSummary, UserSummary } from './api';
 import type { AdminController, AdminSelection } from './useAdmin';
 
-const ACCESS_LEVELS: { value: string; key: MessageKey }[] = [
-  { value: 'guest', key: 'admin.roleGuest' },
-  { value: 'user', key: 'admin.roleUser' },
-  { value: 'admin', key: 'admin.roleAdmin' },
-];
+const ACCESS_LEVELS = ['guest', 'user', 'admin'] as const;
 
 function matches(haystack: string[], query: string): boolean {
   if (query === '') return true;
@@ -121,8 +117,8 @@ export function AdminNav({
         <input
           type="search"
           value={admin.query}
-          placeholder={t('admin.search')}
-          aria-label={t('admin.search')}
+          placeholder={tr('Search users and groups')}
+          aria-label={tr('Search users and groups')}
           autoComplete="off"
           spellCheck={false}
           onChange={(event) => admin.setQuery(event.target.value)}
@@ -131,7 +127,7 @@ export function AdminNav({
           <button
             className="admin-search-clear"
             type="button"
-            aria-label={t('admin.searchClear')}
+            aria-label={tr('Clear search')}
             onClick={() => admin.setQuery('')}
           >
             <XIcon />
@@ -139,16 +135,16 @@ export function AdminNav({
         )}
       </div>
 
-      <nav className="chat-nav admin-nav" aria-label={t('admin.kicker')}>
+      <nav className="chat-nav admin-nav" aria-label={tr('Users and groups')}>
         <SectionHeader
-          label={t('admin.users')}
+          label={tr('Users')}
           collapsed={query === '' && usersCollapsed}
           onToggle={() => toggleSection(() => setUsersCollapsed((value) => !value))}
         />
         {(query !== '' || !usersCollapsed) &&
           (users.length === 0 ? (
             <div className="folder-empty">
-              {query === '' ? t('admin.noUsers') : t('admin.noUsersFound')}
+              {query === '' ? tr('No users yet') : tr('No users found')}
             </div>
           ) : (
             users.map((user) => (
@@ -179,7 +175,7 @@ export function AdminNav({
           ))}
 
         <SectionHeader
-          label={t('admin.groups')}
+          label={tr('Groups')}
           collapsed={query === '' && groupsCollapsed}
           onToggle={() => toggleSection(() => setGroupsCollapsed((value) => !value))}
         />
@@ -192,8 +188,8 @@ export function AdminNav({
                   <input
                     type="text"
                     value={name}
-                    placeholder={t('admin.groupName')}
-                    aria-label={t('admin.groupNameLabel')}
+                    placeholder={tr('Group name')}
+                    aria-label={tr('New group name')}
                     maxLength={60}
                     autoFocus
                     onChange={(event) => setName(event.target.value)}
@@ -204,7 +200,7 @@ export function AdminNav({
                       admin.cancelCreateGroup();
                     }}
                   />
-                  <button type="submit">{t('admin.createGroup')}</button>
+                  <button type="submit">{tr('Create')}</button>
                 </form>
               ) : (
                 <button
@@ -213,12 +209,12 @@ export function AdminNav({
                   onClick={admin.beginCreateGroup}
                 >
                   <PlusIcon />
-                  <span>{t('admin.addGroup')}</span>
+                  <span>{tr('Add a group')}</span>
                 </button>
               ))}
             {groups.length === 0 ? (
               <div className="folder-empty">
-                {query === '' ? t('admin.noGroups') : t('admin.noGroupsFound')}
+                {query === '' ? tr('No groups yet') : tr('No groups found')}
               </div>
             ) : (
               groups.map((group) => (
@@ -246,7 +242,7 @@ export function AdminNav({
                     <span className="admin-row-text">
                       <span className="admin-row-name">{group.name}</span>
                       <span className="admin-row-sub">
-                        {t('admin.memberCount', { count: group.memberIds.length })}
+                        {trn('{count} member', '{count} members', group.memberIds.length)}
                       </span>
                     </span>
                   </button>
@@ -254,7 +250,7 @@ export function AdminNav({
                     <button
                       className="admin-more"
                       type="button"
-                      aria-label={t('admin.groupActions', { name: group.name })}
+                      aria-label={tr('Group actions: {name}', { name: group.name })}
                       aria-haspopup="menu"
                       aria-expanded={menu?.groupId === group.id}
                       onClick={(event) => openMenu(event, group)}
@@ -279,7 +275,7 @@ export function AdminNav({
             <div
               className="chat-menu"
               role="menu"
-              aria-label={t('admin.groupActions', { name: menuGroup.name })}
+              aria-label={tr('Group actions: {name}', { name: menuGroup.name })}
               style={{
                 right: menu.right,
                 ...(menu.bottom < menu.top ? { bottom: menu.bottom } : { top: menu.top }),
@@ -291,11 +287,11 @@ export function AdminNav({
                     type="text"
                     value={renameValue}
                     maxLength={60}
-                    aria-label={t('admin.renameLabel')}
+                    aria-label={tr('New name')}
                     autoFocus
                     onChange={(event) => setRenameValue(event.target.value)}
                   />
-                  <button type="submit">{t('admin.save')}</button>
+                  <button type="submit">{tr('Save')}</button>
                 </form>
               ) : (
                 <>
@@ -309,7 +305,7 @@ export function AdminNav({
                     }}
                   >
                     <PencilIcon />
-                    <span className="chat-menu-label">{t('admin.renameGroup')}</span>
+                    <span className="chat-menu-label">{tr('Rename')}</span>
                   </button>
                   <button
                     className="chat-menu-item"
@@ -322,7 +318,7 @@ export function AdminNav({
                     }}
                   >
                     <TrashIcon />
-                    <span className="chat-menu-label">{t('admin.deleteGroup')}</span>
+                    <span className="chat-menu-label">{tr('Delete group')}</span>
                   </button>
                 </>
               )}
@@ -355,7 +351,7 @@ export function AdminDetail({
   return (
     <div className="admin" id="adminView">
       <div className="admin-inner">
-        <p className="admin-kicker">{t('admin.kicker')}</p>
+        <p className="admin-kicker">{tr('Users and groups')}</p>
         {admin.error !== null && (
           <p className="admin-error" role="alert">
             {admin.error}
@@ -366,7 +362,7 @@ export function AdminDetail({
         ) : user !== undefined ? (
           <UserPanel admin={admin} user={user} isAdmin={isAdmin} />
         ) : (
-          <p className="admin-empty">{t('admin.empty')}</p>
+          <p className="admin-empty">{tr('Select a user or a group.')}</p>
         )}
       </div>
     </div>
@@ -396,16 +392,16 @@ function GroupPanel({
         <div className="admin-head-text">
           <h1>{group.name}</h1>
           <p className="admin-head-meta">
-            {t('admin.memberCount', { count: members.length })}
+            {trn('{count} member', '{count} members', members.length)}
           </p>
         </div>
       </header>
 
       <section className="admin-block">
-        <h2 className="admin-label">{t('admin.members')}</h2>
+        <h2 className="admin-label">{tr('Members')}</h2>
         <div className="member-list">
           {members.length === 0 ? (
-            <div className="member-empty">{t('admin.noMembers')}</div>
+            <div className="member-empty">{tr('No members in the group yet.')}</div>
           ) : (
             members.map((member) => (
               <div className="member-row" key={member.id}>
@@ -420,7 +416,7 @@ function GroupPanel({
                   <button
                     className="member-remove"
                     type="button"
-                    aria-label={t('admin.removeMember', { name: member.displayName })}
+                    aria-label={tr('Remove {name} from the group', { name: member.displayName })}
                     onClick={() => void admin.removeMember(group.id, member.id)}
                   >
                     <XIcon />
@@ -433,7 +429,7 @@ function GroupPanel({
         {canManage && candidates.length > 0 && (
           <div className="member-add">
             <label className="member-add-label" htmlFor="memberPicker">
-              {t('admin.addMember')}
+              {tr('Add a member')}
             </label>
             <UserPicker
               id="memberPicker"
@@ -468,26 +464,35 @@ function UserPanel({
           <h1>{user.displayName}</h1>
           <p className="admin-head-meta">{userSub(user)}</p>
         </div>
+        {isAdmin && (
+          <button
+            className="admin-impersonate"
+            type="button"
+            onClick={() => void admin.impersonate(user.id)}
+          >
+            {tr('Impersonate')}
+          </button>
+        )}
       </header>
 
       {isAdmin && (
         <section className="admin-block">
-          <h2 className="admin-label">{t('access.label')}</h2>
-          <p className="admin-hint">{t('access.hint')}</p>
-          <div className="segmented" role="group" aria-label={t('access.label')}>
+          <h2 className="admin-label">{tr('Access level')}</h2>
+          <p className="admin-hint">{tr('Controls what the user can do in Icarus.')}</p>
+          <div className="segmented" role="group" aria-label={tr('Access level')}>
             {ACCESS_LEVELS.map((level) => {
-              const on = user.role === level.value;
+              const on = user.role === level;
               return (
                 <button
                   className={`segmented-btn${on ? ' is-on' : ''}`}
                   type="button"
-                  key={level.value}
+                  key={level}
                   aria-pressed={on}
                   onClick={() => {
-                    if (!on) void admin.setRole(user.id, level.value);
+                    if (!on) void admin.setRole(user.id, level);
                   }}
                 >
-                  {t(level.key)}
+                  {roleLabel(level)}
                 </button>
               );
             })}
@@ -496,10 +501,10 @@ function UserPanel({
       )}
 
       <section className="admin-block">
-        <h2 className="admin-label">{t('admin.userGroups')}</h2>
+        <h2 className="admin-label">{tr('Groups')}</h2>
         <div className="member-list">
           {groups.length === 0 ? (
-            <div className="member-empty">{t('admin.noUserGroups')}</div>
+            <div className="member-empty">{tr('Not in any groups.')}</div>
           ) : (
             groups.map((group) => (
               <button
@@ -514,7 +519,7 @@ function UserPanel({
                 <span className="admin-row-text">
                   <span className="admin-row-name">{group.name}</span>
                   <span className="admin-row-sub">
-                    {t('admin.memberCount', { count: group.memberIds.length })}
+                    {trn('{count} member', '{count} members', group.memberIds.length)}
                   </span>
                 </span>
               </button>
@@ -554,7 +559,7 @@ function UserPicker({
           role="combobox"
           aria-expanded={open}
           aria-autocomplete="list"
-          placeholder={t('admin.findUser')}
+          placeholder={tr('Find a user…')}
           autoComplete="off"
           spellCheck={false}
           value={query}
@@ -575,7 +580,7 @@ function UserPicker({
       {open && (
         <div className="combo-menu" role="listbox">
           {found.length === 0 ? (
-            <div className="combo-empty">{t('admin.noUsersFound')}</div>
+            <div className="combo-empty">{tr('No users found')}</div>
           ) : (
             found.map((user) => (
               <button
@@ -614,9 +619,9 @@ function initials(name: string): string {
 }
 
 function roleLabel(role: string): string {
-  if (role === 'admin') return t('admin.roleAdmin');
-  if (role === 'user') return t('admin.roleUser');
-  return t('admin.roleGuest');
+  if (role === 'admin') return tr('Administrator');
+  if (role === 'user') return tr('User');
+  return tr('Guest');
 }
 
 function userSub(user: UserSummary): string {

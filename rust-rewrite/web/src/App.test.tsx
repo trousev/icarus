@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import App from './App';
+import { setLocale } from './i18n';
 
 // jsdom does not bring fetch: the tests set up the network themselves.
 const fetchMock = jest.fn();
@@ -8,6 +9,9 @@ beforeEach(() => {
   fetchMock.mockReset();
   globalThis.fetch = fetchMock as unknown as typeof fetch;
 });
+
+// Some tests switch the interface language; the rest assert the Russian panel.
+afterEach(() => setLocale('ru'));
 
 const PLACEHOLDER = 'Напишите сообщение… Shift + Enter — новая строка';
 
@@ -20,6 +24,11 @@ const PROFILE = {
   botLanguage: 'ru',
   uiLanguage: 'ru',
   avatarUrl: null as string | null,
+  impersonating: null as {
+    id: string;
+    login: string;
+    displayName: string;
+  } | null,
 };
 
 function json(body: unknown, status = 200): Response {
@@ -847,7 +856,7 @@ test('opens the personal settings from the profile menu', async () => {
   expect(screen.getByRole('heading', { name: 'Скоро' })).toBeInTheDocument();
 });
 
-test('changes the settings without saving them', async () => {
+test('keeps the prototype settings local', async () => {
   route((url) => {
     if (url === '/api/chats') return json([]);
     throw new Error(`unexpected request ${url}`);
@@ -867,15 +876,63 @@ test('changes the settings without saving them', async () => {
   fireEvent.click(screen.getByRole('option', { name: /English/ }));
   expect(bot).toHaveTextContent('English');
 
-  const ui = screen.getByRole('button', { name: 'Язык интерфейса' });
-  fireEvent.click(ui);
-  fireEvent.click(screen.getByRole('option', { name: /English/ }));
-  expect(ui).toHaveTextContent('English');
-
   const writes = fetchMock.mock.calls.filter(
     ([, init]) => (init as RequestInit | undefined)?.method !== undefined,
   );
   expect(writes).toEqual([]);
+});
+
+test('saves the interface language and applies it', async () => {
+  const profile = { ...PROFILE };
+  route(
+    (url, init) => {
+      if (url === '/api/profile' && init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body)) as { uiLanguage: string };
+        profile.uiLanguage = body.uiLanguage;
+        return json(profile);
+      }
+      if (url === '/api/chats') return json([]);
+      throw new Error(`unexpected request ${url}`);
+    },
+    [],
+    profile,
+  );
+  render(<App />);
+
+  await screen.findByRole('heading', { name: 'Чем помочь сегодня?' });
+  await openSettings();
+
+  const ui = screen.getByRole('button', { name: 'Язык интерфейса' });
+  fireEvent.click(ui);
+  fireEvent.click(screen.getByRole('option', { name: /English/ }));
+
+  const saved = await screen.findByRole('button', { name: 'Interface language' });
+  expect(saved).toHaveTextContent('English');
+  expect(document.documentElement.lang).toBe('en');
+
+  const patch = fetchMock.mock.calls.find(
+    ([url, init]) =>
+      String(url) === '/api/profile' && (init as RequestInit | undefined)?.method === 'PATCH',
+  );
+  expect(patch).toBeDefined();
+  expect(JSON.parse(String((patch?.[1] as RequestInit).body))).toEqual({ uiLanguage: 'en' });
+});
+
+test('opens in the language saved in the profile', async () => {
+  route(
+    (url) => {
+      if (url === '/api/chats') return json([]);
+      throw new Error(`unexpected request ${url}`);
+    },
+    [],
+    { ...PROFILE, uiLanguage: 'en' },
+  );
+  render(<App />);
+
+  expect(
+    await screen.findByRole('heading', { name: 'How can I help today?' }),
+  ).toBeInTheDocument();
+  expect(document.documentElement.lang).toBe('en');
 });
 
 test('uploads and removes the avatar', async () => {
@@ -960,6 +1017,7 @@ test('a user reads people and groups but cannot change them', async () => {
   await openAdmin();
   expect(await screen.findByRole('heading', { name: 'Анна Морозова' })).toBeInTheDocument();
   expect(screen.queryByRole('group', { name: 'Уровень доступа' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Impersonate' })).not.toBeInTheDocument();
   expect(screen.queryByRole('button', { name: 'Добавить группу' })).not.toBeInTheDocument();
   expect(
     screen.queryByRole('button', { name: /^Действия с группой/ }),
@@ -1013,4 +1071,98 @@ test('an admin changes an access level', async () => {
     role: 'user',
   });
   expect(screen.getAllByText('anna · Пользователь').length).toBeGreaterThan(0);
+});
+
+
+test('an admin impersonates a user and comes back', async () => {
+  const admin = { ...PROFILE };
+  const profile = { ...admin };
+  route(
+    (url, init) => {
+      if (url === '/api/chats' || url === '/api/folders') return json([]);
+      if (url === '/api/users') {
+        return json([
+          { id: 'u1', externalId: 'a.morozova', displayName: 'Анна Морозова', role: 'admin' },
+          { id: 'u2', externalId: 'ivan', displayName: 'Иван Петров', role: 'user' },
+        ]);
+      }
+      if (url === '/api/groups') return json([]);
+      if (url === '/api/impersonation/u2' && init?.method === 'POST') {
+        Object.assign(profile, {
+          id: 'u2',
+          login: 'ivan',
+          displayName: 'Иван Петров',
+          role: 'user',
+          impersonating: { id: 'u2', login: 'ivan', displayName: 'Иван Петров' },
+        });
+        return json(null, 204);
+      }
+      if (url === '/api/impersonation' && init?.method === 'DELETE') {
+        Object.assign(profile, admin);
+        return json(null, 204);
+      }
+      throw new Error(`unexpected request ${url}`);
+    },
+    [],
+    profile,
+  );
+  render(<App />);
+
+  await openAdmin();
+  fireEvent.click(await screen.findByRole('button', { name: /Иван Петров/ }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Impersonate' }));
+
+  expect(
+    await screen.findByText("You're impersonating ivan"),
+  ).toBeInTheDocument();
+  expect(screen.queryByText('Пользователи и группы')).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Прекратить' }));
+  await waitFor(() =>
+    expect(screen.queryByText("You're impersonating ivan")).not.toBeInTheDocument(),
+  );
+
+  const methods = fetchMock.mock.calls
+    .filter(([url]) => String(url).startsWith('/api/impersonation'))
+    .map(([url, init]) => [String(url), (init as RequestInit | undefined)?.method]);
+  expect(methods).toEqual([
+    ['/api/impersonation/u2', 'POST'],
+    ['/api/impersonation', 'DELETE'],
+  ]);
+});
+
+test('a guest sees the impersonation banner and can stop it', async () => {
+  const admin = { ...PROFILE };
+  const profile = {
+    ...admin,
+    id: 'u3',
+    login: 'newbie',
+    displayName: 'Новичок',
+    role: 'guest',
+    impersonating: { id: 'u3', login: 'newbie', displayName: 'Новичок' },
+  };
+  route(
+    (url, init) => {
+      if (url === '/api/chats' || url === '/api/folders') return json([]);
+      if (url === '/api/impersonation' && init?.method === 'DELETE') {
+        Object.assign(profile, admin);
+        return json(null, 204);
+      }
+      throw new Error(`unexpected request ${url}`);
+    },
+    [],
+    profile,
+  );
+  render(<App />);
+
+  expect(await screen.findByText("You're impersonating newbie")).toBeInTheDocument();
+  expect(screen.getByText('Пока без доступа')).toBeInTheDocument();
+  expect(screen.queryByRole('heading', { name: 'Чем помочь сегодня?' })).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Прекратить' }));
+
+  expect(
+    await screen.findByRole('heading', { name: 'Чем помочь сегодня?' }),
+  ).toBeInTheDocument();
+  expect(screen.queryByText("You're impersonating newbie")).not.toBeInTheDocument();
 });

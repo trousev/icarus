@@ -7,7 +7,7 @@ import type { ChatSummary } from './bindings/ChatSummary';
 import type { GroupSummary } from './bindings/GroupSummary';
 import type { Profile } from './bindings/Profile';
 import type { UserSummary } from './bindings/UserSummary';
-import { t } from './i18n';
+import { tr } from './i18n';
 
 export type { ChatAttachment } from './bindings/ChatAttachment';
 export type { ChatDetail } from './bindings/ChatDetail';
@@ -16,6 +16,7 @@ export type { ChatMessage } from './bindings/ChatMessage';
 export type { ChatSummary } from './bindings/ChatSummary';
 export type { ChatTool } from './bindings/ChatTool';
 export type { GroupSummary } from './bindings/GroupSummary';
+export type { Impersonation } from './bindings/Impersonation';
 export type { Profile } from './bindings/Profile';
 export type { UserSummary } from './bindings/UserSummary';
 
@@ -71,6 +72,16 @@ export async function updateUserRole(id: string, role: string): Promise<UserSumm
   });
 }
 
+/// View the panel as another person; an administrator-only call.
+export async function startImpersonation(userId: string): Promise<void> {
+  await send(`/api/impersonation/${userId}`, { method: 'POST' });
+}
+
+/// Leave the impersonated person's view.
+export async function stopImpersonation(): Promise<void> {
+  await send('/api/impersonation', { method: 'DELETE' });
+}
+
 export async function listGroups(): Promise<GroupSummary[]> {
   return request<GroupSummary[]>('/api/groups');
 }
@@ -106,6 +117,15 @@ export async function removeGroupMember(groupId: string, userId: string): Promis
 /// The signed-in person: the account button and the settings screen.
 export async function getProfile(): Promise<Profile> {
   return request<Profile>('/api/profile');
+}
+
+/// Save the interface language. Only `ru` and `en` are supported.
+export async function updateProfile(changes: { uiLanguage: string }): Promise<Profile> {
+  return request<Profile>('/api/profile', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(changes),
+  });
 }
 
 /// Replace the avatar. The body is the image itself; its type goes into `Content-Type`.
@@ -166,7 +186,7 @@ export async function streamMessage(
     body: JSON.stringify({ text, attachmentIds }),
   });
   if (!response.ok) throw new Error(await errorMessage(response));
-  if (response.body === null) throw new Error(t('error.noStream'));
+  if (response.body === null) throw new Error(tr('the server did not return a response stream'));
 
   const reader = response.body.getReader();
   const decoder = new TextDecoder();

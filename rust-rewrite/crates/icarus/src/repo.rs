@@ -84,6 +84,21 @@ pub async fn set_user_avatar(
     user.update(db).await
 }
 
+/// Save the interface language chosen in the settings.
+pub async fn set_user_ui_language(
+    db: &DatabaseConnection,
+    user_id: Uuid,
+    language: &str,
+) -> Result<app_user::Model, DbErr> {
+    let mut user: app_user::ActiveModel = app_user::Entity::find_by_id(user_id)
+        .one(db)
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("app_user".to_owned()))?
+        .into();
+    user.ui_language = Set(language.to_owned());
+    user.update(db).await
+}
+
 /// Create a conversation. Messages are not written here — only the link between the owner and the pi session.
 pub async fn create_chat(
     db: &DatabaseConnection,
