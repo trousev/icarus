@@ -17,13 +17,15 @@ use async_trait::async_trait;
 use icarus::{
     config::Config,
     container::{ContainerRuntime, ContainerSpec},
+    entity::{ai_provider, app_user},
     http::AppState,
-    keys::Vault,
+    keys::{Actor, Feature, Owner, Vault},
     migration::Migrator,
     pi::Pi,
+    providers, repo,
     secrets::Secrets,
 };
-use sea_orm::{DatabaseConnection, DbErr};
+use sea_orm::{ActiveModelTrait, DatabaseConnection, DbErr, Set};
 use sea_orm_migration::MigratorTrait;
 use tokio::process::{Child, Command};
 use uuid::Uuid;
@@ -123,7 +125,12 @@ pub struct Fixture {
 
 impl Fixture {
     pub async fn new(pool: sqlx::PgPool) -> Self {
-        Self::with_env(pool, Vec::new()).await
+        Self::build(pool, Vec::new(), |_| {}, true).await
+    }
+
+    /// No provider and no keys: for the vault tests, which count rows themselves.
+    pub async fn bare(pool: sqlx::PgPool) -> Self {
+        Self::build(pool, Vec::new(), |_| {}, false).await
     }
 
     /// `env` — environment variables of the fake pi on top of `FAKE_PI_LOG`.
@@ -131,11 +138,20 @@ impl Fixture {
         Self::with_config(pool, env, |_| {}).await
     }
 
-    /// The same, but with a way to adjust the config (for example the provider key).
+    /// The same, but with a way to adjust the config (for example the dev user).
     pub async fn with_config(
         pool: sqlx::PgPool,
         env: Vec<(String, String)>,
         configure: impl FnOnce(&mut Config),
+    ) -> Self {
+        Self::build(pool, env, configure, true).await
+    }
+
+    async fn build(
+        pool: sqlx::PgPool,
+        env: Vec<(String, String)>,
+        configure: impl FnOnce(&mut Config),
+        seed: bool,
     ) -> Self {
         let db = migrate(pool).await.unwrap();
         let data_dir = std::env::temp_dir().join(format!("icarus-test-{}", Uuid::new_v4()));
@@ -147,11 +163,7 @@ impl Fixture {
             addr: String::new(),
             data_dir: data_dir.clone(),
             pi_image: "icarus-pi:test".to_owned(),
-            pi_provider: "deepseek".to_owned(),
-            pi_model: "deepseek-flash".to_owned(),
             pi_thinking: "off".to_owned(),
-            pi_api_key: None,
-            pi_api_key_env: "DEEPSEEK_API_KEY".to_owned(),
             api_key: None,
             panel_user_header: "Remote-User".to_owned(),
             panel_dev_user: Some("local".to_owned()),
@@ -160,9 +172,21 @@ impl Fixture {
         configure(&mut config);
 
         let runtime = Arc::new(FakeRuntime::new(FAKE_PI.into(), log.clone(), env));
-        let pi = Arc::new(Pi::new(&config, runtime.clone()));
         let secrets = Secrets::load_or_create(&data_dir).unwrap();
         let keys = Arc::new(Vault::new(db.clone(), secrets));
+        let pi = Arc::new(Pi::new(&config, runtime.clone(), keys.clone()));
+        // pi cannot start without a provider, so every test begins with one.
+        if seed {
+            add_provider(
+                &db,
+                &keys,
+                "deepseek",
+                "DeepSeek",
+                "https://api.deepseek.com",
+                &["deepseek-flash"],
+            )
+            .await;
+        }
         Self {
             state: AppState {
                 db: db.clone(),
@@ -175,6 +199,17 @@ impl Fixture {
             log,
             runtime,
         }
+    }
+
+    /// Add a provider with a test key and make it the one pi uses.
+    pub async fn add_provider(
+        &self,
+        kind: &str,
+        name: &str,
+        url: &str,
+        models: &[&str],
+    ) -> ai_provider::Model {
+        add_provider(&self.db, &self.state.keys, kind, name, url, models).await
     }
 
     /// The messages the fake pi received (one per turn).
@@ -196,4 +231,39 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.data_dir);
     }
+}
+
+/// A provider with a key in the vault, active after the call. The actor is the local
+/// administrator the test config signs in as.
+async fn add_provider(
+    db: &DatabaseConnection,
+    keys: &Vault,
+    kind: &str,
+    name: &str,
+    url: &str,
+    models: &[&str],
+) -> ai_provider::Model {
+    let admin = repo::find_or_create_user(db, "local", "local")
+        .await
+        .unwrap();
+    let mut row: app_user::ActiveModel = admin.into();
+    row.role = Set("admin".to_owned());
+    let admin = row.update(db).await.unwrap();
+
+    let slug = providers::slug(url).unwrap();
+    let models: Vec<String> = models.iter().map(|model| (*model).to_owned()).collect();
+    let provider = repo::create_provider(db, &slug, name, kind, url, &models)
+        .await
+        .unwrap();
+    keys.put(
+        Actor::Person(&admin),
+        Feature::AiProvider,
+        &slug,
+        Owner::System,
+        "sk-test",
+    )
+    .await
+    .unwrap();
+    repo::activate_provider(db, &provider).await.unwrap();
+    provider
 }

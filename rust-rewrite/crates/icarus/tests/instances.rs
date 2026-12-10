@@ -75,14 +75,21 @@ async fn instance_by_id(fixture: &Fixture, id: Uuid) -> pi_instance::Model {
 async fn service_setting_is_seeded_and_settings_are_loaded(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
 
-    assert_eq!(
-        service_setting::Entity::find()
-            .all(&fixture.db)
-            .await
-            .unwrap()
-            .len(),
-        4
-    );
+    let seeded: Vec<String> = service_setting::Entity::find()
+        .all(&fixture.db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.key)
+        .collect();
+    for key in [
+        repo::MAX_INSTANCES_KEY,
+        repo::MAX_PER_USER_KEY,
+        repo::IDLE_TIMEOUT_KEY,
+        repo::WATCHDOG_INTERVAL_KEY,
+    ] {
+        assert!(seeded.contains(&key.to_owned()), "no {key}: {seeded:?}");
+    }
     let settings = repo::settings(&fixture.db).await.unwrap();
     assert_eq!(settings.max_instances, 20);
     assert_eq!(settings.max_per_user, 10);
@@ -104,10 +111,8 @@ async fn service_setting_is_seeded_and_settings_are_loaded(pool: sqlx::PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn container_spec_is_hardened_and_mounts_chat_dirs(pool: sqlx::PgPool) {
-    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
-        config.pi_api_key = Some("sk-test".to_owned());
-    })
-    .await;
+    // The fixture starts with a DeepSeek provider whose key is "sk-test".
+    let fixture = Fixture::new(pool).await;
 
     let response = ask(&fixture, "conv-1", Some("alice"), "hello").await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -181,13 +186,16 @@ async fn container_spec_is_hardened_and_mounts_chat_dirs(pool: sqlx::PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn deepinfra_models_json_describes_custom_provider(pool: sqlx::PgPool) {
-    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
-        config.pi_provider = "deepinfra".to_owned();
-        config.pi_model = "deepseek-ai/DeepSeek-V4.1-Flash".to_owned();
-        config.pi_api_key_env = "DEEPINFRA_API_KEY".to_owned();
-        config.pi_api_key = Some("sk-test".to_owned());
-    })
-    .await;
+    let fixture = Fixture::new(pool).await;
+    // DeepInfra is not in pi's catalog: the service describes it in models.json.
+    fixture
+        .add_provider(
+            "deepinfra",
+            "DeepInfra",
+            "https://api.deepinfra.com/v1/openai",
+            &["deepseek-ai/DeepSeek-V4.1-Flash"],
+        )
+        .await;
 
     let response = ask(&fixture, "conv-1", Some("alice"), "hello").await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -198,15 +206,20 @@ async fn deepinfra_models_json_describes_custom_provider(pool: sqlx::PgPool) {
     assert_eq!(spec.agent, dir.join("agent"));
     assert!(
         spec.env
-            .contains(&("DEEPINFRA_API_KEY".to_owned(), "sk-test".to_owned()))
+            .contains(&("ICARUS_PROVIDER_KEY".to_owned(), "sk-test".to_owned()))
+    );
+    let args = spec.docker_args().join(" ");
+    assert!(
+        args.contains("--provider apideepinfracomv1openai"),
+        "a provider pi does not know is addressed by its slug: {args}"
     );
 
     let raw = std::fs::read_to_string(dir.join("agent/models.json")).unwrap();
     let file: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    let provider = &file["providers"]["deepinfra"];
+    let provider = &file["providers"]["apideepinfracomv1openai"];
     assert_eq!(provider["baseUrl"], "https://api.deepinfra.com/v1/openai");
     assert_eq!(provider["api"], "openai-completions");
-    assert_eq!(provider["apiKey"], "$DEEPINFRA_API_KEY");
+    assert_eq!(provider["apiKey"], "$ICARUS_PROVIDER_KEY");
     assert_eq!(provider["compat"]["supportsDeveloperRole"], false);
     assert_eq!(provider["compat"]["thinkingFormat"], "openai");
 
@@ -483,7 +496,11 @@ impl ContainerRuntime for BrokenRuntime {
 async fn unavailable_runtime_is_503(pool: sqlx::PgPool) {
     let mut fixture = Fixture::new(pool).await;
     let config = fixture.state.config.clone();
-    fixture.state.pi = Arc::new(Pi::new(&config, Arc::new(BrokenRuntime)));
+    fixture.state.pi = Arc::new(Pi::new(
+        &config,
+        Arc::new(BrokenRuntime),
+        fixture.state.keys.clone(),
+    ));
 
     let response = ask(&fixture, "conv-1", None, "hello").await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -500,4 +517,40 @@ async fn unavailable_runtime_is_503(pool: sqlx::PgPool) {
         fixture.prompts().is_empty(),
         "there must be no host run of pi"
     );
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_custom_provider_is_described_with_its_own_url(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture
+        .add_provider(
+            "custom",
+            "Local",
+            "http://127.0.0.1:9999/v1",
+            &["llama-3.1-70b"],
+        )
+        .await;
+
+    let response = ask(&fixture, "conv-1", Some("alice"), "hello").await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let chat = chat(&fixture, "conv-1").await;
+    let dir = fixture.chat_dir(chat.id);
+    let spec = &fixture.runtime.specs()[0];
+    assert!(
+        spec.env
+            .contains(&("ICARUS_PROVIDER_KEY".to_owned(), "sk-test".to_owned()))
+    );
+    let args = spec.docker_args().join(" ");
+    assert!(args.contains("--provider 1270019999v1"), "{args}");
+    assert!(args.contains("--model llama-3.1-70b"), "{args}");
+
+    let raw = std::fs::read_to_string(dir.join("agent/models.json")).unwrap();
+    let file: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let provider = &file["providers"]["1270019999v1"];
+    assert_eq!(provider["baseUrl"], "http://127.0.0.1:9999/v1");
+    assert_eq!(provider["apiKey"], "$ICARUS_PROVIDER_KEY");
+    assert!(provider["compat"].is_null(), "compat is DeepInfra's");
+    assert_eq!(provider["models"][0]["id"], "llama-3.1-70b");
+    assert_eq!(provider["models"][0]["reasoning"], false);
 }

@@ -151,3 +151,24 @@ pub struct Profile {
     /// Set while an administrator views the panel as this person; the panel shows the banner.
     pub impersonating: Option<Impersonation>,
 }
+
+/// An AI provider the panel manages: the address pi may talk to and the models it may use.
+/// The key never leaves the service — only its last four characters do.
+#[derive(Debug, Serialize, TS)]
+#[ts(export, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderSummary {
+    /// The provider's address inside the service: derived from the URL once, never changed.
+    pub slug: String,
+    pub name: String,
+    /// pi's provider id or `custom`.
+    pub kind: String,
+    pub url: String,
+    pub models: Vec<String>,
+    /// The last four characters of the stored key; `None` when the provider has no key.
+    pub key_hint: Option<String>,
+    /// pi talks to this provider now.
+    pub active: bool,
+    /// The model pi uses from this provider; only for the active one.
+    pub model: Option<String>,
+}

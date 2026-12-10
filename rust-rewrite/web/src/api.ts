@@ -6,6 +6,7 @@ import type { ChatFolder } from './bindings/ChatFolder';
 import type { ChatSummary } from './bindings/ChatSummary';
 import type { GroupSummary } from './bindings/GroupSummary';
 import type { Profile } from './bindings/Profile';
+import type { ProviderSummary } from './bindings/ProviderSummary';
 import type { UserSummary } from './bindings/UserSummary';
 import { tr } from './i18n';
 
@@ -18,6 +19,7 @@ export type { ChatTool } from './bindings/ChatTool';
 export type { GroupSummary } from './bindings/GroupSummary';
 export type { Impersonation } from './bindings/Impersonation';
 export type { Profile } from './bindings/Profile';
+export type { ProviderSummary } from './bindings/ProviderSummary';
 export type { UserSummary } from './bindings/UserSummary';
 
 export async function listChats(): Promise<ChatSummary[]> {
@@ -231,4 +233,45 @@ async function errorMessage(response: Response): Promise<string> {
   } catch {
     return response.statusText;
   }
+}
+
+/// An AI provider as the panel sends it. The key is only written, never read back.
+export type ProviderInput = {
+  kind: string;
+  name: string;
+  url: string;
+  key: string;
+  models: string[];
+};
+
+export async function listProviders(): Promise<ProviderSummary[]> {
+  return request<ProviderSummary[]>('/api/providers');
+}
+
+export async function createProvider(input: ProviderInput): Promise<ProviderSummary> {
+  return request<ProviderSummary>('/api/providers', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+}
+
+/// Edit a provider. Without `key` the stored one stays.
+export async function updateProvider(
+  slug: string,
+  changes: Omit<Partial<ProviderInput>, 'key'> & { key?: string },
+): Promise<ProviderSummary> {
+  return request<ProviderSummary>(`/api/providers/${slug}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(changes),
+  });
+}
+
+export async function activateProvider(slug: string): Promise<ProviderSummary> {
+  return request<ProviderSummary>(`/api/providers/${slug}/activate`, { method: 'POST' });
+}
+
+export async function deleteProvider(slug: string): Promise<void> {
+  return send(`/api/providers/${slug}`, { method: 'DELETE' });
 }

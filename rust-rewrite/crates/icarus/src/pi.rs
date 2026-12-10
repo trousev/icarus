@@ -39,23 +39,17 @@ use crate::{
     config::Config,
     container::{CONTAINER_PREFIX, ContainerRuntime, ContainerSpec, EXTENSION_PATH},
     entity::{chat, pi_instance},
-    repo,
+    keys::{Actor, Feature, Module, Owner, Secret, Vault},
+    providers, repo,
 };
-
-/// DeepInfra is an OpenAI-compatible host that pi's catalog does not have. Its description
-/// goes into `models.json` inside the container (as in the old Icarus).
-const DEEPINFRA_BASE_URL: &str = "https://api.deepinfra.com/v1/openai";
 
 pub struct Pi {
     runtime: Arc<dyn ContainerRuntime>,
     image: String,
     data_dir: PathBuf,
-    provider: String,
-    model: String,
     thinking: String,
-    /// The provider key goes into the container as `api_key_env`; it never reaches the logs.
-    api_key: Option<String>,
-    api_key_env: String,
+    /// Provider keys: a container gets one at start, sealed until that moment.
+    keys: Arc<Vault>,
     /// Per-conversation lock: while a turn runs, a second request does not start pi.
     turns: Mutex<HashMap<Uuid, Arc<Mutex<()>>>>,
     sessions: Mutex<HashMap<Uuid, Arc<PiSession>>>,
@@ -127,28 +121,17 @@ pub struct PiSession {
 }
 
 impl Pi {
-    pub fn new(config: &Config, runtime: Arc<dyn ContainerRuntime>) -> Self {
+    pub fn new(config: &Config, runtime: Arc<dyn ContainerRuntime>, keys: Arc<Vault>) -> Self {
         Self {
             runtime,
             image: config.pi_image.clone(),
             data_dir: config.data_dir.clone(),
-            provider: config.pi_provider.clone(),
-            model: config.pi_model.clone(),
             thinking: config.pi_thinking.clone(),
-            api_key: config.pi_api_key.clone(),
-            api_key_env: config.pi_api_key_env.clone(),
+            keys,
             turns: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             lifecycle: Mutex::new(()),
         }
-    }
-
-    pub fn model(&self) -> &str {
-        &self.model
-    }
-
-    pub fn provider(&self) -> &str {
-        &self.provider
     }
 
     /// Take the conversation for a turn. `None` means a turn is already running and the caller answers 409.
@@ -330,6 +313,23 @@ impl Pi {
         db: &DatabaseConnection,
         chat: &chat::Model,
     ) -> anyhow::Result<Arc<PiSession>> {
+        let active = repo::active_provider(db).await?.ok_or_else(|| {
+            anyhow::anyhow!("no AI provider is configured: add one on the Providers screen")
+        })?;
+        let reason = format!("start pi for chat {}", chat.id);
+        let key = self
+            .keys
+            .read(
+                Actor::Service,
+                Feature::AiProvider,
+                &active.provider.slug,
+                Owner::System,
+                Module::Pi,
+                &reason,
+            )
+            .await
+            .with_context(|| format!("provider {}", active.provider.slug))?;
+
         let dir = self.data_dir.join("chats").join(chat.id.to_string());
         let sessions = dir.join("sessions");
         let workspace = dir.join("workspace");
@@ -345,18 +345,24 @@ impl Pi {
         let history = sessions.join("history.json");
         let _ = tokio::fs::remove_file(&history).await;
 
-        // pi's agent directory: models.json for DeepInfra and the rest of the container config.
+        // pi's agent directory: models.json for a provider pi does not know, and the
+        // rest of the container config.
         let agent = dir.join("agent");
         tokio::fs::create_dir_all(&agent)
             .await
             .with_context(|| format!("pi configuration directory {}", agent.display()))?;
-        self.write_models_json(&agent).await?;
+        write_models_json(&agent, &active).await?;
 
         let restart = Uuid::new_v4().simple().to_string();
         let name = format!("{CONTAINER_PREFIX}{}-{}", chat.id, &restart[..8]);
         let instance =
             repo::start_instance(db, chat.id, chat.owner_id, &name, &chat.pi_session_id).await?;
-        let spec = self.spec(chat, name, &workspace, &sessions, &agent);
+        let dirs = ChatDirs {
+            workspace: &workspace,
+            sessions: &sessions,
+            agent: &agent,
+        };
+        let spec = self.spec(chat, name, &dirs, &active, &key);
         let child = match self.runtime.run(&spec).await {
             Ok(child) => child,
             Err(error) => {
@@ -367,49 +373,39 @@ impl Pi {
         PiSession::start(chat.id, instance.id, history, child)
     }
 
-    /// A custom provider pi does not know. DeepInfra is described in models.json;
-    /// a built-in provider must have no such file, otherwise it outlives a model change.
-    async fn write_models_json(&self, agent: &Path) -> anyhow::Result<()> {
-        let path = agent.join("models.json");
-        if self.provider == "deepinfra" {
-            tokio::fs::write(&path, deepinfra_models_json(&self.model, &self.api_key_env))
-                .await
-                .with_context(|| format!("models.json for {}", path.display()))?;
-        } else {
-            let _ = tokio::fs::remove_file(&path).await;
-        }
-        Ok(())
-    }
-
     /// Everything that separates pi from the project: read-only workspace, writable sessions,
     /// an agent directory with models.json, no MCP/skills/context files and no `~/.pi` from the host.
     fn spec(
         &self,
         chat: &chat::Model,
         name: String,
-        workspace: &Path,
-        sessions: &Path,
-        agent: &Path,
+        dirs: &ChatDirs<'_>,
+        active: &repo::ActiveProvider,
+        key: &Secret,
     ) -> ContainerSpec {
-        let mut env = vec![
+        let env = vec![
             (
                 "ICARUS_HISTORY_PATH".to_owned(),
                 "/sessions/history.json".to_owned(),
             ),
             ("PI_CODING_AGENT_DIR".to_owned(), "/agent".to_owned()),
+            (
+                providers::key_env(&active.provider.kind).to_owned(),
+                key.expose().to_owned(),
+            ),
         ];
-        if let Some(key) = &self.api_key {
-            env.push((self.api_key_env.clone(), key.clone()));
-        }
 
         let mut args = ["--mode", "rpc"].map(str::to_owned).to_vec();
         for (flag, value) in [
-            ("--provider", &self.provider),
-            ("--model", &self.model),
-            ("--thinking", &self.thinking),
+            (
+                "--provider",
+                providers::pi_id(&active.provider.kind, &active.provider.slug),
+            ),
+            ("--model", active.model.as_str()),
+            ("--thinking", self.thinking.as_str()),
         ] {
             args.push(flag.to_owned());
-            args.push(value.clone());
+            args.push(value.to_owned());
         }
         args.extend(["--session-dir", "/sessions", "--session-id"].map(str::to_owned));
         args.push(chat.pi_session_id.clone());
@@ -429,13 +425,20 @@ impl Pi {
         ContainerSpec {
             name,
             image: self.image.clone(),
-            workspace: workspace.to_path_buf(),
-            sessions: sessions.to_path_buf(),
-            agent: agent.to_path_buf(),
+            workspace: dirs.workspace.to_path_buf(),
+            sessions: dirs.sessions.to_path_buf(),
+            agent: dirs.agent.to_path_buf(),
             env,
             args,
         }
     }
+}
+
+/// Where a chat's container keeps its files on the host.
+struct ChatDirs<'a> {
+    workspace: &'a Path,
+    sessions: &'a Path,
+    agent: &'a Path,
 }
 
 /// Background task: every `pi.watchdog_interval_seconds` (re-read on each tick)
@@ -668,25 +671,67 @@ async fn write_json(stdin: &mut ChildStdin, value: Value) -> anyhow::Result<()> 
     Ok(())
 }
 
-/// The DeepInfra description for `models.json`. The catalog follows the old Icarus: metadata
-/// for known models, cautious defaults for an unknown one (text, no reasoning).
-fn deepinfra_models_json(model: &str, key_env: &str) -> String {
-    let provider = json!({
-        "name": "DeepInfra",
-        "baseUrl": DEEPINFRA_BASE_URL,
+/// A provider pi's catalog does not have: the service describes it itself. A built-in
+/// provider gets no such file, otherwise it outlives a change of the provider.
+async fn write_models_json(agent: &Path, active: &repo::ActiveProvider) -> anyhow::Result<()> {
+    let path = agent.join("models.json");
+    if providers::is_builtin(&active.provider.kind) {
+        let _ = tokio::fs::remove_file(&path).await;
+        return Ok(());
+    }
+    tokio::fs::write(&path, provider_models_json(active))
+        .await
+        .with_context(|| format!("models.json for {}", path.display()))
+}
+
+/// The `models.json` description of an OpenAI-compatible host pi does not know.
+fn provider_models_json(active: &repo::ActiveProvider) -> String {
+    let provider = &active.provider;
+    let models: Vec<Value> = provider
+        .models()
+        .iter()
+        .map(|model| model_entry(&provider.kind, model))
+        .collect();
+    let mut entry = json!({
+        "name": provider.name,
+        "baseUrl": provider.base_url,
         "api": "openai-completions",
-        "apiKey": format!("${key_env}"),
-        "compat": {
+        "apiKey": format!("${}", providers::key_env(&provider.kind)),
+        "models": models,
+    });
+    if provider.kind == "deepinfra" {
+        entry["compat"] = json!({
             // DeepSeek on DeepInfra does not accept the developer role.
             "supportsDeveloperRole": false,
             // DeepInfra knows reasoning_effort, but not thinking:{type} from the DeepSeek API.
             "thinkingFormat": "openai",
             "supportsReasoningEffort": true
-        },
-        "models": [deepinfra_model(model)]
-    });
-    let file = json!({ "providers": { "deepinfra": provider } });
+        });
+    }
+    let mut providers_map = serde_json::Map::new();
+    providers_map.insert(
+        providers::pi_id(&provider.kind, &provider.slug).to_owned(),
+        entry,
+    );
+    let file = json!({ "providers": providers_map });
     serde_json::to_string_pretty(&file).unwrap_or_default() + "\n"
+}
+
+/// Metadata of one model: DeepInfra's catalog for DeepInfra, cautious defaults for a
+/// custom host (text, no reasoning, 128k context).
+fn model_entry(kind: &str, id: &str) -> Value {
+    if kind == "deepinfra" {
+        deepinfra_model(id)
+    } else {
+        json!({
+            "id": id,
+            "name": id,
+            "reasoning": false,
+            "input": ["text"],
+            "contextWindow": 131_072,
+            "maxTokens": 16_384,
+        })
+    }
 }
 
 /// Metadata of one DeepInfra model: prices and limits from their pages, for an unknown one

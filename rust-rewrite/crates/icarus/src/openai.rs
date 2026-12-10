@@ -57,10 +57,14 @@ pub async fn chat_completions(
         .session(&state.db, &chat)
         .await
         .map_err(ApiError::pi_unavailable)?;
-    let model = request
-        .model
-        .clone()
-        .unwrap_or_else(|| state.pi.model().to_owned());
+    let model = match request.model.clone() {
+        Some(model) => model,
+        None => repo::active_provider(&state.db)
+            .await
+            .map_err(ApiError::db)?
+            .map(|active| active.model)
+            .unwrap_or_default(),
+    };
 
     if request.stream {
         return Ok(stream(state, session, prompt, model, turn));
@@ -84,15 +88,25 @@ pub async fn models(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     authorize(&state, &headers)?;
-    Ok(Json(json!({
-        "object": "list",
-        "data": [{
-            "id": state.pi.model(),
-            "object": "model",
-            "created": created(),
-            "owned_by": state.pi.provider(),
-        }],
-    })))
+    let active = repo::active_provider(&state.db)
+        .await
+        .map_err(ApiError::db)?;
+    let (models, owner) = match &active {
+        Some(active) => (active.provider.models(), active.provider.slug.clone()),
+        None => (Vec::new(), String::new()),
+    };
+    let data: Vec<Value> = models
+        .iter()
+        .map(|model| {
+            json!({
+                "id": model,
+                "object": "model",
+                "created": created(),
+                "owned_by": owner,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "object": "list", "data": data })))
 }
 
 /// SSE: the role, `text_delta` deltas from pi, the final chunk with `finish_reason: "stop"` and usage.

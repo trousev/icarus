@@ -202,6 +202,7 @@ async fn history_snapshot_matches_pi_and_grows_on_next_turn(pool: sqlx::PgPool) 
         assert_eq!(&row.payload, message);
     }
 
+    let users = app_user::Entity::find().count(&fixture.db).await.unwrap();
     let second = send(
         fixture.state.clone(),
         post(Some("conv-1"), completion(false, only_user("second"))),
@@ -233,7 +234,8 @@ async fn history_snapshot_matches_pi_and_grows_on_next_turn(pool: sqlx::PgPool) 
 
     assert_eq!(
         app_user::Entity::find().count(&fixture.db).await.unwrap(),
-        1
+        users,
+        "a second turn creates no new person"
     );
     assert_eq!(chat::Entity::find().count(&fixture.db).await.unwrap(), 1);
 }
@@ -306,7 +308,7 @@ async fn models_lists_configured_model(pool: sqlx::PgPool) {
     assert_eq!(body["object"], "list");
     assert_eq!(body["data"][0]["id"], "deepseek-flash");
     assert_eq!(body["data"][0]["object"], "model");
-    assert_eq!(body["data"][0]["owned_by"], "deepseek");
+    assert_eq!(body["data"][0]["owned_by"], "apideepseekcom");
 }
 
 #[sqlx::test(migrations = false)]

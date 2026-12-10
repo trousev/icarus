@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import App from './App';
+import type { ProviderSummary } from './api';
 import { setLocale } from './i18n';
 
 // jsdom does not bring fetch: the tests set up the network themselves.
@@ -1165,4 +1166,138 @@ test('a guest sees the impersonation banner and can stop it', async () => {
     await screen.findByRole('heading', { name: 'Чем помочь сегодня?' }),
   ).toBeInTheDocument();
   expect(screen.queryByText("You're impersonating newbie")).not.toBeInTheDocument();
+});
+
+async function openProviders(): Promise<void> {
+  fireEvent.click(await screen.findByRole('button', { name: /Локальный профиль/ }));
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Возможности ИИ' }));
+}
+
+const DEEPSEEK: ProviderSummary = {
+  slug: 'apideepseekcom',
+  name: 'DeepSeek',
+  kind: 'deepseek',
+  url: 'https://api.deepseek.com',
+  models: ['deepseek-flash'],
+  keyHint: 'test',
+  active: true,
+  model: 'deepseek-flash',
+};
+
+const OPENAI: ProviderSummary = {
+  slug: 'apiopenaicomv1',
+  name: 'OpenAI',
+  kind: 'openai',
+  url: 'https://api.openai.com/v1',
+  models: ['gpt-4o'],
+  keyHint: '1234',
+  active: false,
+  model: null,
+};
+
+test('opens the providers screen with the connected provider', async () => {
+  route((url) => {
+    if (url === '/api/chats') return json([]);
+    if (url === '/api/providers') return json([DEEPSEEK]);
+    throw new Error(`unexpected request ${url}`);
+  });
+  render(<App />);
+
+  await screen.findByRole('heading', { name: 'Чем помочь сегодня?' });
+  await openProviders();
+
+  expect(await screen.findByRole('heading', { name: 'Провайдеры' })).toBeInTheDocument();
+  expect(screen.getByText('DeepSeek')).toBeInTheDocument();
+  expect(screen.getByText('используется')).toBeInTheDocument();
+  expect(screen.getByText('deepseek-flash · •••• test')).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'К чатам' })).toBeInTheDocument();
+  expect(screen.queryByText('Недавние')).not.toBeInTheDocument();
+});
+
+test('adds a provider with a key and a model', async () => {
+  const providers: ProviderSummary[] = [DEEPSEEK];
+  route((url, init) => {
+    if (url === '/api/chats') return json([]);
+    if (url === '/api/providers' && init?.method === 'POST') {
+      const body = JSON.parse(String(init.body)) as {
+        kind: string;
+        name: string;
+        url: string;
+        models: string[];
+      };
+      providers.push({
+        slug: 'apiopenaicomv1',
+        name: body.name,
+        kind: body.kind,
+        url: body.url,
+        models: body.models,
+        keyHint: '1234',
+        active: false,
+        model: null,
+      });
+      return json(providers[1], 201);
+    }
+    if (url === '/api/providers') return json(providers);
+    throw new Error(`unexpected request ${url}`);
+  });
+  render(<App />);
+
+  await screen.findByRole('heading', { name: 'Чем помочь сегодня?' });
+  await openProviders();
+  fireEvent.click(await screen.findByRole('button', { name: 'Добавить провайдера' }));
+
+  const save = screen.getByRole('button', { name: 'Сохранить' });
+  expect(save).toBeDisabled();
+
+  fireEvent.change(screen.getByPlaceholderText('Вставьте ключ'), {
+    target: { value: 'sk-openai-1234' },
+  });
+  expect(screen.getByText('Выберите хотя бы одну модель.')).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('checkbox', { name: 'gpt-4o' }));
+  expect(screen.getByText('Можно сохранять.')).toBeInTheDocument();
+  expect(save).toBeEnabled();
+
+  fireEvent.click(save);
+
+  expect(await screen.findByText('gpt-4o · •••• 1234')).toBeInTheDocument();
+  expect(screen.getByText('OpenAI')).toBeInTheDocument();
+  const created = fetchMock.mock.calls.find(
+    ([url, init]) =>
+      String(url) === '/api/providers' &&
+      (init as RequestInit | undefined)?.method === 'POST',
+  );
+  expect(JSON.parse(String((created?.[1] as RequestInit | undefined)?.body))).toEqual({
+    kind: 'openai',
+    name: 'OpenAI',
+    url: 'https://api.openai.com/v1',
+    key: 'sk-openai-1234',
+    models: ['gpt-4o'],
+  });
+});
+
+test('switches the provider pi uses', async () => {
+  const providers = [DEEPSEEK, OPENAI];
+  route((url) => {
+    if (url === '/api/chats') return json([]);
+    if (url === '/api/providers/apiopenaicomv1/activate') {
+      providers[0] = { ...DEEPSEEK, active: false, model: null };
+      providers[1] = { ...OPENAI, active: true, model: 'gpt-4o' };
+      return json(providers[1]);
+    }
+    if (url === '/api/providers') return json(providers);
+    throw new Error(`unexpected request ${url}`);
+  });
+  render(<App />);
+
+  await screen.findByRole('heading', { name: 'Чем помочь сегодня?' });
+  await openProviders();
+
+  fireEvent.click(await screen.findByRole('button', { name: 'Использовать OpenAI для чатов' }));
+  await waitFor(() =>
+    expect(
+      screen.getByRole('button', { name: 'Использовать DeepSeek для чатов' }),
+    ).toBeInTheDocument(),
+  );
+  expect(screen.queryByRole('button', { name: 'Использовать OpenAI для чатов' })).not.toBeInTheDocument();
 });
