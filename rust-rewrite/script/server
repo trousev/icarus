@@ -165,7 +165,7 @@ else
 fi
 
 # --- pi ------------------------------------------------------------------------
-# Every conversation lives in its own container from this image (the version comes from pi.version).
+# Every conversation lives in its own container from this image (tagged with the product version).
 # The default provider is DeepInfra (as in the old Icarus), the key is DEEPINFRA_API_KEY.
 # ICARUS_PI_API_KEY is the general override; without a key pi cannot call the provider,
 # so we warn honestly instead of failing.
@@ -188,7 +188,7 @@ say 'building the panel'
 ./script/panel "${PANEL_ARGS[@]}"
 
 say 'building the service'
-cargo build --package icarus
+ICARUS_VERSION="$(./script/version)" cargo build --package icarus
 
 # The local run goes with config.development.yaml: the panel opens as
 # panel.devUser because there is no SSO proxy in front of it. A custom file — via ICARUS_CONFIG.

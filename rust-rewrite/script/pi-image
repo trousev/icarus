@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Builds the pi image of the version from pi.version and prints its tag.
+# Builds the pi image for the current product version and prints its tag.
 #
 #   ./script/pi-image           # idempotent: does not rebuild an existing image
 #   ./script/pi-image --force   # rebuild
 #   PI_IMAGE="$(./script/pi-image)"
 #
+# The tag is the product version (./script/version), not the pi version: the image rolls
+# together with the service. pi itself is pinned by pi.version and the committed lockfile.
 # On stdout only the tag: it is handy for ICARUS_PI_IMAGE. Progress goes to stderr.
 set -euo pipefail
 
@@ -22,9 +24,16 @@ for arg in "$@"; do
   esac
 done
 
-VERSION="$(tr -d '[:space:]' <pi.version)"
-[ -n "$VERSION" ] || die 'pi.version is empty'
-IMAGE="icarus-pi:$VERSION"
+PI_VERSION="$(tr -d '[:space:]' <pi.version)"
+[ -n "$PI_VERSION" ] || die 'pi.version is empty'
+command -v python3 >/dev/null 2>&1 || die 'python3 not found: it reads the lockfile version'
+
+LOCKED="$(python3 -c 'import json; print(json.load(open("docker/pi/package.json"))["dependencies"]["@earendil-works/pi-coding-agent"])')"
+[ "$LOCKED" = "$PI_VERSION" ] \
+  || die "docker/pi/package.json pins $LOCKED, pi.version is $PI_VERSION: update the lockfile"
+
+PRODUCT_VERSION="$("$ROOT/script/version")"
+IMAGE="icarus-pi:$PRODUCT_VERSION"
 
 command -v docker >/dev/null 2>&1 || die 'docker not found'
 docker info >/dev/null 2>&1 || die 'docker is not responding — start the daemon'
@@ -35,10 +44,11 @@ if [ "$FORCE" = 0 ] && docker image inspect "$IMAGE" >/dev/null 2>&1; then
   exit 0
 fi
 
-say "building $IMAGE (pi $VERSION)"
+say "building $IMAGE (pi $PI_VERSION)"
 docker build \
   --file docker/pi/Dockerfile \
-  --build-arg "PI_VERSION=$VERSION" \
+  --build-arg "PI_VERSION=$PI_VERSION" \
+  --build-arg "PRODUCT_VERSION=$PRODUCT_VERSION" \
   --tag "$IMAGE" \
   . >&2
 say "done: $IMAGE"

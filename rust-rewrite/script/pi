@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Installs the pinned pi version (pi.version) into target/pi — that is a build step,
-# we do not put pi into the repository.
+# Installs the pinned pi tree (pi.version + docker/pi/package-lock.json) into target/pi —
+# that is a build step, we do not put pi into the repository.
 #
 #   ./script/pi           # install (idempotent) and print the binary path
 #   PI_BIN="$(./script/pi)"
@@ -28,11 +28,16 @@ node -e 'const [maj, min] = process.versions.node.split(".").map(Number);
     process.exit(1);
   }' || exit 1
 
+LOCKED="$(node -p "require('./docker/pi/package.json').dependencies['$PACKAGE']")"
+[ "$LOCKED" = "$VERSION" ] || die "docker/pi/package.json pins $LOCKED, pi.version is $VERSION: update the lockfile"
+LOCK_HASH="$(cat pi.version docker/pi/package.json docker/pi/package-lock.json | sha256sum | cut -d' ' -f1)"
+MARKER="$ROOT/target/pi.lock"
+
 installed() {
   node -p "require('$PREFIX/node_modules/$PACKAGE/package.json').version" 2>/dev/null || true
 }
 
-if [ -x "$BIN" ] && [ "$(installed)" = "$VERSION" ]; then
+if [ -x "$BIN" ] && [ "$(installed)" = "$VERSION" ] && [ "$(cat "$MARKER" 2>/dev/null)" = "$LOCK_HASH" ]; then
   say "pi $VERSION is already installed: $BIN"
   printf '%s\n' "$BIN"
   exit 0
@@ -41,10 +46,11 @@ fi
 command -v npm >/dev/null 2>&1 || die 'npm not found: pi is installed from npm'
 say "installing $PACKAGE@$VERSION into $PREFIX"
 mkdir -p "$PREFIX"
-npm install --prefix "$PREFIX" --no-save --ignore-scripts --no-audit --no-fund --loglevel=error \
-  "$PACKAGE@$VERSION" >&2
+cp docker/pi/package.json docker/pi/package-lock.json "$PREFIX/"
+npm ci --prefix "$PREFIX" --ignore-scripts --omit=dev --no-audit --no-fund --loglevel=error >&2
 
 [ "$(installed)" = "$VERSION" ] || die "the wrong version was installed: $(installed), $VERSION is required"
 [ -x "$BIN" ] || die "no binary at $BIN"
+printf '%s\n' "$LOCK_HASH" >"$MARKER"
 say "pi $VERSION is ready: $BIN"
 printf '%s\n' "$BIN"
