@@ -332,12 +332,15 @@ impl Pi {
 
         let dir = self.data_dir.join("chats").join(chat.id.to_string());
         let sessions = dir.join("sessions");
-        let workspace = dir.join("workspace");
+        // One workspace per person: the files a chat writes stay for the owner's other chats.
+        let workspace = self
+            .data_dir
+            .join("users")
+            .join(chat.owner_id.to_string())
+            .join("workspace");
         tokio::fs::create_dir_all(&sessions)
             .await
             .with_context(|| format!("session directory {}", sessions.display()))?;
-        // pi must see an empty folder in /workspace: we clean the leftovers of previous runs.
-        let _ = tokio::fs::remove_dir_all(&workspace).await;
         tokio::fs::create_dir_all(&workspace)
             .await
             .with_context(|| format!("workspace {}", workspace.display()))?;
@@ -373,7 +376,7 @@ impl Pi {
         PiSession::start(chat.id, instance.id, history, child)
     }
 
-    /// Everything that separates pi from the project: read-only workspace, writable sessions,
+    /// Everything that separates pi from the project: the owner's writable workspace, sessions,
     /// an agent directory with models.json, no MCP/skills/context files and no `~/.pi` from the host.
     fn spec(
         &self,
@@ -434,7 +437,7 @@ impl Pi {
     }
 }
 
-/// Where a chat's container keeps its files on the host.
+/// Where a chat's container keeps its files on the host. The workspace belongs to the person.
 struct ChatDirs<'a> {
     workspace: &'a Path,
     sessions: &'a Path,

@@ -125,7 +125,7 @@ async fn container_spec_is_hardened_and_mounts_chat_dirs(pool: sqlx::PgPool) {
 
     assert!(spec.name.starts_with("icarus-pi-"), "{}", spec.name);
     assert_eq!(spec.image, "icarus-pi:test");
-    assert_eq!(spec.workspace, dir.join("workspace"));
+    assert_eq!(spec.workspace, fixture.user_workspace(chat.owner_id));
     assert_eq!(spec.sessions, dir.join("sessions"));
     assert_eq!(spec.agent, dir.join("agent"));
     assert_eq!(
@@ -156,8 +156,8 @@ async fn container_spec_is_hardened_and_mounts_chat_dirs(pool: sqlx::PgPool) {
     }
     assert!(
         args.contains(&format!(
-            "-v {}:/workspace:ro",
-            dir.join("workspace").display()
+            "-v {}:/workspace:rw",
+            fixture.user_workspace(chat.owner_id).display()
         )),
         "{args}"
     );
@@ -435,20 +435,20 @@ async fn watchdog_keeps_instances_at_limit_and_evicts_above_it(pool: sqlx::PgPoo
 }
 
 #[sqlx::test(migrations = false)]
-async fn workspace_is_emptied_before_container_start(pool: sqlx::PgPool) {
+async fn workspace_belongs_to_the_owner_and_keeps_files(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
-    // The previous run left a file in the workspace.
+    // The previous run left a file in the person's workspace.
     let user = repo::find_or_create_user(&fixture.db, "alice", "Alice")
         .await
         .unwrap();
     let chat = repo::create_chat(&fixture.db, user.id, "conv-1", "pi-1", None)
         .await
         .unwrap();
-    let workspace = fixture.chat_dir(chat.id).join("workspace");
+    let workspace = fixture.user_workspace(user.id);
     std::fs::create_dir_all(&workspace).unwrap();
     std::fs::write(
         workspace.join("leftover.txt"),
-        "a leftover from the previous run",
+        "a file from the previous run",
     )
     .unwrap();
 
@@ -458,9 +458,19 @@ async fn workspace_is_emptied_before_container_start(pool: sqlx::PgPool) {
     );
 
     assert!(
-        std::fs::read_dir(&workspace).unwrap().next().is_none(),
-        "an empty directory must be mounted into /workspace"
+        workspace.join("leftover.txt").exists(),
+        "the workspace is not cleaned between runs"
     );
+    assert_eq!(fixture.runtime.specs()[0].workspace, workspace);
+
+    // Another chat of the same person works in the same folder.
+    assert_eq!(
+        ask(&fixture, "conv-2", Some("alice"), "hello")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(fixture.runtime.specs()[1].workspace, workspace);
     assert!(
         fixture
             .chat_dir(chat.id)

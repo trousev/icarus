@@ -21,7 +21,7 @@ pub const EXTENSION_PATH: &str = "/opt/icarus/extensions/icarus-history.ts";
 pub struct ContainerSpec {
     pub name: String,
     pub image: String,
-    /// Empty chat workspace. Mounted read-only into `/workspace`.
+    /// The owner's workspace. Mounted read-write into `/workspace`.
     pub workspace: PathBuf,
     /// Host session directory. Mounted read-write into `/sessions`.
     pub sessions: PathBuf,
@@ -60,7 +60,7 @@ impl ContainerSpec {
         .map(str::to_owned)
         .to_vec();
         args.push("-v".to_owned());
-        args.push(format!("{}:/workspace:ro", self.workspace.display()));
+        args.push(format!("{}:/workspace:rw", self.workspace.display()));
         args.push("-v".to_owned());
         args.push(format!("{}:/sessions", self.sessions.display()));
         args.push("-v".to_owned());

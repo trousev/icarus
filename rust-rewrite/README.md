@@ -109,8 +109,9 @@ request while an answer is running — 409.
 Every conversation gets a stable `pi_session_id`. `Pi` (`crates/icarus/src/pi.rs`) is a registry of
 live containers: the first turn starts a pi container in RPC mode with `--session-id` and
 `--session-dir`, the next ones reuse it; a dead container is started again with the same id.
-The workspace is always an empty `<data>/chats/<chat_id>/workspace`, so pi does not read the project;
-sessions are `<data>/chats/<chat_id>/sessions`, the history survives a service restart.
+The workspace is the person's own `<data>/users/<user_id>/workspace`, mounted read-write: the files a
+chat writes stay there and the person's other chats see them. Sessions are
+`<data>/chats/<chat_id>/sessions`, the history survives a service restart.
 
 The history is written by the `extensions/icarus-history.ts` extension (in the image —
 `/opt/icarus/extensions/icarus-history.ts`): on `agent_before_settle` it atomically writes
@@ -123,7 +124,7 @@ Config besides `DATABASE_URL` and `ICARUS_ADDR`:
 
 | Variable | Default | What it is |
 |---|---|---|
-| `ICARUS_DATA_DIR` | `./data`; `~/.icarus/data` from `./script/server` | pi sessions, chat workspaces, the master key file |
+| `ICARUS_DATA_DIR` | `./data`; `~/.icarus/data` from `./script/server` | pi sessions, user workspaces, the master key file |
 | `ICARUS_PI_IMAGE` | `icarus-pi:<pi.version>` | the pi image |
 | `ICARUS_PI_THINKING` | `off` | thinking level |
 | `ICARUS_API_KEY` | not set | when set, `/v1` requires `Authorization: Bearer` |
@@ -334,8 +335,8 @@ columns for them are already there for the next PR.
 The pi container (`crates/icarus/src/container.rs`) is started like this:
 
 - `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges`, `--pids-limit 256`;
-- `--tmpfs /tmp` and `--tmpfs /home/node` (uid 1000) — the only writable places outside the sessions;
-- `-v <data>/chats/<chat_id>/workspace:/workspace:ro` — the chat's empty folder, read-only;
+- `--tmpfs /tmp` and `--tmpfs /home/node` (uid 1000) — the only writable places outside the mounts;
+- `-v <data>/users/<user_id>/workspace:/workspace:rw` — the person's working folder, shared by their chats;
 - `-v <data>/chats/<chat_id>/sessions:/sessions` — pi sessions and `history.json`;
 - `-v <data>/chats/<chat_id>/agent:/agent` — `models.json` of the custom provider and pi settings;
 - `ICARUS_HISTORY_PATH=/sessions/history.json`, `PI_CODING_AGENT_DIR=/agent`; the provider key goes
@@ -346,8 +347,8 @@ To check the isolation (the container name comes from `docker ps`, prefix `icaru
 
 ```sh
 docker inspect <name> --format '{{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}}'
-docker exec <name> touch /workspace/x     # Read-only file system
-docker exec <name> ls -A /workspace       # empty
+docker exec <name> touch /workspace/x     # the file appears on the host
+docker exec <name> touch /etc/x           # Read-only file system
 ```
 
 ### Limits, idle and the watchdog
@@ -447,7 +448,7 @@ In `.env` you can put the key and the provider choice, for example for DeepSeek:
   one. The port changes with a single variable: `ICARUS_PG_PORT=55433 ./script/server`.
 
 `./script/server` keeps the data in `~/.icarus/data` and creates it when it is missing: pi sessions,
-chat workspaces and the master key are the same for every worktree, so they are not copied around.
+user workspaces and the master key are the same for every worktree, so they are not copied around.
 `ICARUS_DATA_DIR` overrides the path; the service itself still defaults to `./data`.
 
 The database is the service's own PostgreSQL (`--embedded`, the binaries come from the crate), so no
