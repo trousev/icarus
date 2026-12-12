@@ -85,12 +85,18 @@ How to add a migration:
 ## pi in Docker and the OpenAI-compatible API
 
 The production run of pi is container-only: one `docker run` per conversation, there is no fallback to
-running pi on the host. The image is built from `docker/pi/Dockerfile` (`node:24-bookworm-slim`, pi
-exactly from `pi.version`):
+running pi on the host. The image is built from `docker/pi/Dockerfile` (`node:24-bookworm-slim`). pi and
+every transitive dependency come from the committed lockfile (`docker/pi/package-lock.json`, installed
+with `npm ci`); `pi.version` is checked against it at build time. The image is tagged with the product
+version, not the pi version, so it rolls together with the service:
 
 ```sh
-./script/pi-image          # idempotent; --force rebuilds; prints the tag icarus-pi:<version>
+./script/pi-image          # idempotent; --force rebuilds; prints the tag icarus-pi:<product version>
 ```
+
+To bump pi: change `pi.version`, set the same version in `docker/pi/package.json`, and regenerate
+`docker/pi/package-lock.json` (`npm install --package-lock-only` in `docker/pi`); `./script/lint` fails
+until the three agree.
 
 `./script/server` builds the image itself when it is missing and passes `ICARUS_PI_IMAGE` to the
 service. When Docker is unavailable or the image is missing, `POST /v1/chat/completions` answers 503
@@ -125,7 +131,9 @@ Config besides `DATABASE_URL` and `ICARUS_ADDR`:
 | Variable | Default | What it is |
 |---|---|---|
 | `ICARUS_DATA_DIR` | `./data`; `~/.icarus/data` from `./script/server` | pi sessions, user workspaces, the master key file |
-| `ICARUS_PI_IMAGE` | `icarus-pi:<pi.version>` | the pi image |
+| `ICARUS_DATA_VOLUME` | not set | the named volume `ICARUS_DATA_DIR` is a mount of; pi is started on the host daemon and needs the volume's host path |
+| `ICARUS_UID`, `ICARUS_GID` | `1000` | who the service and pi run as, and who owns the data |
+| `ICARUS_PI_IMAGE` | `icarus-pi:<product version>` | the pi image |
 | `ICARUS_PI_THINKING` | `off` | thinking level |
 | `ICARUS_API_KEY` | not set | when set, `/v1` requires `Authorization: Bearer` |
 | `ICARUS_CONFIG` | `config.yaml` | the YAML config of the service; `./script/server` substitutes `config.development.yaml` |
@@ -335,13 +343,17 @@ columns for them are already there for the next PR.
 The pi container (`crates/icarus/src/container.rs`) is started like this:
 
 - `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges`, `--pids-limit 256`;
-- `--tmpfs /tmp` and `--tmpfs /home/node` (uid 1000) — the only writable places outside the mounts;
-- `-v <data>/users/<user_id>/workspace:/workspace:rw` — the person's working folder, shared by their chats;
-- `-v <data>/chats/<chat_id>/sessions:/sessions` — pi sessions and `history.json`;
-- `-v <data>/chats/<chat_id>/agent:/agent` — `models.json` of the custom provider and pi settings;
+- `--user <uid>:<gid>` and `--tmpfs /tmp`, `--tmpfs /home/node` — the same user as the service, so the
+  sessions belong to it; these two are the only writable places outside the mounts;
+- `-v <host data>/users/<user_id>/workspace:/workspace:rw` — the person's working folder, shared by their chats;
+- `-v <host data>/chats/<chat_id>/sessions:/sessions` — pi sessions and `history.json`;
+- `-v <host data>/chats/<chat_id>/agent:/agent` — `models.json` of the custom provider and pi settings;
 - `ICARUS_HISTORY_PATH=/sessions/history.json`, `PI_CODING_AGENT_DIR=/agent`; the provider key goes
   into the variable from `ICARUS_PI_API_KEY_ENV`;
 - `~/.pi` from the host is not mounted: host keys, MCP and settings do not reach the container.
+
+`<host data>` is where the daemon keeps the data (`docker volume inspect icarus-data`), not the
+service's `/srv/icarus/data`: see `ICARUS_DATA_VOLUME` in [Production](#production).
 
 To check the isolation (the container name comes from `docker ps`, prefix `icarus-pi-`):
 
@@ -431,8 +443,8 @@ export DEEPINFRA_API_KEY=...   # the key of the default provider (DeepInfra)
 ./script/server    # builds the panel, then pi image + service with PostgreSQL embedded; Ctrl+C stops everything
 ```
 
-`./script/server` calls `./script/pi-image`: if the `icarus-pi:<pi.version>` image is missing, it gets
-built. The key is needed so pi in the container can call the provider; `~/.pi` is not mounted for that.
+`./script/server` calls `./script/pi-image`: if the `icarus-pi:<product version>` image is missing, it
+gets built. The key is needed so pi in the container can call the provider; `~/.pi` is not mounted for that.
 Instead of `DEEPINFRA_API_KEY` you can set `ICARUS_PI_API_KEY` — that is the general override.
 
 `./script/server` reads `.env` from `rust-rewrite/`, and when it is missing — `../.env` (the root of the
@@ -481,17 +493,132 @@ its own processes on the ports. It does not touch anyone else's processes — it
 
 ## Delivery
 
-`./script/bundle` builds the panel and the release binary, installs pi (`./script/pi` → `target/pi`)
-and packs it all into `target/bundle/icarus-<version>-<target>.tar.gz`: the `icarus` wrapper,
-`icarus-bin`, the `pi/` tree and `extensions/`. The pi tree stays in the delivery; the production run
-does not come from it but from the Docker image — and in both places it is exactly `pi.version`
-(1.8.0). Running needs Docker and a built image; the Dockerfile is in the repository
-(`docker/pi/Dockerfile`), the version in it comes from `pi.version`:
+`./script/bundle` builds the panel and the release binary, installs pi (`./script/pi` → `target/pi`,
+from the same lockfile) and packs it all into `target/bundle/icarus-<version>-<target>.tar.gz`: the
+`icarus` wrapper, `icarus-bin`, the `pi/` tree and `extensions/`. The pi tree stays in the delivery;
+the production run does not come from it but from the Docker image — and in both places it is exactly
+`pi.version` (1.8.0). Running needs Docker and a built image; the Dockerfile is in the repository
+(`docker/pi/Dockerfile`), the image is tagged with the product version:
 
 ```sh
-./script/pi-image    # on a machine with the repository: builds icarus-pi:<pi.version>
+./script/pi-image    # on a machine with the repository: builds icarus-pi:<product version>
 ./icarus
 ```
+
+### Version
+
+`MAJOR.MINOR` lives in `Cargo.toml`; the patch is the number of commits in history. `./script/version`
+prints `0.1.<commits>`, so a release needs no version bump commit: releases are cut from main, where the
+count only grows. The value is compiled in (`build.rs` sets `ICARUS_VERSION`) and returned by
+`/api/health`; `./script/release` tags the current main commit as `v<version>`.
+
+The pi image is tagged with the same product version (`icarus-pi:<version>`); `pi.version` is only the
+upstream pin inside it and is recorded in the image label `pro.trousev.icarus.pi.version`. Production
+pins the image explicitly, e.g. `ICARUS_PI_IMAGE=ghcr.io/trousev/icarus-pi:<version>`.
+
+## Production
+
+A tag `v<version>` starts `rust-release.yml`, which builds and pushes both images to GHCR:
+
+| Image | Dockerfile | What it is |
+|---|---|---|
+| `ghcr.io/trousev/icarus:<version>` | `docker/service/Dockerfile` | the service with the panel embedded; carries the Docker CLI |
+| `ghcr.io/trousev/icarus-pi:<version>` | `docker/pi/Dockerfile` | pi from the lockfile; one container per conversation |
+
+Both are `linux/amd64`. Make the two GHCR packages public after the first release, or log the host in
+to `ghcr.io` with a read-only token; otherwise `docker pull` fails.
+
+### Install
+
+A host with Docker and the compose plugin, a port for the service, and an SSO proxy in front that
+sets the `Remote-User` header. `compose.production.yaml` is the whole stack and needs nothing prepared
+on the host: `icarus-data` holds the installation (chats, sessions, `.secrets`), `icarus-config` the
+service config, `icarus-pg` the database (Postgres is `pgvector/pgvector:pg18`), and only
+`127.0.0.1:${ICARUS_PORT}` is published.
+
+1. Take the compose file from the release tag, with a `.env` next to it:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/trousev/icarus/v<version>/rust-rewrite/compose.production.yaml
+```
+
+```dotenv
+ICARUS_VERSION=<version>
+ICARUS_PORT=8080
+POSTGRES_PASSWORD=<secret>
+DATABASE_URL=postgres://icarus:<secret>@postgres:5432/icarus
+DOCKER_GID=<gid>            # getent group docker | cut -d: -f3
+# ICARUS_UID=1000           # who the service and pi run as, and who owns the data
+# ICARUS_GID=1000
+# ICARUS_API_KEY=...        # optional: /v1 then requires Authorization: Bearer
+```
+
+`ICARUS_VERSION` pins both images: one number names the service and pi.
+
+2. Pull both images and start. The pi image is not a compose service, so it is pulled explicitly:
+
+```sh
+docker compose -f compose.production.yaml pull
+docker pull "ghcr.io/trousev/icarus-pi:$ICARUS_VERSION"
+docker compose -f compose.production.yaml up -d --wait
+```
+
+Migrations run at start; `--wait` returns when both health checks pass. The first start seeds
+`/etc/icarus/config.yaml` with `panel.userHeader: Remote-User`; when the proxy sets another header,
+write the file and restart:
+
+```sh
+docker compose -f compose.production.yaml cp config.yaml icarus:/etc/icarus/config.yaml
+docker compose -f compose.production.yaml restart icarus
+```
+
+3. Check it: `curl -fsS http://127.0.0.1:8080/api/health` (the `ICARUS_PORT` from `.env`) answers
+`{"ok":true,"version":"<version>","db":true}`, and the panel opens through the proxy. A chat answers
+`503` until an administrator adds an AI provider on the Providers screen.
+
+4. Make yourself an administrator. Whoever the proxy passes in is created as `guest`, which the panel
+answers with the refusal screen; promote the first person once, and the rest is in the panel:
+
+```sh
+docker compose -f compose.production.yaml exec postgres psql -U icarus -d icarus \
+  -c "UPDATE app_user SET role='admin' WHERE external_id='<Remote-User>'"
+```
+
+### Update and rollback
+
+Bump `ICARUS_VERSION` in `.env`, then pull and recreate:
+
+```sh
+docker compose -f compose.production.yaml pull
+docker pull "ghcr.io/trousev/icarus-pi:$ICARUS_VERSION"
+docker compose -f compose.production.yaml up -d --wait
+```
+
+Rollback: point `ICARUS_VERSION` at the previous release and repeat.
+
+### Volumes, backup and user
+
+The stack has named volumes and no host paths, while pi is a sibling container that the service starts
+on the same daemon: the service reads the data at `/srv/icarus/data`, but `docker run` needs the
+daemon's path for it. `ICARUS_DATA_VOLUME` is that answer — at startup the service asks
+`docker volume inspect` where the host keeps `icarus-data` and mounts the chat directories from
+there. The volume names are fixed in the compose file for the same reason: the project prefix must
+not rename them.
+
+Back up before a release with a destructive migration; expand/contract is the rule for the schema:
+
+```sh
+docker compose -f compose.production.yaml exec postgres pg_dump -U icarus icarus | gzip > icarus.sql.gz
+docker run --rm -v icarus-data:/data -v "$PWD":/backup alpine tar czf /backup/icarus-data.tgz -C /data .
+docker run --rm -v icarus-config:/config -v "$PWD":/backup alpine tar czf /backup/icarus-config.tgz -C /config .
+```
+
+Restore is the same in reverse: `tar xzf` back into the volume, `gunzip -c icarus.sql.gz |` into
+`psql`. `.secrets` lives in `icarus-data` — without it the stored keys are unreadable.
+
+`ICARUS_UID`/`ICARUS_GID` say who runs and owns all of it; the entrypoint re-owns the data volume
+when the number changes. The service controls the host Docker daemon through the socket — the price of
+running pi in containers — so the port must stay behind the proxy.
 
 ## Checks
 

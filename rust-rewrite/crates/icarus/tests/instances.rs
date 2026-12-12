@@ -506,11 +506,11 @@ impl ContainerRuntime for BrokenRuntime {
 async fn unavailable_runtime_is_503(pool: sqlx::PgPool) {
     let mut fixture = Fixture::new(pool).await;
     let config = fixture.state.config.clone();
-    fixture.state.pi = Arc::new(Pi::new(
-        &config,
-        Arc::new(BrokenRuntime),
-        fixture.state.keys.clone(),
-    ));
+    fixture.state.pi = Arc::new(
+        Pi::new(&config, Arc::new(BrokenRuntime), fixture.state.keys.clone())
+            .await
+            .unwrap(),
+    );
 
     let response = ask(&fixture, "conv-1", None, "hello").await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);

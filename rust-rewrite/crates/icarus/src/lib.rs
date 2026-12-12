@@ -68,11 +68,14 @@ impl App {
             "Icarus is listening"
         );
 
-        let pi = Arc::new(pi::Pi::new(
-            &self.config,
-            Arc::new(container::DockerRuntime),
-            self.keys.clone(),
-        ));
+        let pi = Arc::new(
+            pi::Pi::new(
+                &self.config,
+                Arc::new(container::DockerRuntime),
+                self.keys.clone(),
+            )
+            .await?,
+        );
         // After a crash pi containers keep running: we remove them and close their rows in the
         // database so the watchdog does not count them as alive.
         if let Err(error) = pi.cleanup_stale(&self.db).await {

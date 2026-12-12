@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Cuts a product release: tags the current main commit with v<version>.
+#
+#   ./script/release
+#
+# The version is MAJOR.MINOR from Cargo.toml plus the commit count (./script/version), so a
+# release needs no version bump commit. The tag starts the release workflow; pushing it is the release.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
+die() { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
+
+[ "$(git rev-parse --abbrev-ref HEAD)" = main ] || die 'releases are cut from main'
+[ -z "$(git status --porcelain)" ] || die 'the working tree is dirty'
+git fetch origin main
+[ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || die 'main is not up to date with origin'
+
+VERSION="$(./script/version)"
+TAG="v$VERSION"
+REMOTE_TAG="$(git ls-remote --tags origin "refs/tags/$TAG")"
+[ -z "$REMOTE_TAG" ] || die "tag $TAG already exists on origin"
+if git rev-parse --verify --quiet "refs/tags/$TAG" >/dev/null; then
+  die "tag $TAG already exists locally"
+fi
+
+git tag -a "$TAG" -m "icarus $VERSION"
+git push origin "$TAG"
+say "released $TAG"
