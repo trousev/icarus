@@ -1,0 +1,66 @@
+# Production: pull the release images, keep config and data on the host.
+#
+#   /srv/icarus/.env:
+#     ICARUS_VERSION=0.1.531
+#     ICARUS_PORT=8080
+#     POSTGRES_PASSWORD=...
+#     DATABASE_URL=postgres://icarus:...@postgres:5432/icarus
+#     DOCKER_GID=999
+#
+#   docker compose -f compose.production.yaml pull
+#   docker pull "ghcr.io/trousev/icarus-pi:$ICARUS_VERSION"
+#   docker compose -f compose.production.yaml up -d --wait
+#
+# The pi image is not a service here, so `docker compose pull` does not fetch it: the
+# explicit `docker pull` line above does. Both images carry the same product version.
+#
+# Prepare the host directories once (the container runs as 1000, Postgres as 999):
+#   install -d -o 1000 -g 1000 /srv/icarus/data
+#   install -d -o 999  -g 999  /srv/icarus/pg
+#   install -d -o 1000 -g 1000 /etc/icarus
+# and put config.yaml there; the service reads it through ICARUS_CONFIG.
+services:
+  postgres:
+    # pgvector is in the image, so the migration's CREATE EXTENSION vector works.
+    image: pgvector/pgvector:pg18
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: icarus
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: icarus
+    volumes:
+      # Since version 18 the image keeps its data in a subdirectory, so the parent is mounted.
+      - /srv/icarus/pg:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U icarus -d icarus"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  icarus:
+    image: ghcr.io/trousev/icarus:${ICARUS_VERSION:?}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?}
+      ICARUS_DATA_DIR: /srv/icarus/data
+      # The same product version as the service image: one .env pin for both.
+      ICARUS_PI_IMAGE: ghcr.io/trousev/icarus-pi:${ICARUS_VERSION:?}
+      ICARUS_ADDR: 0.0.0.0:8080
+      ICARUS_CONFIG: /etc/icarus/config.yaml
+      # Optional: when set, /v1 requires Authorization: Bearer <key>.
+      ICARUS_API_KEY: ${ICARUS_API_KEY:-}
+    volumes:
+      # The same absolute path inside and outside: the service passes it to `docker run` for pi.
+      - /srv/icarus:/srv/icarus
+      - /etc/icarus:/etc/icarus:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    # The host docker group; `getent group docker | cut -d: -f3`.
+    group_add:
+      - "${DOCKER_GID:?}"
+    user: "1000:1000"
+    ports:
+      # Only the SSO proxy reaches it; never expose the service past nginx.
+      - "127.0.0.1:${ICARUS_PORT:-8080}:8080"

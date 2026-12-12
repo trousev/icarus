@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# The product version: MAJOR.MINOR from Cargo.toml plus the number of commits in history.
+#
+#   ./script/version
+#
+# The commit count makes every release unique without a manual patch bump; releases are cut
+# from main, so the count only grows. A shallow clone cannot compute it: fetch the full history.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+die() { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
+
+command -v git >/dev/null 2>&1 || die 'git not found: the version includes the commit count'
+git rev-parse --git-dir >/dev/null 2>&1 || die 'not a git repository'
+[ "$(git rev-parse --is-shallow-repository)" = false ] \
+  || die 'shallow clone: fetch the full history (fetch-depth: 0)'
+
+BASE="$(sed -n 's/^version = "\([0-9][0-9]*\.[0-9][0-9]*\)\.[0-9][0-9]*"$/\1/p' Cargo.toml | head -n1)"
+[ -n "$BASE" ] || die 'could not read MAJOR.MINOR from Cargo.toml'
+
+COUNT="$(git rev-list --count HEAD)"
+printf '%s.%s\n' "$BASE" "$COUNT"

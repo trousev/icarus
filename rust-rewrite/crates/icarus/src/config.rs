@@ -7,9 +7,6 @@ use serde::Deserialize;
 
 use crate::access::Access;
 
-/// The pi version from `pi.version`: the same tag for the `icarus-pi:<version>` image.
-const PI_VERSION: &str = include_str!("../../../pi.version");
-
 /// The header the SSO proxy uses to name the signed-in person (Authelia/nginx — `Remote-User`).
 pub const DEFAULT_PANEL_USER_HEADER: &str = "Remote-User";
 
@@ -30,7 +27,7 @@ pub struct Config {
     pub addr: String,
     /// Installation data: pi sessions, chat workspaces, history snapshots, `.secrets`.
     pub data_dir: PathBuf,
-    /// The pi image. Built by `./script/pi-image`, tagged `icarus-pi:<pi.version>`.
+    /// The pi image. Built by `./script/pi-image`, tagged `icarus-pi:<product version>`.
     pub pi_image: String,
     pub pi_thinking: String,
     /// When set, `/v1` requires `Authorization: Bearer <key>`.
@@ -97,7 +94,7 @@ impl Config {
                 .unwrap_or_else(|_| "./data".to_owned())
                 .into(),
             pi_image: env::var("ICARUS_PI_IMAGE")
-                .unwrap_or_else(|_| format!("icarus-pi:{}", PI_VERSION.trim())),
+                .unwrap_or_else(|_| format!("icarus-pi:{}", env!("ICARUS_VERSION"))),
             pi_thinking: env::var("ICARUS_PI_THINKING").unwrap_or_else(|_| "off".to_owned()),
             api_key: env::var("ICARUS_API_KEY")
                 .ok()

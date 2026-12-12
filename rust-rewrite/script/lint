@@ -42,6 +42,30 @@ if offenders:
     sys.exit(1)
 PY
 
+say 'pi lockfile'
+python3 - <<'PY' || die 'the pi lockfile is out of sync with pi.version'
+import json
+import pathlib
+import sys
+
+pkg = json.loads(pathlib.Path('docker/pi/package.json').read_text())
+lock = json.loads(pathlib.Path('docker/pi/package-lock.json').read_text())
+version = pathlib.Path('pi.version').read_text().strip()
+name = '@earendil-works/pi-coding-agent'
+problems = []
+if pkg.get('dependencies', {}).get(name) != version:
+    problems.append(f'docker/pi/package.json: {name} is {pkg.get("dependencies", {}).get(name, "missing")}, pi.version is {version}')
+root = lock.get('packages', {}).get('', {}).get('dependencies', {}).get(name)
+if root != version:
+    problems.append(f'docker/pi/package-lock.json: the root pins {root or "missing"}, pi.version is {version}')
+locked = lock.get('packages', {}).get(f'node_modules/{name}', {}).get('version')
+if locked != version:
+    problems.append(f'docker/pi/package-lock.json: {name} is {locked or "missing"}, pi.version is {version}')
+if problems:
+    print('\n'.join(problems), file=sys.stderr)
+    sys.exit(1)
+PY
+
 say 'cargo fmt --check'
 cargo fmt --all --check
 
