@@ -12,4 +12,4 @@ command -v trunk >/dev/null 2>&1 || {
   exit 1
 }
 
-exec trunk build "$@"
+exec "$ROOT/script/limit" trunk build "$@"

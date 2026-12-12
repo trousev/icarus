@@ -54,6 +54,14 @@ build that matches the question:
   `get_untracked()` — `tr()` picks that itself — or Leptos warns about a read outside a tracking
   context.
 
+## Builds
+
+Every Rust build is capped: `jobs = 4` in `rust-rewrite/.cargo/config.toml` and the 2 GB cgroup
+`./script/limit` adds, which `./script/lint`, `./script/test`, `./script/panel`, `./script/server`
+and `./script/bundle` use. Parallel worktrees build at once, and an uncapped build takes the
+machine down with it. A bare `cargo build` keeps the jobs limit but not the cgroup — wrap it when
+it is a full workspace build: `./script/limit cargo build --release`.
+
 ## Language
 
 The project language is English: code, identifiers, comments, doc comments, test names,

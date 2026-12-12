@@ -188,7 +188,7 @@ say 'building the panel'
 ./script/panel "${PANEL_ARGS[@]}"
 
 say 'building the service'
-cargo build --package icarus
+./script/limit cargo build --package icarus
 
 # The local run goes with config.development.yaml: the panel opens as
 # panel.devUser because there is no SSO proxy in front of it. A custom file — via ICARUS_CONFIG.

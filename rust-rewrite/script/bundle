@@ -23,7 +23,7 @@ say 'building the panel'
 ./script/panel --release
 
 say 'building the release binary'
-cargo build --release --package icarus
+./script/limit cargo build --release --package icarus
 
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
 TARGET="$(rustc -vV | sed -n 's/^host: //p')"
