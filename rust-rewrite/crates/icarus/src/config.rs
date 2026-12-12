@@ -27,6 +27,12 @@ pub struct Config {
     pub addr: String,
     /// Installation data: pi sessions, user workspaces, history snapshots, `.secrets`.
     pub data_dir: PathBuf,
+    /// The named volume `data_dir` is a mount of. pi runs on the host docker and needs the
+    /// daemon's path for it, not the one this process sees; resolved at startup.
+    pub data_volume: Option<String>,
+    /// Who the service and pi run as, and who owns the data: one number for the whole install.
+    pub uid: u32,
+    pub gid: u32,
     /// The pi image. Built by `./script/pi-image`, tagged `icarus-pi:<product version>`.
     pub pi_image: String,
     pub pi_thinking: String,
@@ -93,6 +99,12 @@ impl Config {
             data_dir: env::var("ICARUS_DATA_DIR")
                 .unwrap_or_else(|_| "./data".to_owned())
                 .into(),
+            data_volume: env::var("ICARUS_DATA_VOLUME")
+                .ok()
+                .map(|volume| volume.trim().to_owned())
+                .filter(|volume| !volume.is_empty()),
+            uid: number("ICARUS_UID", 1000)?,
+            gid: number("ICARUS_GID", 1000)?,
             pi_image: env::var("ICARUS_PI_IMAGE")
                 .unwrap_or_else(|_| format!("icarus-pi:{}", env!("ICARUS_VERSION"))),
             pi_thinking: env::var("ICARUS_PI_THINKING").unwrap_or_else(|_| "off".to_owned()),
@@ -108,6 +120,17 @@ impl Config {
             panel_dev_user,
             panel_dev_role,
         })
+    }
+}
+
+/// A number from the environment, or the default when the variable is absent.
+fn number(name: &str, default: u32) -> anyhow::Result<u32> {
+    match env::var(name) {
+        Ok(value) => value
+            .trim()
+            .parse()
+            .with_context(|| format!("{name} must be a number, not {value}")),
+        Err(_) => Ok(default),
     }
 }
 

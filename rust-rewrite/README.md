@@ -131,6 +131,8 @@ Config besides `DATABASE_URL` and `ICARUS_ADDR`:
 | Variable | Default | What it is |
 |---|---|---|
 | `ICARUS_DATA_DIR` | `./data`; `~/.icarus/data` from `./script/server` | pi sessions, user workspaces, the master key file |
+| `ICARUS_DATA_VOLUME` | not set | the named volume `ICARUS_DATA_DIR` is a mount of; pi is started on the host daemon and needs the volume's host path |
+| `ICARUS_UID`, `ICARUS_GID` | `1000` | who the service and pi run as, and who owns the data |
 | `ICARUS_PI_IMAGE` | `icarus-pi:<product version>` | the pi image |
 | `ICARUS_PI_THINKING` | `off` | thinking level |
 | `ICARUS_API_KEY` | not set | when set, `/v1` requires `Authorization: Bearer` |
@@ -341,13 +343,17 @@ columns for them are already there for the next PR.
 The pi container (`crates/icarus/src/container.rs`) is started like this:
 
 - `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges`, `--pids-limit 256`;
-- `--tmpfs /tmp` and `--tmpfs /home/node` (uid 1000) — the only writable places outside the mounts;
-- `-v <data>/users/<user_id>/workspace:/workspace:rw` — the person's working folder, shared by their chats;
-- `-v <data>/chats/<chat_id>/sessions:/sessions` — pi sessions and `history.json`;
-- `-v <data>/chats/<chat_id>/agent:/agent` — `models.json` of the custom provider and pi settings;
+- `--user <uid>:<gid>` and `--tmpfs /tmp`, `--tmpfs /home/node` — the same user as the service, so the
+  sessions belong to it; these two are the only writable places outside the mounts;
+- `-v <host data>/users/<user_id>/workspace:/workspace:rw` — the person's working folder, shared by their chats;
+- `-v <host data>/chats/<chat_id>/sessions:/sessions` — pi sessions and `history.json`;
+- `-v <host data>/chats/<chat_id>/agent:/agent` — `models.json` of the custom provider and pi settings;
 - `ICARUS_HISTORY_PATH=/sessions/history.json`, `PI_CODING_AGENT_DIR=/agent`; the provider key goes
   into the variable from `ICARUS_PI_API_KEY_ENV`;
 - `~/.pi` from the host is not mounted: host keys, MCP and settings do not reach the container.
+
+`<host data>` is where the daemon keeps the data (`docker volume inspect icarus-data`), not the
+service's `/srv/icarus/data`: see `ICARUS_DATA_VOLUME` in [Production](#production).
 
 To check the isolation (the container name comes from `docker ps`, prefix `icarus-pi-`):
 
@@ -516,7 +522,7 @@ A tag `v<version>` starts `rust-release.yml`, which builds and pushes both image
 
 | Image | Dockerfile | What it is |
 |---|---|---|
-| `ghcr.io/trousev/icarus:<version>` | `docker/service/Dockerfile` | the service with the panel embedded; uid 1000, carries the Docker CLI |
+| `ghcr.io/trousev/icarus:<version>` | `docker/service/Dockerfile` | the service with the panel embedded; carries the Docker CLI |
 | `ghcr.io/trousev/icarus-pi:<version>` | `docker/pi/Dockerfile` | pi from the lockfile; one container per conversation |
 
 Both are `linux/amd64`. Make the two GHCR packages public after the first release, or log the host in
@@ -525,10 +531,10 @@ to `ghcr.io` with a read-only token; otherwise `docker pull` fails.
 ### Install
 
 A host with Docker and the compose plugin, a port for the service, and an SSO proxy in front that
-sets the `Remote-User` header. `compose.production.yaml` is the whole stack: the service mounts
-`/srv/icarus` at the same absolute path (the paths it passes to `docker run` must exist on the host),
-the Docker socket and `/etc/icarus`; Postgres is `pgvector/pgvector:pg18` with its data in
-`/srv/icarus/pg`, and only `127.0.0.1:${ICARUS_PORT}` is published.
+sets the `Remote-User` header. `compose.production.yaml` is the whole stack and needs nothing prepared
+on the host: `icarus-data` holds the installation (chats, sessions, `.secrets`), `icarus-config` the
+service config, `icarus-pg` the database (Postgres is `pgvector/pgvector:pg18`), and only
+`127.0.0.1:${ICARUS_PORT}` is published.
 
 1. Take the compose file from the release tag, with a `.env` next to it:
 
@@ -542,28 +548,14 @@ ICARUS_PORT=8080
 POSTGRES_PASSWORD=<secret>
 DATABASE_URL=postgres://icarus:<secret>@postgres:5432/icarus
 DOCKER_GID=<gid>            # getent group docker | cut -d: -f3
-# ICARUS_API_KEY=...          # optional: /v1 then requires Authorization: Bearer
+# ICARUS_UID=1000           # who the service and pi run as, and who owns the data
+# ICARUS_GID=1000
+# ICARUS_API_KEY=...        # optional: /v1 then requires Authorization: Bearer
 ```
 
 `ICARUS_VERSION` pins both images: one number names the service and pi.
 
-2. Prepare the host once (the service runs as 1000, Postgres as 999):
-
-```sh
-install -d -o 1000 -g 1000 /srv/icarus
-install -d -o 1000 -g 1000 /srv/icarus/data
-install -d -o 999  -g 999  /srv/icarus/pg
-install -d /etc/icarus
-```
-
-`/etc/icarus/config.yaml` is the service config; the minimum is the header the proxy sets:
-
-```yaml
-panel:
-  userHeader: Remote-User
-```
-
-3. Pull both images and start. The pi image is not a compose service, so it is pulled explicitly:
+2. Pull both images and start. The pi image is not a compose service, so it is pulled explicitly:
 
 ```sh
 docker compose -f compose.production.yaml pull
@@ -571,13 +563,20 @@ docker pull "ghcr.io/trousev/icarus-pi:$ICARUS_VERSION"
 docker compose -f compose.production.yaml up -d --wait
 ```
 
-Migrations run at start; `--wait` returns when both health checks pass.
+Migrations run at start; `--wait` returns when both health checks pass. The first start seeds
+`/etc/icarus/config.yaml` with `panel.userHeader: Remote-User`; when the proxy sets another header,
+write the file and restart:
 
-4. Check it: `curl -fsS http://127.0.0.1:8080/api/health` (the `ICARUS_PORT` from `.env`) answers
+```sh
+docker compose -f compose.production.yaml cp config.yaml icarus:/etc/icarus/config.yaml
+docker compose -f compose.production.yaml restart icarus
+```
+
+3. Check it: `curl -fsS http://127.0.0.1:8080/api/health` (the `ICARUS_PORT` from `.env`) answers
 `{"ok":true,"version":"<version>","db":true}`, and the panel opens through the proxy. A chat answers
 `503` until an administrator adds an AI provider on the Providers screen.
 
-5. Make yourself an administrator. Whoever the proxy passes in is created as `guest`, which the panel
+4. Make yourself an administrator. Whoever the proxy passes in is created as `guest`, which the panel
 answers with the refusal screen; promote the first person once, and the rest is in the panel:
 
 ```sh
@@ -597,10 +596,29 @@ docker compose -f compose.production.yaml up -d --wait
 
 Rollback: point `ICARUS_VERSION` at the previous release and repeat.
 
-Back up `/srv/icarus/pg` and `/srv/icarus/data` (the database and `.secrets` are both there) before a
-release with a destructive migration; expand/contract is the rule. The service controls the host
-Docker daemon through the socket — that is the price of running pi in containers, so the port must
-stay behind the proxy.
+### Volumes, backup and user
+
+The stack has named volumes and no host paths, while pi is a sibling container that the service starts
+on the same daemon: the service reads the data at `/srv/icarus/data`, but `docker run` needs the
+daemon's path for it. `ICARUS_DATA_VOLUME` is that answer — at startup the service asks
+`docker volume inspect` where the host keeps `icarus-data` and mounts the chat directories from
+there. The volume names are fixed in the compose file for the same reason: the project prefix must
+not rename them.
+
+Back up before a release with a destructive migration; expand/contract is the rule for the schema:
+
+```sh
+docker compose -f compose.production.yaml exec postgres pg_dump -U icarus icarus | gzip > icarus.sql.gz
+docker run --rm -v icarus-data:/data -v "$PWD":/backup alpine tar czf /backup/icarus-data.tgz -C /data .
+docker run --rm -v icarus-config:/config -v "$PWD":/backup alpine tar czf /backup/icarus-config.tgz -C /config .
+```
+
+Restore is the same in reverse: `tar xzf` back into the volume, `gunzip -c icarus.sql.gz |` into
+`psql`. `.secrets` lives in `icarus-data` — without it the stored keys are unreadable.
+
+`ICARUS_UID`/`ICARUS_GID` say who runs and owns all of it; the entrypoint re-owns the data volume
+when the number changes. The service controls the host Docker daemon through the socket — the price of
+running pi in containers — so the port must stay behind the proxy.
 
 ## Checks
 

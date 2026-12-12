@@ -162,6 +162,9 @@ impl Fixture {
             database: DatabaseSource::External(String::new()),
             addr: String::new(),
             data_dir: data_dir.clone(),
+            data_volume: None,
+            uid: 1000,
+            gid: 1000,
             pi_image: "icarus-pi:test".to_owned(),
             pi_thinking: "off".to_owned(),
             api_key: None,
@@ -174,7 +177,11 @@ impl Fixture {
         let runtime = Arc::new(FakeRuntime::new(FAKE_PI.into(), log.clone(), env));
         let secrets = Secrets::load_or_create(&data_dir).unwrap();
         let keys = Arc::new(Vault::new(db.clone(), secrets));
-        let pi = Arc::new(Pi::new(&config, runtime.clone(), keys.clone()));
+        let pi = Arc::new(
+            Pi::new(&config, runtime.clone(), keys.clone())
+                .await
+                .unwrap(),
+        );
         // pi cannot start without a provider, so every test begins with one.
         if seed {
             add_provider(

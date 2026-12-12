@@ -49,11 +49,13 @@ RUN apt-get update \
 # The service starts one container per conversation through this CLI.
 COPY --from=docker:27-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=build /src/target/release/icarus /usr/local/bin/icarus
+COPY docker/service/entrypoint.sh /usr/local/bin/icarus-entrypoint
+RUN chmod +x /usr/local/bin/icarus-entrypoint
 
 ENV HOME=/srv/icarus/data
 WORKDIR /srv/icarus
-USER 1000:1000
 EXPOSE 8080
 HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=5 \
   CMD curl -fsS http://127.0.0.1:8080/api/health || exit 1
-ENTRYPOINT ["icarus"]
+# Root only until the entrypoint owns the data and seeds the config: it drops to ICARUS_UID.
+ENTRYPOINT ["/usr/local/bin/icarus-entrypoint", "icarus"]

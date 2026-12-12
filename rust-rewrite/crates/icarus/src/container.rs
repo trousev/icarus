@@ -31,6 +31,9 @@ pub struct ContainerSpec {
     pub env: Vec<(String, String)>,
     /// pi's own arguments — after the image name.
     pub args: Vec<String>,
+    /// Who pi runs as: the owner of the mounted chat directories.
+    pub uid: u32,
+    pub gid: u32,
 }
 
 impl ContainerSpec {
@@ -47,7 +50,7 @@ impl ContainerSpec {
             "--tmpfs",
             "/tmp",
             "--tmpfs",
-            "/home/node:uid=1000,gid=1000,mode=700",
+            &format!("/home/node:uid={},gid={},mode=700", self.uid, self.gid),
             "--cap-drop",
             "ALL",
             "--security-opt",
@@ -56,6 +59,8 @@ impl ContainerSpec {
             "256",
             "--workdir",
             "/workspace",
+            "--user",
+            &format!("{}:{}", self.uid, self.gid),
         ]
         .map(str::to_owned)
         .to_vec();
@@ -187,4 +192,21 @@ async fn docker(args: &[&str]) -> anyhow::Result<std::process::Output> {
         .output()
         .await
         .context("running docker: docker is not installed")
+}
+
+/// Where the daemon keeps a named volume. pi mounts happen on the host docker, so the service
+/// cannot hand over its own path: the volume is not a directory this process can see.
+pub async fn volume_mountpoint(volume: &str) -> anyhow::Result<PathBuf> {
+    let output = docker(&["volume", "inspect", "--format", "{{.Mountpoint}}", volume])
+        .await
+        .context("docker is not responding — start the Docker daemon")?;
+    if !output.status.success() {
+        bail!(
+            "ICARUS_DATA_VOLUME={volume}: {} — does the volume exist?",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(PathBuf::from(
+        String::from_utf8_lossy(&output.stdout).trim(),
+    ))
 }
