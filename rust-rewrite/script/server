@@ -5,6 +5,9 @@
 #   ./script/server            the panel as it ships: the release bundle
 #   ./script/server --debug    the panel in debug: readable names and panic messages, ~62 MB of
 #                              WASM and a second or two of blank page on every reload
+#   ./script/server --port N   a second instance next to the first one: a copy of the default data
+#                              directory in ~/.icarus/data-N (own database, shared master key), so
+#                              the panel of another branch opens in another browser tab
 #
 # Ctrl+C stops the service and, with ICARUS_DATABASE=external, the database container; the data
 # stays in $ICARUS_DATA_DIR.
@@ -52,17 +55,40 @@ say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m[!]\033[0m %s\n' "$*" >&2; }
 die() { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 
+usage() {
+  cat <<'EOF'
+./script/server [--debug] [--port <port>]
+
+  --debug        the panel as a debug bundle: readable names, panic messages, ~62 MB of WASM
+  --port <port>  listen on <port> instead of 8080. The first start copies ~/.icarus/data into
+                 ~/.icarus/data-<port>: the same people, chats and keys, a database of its own.
+                 The master key (.secrets) is a link to the default one, not a copy.
+  -h, --help     this help
+EOF
+}
+
 PANEL_PROFILE=release
 PANEL_ARGS=(--release)
-for argument in "$@"; do
-  case "$argument" in
+while [ $# -gt 0 ]; do
+  case "$1" in
   --debug)
     PANEL_PROFILE=debug
     PANEL_ARGS=()
     ;;
-  *) die "unknown argument: $argument (the only one is --debug)" ;;
+  --port)
+    shift
+    [ $# -gt 0 ] || die 'no port after --port'
+    API_PORT="$1"
+    ;;
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  *) die "unknown argument: $1 (see --help)" ;;
   esac
+  shift
 done
+case "$API_PORT" in '' | *[!0-9]*) die "--port takes a number, not '$API_PORT'" ;; esac
 
 # The development database. Embedded is the service's own PostgreSQL from the bundled binaries: no
 # container, the data in $ICARUS_DATA_DIR/pg. `external` brings the compose.yaml container back —
@@ -75,8 +101,32 @@ esac
 
 # The data lives outside the worktree: pi sessions, chat workspaces, the master key and the embedded
 # cluster are the same for every branch, so they are not copied between worktrees.
-ICARUS_DATA_DIR="${ICARUS_DATA_DIR:-${HOME:?HOME is not set}/.icarus/data}"
+# The embedded cluster is one per directory, so an instance on another port gets a directory of its
+# own. It starts as a copy of the default one: the same people, chats and provider keys, and the
+# master key itself is a link, not a copy, so both databases are sealed with one key.
+DATA_HOME="${HOME:?HOME is not set}/.icarus"
+if [ "$API_PORT" = 8080 ]; then
+  ICARUS_DATA_DIR="${ICARUS_DATA_DIR:-$DATA_HOME/data}"
+else
+  ICARUS_DATA_DIR="${ICARUS_DATA_DIR:-$DATA_HOME/data-$API_PORT}"
+fi
 mkdir -p "$ICARUS_DATA_DIR" || die "cannot create the data directory: $ICARUS_DATA_DIR"
+if [ "$ICARUS_DATA_DIR" != "$DATA_HOME/data" ]; then
+  if [ -d "$DATA_HOME/data" ] && [ ! -e "$ICARUS_DATA_DIR/pg" ]; then
+    [ ! -f "$DATA_HOME/data/pg/postmaster.pid" ] ||
+      warn 'the default database is running: the copy is a snapshot of a live cluster'
+    say "copying $DATA_HOME/data into $ICARUS_DATA_DIR (first start of this port)"
+    cp -a "$DATA_HOME/data/." "$ICARUS_DATA_DIR/" ||
+      die "cannot copy $DATA_HOME/data into $ICARUS_DATA_DIR"
+    # A live cluster writes its pid; the copy gets a postmaster of its own.
+    rm -f "$ICARUS_DATA_DIR/pg/postmaster.pid" "$ICARUS_DATA_DIR/.secrets"
+  fi
+  if [ ! -e "$ICARUS_DATA_DIR/.secrets" ] && [ ! -L "$ICARUS_DATA_DIR/.secrets" ]; then
+    mkdir -p "$DATA_HOME/data"
+    ln -s "$DATA_HOME/data/.secrets" "$ICARUS_DATA_DIR/.secrets" ||
+      die "cannot share .secrets with $DATA_HOME/data"
+  fi
+fi
 
 API_PID=''
 cleanup() {
@@ -196,11 +246,15 @@ ICARUS_CONFIG="${ICARUS_CONFIG:-$ROOT/config.development.yaml}"
 [ -f "$ICARUS_CONFIG" ] || die "no configuration file: $ICARUS_CONFIG"
 
 say 'starting the service'
+# A container from another installation may be alive here (another port, a copy of the database
+# with the same chat ids), so a start removes only this installation's pi containers. The deployed
+# service keeps the default: every `icarus-pi-*` goes, so updates leave no garbage.
 SERVICE_ENV=(
   "ICARUS_ADDR=127.0.0.1:$API_PORT"
   "ICARUS_DATA_DIR=$ICARUS_DATA_DIR"
   "ICARUS_PI_IMAGE=$PI_IMAGE"
   "ICARUS_CONFIG=$ICARUS_CONFIG"
+  "ICARUS_PI_ORPHANS=${ICARUS_PI_ORPHANS:-own}"
 )
 SERVICE_ARGS=()
 if [ "$DATABASE" = external ]; then

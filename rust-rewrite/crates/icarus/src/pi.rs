@@ -48,6 +48,12 @@ use crate::{
 pub struct Pi {
     runtime: Arc<dyn ContainerRuntime>,
     image: String,
+    /// `icarus-pi-<tag>-`: the names of this installation's containers. The tag keeps the cleanup
+    /// of a crashed run away from another installation on the same docker daemon — another data
+    /// directory, and a chat id alone does not tell them apart (a copy of the database keeps them).
+    container_prefix: String,
+    /// Clean up only this installation's containers (`ICARUS_PI_ORPHANS=own`, the dev script).
+    orphans_own: bool,
     data_dir: PathBuf,
     /// The same data as the host docker sees it: named volume mountpoints, not our paths.
     host_data_dir: PathBuf,
@@ -148,6 +154,11 @@ impl Pi {
         Ok(Self {
             runtime,
             image: config.pi_image.clone(),
+            container_prefix: format!(
+                "{CONTAINER_PREFIX}{}-",
+                container_tag(&config.data_dir, config.data_volume.as_deref())
+            ),
+            orphans_own: config.pi_orphans_own,
             data_dir: config.data_dir.clone(),
             host_data_dir,
             uid: config.uid,
@@ -202,9 +213,16 @@ impl Pi {
         Ok(session)
     }
 
-    /// Remove the containers of the previous run and mark its rows as stopped.
+    /// Remove the containers of the previous run and mark its rows as stopped. An installation
+    /// says whether it removes every `icarus-pi-*` (an update leaves no garbage) or only its own
+    /// (two instances on one daemon, each with a copy of the database).
     pub async fn cleanup_stale(&self, db: &DatabaseConnection) -> anyhow::Result<()> {
-        self.runtime.remove_orphans(CONTAINER_PREFIX).await?;
+        let prefix = if self.orphans_own {
+            &self.container_prefix
+        } else {
+            CONTAINER_PREFIX
+        };
+        self.runtime.remove_orphans(prefix).await?;
         let stopped = repo::stop_running(db, "restart").await?;
         if stopped > 0 {
             tracing::info!(
@@ -383,7 +401,7 @@ impl Pi {
         write_models_json(&agent, &active).await?;
 
         let restart = Uuid::new_v4().simple().to_string();
-        let name = format!("{CONTAINER_PREFIX}{}-{}", chat.id, &restart[..8]);
+        let name = format!("{}{}-{}", self.container_prefix, chat.id, &restart[..8]);
         let instance =
             repo::start_instance(db, chat.id, chat.owner_id, &name, &chat.pi_session_id).await?;
         let host = self.host_data_dir.join("chats").join(chat.id.to_string());
@@ -719,6 +737,21 @@ async fn write_json(stdin: &mut ChildStdin, value: Value) -> anyhow::Result<()> 
     stdin.write_all(&line).await?;
     stdin.flush().await?;
     Ok(())
+}
+
+/// Where the installation lives, as a short tag for container names: the data directory, or the
+/// volume name when pi mounts one (two compose projects then have the same `/data`).
+/// FNV-1a stays the same across runs and builds, unlike `DefaultHasher`.
+fn container_tag(data_dir: &Path, data_volume: Option<&str>) -> String {
+    let identity = data_volume
+        .map(str::to_owned)
+        .unwrap_or_else(|| data_dir.to_string_lossy().into_owned());
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in identity.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
 }
 
 /// A provider pi's catalog does not have: the service describes it itself. A built-in

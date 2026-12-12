@@ -10,7 +10,8 @@ use anyhow::{Context, bail};
 use async_trait::async_trait;
 use tokio::process::{Child, Command};
 
-/// Container name prefix: orphaned containers are removed by it after a service crash.
+/// Container name prefix. The installation's tag follows it, so that a cleanup can narrow itself
+/// to one installation's containers.
 pub const CONTAINER_PREFIX: &str = "icarus-pi-";
 
 /// Path of the history extension inside the image (it gets there through `COPY`).
@@ -89,7 +90,7 @@ pub trait ContainerRuntime: Send + Sync {
     async fn remove(&self, name: &str) -> anyhow::Result<()>;
     /// Whether a container with this name is running.
     async fn running(&self, name: &str) -> anyhow::Result<bool>;
-    /// Remove every container with the name prefix (cleanup after a service crash).
+    /// Remove every container with the name prefix (cleanup of a crashed run; the caller sets the scope).
     async fn remove_orphans(&self, prefix: &str) -> anyhow::Result<()>;
 }
 
