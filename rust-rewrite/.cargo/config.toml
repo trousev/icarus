@@ -1,0 +1,6 @@
+# Parallel worktrees build at the same time, so one build must stay small. At the
+# default (one job per core) a cold `cargo test --workspace` peaked at 2 GB of
+# anonymous memory; at four jobs it is under 1 GB and the build is barely slower.
+# ./script/limit adds a 2 GB cgroup on top: the two numbers are chosen together.
+[build]
+jobs = 4

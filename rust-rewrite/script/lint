@@ -49,10 +49,10 @@ say 'panel fmt --check'
 ( cd crates/panel && cargo fmt --check )
 
 say 'cargo clippy'
-cargo clippy --workspace --all-targets -- -D warnings
+./script/limit cargo clippy --workspace --all-targets -- -D warnings
 
 say 'panel clippy'
-( cd crates/panel && cargo clippy --target wasm32-unknown-unknown -- -D warnings )
+( cd crates/panel && "$ROOT/script/limit" cargo clippy --target wasm32-unknown-unknown -- -D warnings )
 
 say 'translations'
 ./script/translate --check

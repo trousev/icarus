@@ -505,5 +505,16 @@ database, then `Migrator::up` applies the SeaORM schema. pi in tests is the fake
 `tests/fake_pi` (Python 3, JSONL RPC without network). The panel tests cover the pure logic —
 routing, markdown, titles and the stream folding — and run with `cargo test` in `crates/panel/`.
 
-A single binary with the panel inside: `./script/panel --release && cargo build --release`.
+A single binary with the panel inside: `./script/panel --release && ./script/limit cargo build --release`.
+
+## Memory
+
+Several worktrees build at the same time, and one unconstrained build takes the whole machine with
+it. Two numbers keep a build small: `jobs = 4` in `.cargo/config.toml` and the 2 GB cgroup that
+`./script/limit` puts around it — `./script/lint`, `./script/test`, `./script/panel`,
+`./script/server` and `./script/bundle` go through it. On a cold target the anonymous memory of a
+build is 0.7 GB for the debug workspace, 0.9 GB for the release one and 1.2 GB for the panel —
+about twice that at the default one job per core, which is what turned four worktrees into an OOM.
+A bare `cargo build` gets the jobs limit but not the cgroup; when it matters, wrap it:
+`./script/limit cargo build --release`.
 
