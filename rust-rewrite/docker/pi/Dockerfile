@@ -1,7 +1,5 @@
 # pi in a container: one per conversation, no access to the host.
 #
-#   docker build -f docker/pi/Dockerfile --build-arg PI_VERSION=1.8.0 -t icarus-pi:0.1.0 .
-#
 #   docker build -f docker/pi/Dockerfile --build-arg PI_VERSION=1.8.0 --build-arg PRODUCT_VERSION=0.1.0 -t icarus-pi:0.1.0 .
 #
 # PI_VERSION comes from ./script/pi-image, which reads pi.version; the build checks it against the
