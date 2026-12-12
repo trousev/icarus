@@ -480,6 +480,36 @@ function parseModels(value: unknown): ModelConfig[] {
     };
   });
   if (models.length === 0) throw new Error('в конфиге нет ни одной модели (models)');
+
+  // One tier — one variable in the container (`ICARUS_MODEL_<TIER>`): the second model of the same
+  // tier would silently overwrite the first, and the human would believe the verifier is GLM
+  // while another one is working.
+  const byTier = new Map<NonNullable<ModelConfig['tier']>, string>();
+  models.forEach((model, index) => {
+    if (!model.tier) return;
+    const busy = byTier.get(model.tier);
+    if (busy !== undefined) {
+      throw new Error(
+        `models[${index}].tier: «${model.tier}» уже занят моделью ${busy} — тир уезжает в контейнер одной переменной, и вторая модель молча затрёт первую`,
+      );
+    }
+    byTier.set(model.tier, model.id);
+  });
+
+  // The verifier must not be the author: a judge from the author's family rates its own work
+  // higher and is blind to exactly the mistakes it shares with the author. The same model id on
+  // both sides is the unambiguous case and is refused right here; a rough family match is checked
+  // at run time, where both models are known (see packages/extensions/subagent.ts).
+  const authors = new Set(
+    models.filter((model) => model.tier === 'fast' || model.tier === 'strong').map((model) => model.id),
+  );
+  models.forEach((model, index) => {
+    if (model.tier !== 'check' || !authors.has(model.id)) return;
+    throw new Error(
+      `models[${index}].tier: модель проверщика (${model.id}) — та же, что у автора: судья из семьи автора судит свою работу мягче и не видит общих с автором ошибок`,
+    );
+  });
+
   return models;
 }
 

@@ -464,6 +464,27 @@ test('the check tier is a legitimate tier: the verifier is chosen by config like
   assert.equal(config.models[0]?.tier, 'check');
 });
 
+test('one tier — one model: the second one would silently overwrite the first in the container', () => {
+  const file = writeConfig(
+    'apiKey: token\nmodels: [{ provider: deepinfra, id: zai-org/GLM-5.3-Flash, tier: check }, { provider: deepinfra, id: Qwen/Qwen3.5-397B-A17B, tier: check }]\nusers: [probe]\n',
+  );
+  assert.throws(() => loadConfig(file, {}), /уже занят/);
+});
+
+test('the verifier cannot be the same model as the author', () => {
+  const file = writeConfig(
+    'apiKey: token\nmodels: [{ provider: deepinfra, id: deepseek-ai/DeepSeek-V4.1-Flash, tier: strong }, { provider: deepinfra, id: deepseek-ai/DeepSeek-V4.1-Flash, tier: check }]\nusers: [probe]\n',
+  );
+  assert.throws(() => loadConfig(file, {}), /проверщика/);
+});
+
+test('the same model on fast and vision is still allowed: only the check tier is picky', () => {
+  const file = writeConfig(
+    'apiKey: token\nmodels: [{ provider: deepinfra, id: deepseek-ai/DeepSeek-V4.1-Flash, tier: fast }, { provider: deepinfra, id: deepseek-ai/DeepSeek-V4.1-Flash, tier: vision }, { provider: deepinfra, id: zai-org/GLM-5.3-Flash, tier: check }]\nusers: [probe]\n',
+  );
+  assert.equal(loadConfig(file, {}).models.length, 3);
+});
+
 
 
 test('broken YAML explains that the file cannot be parsed', () => {
