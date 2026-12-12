@@ -1,7 +1,7 @@
 name: Rust
 
-# Проверки переписывания из rust-rewrite. Старый CI на TypeScript живёт отдельно,
-# пока packages/* не удалены.
+# Checks of the Rust rewrite in rust-rewrite/. The old TypeScript CI lives separately,
+# while packages/* are still around.
 on:
   pull_request:
   push:
@@ -19,27 +19,22 @@ defaults:
     working-directory: rust-rewrite
 
 jobs:
-  # Обязательная проверка ветки: формат, clippy, eslint и типы.
-  # Всё остальное (тесты, сборка) — отдельными job'ами, они пока не обязательны.
+  # The required branch check: formatting, clippy, translations.
   lint:
-    name: линтер
+    name: linter
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: pnpm
-          cache-dependency-path: rust-rewrite/web/pnpm-lock.yaml
-      - name: Зависимости
-        run: pnpm -C web install --frozen-lockfile
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust-rewrite
@@ -49,32 +44,33 @@ jobs:
         with:
           path: ~/.cache/pglite-rs
           key: pglite-rs-0.2.7-${{ runner.os }}-${{ runner.arch }}
-      - name: Проверки
+      - name: Checks
         run: ./script/lint
 
-  web:
-    name: панель
+  panel:
+    name: panel
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          node-version: 24
-          cache: pnpm
-          cache-dependency-path: rust-rewrite/web/pnpm-lock.yaml
-      - name: Зависимости
-        run: pnpm -C web install --frozen-lockfile
-      - name: Тесты
-        run: pnpm -C web test
-      - name: Сборка
-        run: pnpm -C web build
+          targets: wasm32-unknown-unknown
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: trunk
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-rewrite/crates/panel
+      - name: Tests
+        run: cd crates/panel && cargo test
+      - name: Build
+        run: ./script/panel --release
 
   rust:
-    name: сервис
+    name: service
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
@@ -97,16 +93,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      # Панель нужна до cargo: её dist вшивается в бинарник.
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: pnpm
-          cache-dependency-path: rust-rewrite/web/pnpm-lock.yaml
-      - run: pnpm -C web install --frozen-lockfile
-      - run: pnpm -C web build
+      # The panel must exist before cargo: its dist is embedded into the binary.
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: trunk
+      - run: ./script/panel
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust-rewrite
@@ -116,9 +110,5 @@ jobs:
         with:
           path: ~/.cache/pglite-rs
           key: pglite-rs-0.2.7-${{ runner.os }}-${{ runner.arch }}
-      - name: Тесты
+      - name: Tests
         run: cargo test --workspace
-      - name: ts-типы не разъехались
-        run: |
-          git status --porcelain -- web/src/bindings
-          test -z "$(git status --porcelain -- web/src/bindings)"

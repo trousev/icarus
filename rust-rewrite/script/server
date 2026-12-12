@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
-# Dev environment: PostgreSQL in a container, the Rust service and Vite with the panel.
+# Dev environment: PostgreSQL (embedded, or the compose.yaml container) and the Rust service with the
+# panel built into it.
 #
-#   ./script/server
+#   ./script/server            the panel as it ships: the release bundle
+#   ./script/server --debug    the panel in debug: readable names and panic messages, ~62 MB of
+#                              WASM and a second or two of blank page on every reload
 #
-# Ctrl+C stops everything: Vite, the service and the database container. The data stays in the volume.
+# Ctrl+C stops the service and, with ICARUS_DATABASE=external, the database container; the data
+# stays in $ICARUS_DATA_DIR.
+# The panel is built into crates/panel/dist before the service starts; for a fast panel loop run
+# `trunk serve` in crates/panel next to it — it proxies /api to the service.
 # A repeated run starts by cleaning up the leftovers of the previous one (container and our processes on the ports).
 set -euo pipefail
 
@@ -40,12 +46,23 @@ load_env "$ROOT/../.env"
 # with a single variable.
 PG_PORT="${ICARUS_PG_PORT:-55432}"
 API_PORT=8080
-WEB_PORT=5173
 DATABASE_URL="postgres://icarus:icarus@127.0.0.1:${PG_PORT}/icarus"
 
 say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m[!]\033[0m %s\n' "$*" >&2; }
 die() { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
+
+PANEL_PROFILE=release
+PANEL_ARGS=(--release)
+for argument in "$@"; do
+  case "$argument" in
+  --debug)
+    PANEL_PROFILE=debug
+    PANEL_ARGS=()
+    ;;
+  *) die "unknown argument: $argument (the only one is --debug)" ;;
+  esac
+done
 
 # The development database. Embedded is the service's own PostgreSQL from the bundled binaries: no
 # container, the data in $ICARUS_DATA_DIR/pg. `external` brings the compose.yaml container back —
@@ -62,10 +79,8 @@ ICARUS_DATA_DIR="${ICARUS_DATA_DIR:-${HOME:?HOME is not set}/.icarus/data}"
 mkdir -p "$ICARUS_DATA_DIR" || die "cannot create the data directory: $ICARUS_DATA_DIR"
 
 API_PID=''
-WEB_PID=''
 cleanup() {
   trap - EXIT INT TERM
-  [ -z "$WEB_PID" ] || kill "$WEB_PID" 2>/dev/null || true
   [ -z "$API_PID" ] || kill "$API_PID" 2>/dev/null || true
   wait 2>/dev/null || true
   if [ "$DATABASE" = external ]; then
@@ -87,13 +102,11 @@ fi
 command -v cargo >/dev/null 2>&1 || die 'cargo not found: ./script/update'
 command -v ss >/dev/null 2>&1 || die 'ss not found (iproute2)'
 command -v curl >/dev/null 2>&1 || die 'curl not found'
-[ -d web/node_modules ] || die 'no web/node_modules — run ./script/update first'
-[ -x web/node_modules/.bin/vite ] || die 'no vite in node_modules — run ./script/update first'
 
 pid_on_port() { ss -ltnpH "sport = :$1" 2>/dev/null | grep -oP 'pid=\K[0-9]+' | head -n1 || true; }
 port_busy() { [ -n "$(ss -ltnH "sport = :$1" 2>/dev/null)" ]; }
 
-# Is it our process: does it run from the project directory (the service from the root, Vite from web/)
+# Is it our process: does it run from the project directory (the service from the root)
 # or does the command line hold a path to the project. We touch nobody else's: complaining about
 # a foreign port is more honest than killing something unknown.
 our_process() {
@@ -139,7 +152,6 @@ if [ "$DATABASE" = external ]; then
 fi
 
 free_port "$API_PORT"
-free_port "$WEB_PORT"
 
 # --- database ------------------------------------------------------------------
 if [ "$DATABASE" = external ]; then
@@ -172,6 +184,9 @@ if [ -z "${ICARUS_PI_API_KEY:-}" ] && [ -z "${!KEY_ENV:-}" ]; then
 fi
 
 # --- service -------------------------------------------------------------------
+say 'building the panel'
+./script/panel "${PANEL_ARGS[@]}"
+
 say 'building the service'
 cargo build --package icarus
 
@@ -215,13 +230,8 @@ until curl -fsS -m 1 "http://127.0.0.1:$API_PORT/api/health" >/dev/null 2>&1; do
 done
 printf '\n'
 
-# --- panel ---------------------------------------------------------------------
-say 'starting Vite'
-( cd web && exec ./node_modules/.bin/vite ) &
-WEB_PID=$!
-
 echo
-say "panel:   http://127.0.0.1:$WEB_PORT"
+say "panel:   http://127.0.0.1:$API_PORT ($PANEL_PROFILE build)"
 say "API:     http://127.0.0.1:$API_PORT/api/health"
 if [ "$DATABASE" = external ]; then
   say "db:      postgres://icarus@127.0.0.1:$PG_PORT/icarus"
@@ -234,6 +244,6 @@ say "config:  $ICARUS_CONFIG"
 say 'Ctrl+C — stop everything'
 echo
 
-if ! wait -n "$API_PID" "$WEB_PID"; then
+if ! wait "$API_PID"; then
   warn 'one of the processes exited with an error — stopping the others'
 fi

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests: Rust (the integration ones need a live PostgreSQL) and the panel on jest.
+# Tests: the service (the integration ones need a live PostgreSQL) and the panel.
 #
 #   ./script/test
 #
@@ -17,7 +17,6 @@ say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 
 command -v cargo >/dev/null 2>&1 || die 'cargo not found: ./script/update'
-[ -d web/node_modules ] || die 'no web/node_modules — run ./script/update first'
 
 started_db=0
 db_ready() { (exec 3<>"/dev/tcp/127.0.0.1/${PG_PORT}") 2>/dev/null; }
@@ -40,5 +39,5 @@ trap cleanup EXIT
 say 'cargo test'
 DATABASE_URL="$DATABASE_URL" cargo test --workspace
 
-say 'jest'
-pnpm -C web test
+say 'panel tests'
+( cd crates/panel && cargo test )

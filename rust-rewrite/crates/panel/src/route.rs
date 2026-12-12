@@ -1,0 +1,119 @@
+// Panel URLs: the address bar names the open screen, so a reload or a shared link lands on the
+// same chat, settings section or admin list instead of the welcome screen.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SettingsSection {
+    Personal,
+    Security,
+}
+
+impl SettingsSection {
+    pub fn path(self) -> &'static str {
+        match self {
+            SettingsSection::Personal => "/settings/personal",
+            SettingsSection::Security => "/settings/security",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Route {
+    Chat { chat_id: Option<String> },
+    Settings { section: SettingsSection },
+    Admin,
+    Providers,
+    Unknown,
+}
+
+/// `/` and `/chats` are the new chat screen, `/chats/{id}` an open chat.
+pub const NEW_CHAT_PATH: &str = "/chats";
+pub const ADMIN_PATH: &str = "/admin";
+pub const PROVIDERS_PATH: &str = "/providers";
+
+pub fn chat_path(id: &str) -> String {
+    format!("/chats/{id}")
+}
+
+pub fn settings_path(section: SettingsSection) -> &'static str {
+    section.path()
+}
+
+pub fn parse(pathname: &str) -> Route {
+    if pathname == "/" || pathname == NEW_CHAT_PATH {
+        return Route::Chat { chat_id: None };
+    }
+    if pathname == ADMIN_PATH {
+        return Route::Admin;
+    }
+    if pathname == PROVIDERS_PATH {
+        return Route::Providers;
+    }
+    if pathname == "/settings" || pathname == settings_path(SettingsSection::Personal) {
+        return Route::Settings {
+            section: SettingsSection::Personal,
+        };
+    }
+    if pathname == settings_path(SettingsSection::Security) {
+        return Route::Settings {
+            section: SettingsSection::Security,
+        };
+    }
+    if let Some(id) = pathname.strip_prefix("/chats/") {
+        if !id.is_empty() && !id.contains('/') {
+            return Route::Chat {
+                chat_id: Some(id.to_owned()),
+            };
+        }
+    }
+    Route::Unknown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_name_their_screens() {
+        assert_eq!(parse("/"), Route::Chat { chat_id: None });
+        assert_eq!(parse("/chats"), Route::Chat { chat_id: None });
+        assert_eq!(
+            parse("/chats/abc"),
+            Route::Chat {
+                chat_id: Some("abc".to_owned())
+            }
+        );
+        assert_eq!(parse("/admin"), Route::Admin);
+        assert_eq!(parse("/providers"), Route::Providers);
+        assert_eq!(
+            parse("/settings"),
+            Route::Settings {
+                section: SettingsSection::Personal
+            }
+        );
+        assert_eq!(
+            parse("/settings/security"),
+            Route::Settings {
+                section: SettingsSection::Security
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_and_malformed_paths_are_unknown() {
+        assert_eq!(parse("/nope"), Route::Unknown);
+        assert_eq!(parse("/chats/"), Route::Unknown);
+        assert_eq!(parse("/chats/a/b"), Route::Unknown);
+        assert_eq!(parse("/settings/other"), Route::Unknown);
+    }
+
+    #[test]
+    fn chat_paths_round_trip() {
+        assert_eq!(chat_path("42"), "/chats/42");
+        assert_eq!(
+            parse(&chat_path("42")),
+            Route::Chat {
+                chat_id: Some("42".to_owned())
+            }
+        );
+    }
+}

@@ -12,6 +12,7 @@ use axum::{
 };
 use icarus_core::Health;
 use sea_orm::DatabaseConnection;
+use tower_http::compression::CompressionLayer;
 
 use crate::{
     admin_api, chat_api, config::Config, impersonation, keys::Vault, openai, pi::Pi, profile_api,
@@ -27,6 +28,12 @@ pub struct AppState {
 }
 
 pub fn router(state: AppState) -> Router {
+    // The panel is the heaviest thing the service sends (1.2 MB of WASM), so it gets compressed;
+    // it is a router of its own because the API and the SSE stream must go through untouched.
+    let panel = Router::<AppState>::new()
+        .fallback(asset)
+        .layer(CompressionLayer::new());
+
     Router::new()
         .route("/api/health", get(health))
         .route("/api/chats", get(chat_api::list).post(chat_api::create))
@@ -86,7 +93,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/models", get(openai::models))
         .route("/v1/chat/completions", post(openai::chat_completions))
-        .fallback(asset)
+        .merge(panel)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             impersonation::middleware,
@@ -109,9 +116,9 @@ async fn health(State(state): State<AppState>) -> Response {
     (status, Json(health)).into_response()
 }
 
-/// The panel: `web/dist` is embedded at compile time.
+/// The panel: `crates/panel/dist` is embedded at compile time.
 #[derive(rust_embed::RustEmbed)]
-#[folder = "../../web/dist"]
+#[folder = "../panel/dist"]
 struct Assets;
 
 /// Anything missing from `dist` gets `index.html`; for `/api` and `/v1` a plain 404.
@@ -129,8 +136,17 @@ async fn asset(uri: Uri) -> Response {
         },
     };
     let mime = mime_guess::from_path(name).first_or_octet_stream();
+    // Trunk names every file by its content, so only index.html can change under a known name.
+    let cache = if name == "index.html" {
+        "no-cache"
+    } else {
+        "public, max-age=31536000, immutable"
+    };
     (
-        [(header::CONTENT_TYPE, mime.to_string())],
+        [
+            (header::CONTENT_TYPE, mime.to_string()),
+            (header::CACHE_CONTROL, cache.to_owned()),
+        ],
         file.data.into_owned(),
     )
         .into_response()

@@ -1,4 +1,0 @@
-# Where ts-rs writes the panel types. `relative = true` — from the workspace root,
-# so the path is the same in CI and locally.
-[env]
-TS_RS_EXPORT_DIR = { value = "web/src/bindings", relative = true }

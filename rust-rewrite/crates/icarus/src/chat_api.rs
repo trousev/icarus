@@ -15,7 +15,9 @@ use axum::{
     },
 };
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
-use icarus_core::{ChatAttachment, ChatDetail, ChatFolder, ChatMessage, ChatSummary, ChatTool};
+use icarus_core::{
+    ChatAttachment, ChatDetail, ChatFolder, ChatMessage, ChatSummary, ChatTool, title_of,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::{OwnedMutexGuard, mpsc};
 use tokio_stream::{StreamExt, wrappers::UnboundedReceiverStream};
@@ -29,9 +31,6 @@ use crate::{
     pi::{ImageInput, PiSession, TurnEvent, content_text, shorten, tool_arg},
     repo,
 };
-
-/// Title length in "Recent" — as in the prototype.
-const TITLE_LIMIT: usize = 34;
 
 /// Service note appended to the prompt: pi sees file paths, the panel does not.
 const ATTACHMENT_NOTE: &str = "[icarus:attachments]";
@@ -639,18 +638,6 @@ fn normalize_timestamp(timestamp: i64) -> i64 {
     } else {
         timestamp
     }
-}
-
-fn title_of(prompt: &str) -> String {
-    let clean = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut title: String = clean.chars().take(TITLE_LIMIT).collect();
-    if clean.chars().count() > TITLE_LIMIT {
-        while title.ends_with(|c: char| c.is_whitespace() || ",.:;!?—-".contains(c)) {
-            title.pop();
-        }
-        title.push('…');
-    }
-    title
 }
 
 /// Upload files into the chat. They are attached to the message on send.

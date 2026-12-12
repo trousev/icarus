@@ -1,11 +1,8 @@
 #!/usr/bin/env bash
-# Rewrite dependencies: Rust crates and panel packages.
+# Rewrite dependencies: Rust crates and the WASM target for the panel.
 # Run it after git clone and after every git pull.
 #
 #   ./script/update
-#
-# In CI (CI=true) the install goes strictly by the lock file: if package.json and pnpm-lock.yaml
-# have drifted, the step fails instead of quietly rewriting the lock.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -19,34 +16,24 @@ die() { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 command -v cargo >/dev/null 2>&1 || die 'cargo not found: install rustup (https://rustup.rs)'
 cargo -V >/dev/null 2>&1 || die 'cargo does not start — check rustup'
 
-# --- node and pnpm ------------------------------------------------------------
-command -v node >/dev/null 2>&1 || die 'node not found: >= 22.12 is required (see .nvmrc)'
-node -e 'const [maj, min] = process.versions.node.split(".").map(Number);
-  if (maj < 22 || (maj === 22 && min < 12)) {
-    console.error(`[x] node ${process.versions.node} is too old: >= 22.12 is required`);
-    process.exit(1);
-  }' || exit 1
-
-if ! command -v pnpm >/dev/null 2>&1 && command -v corepack >/dev/null 2>&1; then
-  say 'pnpm not found — enabling it through corepack'
-  corepack enable >/dev/null 2>&1 || true
+if command -v rustup >/dev/null 2>&1 && ! rustup target list --installed | grep -qx wasm32-unknown-unknown; then
+  say 'adding the wasm32 target for the panel'
+  rustup target add wasm32-unknown-unknown
 fi
-command -v pnpm >/dev/null 2>&1 || die 'pnpm not found: `corepack enable pnpm` or `npm i -g pnpm`'
 
-# --- dependencies ------------------------------------------------------------
-if [ -n "${CI:-}" ]; then
-  say "pnpm install --frozen-lockfile (node $(node -v), pnpm $(pnpm -v))"
-  pnpm -C web install --frozen-lockfile
-else
-  say "pnpm install (node $(node -v), pnpm $(pnpm -v))"
-  pnpm -C web install
+# --- panel --------------------------------------------------------------------
+if ! command -v trunk >/dev/null 2>&1; then
+  warn 'trunk not found: install it with `cargo install trunk --locked` (needed to build the panel)'
 fi
 
 say 'cargo fetch'
 cargo fetch
 
+say 'panel crates'
+( cd crates/panel && cargo fetch )
+
 # --- docker -------------------------------------------------------------------
 # Not required for the install itself, but without it ./script/server cannot start the database.
 command -v docker >/dev/null 2>&1 || warn 'docker not found: ./script/server will not be able to start PostgreSQL'
 
-say 'done. Next: ./script/server'
+say 'done. Next: ./script/panel && ./script/server'

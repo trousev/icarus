@@ -1,0 +1,74 @@
+[package]
+name = "icarus-panel"
+description = "The Icarus panel: a Leptos client for the service API"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# The panel is its own workspace: it builds for wasm32 with a release profile tuned for it
+# (fat LTO, panic = abort), which the service workspace cannot override per package.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+leptos = { version = "0.8", features = ["csr"] }
+icarus-core = { path = "../icarus-core" }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+pulldown-cmark = { version = "0.13", default-features = false }
+linkify = "0.10"
+console_error_panic_hook = "0.1"
+
+[dependencies.web-sys]
+version = "0.3"
+features = [
+  "Blob",
+  "CssStyleDeclaration",
+  "DataTransfer",
+  "Document",
+  "DomRect",
+  "DragEvent",
+  "Element",
+  "Event",
+  "EventTarget",
+  "File",
+  "FileList",
+  "FormData",
+  "Headers",
+  "History",
+  "HtmlButtonElement",
+  "HtmlElement",
+  "HtmlInputElement",
+  "HtmlTextAreaElement",
+  "KeyboardEvent",
+  "Location",
+  "MediaQueryList",
+  "MediaQueryListEvent",
+  "MouseEvent",
+  "Navigator",
+  "Node",
+  "ReadableStream",
+  "ReadableStreamDefaultReader",
+  "Request",
+  "RequestInit",
+  "RequestMode",
+  "Response",
+  "TextDecoder",
+  "Url",
+  "UrlSearchParams",
+  "Window",
+]
+
+# No `strip = true`: it drops the `target_features` section that wasm-bindgen reads.
+# Trunk's wasm-opt (`data-wasm-opt = "z"` in index.html) strips the debug info and shrinks the
+# bundle instead — 1.21 MB against 1.33 MB with strip and without wasm-opt.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"

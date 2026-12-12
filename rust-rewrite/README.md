@@ -16,13 +16,13 @@ follows from it. The behavior is described in the spec, not here.
 | State | PostgreSQL 18 + SeaORM 2 | Concurrency, `jsonb`, FTS, pgvector, advisory locks, LISTEN/NOTIFY |
 | Vectors | `pgvector` 0.8 | Rights and data in one transaction: "someone else's is invisible in search" is filtered in SQL |
 | Harness | pi, TypeScript, in a separate Docker container per conversation | Not rewritten; the service talks to it over JSONL on stdio |
-| Panel | React 19 + Vite 8 + TypeScript 6 | A mature ecosystem, zero risk of a "dead library" |
-| UI | Tailwind 4 + shadcn/ui | Components are copied into the repository, zero lock-in |
+| Panel | Rust: `leptos` 0.8 (CSR) + `trunk` | One language, one contract crate, no JS toolchain |
+| UI | Hand-written CSS from the prototype | The design is the source; no build step over the styles |
 | Desktop | Tauri 2, later | The same bundle in the system webview; there will be no separate UI |
-| Rust↔TS contract | `ts-rs` | Types are generated from Rust, CI checks that they did not drift |
+| Contract | `icarus-core` | The service and the panel use the same Rust types |
 | Build | `dist/` is embedded into the binary | One delivery, no Node in production |
 
-Versions are pinned in `Cargo.toml` and `web/package.json`; a link to them is the only source of truth.
+Versions are pinned in `Cargo.toml` — the service and the panel have one each; a link to them is the only source of truth.
 
 ## ORM and migrations
 
@@ -181,6 +181,10 @@ profile cannot be demoted by accident. Without the header and without `devUser` 
 
 ## Panel screens
 
+The panel is `crates/panel`: a workspace of its own, because it builds for wasm32 with a release
+profile tuned for it. `./script/panel` writes the bundle to `crates/panel/dist`, which
+`crates/icarus` embeds at compile time.
+
 The address bar names the screen, so a reload keeps it and a link can be shared:
 
 | URL | Screen |
@@ -191,24 +195,24 @@ The address bar names the screen, so a reload keeps it and a link can be shared:
 | `/settings/security` | the security section, still a placeholder |
 | `/admin` | people and groups |
 
-Anything else is replaced with `/chats`. `web/src/route.ts` parses the path and `react-router`
-owns the history; the service answers a path that is not a file with `index.html`, so a deep link
-works before any JavaScript runs. The admin screen keeps its selection in memory only: `/admin`
+Anything else is replaced with `/chats`. `crates/panel/src/route.rs` parses the path and owns the
+history; the service answers a path that is not a file with `index.html`, so a deep link
+works before the panel starts. The admin screen keeps its selection in memory only: `/admin`
 always opens the first person or group.
 
 ## Localization
 
 English is the source language. A developer writes the text where it is used and wraps it:
 
-```tsx
-<button>{tr('New chat')}</button>
-<span>{tr('Download {name}', { name })}</span>
-<span>{trn('{count} member', '{count} members', count)}</span>
+```rust
+view! { <button>{move || tr("New chat")}</button> }
+view! { <span>{move || trp("Download {name}", &[("name", &name)])}</span> }
+view! { <span>{move || trn("{count} member", "{count} members", count)}</span> }
 ```
 
-`web/src/i18n.ts` provides `tr()`, `trn()` for plurals, and size/time formatting for the
+`crates/panel/src/i18n.rs` provides `tr()`, `trn()` for plurals, and size/time formatting for the
 locale. The English text is the key, so English needs no file and a missing translation falls
-back to the source. Every other language is `web/src/locales/<language>.json`, mapping those
+back to the source. Every other language is `crates/panel/locales/<language>.json`, mapping those
 keys to a string or, for plurals, to the CLDR forms the language uses. The language is picked
 at load: `?lang=ru` wins, then the language saved in the profile, then
 `navigator.language`, then Russian; the module sets `<html lang>` and the tab title.
@@ -217,9 +221,9 @@ at load: `?lang=ru` wins, then the language saved in the profile, then
 here or in the repository root, translates only what is missing or invalid, drops entries whose
 English text is gone, keeps `{name}`/`{count}` parameters and writes the file after each batch.
 A rerun continues where the previous one stopped; a translated entry is never translated again.
-To add a language, create `web/src/locales/<language>.json` with `{}`, import it in
-`web/src/i18n.ts` and add it to `LOCALES`; `LANGUAGES` and the settings selector pick it up from
-there. Add the code to `UI_LANGUAGES` in `crates/icarus/src/profile_api.rs`, which validates the
+To add a language, create `crates/panel/locales/<language>.json` with `{}` and include it from
+`crates/panel/src/i18n.rs`; `LANGUAGES` and the settings selector pick it up from there. Add the
+code to `UI_LANGUAGES` in `crates/icarus/src/profile_api.rs`, which validates the
 saved setting, then run `./script/translate`.
 
 `./script/translate --check` verifies every catalog without the network: a missing or stale
@@ -383,20 +387,21 @@ died on its own, `restart` — left over from a previous service run.
 
 - **Leptos / Dioxus** — the best Rust frontends, but the core is 2–3 people and 0.9/0.8 break the API.
   For the panel that is extra risk without a win: Rust is already taken by the service.
-- **Yew** — 6 commits in a quarter, three of them from dependabot. Dead.
+- **Yew** — last release in March 2026. Alive, but the slowest of the Rust web frameworks.
 - **Sycamore** — a single maintainer.
 - **askama/maud + htmx** — minimal and reliable, but the chat would still be on JS, and the admin UI
-  would gain little. React was chosen for the ecosystem (markdown, highlighting, forms, file trees).
+  would gain little. `leptos` keeps the chat in Rust and keeps the JSON+SSE contract untouched.
 - **SQLite** — one writer, no `jsonb` indexes, FTS and vectors in one place. Replaced with PostgreSQL.
-- **Next.js / SSR** — the panel is behind SSO, there is no SEO; a Vite SPA is simpler.
+- **Next.js / SSR** — the panel is behind SSO, there is no SEO; a client-side app is simpler.
 - **A separate vector database** (Qdrant/Weaviate) — a second source of truth that has to be kept in
   agreement with the rights. pgvector does not require that.
 
 ## Consequences
 
 - Two scripts are the whole work cycle: `./script/update` installs the dependencies, `./script/server`
-  starts the service and Vite with PostgreSQL embedded. `compose.yaml` keeps the container for
-  `./script/test`, which needs a server of its own.
+  builds the panel and starts the service with PostgreSQL embedded. `compose.yaml` keeps the container
+  for `./script/test`, which needs a server of its own; `ICARUS_DATABASE=external` runs the service
+  against it.
 - Desktop mode (Tauri) — either a thin client to the server or the same `--embedded` server inside the
   app: the database is a child postmaster, not a container.
 - An installation backup = `pg_dump` + the files of memory, skills and artifacts (they stay on disk).
@@ -420,9 +425,9 @@ died on its own, `restart` — left over from a previous service run.
 From this folder — two commands:
 
 ```sh
-./script/update    # node/pnpm, panel packages, crates
+./script/update    # Rust crates, the wasm32 target, the panel crates
 export DEEPINFRA_API_KEY=...   # the key of the default provider (DeepInfra)
-./script/server    # pi image + service + Vite, PostgreSQL embedded; Ctrl+C stops everything
+./script/server    # builds the panel, then pi image + service with PostgreSQL embedded; Ctrl+C stops everything
 ```
 
 `./script/server` calls `./script/pi-image`: if the `icarus-pi:<pi.version>` image is missing, it gets
@@ -434,7 +439,9 @@ old Icarus). Already set environment variables beat the files; the local `.env` 
 In `.env` you can put the key and the provider choice, for example for DeepSeek:
 `DEEPSEEK_API_KEY=...`, `ICARUS_PI_PROVIDER=deepseek`, `ICARUS_PI_MODEL=deepseek-flash`.
 
-- panel (Vite, live reload): `http://127.0.0.1:5173`
+- panel: `http://127.0.0.1:8080` (the service serves it; `./script/server --debug` serves the debug
+  bundle instead — readable names and console warnings, 62 MB of WASM)
+- panel development with live rebuild: `cd crates/panel && trunk serve` — `http://127.0.0.1:5173`, proxies `/api`
 - API: `http://127.0.0.1:8080/api/health`
 - database: `127.0.0.1:55432` — deliberately not 5432: a packaged PostgreSQL may sit on the standard
   one. The port changes with a single variable: `ICARUS_PG_PORT=55433 ./script/server`.
@@ -488,15 +495,15 @@ does not come from it but from the Docker image — and in both places it is exa
 ## Checks
 
 ```sh
-./script/lint       # rustfmt, clippy -D warnings, translation check, eslint, tsc
-./script/test       # cargo test (needs a database — starts one itself) and jest
+./script/lint       # rustfmt, clippy -D warnings, translation check (service and panel)
+./script/test       # cargo test for the service (needs a database — starts one itself) and the panel
 ./script/translate  # fill missing panel translations (needs DEEPSEEK_API_KEY)
 ```
 
 The service tests are integration tests: `#[sqlx::test(migrations = false)]` creates a temporary
 database, then `Migrator::up` applies the SeaORM schema. pi in tests is the fake process
-`tests/fake_pi` (Python 3, JSONL RPC without network). The panel tests are jest + Testing Library,
-`fetch` in jsdom is substituted by hand.
+`tests/fake_pi` (Python 3, JSONL RPC without network). The panel tests cover the pure logic —
+routing, markdown, titles and the stream folding — and run with `cargo test` in `crates/panel/`.
 
-A single binary with the panel inside: `pnpm -C web build && cargo build --release`.
+A single binary with the panel inside: `./script/panel --release && cargo build --release`.
 

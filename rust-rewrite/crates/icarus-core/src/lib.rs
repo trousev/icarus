@@ -1,14 +1,37 @@
-//! Types shared by the server and the panel.
-//!
-//! `cargo test -p icarus-core` regenerates `web/src/bindings` (the path is set in `.cargo/config.toml`).
-//! After the tests CI checks that the generated files did not drift from the sources.
+//! Types shared by the server and the panel: the API contract in one place, plus the few
+//! rules both sides have to agree on — the languages and how a chat title is made.
 
-use serde::Serialize;
-use ts_rs::TS;
+use serde::{Deserialize, Serialize};
+
+/// Every language the panel shows; the settings screen offers the same list, and the service
+/// accepts exactly these as `ui_language`.
+pub const LANGUAGES: [&str; 2] = ["ru", "en"];
+
+/// Whether a saved or requested value names a language the panel has.
+pub fn is_locale(value: &str) -> bool {
+    LANGUAGES.contains(&value)
+}
+
+/// Title length in "Recent" — as in the prototype.
+const TITLE_LIMIT: usize = 34;
+
+/// The title of a chat from the first line of the prompt: whitespace collapsed, cut at
+/// [`TITLE_LIMIT`] characters, the cut marked with an ellipsis instead of trailing punctuation.
+/// An empty prompt gives an empty title; the caller decides what to call the chat then.
+pub fn title_of(prompt: &str) -> String {
+    let clean = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut title: String = clean.chars().take(TITLE_LIMIT).collect();
+    if clean.chars().count() > TITLE_LIMIT {
+        while title.ends_with(|c: char| c.is_whitespace() || ",.:;!?—-".contains(c)) {
+            title.pop();
+        }
+        title.push('…');
+    }
+    title
+}
 
 /// Response of `GET /api/health`.
-#[derive(Debug, Serialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Health {
     pub ok: bool,
     pub version: String,
@@ -16,8 +39,7 @@ pub struct Health {
 }
 
 /// A chat row in the panel.
-#[derive(Debug, Serialize, TS)]
-#[ts(export, rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatSummary {
     pub id: String,
@@ -33,15 +55,13 @@ pub struct ChatSummary {
 }
 
 /// A folder that groups chats.
-#[derive(Debug, Serialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatFolder {
     pub id: String,
     pub name: String,
 }
 /// A conversation with its feed, as the panel shows it.
-#[derive(Debug, Serialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatDetail {
     pub id: String,
     pub title: String,
@@ -49,13 +69,11 @@ pub struct ChatDetail {
 }
 
 /// One message in the feed. `ts` is Unix milliseconds.
-#[derive(Debug, Serialize, TS)]
-#[ts(export, rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatMessage {
     pub role: String,
     pub text: String,
-    #[ts(type = "number")]
     pub ts: i64,
     /// The model's reasoning for the turn; shown as a collapsed group.
     pub thinking: Option<String>,
@@ -70,23 +88,20 @@ pub struct ChatMessage {
 }
 
 /// A file attached to a message. `url` is the address the service serves it at.
-#[derive(Debug, Serialize, TS)]
-#[ts(export, rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatAttachment {
     pub id: String,
     /// `image` or `file`.
     pub kind: String,
     pub name: String,
-    #[ts(type = "number")]
     pub size: i64,
     pub mime: String,
     pub url: String,
 }
 
 /// A tool call inside a turn.
-#[derive(Debug, Serialize, TS)]
-#[ts(export, rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatTool {
     pub id: String,
@@ -99,8 +114,7 @@ pub struct ChatTool {
 }
 
 /// A person in the admin panel.
-#[derive(Debug, Serialize, TS)]
-#[ts(export, rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserSummary {
     pub id: String,
@@ -112,8 +126,7 @@ pub struct UserSummary {
 }
 
 /// A group and the people in it.
-#[derive(Debug, Serialize, TS)]
-#[ts(export, rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupSummary {
     pub id: String,
@@ -122,8 +135,7 @@ pub struct GroupSummary {
 }
 
 /// A person an administrator is currently viewing the panel as.
-#[derive(Debug, Serialize, TS)]
-#[ts(export, rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Impersonation {
     pub id: String,
@@ -133,8 +145,7 @@ pub struct Impersonation {
 }
 
 /// The signed-in person: the settings screen and the account button.
-#[derive(Debug, Serialize, TS)]
-#[ts(export, rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Profile {
     pub id: String,
@@ -156,8 +167,7 @@ pub struct Profile {
 
 /// An AI provider the panel manages: the address pi may talk to and the models it may use.
 /// The key never leaves the service — only its last four characters do.
-#[derive(Debug, Serialize, TS)]
-#[ts(export, rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderSummary {
     /// The provider's address inside the service: derived from the URL once, never changed.
@@ -173,4 +183,36 @@ pub struct ProviderSummary {
     pub active: bool,
     /// The model pi uses from this provider; only for the active one.
     pub model: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_locale, title_of};
+
+    #[test]
+    fn the_title_is_the_first_thirty_four_characters() {
+        assert_eq!(title_of("hello"), "hello");
+        assert_eq!(title_of("  hello   world  "), "hello world");
+        let long = "a".repeat(40);
+        assert_eq!(title_of(&long), format!("{}…", "a".repeat(34)));
+    }
+
+    #[test]
+    fn a_cut_title_does_not_end_with_punctuation() {
+        let text = format!("{}! tail", "a".repeat(33));
+        assert_eq!(title_of(&text), format!("{}…", "a".repeat(33)));
+    }
+
+    #[test]
+    fn an_empty_prompt_has_no_title() {
+        assert_eq!(title_of(""), "");
+    }
+
+    #[test]
+    fn only_the_panel_languages_are_locales() {
+        assert!(is_locale("ru"));
+        assert!(is_locale("en"));
+        assert!(!is_locale("de"));
+        assert!(!is_locale(""));
+    }
 }
