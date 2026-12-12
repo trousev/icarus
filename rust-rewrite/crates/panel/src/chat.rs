@@ -145,13 +145,14 @@ pub fn ChatMenu(
     let rename_input = NodeRef::<leptos::html::Input>::new();
     let folder_input = NodeRef::<leptos::html::Input>::new();
 
-    let style = move || {
-        if above {
-            format!("right: {right}px; bottom: {bottom}px;")
-        } else {
-            format!("right: {right}px; top: {top}px;")
-        }
+    // The menu hangs off the trigger's right edge, so it grows leftwards; the cap keeps a wide
+    // row — the folder name field — from pushing it off the window's left edge.
+    let anchor = if above {
+        format!("right: {right}px; bottom: {bottom}px;")
+    } else {
+        format!("right: {right}px; top: {top}px;")
     };
+    let style = format!("{anchor} max-width: calc(100vw - {}px);", right + 8.0);
 
     let submit_rename = Callback::new(move |event: web_sys::SubmitEvent| {
         event.prevent_default();
