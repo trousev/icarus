@@ -225,6 +225,14 @@ impl Fixture {
     pub fn chat_dir(&self, chat_id: Uuid) -> PathBuf {
         self.data_dir.join("chats").join(chat_id.to_string())
     }
+
+    /// The person's only workspace: their chats share it.
+    pub fn user_workspace(&self, user_id: Uuid) -> PathBuf {
+        self.data_dir
+            .join("users")
+            .join(user_id.to_string())
+            .join("workspace")
+    }
 }
 
 impl Drop for Fixture {

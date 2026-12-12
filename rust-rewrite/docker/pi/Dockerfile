@@ -4,7 +4,7 @@
 #
 # The version is substituted by ./script/pi-image from pi.version. The node user (uid 1000)
 # already exists in the node image, so there is no need to create it. The working directory is /workspace:
-# the service mounts the chat's empty folder there read-only.
+# the service mounts the person's workspace folder there read-write.
 FROM node:24-bookworm-slim
 
 ARG PI_VERSION
