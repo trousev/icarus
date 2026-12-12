@@ -4,15 +4,15 @@ mod app;
 mod chat;
 mod format;
 mod i18n;
-mod icons;
-mod js;
 mod logo;
 mod markdown;
-mod parts;
+mod plugins;
 mod providers;
 mod route;
 mod section_header;
 mod settings;
+
+pub use icarus_panel_kit::{icons, js, parts};
 
 use leptos::prelude::*;
 

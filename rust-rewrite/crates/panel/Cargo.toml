@@ -8,12 +8,15 @@ publish = false
 # The panel is its own workspace: it builds for wasm32 with a release profile tuned for it
 # (fat LTO, panic = abort), which the service workspace cannot override per package.
 [workspace]
+members = ["kit", "plugins", "plugins/personas"]
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
 leptos = { version = "0.8", features = ["csr"] }
+icarus-panel-kit = { path = "kit" }
+icarus-panel-plugins = { path = "plugins" }
 icarus-core = { path = "../icarus-core" }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"

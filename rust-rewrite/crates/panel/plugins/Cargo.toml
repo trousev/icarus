@@ -1,0 +1,12 @@
+[package]
+name = "icarus-panel-plugins"
+description = "The panel's plugin pages: one crate per page, listed here"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+leptos = { version = "0.8", features = ["csr"] }
+icarus-core = { path = "../../icarus-core" }
+icarus-panel-kit = { path = "../kit" }
+icarus-panel-plugin-personas = { path = "personas" }

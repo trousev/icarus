@@ -24,6 +24,15 @@ follows from it. The behavior is described in the spec, not here.
 
 Versions are pinned in `Cargo.toml` — the service and the panel have one each; a link to them is the only source of truth.
 
+## Plugins
+
+Every AI mechanic is a plugin: a Rust crate with a manifest and a small trait, compiled into the
+installation through `crates/pluginset`, switched by the administrator in the panel, and deployed
+with its own PostgreSQL schema. The host owns the prompt, the tool bridge, the roles, the events,
+the jobs and the page routes; a plugin declares what it needs and the host refuses the rest.
+`docs/plugins.md` is the design and the map of what exists, `docs/writing-plugins.md` is the guide
+for writing one, and `crates/plugins/*` are the six example plugins they describe.
+
 ## ORM and migrations
 
 **SeaORM 2.0.4 + sea-orm-migration 2.0.4** was chosen. The ideal is a Django ORM with migrations

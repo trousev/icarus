@@ -19,7 +19,8 @@ RUN apt-get update \
 # The history extension lives in the image: the service passes its path with -e and does not mount it from the host.
 # The chmod is explicit: in git the file may be 0600, and the node user reads it.
 COPY extensions/icarus-history.ts /opt/icarus/extensions/icarus-history.ts
-RUN chmod 0644 /opt/icarus/extensions/icarus-history.ts
+COPY extensions/icarus-bridge.ts /opt/icarus/extensions/icarus-bridge.ts
+RUN chmod 0644 /opt/icarus/extensions/icarus-history.ts /opt/icarus/extensions/icarus-bridge.ts
 
 USER node
 WORKDIR /workspace

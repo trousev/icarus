@@ -16,6 +16,14 @@ pub const CONTAINER_PREFIX: &str = "icarus-pi-";
 /// Path of the history extension inside the image (it gets there through `COPY`).
 pub const EXTENSION_PATH: &str = "/opt/icarus/extensions/icarus-history.ts";
 
+/// Path of the bridge inside the image: it seeds the prompt from `session.json` and bridges
+/// tool calls back over the socket.
+pub const BRIDGE_PATH: &str = "/opt/icarus/extensions/icarus-bridge.ts";
+
+/// Where the bridge socket is mounted inside the container. `--read-only` leaves `/tmp` a
+/// tmpfs, so a single socket file fits there without creating a directory in the image.
+pub const BRIDGE_SOCKET_PATH: &str = "/tmp/icarus-bridge.sock";
+
 /// What the pi container needs: host directories, environment and pi arguments.
 #[derive(Debug, Clone)]
 pub struct ContainerSpec {
@@ -31,6 +39,8 @@ pub struct ContainerSpec {
     pub env: Vec<(String, String)>,
     /// pi's own arguments — after the image name.
     pub args: Vec<String>,
+    /// The host socket the bridge talks to. Mounted as one file; `None` in tests.
+    pub bridge_socket: Option<PathBuf>,
 }
 
 impl ContainerSpec {
@@ -65,6 +75,10 @@ impl ContainerSpec {
         args.push(format!("{}:/sessions", self.sessions.display()));
         args.push("-v".to_owned());
         args.push(format!("{}:/agent", self.agent.display()));
+        if let Some(socket) = &self.bridge_socket {
+            args.push("-v".to_owned());
+            args.push(format!("{}:{BRIDGE_SOCKET_PATH}", socket.display()));
+        }
         for (key, _) in &self.env {
             args.push("-e".to_owned());
             args.push(key.clone());

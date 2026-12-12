@@ -1,0 +1,75 @@
+//! What a plugin declares about itself, and what that grants it.
+
+use serde::Serialize;
+
+/// One declared privilege. Everything the host checks at startup is one of these: a tool needs
+/// `Tools`, a migration needs `Schema`, a panel page needs `Ui`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Capability {
+    /// A PostgreSQL schema of its own, `plugin_<id>`, with migrations.
+    Schema,
+    /// The engine API: chats, folders, people, groups.
+    Objects,
+    /// `data_dir/plugins/<id>` and nothing else.
+    Files,
+    /// Named doors in the vault, audited like every other key read.
+    Secrets,
+    /// Declared settings, install-, group- or person-scoped.
+    Settings,
+    /// A part of the system prompt.
+    Prompt(PromptPart),
+    /// Tools and their handlers.
+    Tools,
+    /// One-shot completions by role.
+    Model,
+    /// `turn.settled`, `chat.created`, `chat.titled`, `person.created`.
+    Events,
+    /// Periodic work, single-flight.
+    Jobs,
+    /// Pages in "AI capabilities", and their routes.
+    Ui,
+    /// A typed API other plugins may call.
+    PluginApi,
+    /// A TypeScript pi extension shipped into the container.
+    PiExtension,
+}
+
+/// Which part of the system prompt a section is. Soul and tools are deliberately separate: a
+/// voice-only plugin and a tool-only plugin are different products.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PromptPart {
+    /// The identity: who the assistant is. Replaces the whole soul; empty until a persona exists.
+    Soul,
+    /// Stable context: memory core, channel, workspace.
+    Context,
+    /// Trailing rules: output format, channel instructions.
+    Rules,
+}
+
+/// What a plugin is. `id` names the schema (`plugin_<id>`), its routes (`/api/plugins/<id>`), its
+/// settings prefix and the env prefix of its pi extension, so it is lowercase ASCII.
+pub struct Manifest {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub version: &'static str,
+    /// The [`crate::ABI`] the plugin was written against.
+    pub abi: u32,
+    /// Plugins whose API this one calls. Turning this one on turns them on first.
+    pub requires: &'static [&'static str],
+    pub capabilities: &'static [Capability],
+    /// Whether a fresh installation starts with it on. `config.yaml` may override.
+    pub default_on: bool,
+}
+
+impl Manifest {
+    pub fn has(&self, capability: Capability) -> bool {
+        self.capabilities.contains(&capability)
+    }
+
+    /// The PostgreSQL schema the host creates for it.
+    pub fn schema(&self) -> String {
+        format!("plugin_{}", self.id)
+    }
+}

@@ -11,6 +11,7 @@ mod m20261209_000006_create_app_group_and_member;
 mod m20261209_000007_app_user_profile;
 mod m20261210_000008_create_api_key;
 mod m20261211_000009_create_ai_provider;
+mod m20261212_000010_create_model_role;
 
 pub struct Migrator;
 
@@ -27,6 +28,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261209_000007_app_user_profile::Migration),
             Box::new(m20261210_000008_create_api_key::Migration),
             Box::new(m20261211_000009_create_ai_provider::Migration),
+            Box::new(m20261212_000010_create_model_role::Migration),
         ]
     }
 }

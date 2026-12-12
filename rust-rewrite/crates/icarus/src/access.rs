@@ -3,35 +3,52 @@
 //! A guest sees only the refusal screen. A user works with their own chats and may read the list
 //! of people and groups. An administrator manages people, groups and access levels.
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 
-use crate::{api_error::ApiError, chat_api::current_user, entity::app_user, http::AppState};
+use crate::{
+    api_error::ApiError, chat_api::current_user, config::Config, entity::app_user, http::AppState,
+    repo,
+};
 
-/// Access levels, least privileged first: comparing two levels is the check.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Access {
-    Guest,
-    User,
-    Admin,
-}
+/// The levels themselves live in the contract: a plugin's `Call` carries the same values.
+pub use icarus_core::Access;
 
-impl Access {
-    pub fn parse(role: &str) -> Option<Self> {
-        match role {
-            "guest" => Some(Self::Guest),
-            "user" => Some(Self::User),
-            "admin" => Some(Self::Admin),
-            _ => None,
-        }
+/// The SSO proxy names the signed-in person. Without the header — `panel.devUser` from config.yaml,
+/// and only for a local run: in production there must be no direct access to the port.
+pub async fn person(
+    db: &sea_orm::DatabaseConnection,
+    config: &Config,
+    headers: &HeaderMap,
+) -> Result<app_user::Model, ApiError> {
+    let external_id = headers
+        .get(config.panel_user_header.as_str())
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .or_else(|| config.panel_dev_user.clone())
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                format!(
+                    "the SSO proxy passed no {} header; for a local run set panel.devUser",
+                    config.panel_user_header
+                ),
+            )
+        })?;
+    let user = repo::find_or_create_user(db, &external_id, &external_id)
+        .await
+        .map_err(ApiError::db)?;
+    // The development config pins the local profile's level: it is not a real person to promote.
+    if config.panel_dev_user.as_deref() == Some(user.external_id.as_str())
+        && let Some(role) = &config.panel_dev_role
+        && user.role != *role
+    {
+        return repo::set_user_role(db, user.id, role)
+            .await
+            .map_err(ApiError::db);
     }
-
-    pub fn role(self) -> &'static str {
-        match self {
-            Self::Guest => "guest",
-            Self::User => "user",
-            Self::Admin => "admin",
-        }
-    }
+    Ok(user)
 }
 
 /// A person's level. An unknown role is the least privileged: the check fails closed.

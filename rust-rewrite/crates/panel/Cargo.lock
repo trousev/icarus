@@ -549,6 +549,8 @@ version = "0.1.0"
 dependencies = [
  "console_error_panic_hook",
  "icarus-core",
+ "icarus-panel-kit",
+ "icarus-panel-plugins",
  "js-sys",
  "leptos",
  "linkify",
@@ -558,6 +560,40 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "icarus-panel-kit"
+version = "0.1.0"
+dependencies = [
+ "icarus-core",
+ "js-sys",
+ "leptos",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
+name = "icarus-panel-plugin-personas"
+version = "0.1.0"
+dependencies = [
+ "icarus-panel-kit",
+ "leptos",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "icarus-panel-plugins"
+version = "0.1.0"
+dependencies = [
+ "icarus-core",
+ "icarus-panel-kit",
+ "icarus-panel-plugin-personas",
+ "leptos",
 ]
 
 [[package]]

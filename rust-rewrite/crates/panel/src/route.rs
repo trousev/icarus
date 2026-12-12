@@ -18,10 +18,21 @@ impl SettingsSection {
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Route {
-    Chat { chat_id: Option<String> },
-    Settings { section: SettingsSection },
+    Chat {
+        chat_id: Option<String>,
+    },
+    Settings {
+        section: SettingsSection,
+    },
     Admin,
     Providers,
+    /// The administrator's plugin switches.
+    Plugins,
+    /// A plugin's own page: `/plugins/{plugin}/{page}`.
+    PluginPage {
+        plugin: String,
+        page: String,
+    },
     Unknown,
 }
 
@@ -29,6 +40,11 @@ pub enum Route {
 pub const NEW_CHAT_PATH: &str = "/chats";
 pub const ADMIN_PATH: &str = "/admin";
 pub const PROVIDERS_PATH: &str = "/providers";
+pub const PLUGINS_PATH: &str = "/plugins";
+
+pub fn plugin_page_path(plugin: &str, page: &str) -> String {
+    format!("/plugins/{plugin}/{page}")
+}
 
 pub fn chat_path(id: &str) -> String {
     format!("/chats/{id}")
@@ -47,6 +63,20 @@ pub fn parse(pathname: &str) -> Route {
     }
     if pathname == PROVIDERS_PATH {
         return Route::Providers;
+    }
+    if pathname == PLUGINS_PATH {
+        return Route::Plugins;
+    }
+    if let Some(rest) = pathname.strip_prefix("/plugins/") {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if let [plugin, page] = parts.as_slice() {
+            if !plugin.is_empty() && !page.is_empty() {
+                return Route::PluginPage {
+                    plugin: (*plugin).to_owned(),
+                    page: (*page).to_owned(),
+                };
+            }
+        }
     }
     if pathname == "/settings" || pathname == settings_path(SettingsSection::Personal) {
         return Route::Settings {
@@ -96,6 +126,20 @@ mod tests {
                 section: SettingsSection::Security
             }
         );
+    }
+
+    #[test]
+    fn plugin_paths_name_a_plugin_page() {
+        assert_eq!(parse("/plugins"), Route::Plugins);
+        assert_eq!(
+            parse(&plugin_page_path("personas", "personas")),
+            Route::PluginPage {
+                plugin: "personas".to_owned(),
+                page: "personas".to_owned()
+            }
+        );
+        assert_eq!(parse("/plugins/personas"), Route::Unknown);
+        assert_eq!(parse("/plugins/personas/a/b"), Route::Unknown);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
 };
-use icarus_core::ProviderSummary;
+use icarus_core::{ProviderRole, ProviderSummary};
 use serde::Deserialize;
 
 use crate::{
@@ -113,10 +113,11 @@ pub async fn create(
     let active = repo::active_provider(&state.db)
         .await
         .map_err(ApiError::db)?;
+    let roles = repo::model_roles(&state.db).await.map_err(ApiError::db)?;
     let hints = state.keys.hints(Feature::AiProvider, Owner::System).await?;
     Ok((
         StatusCode::CREATED,
-        Json(summary(&provider, &hints, active.as_ref())),
+        Json(summary(&provider, &hints, active.as_ref(), &roles)),
     ))
 }
 
@@ -196,8 +197,9 @@ pub async fn update(
     let active = repo::active_provider(&state.db)
         .await
         .map_err(ApiError::db)?;
+    let roles = repo::model_roles(&state.db).await.map_err(ApiError::db)?;
     let hints = state.keys.hints(Feature::AiProvider, Owner::System).await?;
-    Ok(Json(summary(&provider, &hints, active.as_ref())))
+    Ok(Json(summary(&provider, &hints, active.as_ref(), &roles)))
 }
 
 pub async fn delete(
@@ -225,6 +227,39 @@ pub async fn delete(
 }
 
 /// Make pi use this provider.
+/// The body of "this model is this role".
+#[derive(Deserialize)]
+pub struct RoleChoice {
+    model: String,
+}
+
+/// `PUT /api/providers/{slug}/roles/{role}`: a role is a provider+model pair, so it is set on
+/// the pair, not on the provider. Answers with the whole screen: the roles of every provider.
+pub async fn set_role(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((slug, role)): Path<(String, String)>,
+    Json(choice): Json<RoleChoice>,
+) -> Result<Json<Vec<ProviderSummary>>, ApiError> {
+    access::admin(&state, &headers).await?;
+    let provider = provider_or_404(&state, &slug).await?;
+    if role != repo::MAIN_ROLE && role != repo::CHEAP_ROLE {
+        return Err(ApiError::bad_request(format!(
+            "unknown role `{role}`: main or cheap"
+        )));
+    }
+    let model = choice.model.trim().to_owned();
+    if !provider.models().contains(&model) {
+        return Err(ApiError::bad_request(
+            "the provider does not offer this model",
+        ));
+    }
+    repo::set_model_role(&state.db, &role, &provider.slug, &model)
+        .await
+        .map_err(ApiError::db)?;
+    Ok(Json(view(&state).await?))
+}
+
 pub async fn activate(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -242,8 +277,9 @@ pub async fn activate(
     let active = repo::active_provider(&state.db)
         .await
         .map_err(ApiError::db)?;
+    let roles = repo::model_roles(&state.db).await.map_err(ApiError::db)?;
     let hints = state.keys.hints(Feature::AiProvider, Owner::System).await?;
-    Ok(Json(summary(&provider, &hints, active.as_ref())))
+    Ok(Json(summary(&provider, &hints, active.as_ref(), &roles)))
 }
 
 async fn view(state: &AppState) -> Result<Vec<ProviderSummary>, ApiError> {
@@ -253,10 +289,11 @@ async fn view(state: &AppState) -> Result<Vec<ProviderSummary>, ApiError> {
     let active = repo::active_provider(&state.db)
         .await
         .map_err(ApiError::db)?;
+    let roles = repo::model_roles(&state.db).await.map_err(ApiError::db)?;
     let hints = state.keys.hints(Feature::AiProvider, Owner::System).await?;
     Ok(providers
         .iter()
-        .map(|provider| summary(provider, &hints, active.as_ref()))
+        .map(|provider| summary(provider, &hints, active.as_ref(), &roles))
         .collect())
 }
 
@@ -264,6 +301,7 @@ fn summary(
     provider: &ai_provider::Model,
     hints: &HashMap<String, String>,
     active: Option<&repo::ActiveProvider>,
+    roles: &[crate::entity::model_role::Model],
 ) -> ProviderSummary {
     let model = active
         .filter(|active| active.provider.slug == provider.slug)
@@ -276,6 +314,14 @@ fn summary(
         models: provider.models(),
         key_hint: hints.get(&provider.slug).cloned(),
         active: model.is_some(),
+        roles: roles
+            .iter()
+            .filter(|role| role.provider_slug == provider.slug)
+            .map(|role| ProviderRole {
+                role: role.role.clone(),
+                model: role.model.clone(),
+            })
+            .collect(),
         model,
     }
 }

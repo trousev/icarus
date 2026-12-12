@@ -15,6 +15,10 @@ chacha20poly1305 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 getrandom = "0.4"
 icarus-core = { path = "../icarus-core" }
+icarus-plugin-api = { path = "../icarus-plugin-api" }
+icarus-plugin-host = { path = "../icarus-plugin-host" }
+icarus-pluginset = { path = "../pluginset" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 mime_guess = "2"
 pglite-rs = { version = "0.2.7", features = ["pgvector", "multiple-process"] }
 rust-embed = "8.14"
@@ -33,5 +37,6 @@ zeroize = "1"
 
 [dev-dependencies]
 http-body-util = "0.1"
+schemars = "1"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros"] }
 tower = { version = "0.5", features = ["util"] }

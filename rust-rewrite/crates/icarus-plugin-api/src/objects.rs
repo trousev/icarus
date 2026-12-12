@@ -1,0 +1,71 @@
+//! The engine API in plugin terms: chats, folders, people, groups — and the vault.
+
+use async_trait::async_trait;
+use uuid::Uuid;
+
+use crate::{Access, Result};
+
+/// A person as a plugin sees them. No key, no settings of other plugins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserRef {
+    pub id: Uuid,
+    /// The login the SSO proxy passed.
+    pub external_id: String,
+    pub display_name: String,
+    /// `ru` or `en`: the language this person is answered in.
+    pub language: String,
+    pub access: Access,
+}
+
+/// A conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatRef {
+    pub id: Uuid,
+    pub owner_id: Uuid,
+    pub title: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderRef {
+    pub id: Uuid,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupRef {
+    pub id: Uuid,
+    pub name: String,
+}
+
+/// One message of the chat's saved history, as the panel shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageRef {
+    pub role: String,
+    pub text: String,
+}
+
+/// Chats, folders, people and groups — access-filtered by the caller's level, exactly like the
+/// panel API. A person's plugin renames their own chat and gets `None` for someone else's.
+#[async_trait]
+pub trait Objects: Send + Sync {
+    async fn chat(&self, id: Uuid) -> Result<Option<ChatRef>>;
+    async fn chats(&self, limit: u32) -> Result<Vec<ChatRef>>;
+    async fn history(&self, chat: Uuid) -> Result<Vec<MessageRef>>;
+    async fn rename_chat(&self, chat: Uuid, title: &str) -> Result<()>;
+    async fn set_folder(&self, chat: Uuid, folder: Option<Uuid>) -> Result<()>;
+    async fn set_pinned(&self, chat: Uuid, pinned: bool) -> Result<()>;
+    async fn folders(&self) -> Result<Vec<FolderRef>>;
+    async fn users(&self) -> Result<Vec<UserRef>>;
+    async fn groups(&self) -> Result<Vec<GroupRef>>;
+    async fn members(&self, group: Uuid) -> Result<Vec<UserRef>>;
+}
+
+/// The vault: one named door per plugin (`Feature` = the plugin id), read with a reason and
+/// audited like every other key.
+#[async_trait]
+pub trait Secrets: Send + Sync {
+    /// The plaintext behind this plugin's door name, or `None` when nobody stored it.
+    async fn get(&self, name: &str) -> Result<Option<String>>;
+
+    async fn put(&self, name: &str, value: &str) -> Result<()>;
+}

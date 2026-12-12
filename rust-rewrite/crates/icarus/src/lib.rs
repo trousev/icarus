@@ -19,8 +19,11 @@ pub mod http;
 pub mod impersonation;
 pub mod keys;
 pub mod migration;
+pub mod model_client;
 pub mod openai;
 pub mod pi;
+pub mod plugin_engine;
+pub mod plugins_api;
 pub mod profile_api;
 pub mod providers;
 pub mod providers_api;
@@ -81,12 +84,36 @@ impl App {
         pi::spawn_watchdog(pi.clone(), self.db.clone());
         keys::spawn_purge(self.db.clone());
 
-        let router = http::router(http::AppState {
+        // The plugin host: one crate per behaviour, deployed and started before the first turn.
+        let engine = Arc::new(plugin_engine::Service::new(
+            self.db.clone(),
+            self.config.clone(),
+            self.keys.clone(),
+        ));
+        let host =
+            icarus_plugin_host::Host::new(self.db.clone(), engine, icarus_pluginset::install())?;
+        let defaults =
+            icarus_pluginset::defaults(&self.config.plugins_enabled, &self.config.plugins_disabled);
+        host.start(&defaults).await?;
+        host.spawn_jobs();
+        pi.attach(host.clone()).await;
+
+        let state = http::AppState {
             db: self.db,
             config: self.config,
             pi,
             keys: self.keys,
-        });
+            plugins: host,
+        };
+        if let Some(path) = state.config.bridge_socket.clone() {
+            let bridge = state.clone();
+            tokio::spawn(async move {
+                if let Err(error) = serve_bridge(&path, bridge).await {
+                    tracing::error!(error = %error, "the plugin bridge stopped");
+                }
+            });
+        }
+        let router = http::router(state);
         axum::serve(listener, router)
             .with_graceful_shutdown(shutdown_signal())
             .await?;
@@ -97,6 +124,30 @@ impl App {
         }
         Ok(())
     }
+}
+
+/// The bridge socket: one listener for every container, each call carrying its own token. The
+/// file is world-connectable on purpose — the container runs as its own user — and the token,
+/// not the file mode, is the permission.
+#[cfg(unix)]
+async fn serve_bridge(path: &std::path::Path, state: http::AppState) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    // A socket left by the previous run is a stale file, not a listener.
+    let _ = tokio::fs::remove_file(path).await;
+    let listener = tokio::net::UnixListener::bind(path)?;
+    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666)).await?;
+    tracing::info!(socket = %path.display(), "plugin bridge is listening");
+    axum::serve(listener, http::internal(state)).await?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn serve_bridge(_path: &std::path::Path, _state: http::AppState) -> anyhow::Result<()> {
+    anyhow::bail!("the plugin bridge needs a unix socket")
 }
 
 /// SIGINT or SIGTERM: a service has to stop the embedded postmaster before it exits.

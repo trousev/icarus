@@ -29,12 +29,14 @@ pub const JOURNAL_TTL_DAYS: i64 = 14;
 
 const PURGE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
-/// The system feature that needs a key.
+/// The feature that needs a key: an engine door, or a plugin (`Plugin(id)`, the plugin's own
+/// door — its id). The column is a string, so a plugin needs no migration to own a key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Feature {
     AiProvider,
     Search,
     Mcp,
+    Plugin(&'static str),
 }
 
 impl Feature {
@@ -43,7 +45,12 @@ impl Feature {
             Self::AiProvider => "ai_provider",
             Self::Search => "search",
             Self::Mcp => "mcp",
+            Self::Plugin(id) => id,
         }
+    }
+
+    pub fn plugin(id: &'static str) -> Self {
+        Self::Plugin(id)
     }
 }
 
@@ -54,6 +61,7 @@ pub enum Module {
     Pi,
     Search,
     Mcp,
+    Plugin(&'static str),
 }
 
 impl Module {
@@ -63,7 +71,12 @@ impl Module {
             Self::Pi => "pi",
             Self::Search => "search",
             Self::Mcp => "mcp",
+            Self::Plugin(id) => id,
         }
+    }
+
+    pub fn plugin(id: &'static str) -> Self {
+        Self::Plugin(id)
     }
 }
 

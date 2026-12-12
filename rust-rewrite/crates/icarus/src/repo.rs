@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::entity::{
     ai_provider, app_group, app_user, chat, chat_attachment, chat_folder, chat_message,
-    group_member, pi_instance, service_setting,
+    group_member, model_role, pi_instance, service_setting,
 };
 
 /// Setting keys. The same defaults were seeded by migration `000003`.
@@ -166,6 +166,17 @@ pub async fn find_folder(
     id: Uuid,
 ) -> Result<Option<chat_folder::Model>, DbErr> {
     chat_folder::Entity::find_by_id(id).one(db).await
+}
+
+/// The groups a person belongs to: group-scoped plugin settings resolve through them.
+pub async fn user_groups(db: &DatabaseConnection, user_id: Uuid) -> Result<Vec<Uuid>, DbErr> {
+    Ok(group_member::Entity::find()
+        .filter(group_member::Column::UserId.eq(user_id))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|row| row.group_id)
+        .collect())
 }
 
 /// Everyone the service has seen, in display-name order. A person appears here when the
@@ -611,9 +622,74 @@ pub async fn find_provider(
         .await
 }
 
-/// The provider pi must use: the active one, or the first created when nobody chose yet.
-/// A model that is not on the provider's list falls back to its first one.
+/// The role pi talks to.
+pub const MAIN_ROLE: &str = "main";
+/// The role one-shot calls use (titles, extractions): short and inexpensive.
+pub const CHEAP_ROLE: &str = "cheap";
+
+/// A role: the provider and the model it names. A model that is no longer on the provider's
+/// list falls back to its first one, so removing a model does not break the role silently.
+pub async fn model_role(
+    db: &DatabaseConnection,
+    role: &str,
+) -> Result<Option<ActiveProvider>, DbErr> {
+    let Some(row) = model_role::Entity::find_by_id(role.to_owned())
+        .one(db)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let Some(provider) = find_provider(db, &row.provider_slug).await? else {
+        return Ok(None);
+    };
+    let models = provider.models();
+    let model = Some(row.model)
+        .filter(|model| models.contains(model))
+        .or_else(|| models.first().cloned());
+    Ok(model.map(|model| ActiveProvider { provider, model }))
+}
+
+pub async fn set_model_role(
+    db: &DatabaseConnection,
+    role: &str,
+    provider_slug: &str,
+    model: &str,
+) -> Result<(), DbErr> {
+    model_role::Entity::insert(model_role::ActiveModel {
+        role: Set(role.to_owned()),
+        provider_slug: Set(provider_slug.to_owned()),
+        model: Set(model.to_owned()),
+        ..Default::default()
+    })
+    .on_conflict(
+        OnConflict::column(model_role::Column::Role)
+            .update_columns([model_role::Column::ProviderSlug, model_role::Column::Model])
+            .to_owned(),
+    )
+    .exec_without_returning(db)
+    .await?;
+    Ok(())
+}
+
+/// Every role of the installation, for the providers screen.
+pub async fn model_roles(db: &DatabaseConnection) -> Result<Vec<model_role::Model>, DbErr> {
+    model_role::Entity::find().all(db).await
+}
+
+pub async fn clear_model_role(db: &DatabaseConnection, role: &str) -> Result<(), DbErr> {
+    model_role::Entity::delete_by_id(role.to_owned())
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+/// The provider pi must use: the `main` role, or — for an installation that has not set one —
+/// the first provider created. A model that is not on the provider's list falls back to its
+/// first one.
 pub async fn active_provider(db: &DatabaseConnection) -> Result<Option<ActiveProvider>, DbErr> {
+    if let Some(active) = model_role(db, MAIN_ROLE).await? {
+        return Ok(Some(active));
+    }
     let chosen = match setting_text(db, AI_PROVIDER_KEY).await? {
         Some(slug) => find_provider(db, &slug).await?,
         None => None,
@@ -676,7 +752,7 @@ pub async fn delete_provider(db: &DatabaseConnection, slug: &str) -> Result<(), 
     Ok(())
 }
 
-/// Make the provider the one pi uses; its first model becomes the model of the installation.
+/// Make the provider the one pi uses; its first model becomes the `main` role.
 pub async fn activate_provider(
     db: &DatabaseConnection,
     provider: &ai_provider::Model,
@@ -684,12 +760,17 @@ pub async fn activate_provider(
     set_setting(db, AI_PROVIDER_KEY, serde_json::json!(provider.slug)).await?;
     if let Some(model) = provider.models().first() {
         set_setting(db, AI_MODEL_KEY, serde_json::json!(model)).await?;
+        set_model_role(db, MAIN_ROLE, &provider.slug, model).await?;
     }
     Ok(())
 }
 
 pub async fn set_active_model(db: &DatabaseConnection, model: &str) -> Result<(), DbErr> {
-    set_setting(db, AI_MODEL_KEY, serde_json::json!(model)).await
+    set_setting(db, AI_MODEL_KEY, serde_json::json!(model)).await?;
+    if let Some(active) = model_role(db, MAIN_ROLE).await? {
+        set_model_role(db, MAIN_ROLE, &active.provider.slug, model).await?;
+    }
+    Ok(())
 }
 
 pub async fn clear_active_provider(db: &DatabaseConnection) -> Result<(), DbErr> {

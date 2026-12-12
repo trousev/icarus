@@ -1,0 +1,348 @@
+//! The real thing: a real pi 1.8.0 container, the stock bridge, a plugin tool called by the
+//! model and a plugin extension loaded from the service's own directory.
+//!
+//! Docker and the pi image are needed, so the test does nothing unless `ICARUS_DOCKER_TESTS=1`:
+//!
+//! ```text
+//! ./script/pi-image
+//! ICARUS_DOCKER_TESTS=1 DATABASE_URL=… cargo test -p icarus --test pi_bridge
+//! ```
+
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::State,
+    http::{Request, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use http_body_util::BodyExt;
+use icarus::{
+    config::{Config, DatabaseSource},
+    container::DockerRuntime,
+    http::{AppState, router},
+    keys::{Actor, Feature, Owner, Vault},
+    migration::Migrator,
+    pi::Pi,
+    plugin_engine, providers, repo,
+    secrets::Secrets,
+};
+use icarus_plugin_host::Host;
+use sea_orm::DatabaseConnection;
+use sea_orm_migration::MigratorTrait;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+fn enabled() -> bool {
+    std::env::var("ICARUS_DOCKER_TESTS").is_ok()
+}
+
+/// The mock model: an OpenAI-compatible SSE endpoint that first calls the plugin's tool with a
+/// fixed argument, then answers in text once it sees the tool result.
+#[derive(Clone, Default)]
+struct MockModel {
+    seen: Arc<Mutex<Vec<Value>>>,
+}
+
+impl MockModel {
+    fn seen(&self) -> Vec<Value> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+async fn chat_completions(State(model): State<MockModel>, Json(request): Json<Value>) -> Response {
+    let messages = request["messages"].as_array().cloned().unwrap_or_default();
+    let called = messages.iter().any(|message| message["role"] == "tool");
+    model.seen.lock().unwrap().push(request);
+
+    let mut chunks: Vec<String> = Vec::new();
+    if called {
+        chunks.push(sse(json!({
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Renamed it."}, "finish_reason": null}]
+        })));
+        chunks.push(sse(json!({
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+        })));
+    } else {
+        chunks.push(sse(json!({
+            "choices": [{"index": 0, "delta": {
+                "role": "assistant",
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "rename_chat", "arguments": "{\"title\": \"Bridge works\"}"}
+                }]
+            }, "finish_reason": null}]
+        })));
+        chunks.push(sse(json!({
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+        })));
+    }
+    chunks.push("data: [DONE]\n\n".to_owned());
+    (
+        [(header::CONTENT_TYPE, "text/event-stream")],
+        Body::from(chunks.concat()),
+    )
+        .into_response()
+}
+
+fn sse(value: Value) -> String {
+    let mut envelope = json!({
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "mock-model",
+    });
+    envelope["choices"] = value["choices"].clone();
+    format!("data: {envelope}\n\n")
+}
+
+async fn migrate(pool: sqlx::PgPool) -> DatabaseConnection {
+    let db = DatabaseConnection::from(pool);
+    Migrator::up(&db, None).await.unwrap();
+    db
+}
+
+async fn call(
+    state: AppState,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("Remote-User", "local");
+    let body = match body {
+        Some(value) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(value.to_string())
+        }
+        None => Body::empty(),
+    };
+    let response = router(state)
+        .oneshot(builder.body(body).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_real_pi_container_gets_the_prompt_and_calls_a_plugin_tool(pool: sqlx::PgPool) {
+    if !enabled() {
+        eprintln!("ICARUS_DOCKER_TESTS is not set: skipping the real pi run");
+        return;
+    }
+    let db = migrate(pool).await;
+    let data_dir = std::env::temp_dir().join(format!("icarus-docker-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let socket = data_dir.join("bridge.sock");
+    let config = Config {
+        database: DatabaseSource::External(String::new()),
+        addr: String::new(),
+        data_dir: data_dir.clone(),
+        pi_image: std::env::var("ICARUS_PI_IMAGE").unwrap_or_else(|_| "icarus-pi:1.8.0".to_owned()),
+        pi_thinking: "off".to_owned(),
+        api_key: None,
+        panel_user_header: "Remote-User".to_owned(),
+        panel_dev_user: Some("local".to_owned()),
+        panel_dev_role: Some("admin".to_owned()),
+        bridge_socket: Some(socket.clone()),
+        plugins_enabled: vec!["titles".to_owned(), "clock".to_owned()],
+        plugins_disabled: Vec::new(),
+    };
+    let secrets = Secrets::load_or_create(&data_dir).unwrap();
+    let keys = Arc::new(Vault::new(db.clone(), secrets));
+    let pi = Arc::new(Pi::new(&config, Arc::new(DockerRuntime), keys.clone()));
+    let engine = Arc::new(plugin_engine::Service::new(
+        db.clone(),
+        config.clone(),
+        keys.clone(),
+    ));
+    let host = Host::new(db.clone(), engine, icarus_pluginset::install()).unwrap();
+    host.start(&icarus_pluginset::defaults(
+        &config.plugins_enabled,
+        &config.plugins_disabled,
+    ))
+    .await
+    .unwrap();
+    pi.attach(host.clone()).await;
+
+    let state = AppState {
+        db: db.clone(),
+        config: config.clone(),
+        pi: pi.clone(),
+        keys: keys.clone(),
+        plugins: host.clone(),
+    };
+    // The bridge socket the containers have mounted.
+    let bridge = tokio::net::UnixListener::bind(&socket).unwrap();
+    let bridge_state = state.clone();
+    tokio::spawn(async move {
+        axum::serve(bridge, icarus::http::internal(bridge_state))
+            .await
+            .unwrap();
+    });
+
+    // The mock model on the docker bridge: the container reaches it as the host gateway.
+    let model = MockModel::default();
+    let app = Router::new()
+        .route("/v1/chat/completions", post(chat_completions))
+        .with_state(model.clone());
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let gateway = String::from_utf8(
+        std::process::Command::new("docker")
+            .args([
+                "network",
+                "inspect",
+                "bridge",
+                "--format",
+                "{{(index .IPAM.Config 0).Gateway}}",
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    let url = format!("http://{gateway}:{port}/v1");
+
+    // A provider for the mock model, with the key in the vault.
+    let admin = repo::find_or_create_user(&db, "local", "local")
+        .await
+        .unwrap();
+    let admin = repo::set_user_role(&db, admin.id, "admin").await.unwrap();
+    let slug = providers::slug(&url).unwrap();
+    repo::create_provider(
+        &db,
+        &slug,
+        "Mock",
+        "custom",
+        &url,
+        &["mock-model".to_owned()],
+    )
+    .await
+    .unwrap();
+    keys.put(
+        Actor::Person(&admin),
+        Feature::AiProvider,
+        &slug,
+        Owner::System,
+        "sk-mock",
+    )
+    .await
+    .unwrap();
+    repo::activate_provider(
+        &db,
+        &repo::find_provider(&db, &slug).await.unwrap().unwrap(),
+    )
+    .await
+    .unwrap();
+
+    // A chat and one message — the whole path: router → pi container → bridge → service → pi.
+    let (status, created) = call(state.clone(), "POST", "/api/chats", Some(json!({}))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let chat_id: Uuid = created["id"].as_str().unwrap().parse().unwrap();
+
+    let answered = tokio::time::timeout(
+        Duration::from_secs(180),
+        call(
+            state.clone(),
+            "POST",
+            &format!("/api/chats/{chat_id}/messages"),
+            Some(json!({"text": "how do I deploy this"})),
+        ),
+    )
+    .await
+    .expect("pi answered in time");
+    assert_eq!(answered.0, StatusCode::OK);
+
+    // 1. The model was reached through the container and given the plugin's tool.
+    let seen = model.seen();
+    assert!(
+        seen.len() >= 2,
+        "the turn did not reach the mock model: {seen:?}"
+    );
+    let tools = seen[0]["tools"].as_array().expect("the model got tools");
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap_or_default())
+        .collect();
+    assert!(names.contains(&"rename_chat"), "{names:?}");
+    assert!(
+        names.contains(&"clock_now"),
+        "the plugin extension's tool: {names:?}"
+    );
+    let description = tools
+        .iter()
+        .find(|tool| tool["function"]["name"] == "rename_chat")
+        .unwrap()["function"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(
+        description.contains("Name the current chat"),
+        "{description}"
+    );
+
+    // 2. The system prompt is the one the service assembled, delivered by the bridge.
+    let system = seen[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("## Tools"), "{system}");
+    assert!(system.contains("rename_chat"), "{system}");
+    assert!(system.contains("## Rules"), "{system}");
+
+    // 3. The volatile context went into the last user message, not the system prompt.
+    let last_user = seen[0]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "user")
+        .unwrap();
+    let content = last_user["content"].to_string();
+    assert!(content.contains("icarus-context"), "{content}");
+    assert!(content.contains("Now:"), "{content}");
+
+    // 4. pi executed the bridged tool: the service renamed the chat.
+    let chat = repo::find_chat(&db, chat_id).await.unwrap().unwrap();
+    assert_eq!(chat.title.as_deref(), Some("Bridge works"));
+
+    // 5. And the tool result went back to the model.
+    let second = seen
+        .iter()
+        .rev()
+        .find(|request| {
+            request["messages"]
+                .as_array()
+                .is_some_and(|messages| messages.iter().any(|message| message["role"] == "tool"))
+        })
+        .expect("the conversation continued after the tool call");
+    let tool_message = second["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .expect("the tool result reached the model");
+    assert!(
+        tool_message["content"].to_string().contains("Bridge works"),
+        "{tool_message}"
+    );
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+}

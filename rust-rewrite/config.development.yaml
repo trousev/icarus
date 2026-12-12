@@ -13,3 +13,15 @@ panel:
   # explicit: without devRole the service refuses to start, so nobody runs a local panel
   # with accidental guest access.
   devRole: admin
+
+# The plugins this installation starts with, before an administrator switches them on the
+# Plugins page. The live answer is `plugin_state` in the database; this is only the default a
+# fresh installation begins with. Every compiled plugin is deployed and migrated either way.
+plugins:
+  enabled:
+    - titles
+    - personas
+    - memory
+    - recall
+    - clock
+    - websearch

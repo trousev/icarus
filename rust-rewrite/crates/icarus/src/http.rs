@@ -14,9 +14,11 @@ use icarus_core::Health;
 use sea_orm::DatabaseConnection;
 use tower_http::compression::CompressionLayer;
 
+use icarus_plugin_host::Host;
+
 use crate::{
-    admin_api, chat_api, config::Config, impersonation, keys::Vault, openai, pi::Pi, profile_api,
-    providers_api,
+    admin_api, chat_api, config::Config, impersonation, keys::Vault, openai, pi::Pi, plugins_api,
+    profile_api, providers_api,
 };
 
 #[derive(Clone)]
@@ -25,9 +27,27 @@ pub struct AppState {
     pub config: Config,
     pub pi: Arc<Pi>,
     pub keys: Arc<Vault>,
+    pub plugins: Arc<Host>,
 }
 
 pub fn router(state: AppState) -> Router {
+    // Plugin pages are services of their own, mounted at `/api/plugins/<id>`.
+    let mut app = api(state.clone());
+    for (path, plugin) in Host::plugin_routes(&state.plugins) {
+        app = app.nest_service(&path, plugin);
+    }
+    app
+}
+
+/// The bridge: served on a unix socket only the pi containers mount, never on the public port.
+pub fn internal(state: AppState) -> Router {
+    Router::new()
+        .route("/internal/turn", post(plugins_api::turn))
+        .route("/internal/tools/{name}", post(plugins_api::tool))
+        .with_state(state)
+}
+
+fn api(state: AppState) -> Router {
     // The panel is the heaviest thing the service sends (1.2 MB of WASM), so it gets compressed;
     // it is a router of its own because the API and the SSE stream must go through untouched.
     let panel = Router::<AppState>::new()
@@ -81,6 +101,10 @@ pub fn router(state: AppState) -> Router {
             post(providers_api::activate),
         )
         .route(
+            "/api/providers/{slug}/roles/{role}",
+            put(providers_api::set_role),
+        )
+        .route(
             "/api/profile",
             get(profile_api::get).patch(profile_api::update),
         )
@@ -91,6 +115,13 @@ pub fn router(state: AppState) -> Router {
                 .delete(profile_api::delete_avatar)
                 .layer(DefaultBodyLimit::max(3 * 1024 * 1024)),
         )
+        .route("/api/plugins", get(plugins_api::list))
+        .route("/api/plugins/{id}", patch(plugins_api::toggle))
+        .route(
+            "/api/plugins/{id}/settings",
+            get(plugins_api::settings).put(plugins_api::write_setting),
+        )
+        .route("/api/prompt/preview", get(plugins_api::preview))
         .route("/v1/models", get(openai::models))
         .route("/v1/chat/completions", post(openai::chat_completions))
         .merge(panel)

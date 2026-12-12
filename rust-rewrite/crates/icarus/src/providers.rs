@@ -25,6 +25,15 @@ const KINDS: [&str; 8] = [
     "custom",
 ];
 
+/// The dialects the service itself speaks for a one-shot completion (D11). `anthropic` and
+/// `google` are pi's own dialects and are not translated here yet.
+pub fn speaks_openai(kind: &str) -> bool {
+    matches!(
+        kind,
+        "openai" | "deepseek" | "mistral" | "openrouter" | "deepinfra" | "custom"
+    )
+}
+
 /// The variable that carries the key of a provider the service describes itself.
 pub const CUSTOM_KEY_ENV: &str = "ICARUS_PROVIDER_KEY";
 
