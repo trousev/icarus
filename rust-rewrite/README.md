@@ -518,43 +518,51 @@ A tag `v<version>` starts `rust-release.yml`, which builds and pushes both image
 | `ghcr.io/trousev/icarus:<version>` | `docker/service/Dockerfile` | the service with the panel embedded; uid 1000, carries the Docker CLI |
 | `ghcr.io/trousev/icarus-pi:<version>` | `docker/pi/Dockerfile` | pi from the lockfile; one container per conversation |
 
-`compose.production.yaml` is the host stack. The service mounts `/srv/icarus` at the same absolute
-path (the paths it passes to `docker run` must exist on the host), the Docker socket, and
-`/etc/icarus`. Postgres is `pgvector/pgvector:pg18` with its data in `/srv/icarus/pg`. Only
-`127.0.0.1:${ICARUS_PORT}` is published; nginx/Authelia stay in front.
+Both are `linux/amd64`. Make the two GHCR packages public after the first release, or log the host in
+to `ghcr.io` with a read-only token; otherwise `docker pull` fails.
 
-`.env` next to the compose file:
+### Install
+
+A host with Docker and the compose plugin, a port for the service, and an SSO proxy in front that
+sets the `Remote-User` header. `compose.production.yaml` is the whole stack: the service mounts
+`/srv/icarus` at the same absolute path (the paths it passes to `docker run` must exist on the host),
+the Docker socket and `/etc/icarus`; Postgres is `pgvector/pgvector:pg18` with its data in
+`/srv/icarus/pg`, and only `127.0.0.1:${ICARUS_PORT}` is published.
+
+1. Take the compose file from the release tag, with a `.env` next to it:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/trousev/icarus/v<version>/rust-rewrite/compose.production.yaml
+```
 
 ```dotenv
-ICARUS_VERSION=0.1.531
+ICARUS_VERSION=<version>
 ICARUS_PORT=8080
-POSTGRES_PASSWORD=...
-DATABASE_URL=postgres://icarus:...@postgres:5432/icarus
-DOCKER_GID=999
+POSTGRES_PASSWORD=<secret>
+DATABASE_URL=postgres://icarus:<secret>@postgres:5432/icarus
+DOCKER_GID=<gid>            # getent group docker | cut -d: -f3
 # ICARUS_API_KEY=...          # optional: /v1 then requires Authorization: Bearer
 ```
 
-`/etc/icarus/config.yaml` is the service config; the minimum is:
+`ICARUS_VERSION` pins both images: one number names the service and pi.
+
+2. Prepare the host once (the service runs as 1000, Postgres as 999):
+
+```sh
+install -d -o 1000 -g 1000 /srv/icarus
+install -d -o 1000 -g 1000 /srv/icarus/data
+install -d -o 999  -g 999  /srv/icarus/pg
+install -d /etc/icarus
+```
+
+`/etc/icarus/config.yaml` is the service config; the minimum is the header the proxy sets:
 
 ```yaml
 panel:
   userHeader: Remote-User
 ```
 
-Both images are built for `linux/amd64` (the home server). Make the two GHCR packages public after the
-first release, or log the host in to `ghcr.io` with a read-only token; otherwise `docker pull` fails.
-
-Prepare the host once (the service runs as 1000, Postgres as 999; `DOCKER_GID` is
-`getent group docker | cut -d: -f3`):
-
-```sh
-install -d -o 1000 -g 1000 /srv/icarus
-install -d -o 1000 -g 1000 /srv/icarus/data
-install -d -o 999  -g 999  /srv/icarus/pg
-install -d /etc/icarus        # config.yaml: panel.userHeader: Remote-User
-```
-
-Update:
+3. Pull both images and start. The pi image is not a compose service, so it is pulled explicitly:
 
 ```sh
 docker compose -f compose.production.yaml pull
@@ -562,13 +570,36 @@ docker pull "ghcr.io/trousev/icarus-pi:$ICARUS_VERSION"
 docker compose -f compose.production.yaml up -d --wait
 ```
 
-The pi image is not a compose service, so it is pulled explicitly. Rollback: set `ICARUS_VERSION`
-to the previous release, pull the same two images, `up -d --wait`.
+Migrations run at start; `--wait` returns when both health checks pass.
 
-Migrations run at start. Back up `/srv/icarus/pg` and `/srv/icarus/data` (the database and
-`.secrets` are both there) before a release with a destructive migration; expand/contract is the
-rule. The service controls the host Docker daemon through the socket — that is the price of running
-pi in containers, and the service port must stay behind the proxy.
+4. Check it: `curl -fsS http://127.0.0.1:8080/api/health` (the `ICARUS_PORT` from `.env`) answers
+`{"ok":true,"version":"<version>","db":true}`, and the panel opens through the proxy. A chat answers
+`503` until an administrator adds an AI provider on the Providers screen.
+
+5. Make yourself an administrator. Whoever the proxy passes in is created as `guest`, which the panel
+answers with the refusal screen; promote the first person once, and the rest is in the panel:
+
+```sh
+docker compose -f compose.production.yaml exec postgres psql -U icarus -d icarus \
+  -c "UPDATE app_user SET role='admin' WHERE external_id='<Remote-User>'"
+```
+
+### Update and rollback
+
+Bump `ICARUS_VERSION` in `.env`, then pull and recreate:
+
+```sh
+docker compose -f compose.production.yaml pull
+docker pull "ghcr.io/trousev/icarus-pi:$ICARUS_VERSION"
+docker compose -f compose.production.yaml up -d --wait
+```
+
+Rollback: point `ICARUS_VERSION` at the previous release and repeat.
+
+Back up `/srv/icarus/pg` and `/srv/icarus/data` (the database and `.secrets` are both there) before a
+release with a destructive migration; expand/contract is the rule. The service controls the host
+Docker daemon through the socket — that is the price of running pi in containers, so the port must
+stay behind the proxy.
 
 ## Checks
 
