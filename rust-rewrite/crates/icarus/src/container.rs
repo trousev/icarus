@@ -175,7 +175,7 @@ impl DockerRuntime {
             return Ok(());
         }
         bail!(
-            "image {image} not found: build it with ./script/pi-image ({})",
+            "image {image} not found: build it locally with ./script/pi-image or pull it with `docker pull {image}` ({})",
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }

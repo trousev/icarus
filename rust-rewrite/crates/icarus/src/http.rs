@@ -110,7 +110,7 @@ async fn health(State(state): State<AppState>) -> Response {
     };
     let health = Health {
         ok: db,
-        version: env!("CARGO_PKG_VERSION").to_owned(),
+        version: env!("ICARUS_VERSION").to_owned(),
         db,
     };
     (status, Json(health)).into_response()
