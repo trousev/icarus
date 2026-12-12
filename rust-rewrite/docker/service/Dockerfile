@@ -27,11 +27,8 @@ RUN curl -fsSL -o /tmp/trunk.tar.gz \
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
-COPY crates/icarus-core ./crates/icarus-core
-COPY crates/panel ./crates/panel
+COPY crates ./crates
 RUN cd crates/panel && trunk build --release
-
-COPY crates/icarus ./crates/icarus
 
 ARG ICARUS_VERSION
 ENV ICARUS_VERSION=$ICARUS_VERSION
