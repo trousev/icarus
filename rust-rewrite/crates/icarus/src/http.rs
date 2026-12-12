@@ -80,6 +80,7 @@ pub fn router(state: AppState) -> Router {
             "/api/providers/{slug}/activate",
             post(providers_api::activate),
         )
+        .route("/api/providers/models", post(providers_api::models))
         .route(
             "/api/profile",
             get(profile_api::get).patch(profile_api::update),
