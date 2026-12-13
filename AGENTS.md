@@ -50,6 +50,10 @@ pi_bridge` after `./script/pi-image` for the real pi container.
 
 ## Working on the panel
 
+"The new design" always means `~/src/icarus/design/index.html`: the single static page that is the
+reference for how the panel should look and read. It lives outside this repository and is edited by
+hand, so read it before changing anything visual.
+
 The panel is a wasm bundle (`rust-rewrite/crates/panel`), built into `crates/panel/dist` and
 embedded into the service binary at compile time. There is no hot reload of its own, so pick the
 build that matches the question:
