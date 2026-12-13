@@ -3,8 +3,9 @@
 mod common;
 
 use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
+use axum::http::{HeaderMap, Request, StatusCode, header};
 use axum::response::Response;
+use axum::{Json, Router, routing::get};
 use http_body_util::BodyExt;
 use icarus::http::{AppState, router};
 use icarus::keys::{Actor, Feature, Module, Owner};
@@ -318,4 +319,109 @@ async fn the_request_is_validated(pool: sqlx::PgPool) {
             "should reject {why}"
         );
     }
+}
+
+/// A provider that lists two models and takes one key, so a test can see which key was used.
+async fn fake_provider() -> String {
+    async fn models(headers: HeaderMap) -> (StatusCode, Json<Value>) {
+        let authorized = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            == Some("Bearer sk-local-1234");
+        if authorized {
+            (
+                StatusCode::OK,
+                Json(json!({"data": [{"id": "local-a"}, {"id": "local-b"}]})),
+            )
+        } else {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": {"message": "the key is wrong"}})),
+            )
+        }
+    }
+
+    let app = Router::new().route("/v1/models", get(models));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}/v1")
+}
+
+#[sqlx::test(migrations = false)]
+async fn the_models_come_from_the_provider(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let url = fake_provider().await;
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/providers/models",
+        Some(json!({"kind": "custom", "url": url, "key": "sk-local-1234"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body(response).await, json!(["local-a", "local-b"]));
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_saved_provider_lists_its_models_with_the_stored_key(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let url = fake_provider().await;
+    let created = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/providers",
+        Some(json!({
+            "kind": "custom",
+            "name": "Local",
+            "url": url,
+            "key": "sk-local-1234",
+            "models": ["local-a"],
+        })),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let slug = body(created).await["slug"].as_str().unwrap().to_owned();
+
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/providers/models",
+        Some(json!({"kind": "custom", "url": url, "slug": slug})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body(response).await, json!(["local-a", "local-b"]));
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_refused_key_comes_back_with_the_providers_words(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let url = fake_provider().await;
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/providers/models",
+        Some(json!({"kind": "custom", "url": url, "key": "sk-wrong"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let message = body(response).await["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(message.contains("the key is wrong"), "{message}");
+}
+
+#[sqlx::test(migrations = false)]
+async fn the_panel_cannot_ask_without_a_key(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/providers/models",
+        Some(json!({"kind": "custom", "url": "https://x.example/v1"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }

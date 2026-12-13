@@ -152,6 +152,14 @@ database and are managed in the panel under *AI capabilities → Providers*. The
 in use is the one a container starts with; there is no provider in the environment, so a fresh
 installation has none and a chat answers `503` until an administrator adds one.
 
+The models are the provider's own, not a catalog in the panel. The list is asked for as soon as
+there is a key: pasting one, pressing Enter in the field or leaving it sends
+`POST /api/providers/models`, and opening a saved provider sends the same request with its stored
+key. The service reads the list from the provider (`/models` for the OpenAI-compatible kinds,
+`/v1/models` for Anthropic, `/v1beta/models` for Google). A host that refuses the key or does not
+list its models says so in the editor, and the models can still be typed by hand for a `custom`
+provider.
+
 `kind` is either a provider pi knows itself — `openai`, `anthropic`, `google`, `mistral`,
 `openrouter`, `deepseek` — or `deepinfra` / `custom`, which the service describes for pi in
 `<data>/chats/<chat_id>/agent/models.json` (baseUrl, `openai-completions`, the models) and sets
