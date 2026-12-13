@@ -42,8 +42,14 @@ export function chatPage(session: PanelSession, options: ChatPageOptions): strin
     // field would switch but "Nothing found" in the chat list would stay Russian.
     ui,
   };
-  // JSON goes into <script>: we escape "<", otherwise a value with </script> would close the tag.
-  const json = JSON.stringify(config).replaceAll('<', '\\u003c');
+  // JSON goes into <script>: we escape script-significant characters so user data
+  // can't break out of the JS context or the script tag.
+  const json = JSON.stringify(config)
+    .replaceAll('<', '\\u003c')
+    .replaceAll('>', '\\u003e')
+    .replaceAll('&', '\\u0026')
+    .replaceAll('\u2028', '\\u2028')
+    .replaceAll('\u2029', '\\u2029');
 
   return shell(`<style>${MESSAGES_CSS}</style>
 <style>${CLIENT_CSS}</style>
