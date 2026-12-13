@@ -10,6 +10,15 @@ const el = (id) => document.getElementById(id);
 const esc = (value) =>
   String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 
+function safeAttachmentUrl(value) {
+  try {
+    const url = new URL(String(value ?? ''), window.location.href);
+    return url.protocol === 'blob:' ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
 function cleanPreview(text) {
   return String(text ?? '')
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
@@ -2833,21 +2842,23 @@ function addUser(text, files = [], before = null) {
     const box = document.createElement('div');
     box.className = 'attachments';
     for (const item of files) {
+      const safeUrl = safeAttachmentUrl(item.url);
+      if (!safeUrl) continue;
       if (item.image) {
         const link = document.createElement('a');
-        link.href = item.url;
+        link.href = safeUrl;
         link.target = '_blank';
         link.rel = 'noopener';
         const image = document.createElement('img');
         image.className = 'attach-img';
-        image.src = item.url;
+        image.src = safeUrl;
         image.alt = item.file.name;
         link.append(image);
         box.append(link);
       } else {
         const link = document.createElement('a');
         link.className = 'attach-file';
-        link.href = item.url;
+        link.href = safeUrl;
         link.download = item.file.name;
         link.textContent = item.file.name;
         box.append(link);
