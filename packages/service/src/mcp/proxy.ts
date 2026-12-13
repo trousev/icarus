@@ -178,7 +178,9 @@ export async function handleMcpProxy(
   try {
     found = findOAuthByProxyKey(config, key);
   } catch (error) {
-    jsonError(res, 500, 'server_error', error instanceof Error ? error.message : String(error));
+    const message = error instanceof Error ? error.message : String(error);
+    log.warn('MCP proxy: ошибка поиска прокси-ключа', { key: redact(key), error: redact(message) });
+    jsonError(res, 500, 'server_error', 'внутренняя ошибка прокси');
     return;
   }
   const serverUrl = found?.server.url;
@@ -193,7 +195,9 @@ export async function handleMcpProxy(
     body = await readBody(req);
   } catch (error) {
     const status = error instanceof ProxyError ? error.status : 400;
-    jsonError(res, status, 'invalid_request', error instanceof Error ? error.message : String(error));
+    const message = error instanceof Error ? error.message : String(error);
+    log.warn('MCP proxy: некорректное тело запроса', { error: redact(message) });
+    jsonError(res, status, 'invalid_request', 'некорректный запрос');
     return;
   }
 
@@ -203,7 +207,7 @@ export async function handleMcpProxy(
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     log.warn('MCP proxy: нет свежего токена', { user: found.userId, server: server.id, error: redact(message) });
-    jsonError(res, 401, 'invalid_token', message, mcpReauthUrl(config, server.id));
+    jsonError(res, 401, 'invalid_token', 'требуется повторная авторизация', mcpReauthUrl(config, server.id));
     return;
   }
 
@@ -212,7 +216,9 @@ export async function handleMcpProxy(
     target = new URL(serverUrl);
     if (url.search) target.search = url.search;
   } catch (error) {
-    jsonError(res, 502, 'server_error', `адрес MCP сломан: ${error instanceof Error ? error.message : String(error)}`);
+    const message = error instanceof Error ? error.message : String(error);
+    log.warn('MCP proxy: некорректный адрес MCP', { server: server.id, error: redact(message) });
+    jsonError(res, 502, 'server_error', 'ошибка адреса MCP');
     return;
   }
 
@@ -249,7 +255,7 @@ export async function handleMcpProxy(
           server: server.id,
           error: redact(message),
         });
-        jsonError(res, 401, 'invalid_token', message, mcpReauthUrl(config, server.id));
+        jsonError(res, 401, 'invalid_token', 'требуется повторная авторизация', mcpReauthUrl(config, server.id));
         return;
       }
     }
@@ -270,6 +276,6 @@ export async function handleMcpProxy(
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     log.warn('MCP proxy: запрос к серверу не вышел', { user: found.userId, server: server.id, error: redact(message) });
-    jsonError(res, 502, 'server_error', message);
+    jsonError(res, 502, 'server_error', 'ошибка соединения с MCP');
   }
 }
