@@ -233,7 +233,7 @@ test('there is no extra heading above the dialog list', () => {
 
 test('the chat client script compiles', () => {
   const html = chatPage(SESSION, { enabled: true });
-  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((match) => match[1] ?? '');
+  const scripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\b[^>]*>/gi)].map((match) => match[1] ?? '');
   assert.ok(scripts.length >= 2);
   for (const script of scripts) assert.doesNotThrow(() => new Function(script));
 });
