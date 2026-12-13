@@ -19,6 +19,13 @@ pub enum Event {
     PersonCreated {
         user: Uuid,
     },
+    /// The installation's `embedding` (or another) model role changed. A plugin that stores
+    /// vectors uses this to reindex what the old model produced.
+    ModelRoleChanged {
+        role: String,
+        provider: String,
+        model: String,
+    },
 }
 
 impl Event {
@@ -29,6 +36,7 @@ impl Event {
             Self::ChatCreated { .. } => "chat.created",
             Self::ChatTitled { .. } => "chat.titled",
             Self::PersonCreated { .. } => "person.created",
+            Self::ModelRoleChanged { .. } => "model_role.changed",
         }
     }
 
@@ -38,7 +46,7 @@ impl Event {
             Self::TurnSettled { chat }
             | Self::ChatCreated { chat }
             | Self::ChatTitled { chat, .. } => Some(*chat),
-            Self::PersonCreated { .. } => None,
+            Self::PersonCreated { .. } | Self::ModelRoleChanged { .. } => None,
         }
     }
 }

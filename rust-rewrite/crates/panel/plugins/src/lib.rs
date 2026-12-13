@@ -31,6 +31,13 @@ pub fn pages() -> Vec<Page> {
             min_access: Access::Admin,
             view: || icarus_panel_plugin_websearch::page().into_any(),
         },
+        Page {
+            plugin: "memory",
+            id: "memory",
+            title: "Memory",
+            min_access: Access::User,
+            view: || icarus_panel_plugin_memory::page().into_any(),
+        },
     ]
 }
 

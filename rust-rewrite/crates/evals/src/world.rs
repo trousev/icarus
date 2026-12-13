@@ -3,7 +3,7 @@
 //!
 //! The service runs PostgreSQL, so the harness does too: the same bundled binaries as the
 //! `--embedded` mode, a fresh schema per case, the plugin's own migrations and the case's SQL.
-//! The engine itself is not here: only the two tables a plugin may point a foreign key at.
+//! The engine itself is not here: only the tables a plugin may point a foreign key at.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -13,12 +13,15 @@ use icarus_plugin_api::{
     Role, UserRef, async_trait,
 };
 use sea_orm::{
-    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DatabaseConnectionType,
-    TransactionTrait,
+    ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection,
+    DatabaseConnectionType, Statement, TransactionTrait, sea_query::Value,
 };
 use uuid::Uuid;
 
-use crate::{dataset::WorldSpec, provider, runner::Step};
+use crate::{
+    dataset::{SeedMemory, WorldSpec},
+    runner::Step,
+};
 
 /// The embedded engine, kept alive for the whole run.
 pub struct Embedded {
@@ -46,7 +49,12 @@ impl Embedded {
 
     /// One case's world, from scratch: the plugin's schema is dropped, migrated again and filled
     /// with the case's rows; the engine stubs are recreated so ids never leak between cases.
-    pub async fn world(&self, plugin: &dyn Plugin, spec: &WorldSpec) -> anyhow::Result<World> {
+    pub async fn world(
+        &self,
+        plugin: &dyn Plugin,
+        spec: &WorldSpec,
+        model: Option<Arc<dyn Model>>,
+    ) -> anyhow::Result<World> {
         let schema = plugin.manifest().schema();
         let conn = &self.conn;
         conn.execute_unprepared(&format!("drop schema if exists {schema} cascade"))
@@ -54,6 +62,8 @@ impl Embedded {
         conn.execute_unprepared("drop table if exists public.chat cascade")
             .await?;
         conn.execute_unprepared("drop table if exists public.app_user cascade")
+            .await?;
+        conn.execute_unprepared("drop table if exists public.app_group cascade")
             .await?;
         self.engine_stubs(spec).await?;
 
@@ -106,18 +116,24 @@ impl Embedded {
                 chat,
                 ..State::default()
             })),
-            model: None,
+            model,
         })
     }
 
-    /// The engine tables a plugin migration may reference: `public.app_user` and `public.chat`,
-    /// with just an id. The rows the world declares get one each, so a foreign key resolves.
+    /// The engine tables a plugin migration may reference: `public.app_user`, `public.chat` and
+    /// `public.app_group`, with just an id. The rows the world declares get one each, so a foreign
+    /// key resolves.
     async fn engine_stubs(&self, spec: &WorldSpec) -> anyhow::Result<()> {
         self.conn
             .execute_unprepared("create table public.app_user (id uuid primary key)")
             .await?;
         self.conn
             .execute_unprepared("create table public.chat (id uuid primary key)")
+            .await?;
+        self.conn
+            .execute_unprepared(
+                "create table public.app_group (id uuid primary key, name text not null)",
+            )
             .await?;
         if let Some(user) = spec.user {
             self.conn
@@ -131,6 +147,15 @@ impl Embedded {
                 .execute_unprepared(&format!("insert into public.chat (id) values ('{chat}')"))
                 .await?;
         }
+        for group in &spec.groups {
+            self.conn
+                .execute_unprepared(&format!(
+                    "insert into public.app_group (id, name) values ('{}', '{}')",
+                    group.id,
+                    group.name.replace('\'', "''")
+                ))
+                .await?;
+        }
         Ok(())
     }
 }
@@ -142,7 +167,7 @@ pub struct World {
     groups: Vec<GroupRef>,
     db: Db,
     state: Arc<Mutex<State>>,
-    model: Option<provider::Model>,
+    model: Option<Arc<dyn Model>>,
 }
 
 impl World {
@@ -157,8 +182,9 @@ impl World {
         }
     }
 
-    /// The engine's one-shot completions, for a plugin that declares `Model`.
-    pub fn with_model(mut self, model: provider::Model) -> Self {
+    /// Attach the model door to a world without an embedded database (a case that declares no
+    /// world still gets completions if its plugin declares `Model`).
+    pub fn with_model(mut self, model: Arc<dyn Model>) -> Self {
         self.model = Some(model);
         self
     }
@@ -210,9 +236,9 @@ impl World {
     }
 
     pub fn model(&self) -> Option<Arc<dyn Model>> {
-        self.model.clone().map(|model| {
+        self.model.as_ref().map(|model| {
             Arc::new(ModelDoor {
-                model,
+                model: Arc::clone(model),
                 state: Arc::clone(&self.state),
             }) as Arc<dyn Model>
         })
@@ -224,6 +250,57 @@ impl World {
             groups: self.groups.clone(),
             state: Arc::clone(&self.state),
         })
+    }
+
+    /// Give the seeded memories the dates the case asked for. The rows were already written by
+    /// the plugin's own `add_memory`, so their vectors are real.
+    pub async fn backdate_memories(&self, memories: &[SeedMemory]) -> anyhow::Result<()> {
+        if memories.is_empty() {
+            return Ok(());
+        }
+        let table = format!("{}.memory_entry", self.db.schema());
+        for seed in memories {
+            let days = seed.updated_days_ago.max(0) as i32;
+            let group_scope = seed.scope.as_deref().is_some_and(|scope| scope == "group");
+            let (filter, key) = if group_scope {
+                let name = seed
+                    .group
+                    .as_deref()
+                    .context("a group memory seed needs a group name")?;
+                let group = self
+                    .groups
+                    .iter()
+                    .find(|group| group.name.eq_ignore_ascii_case(name))
+                    .with_context(|| format!("the case's group `{name}` is not in its world"))?;
+                (
+                    "scope = 'group' and group_id = $1 and text = $2",
+                    Value::Uuid(Some(group.id)),
+                )
+            } else {
+                let user = self
+                    .user
+                    .as_ref()
+                    .context("a personal memory seed needs a person in the world")?;
+                (
+                    "scope = 'personal' and owner_id = $1 and text = $2",
+                    Value::Uuid(Some(user.id)),
+                )
+            };
+            self.db
+                .conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    format!(
+                        "update {table}
+                         set created_at = now() - make_interval(days => $3),
+                             updated_at = now() - make_interval(days => $3)
+                         where {filter}"
+                    ),
+                    [key, seed.text.clone().into(), Value::Int(Some(days))],
+                ))
+                .await?;
+        }
+        Ok(())
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -249,17 +326,17 @@ pub struct PluginCall {
     pub answer: String,
 }
 
-/// The engine's model door: one completion by role, recorded so the judge and a failing report
-/// can see what the plugin asked and got.
+/// The engine's model door: completions by role (recorded so the judge and a failing report can
+/// see what the plugin asked and got), and the embeddings memory stores.
 struct ModelDoor {
-    model: provider::Model,
+    model: Arc<dyn Model>,
     state: Arc<Mutex<State>>,
 }
 
 #[async_trait]
 impl Model for ModelDoor {
     async fn complete(&self, role: Role, request: ModelRequest) -> Result<String> {
-        let answer = self.model.complete(&request).await?;
+        let answer = self.model.complete(role, request.clone()).await?;
         self.state.lock().unwrap().calls.push(PluginCall {
             role: role.slug().to_owned(),
             system: request.system.clone(),
@@ -267,6 +344,14 @@ impl Model for ModelDoor {
             answer: answer.clone(),
         });
         Ok(answer)
+    }
+
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.model.embed(texts).await
+    }
+
+    async fn embedding_model(&self) -> Result<String> {
+        self.model.embedding_model().await
     }
 }
 

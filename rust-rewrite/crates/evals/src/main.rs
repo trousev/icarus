@@ -14,6 +14,7 @@ mod world;
 use std::{
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::Arc,
 };
 
 use anyhow::{Context, bail};
@@ -124,7 +125,8 @@ async fn run() -> anyhow::Result<ExitCode> {
     } else {
         None
     };
-    let subject = Model::from_env(Role::Subject)?;
+    let subject = Arc::new(Model::from_env(Role::Subject)?);
+    let model = Arc::clone(&subject) as Arc<dyn icarus_plugin_api::Model>;
     let judge = if use_judge {
         Some(Model::from_env(Role::Judge)?)
     } else {
@@ -146,10 +148,13 @@ async fn run() -> anyhow::Result<ExitCode> {
     let mut results = Vec::new();
     for case in cases {
         let world = match (&embedded, &case.world) {
-            (Some(embedded), Some(spec)) => embedded.world(surface.plugin.as_ref(), spec).await?,
-            _ => world::World::empty(),
-        }
-        .with_model(subject.clone());
+            (Some(embedded), Some(spec)) => {
+                embedded
+                    .world(surface.plugin.as_ref(), spec, Some(Arc::clone(&model)))
+                    .await?
+            }
+            _ => world::World::empty().with_model(Arc::clone(&model)),
+        };
         let (system, settings) = surface
             .system_prompt(
                 &world,
@@ -157,6 +162,10 @@ async fn run() -> anyhow::Result<ExitCode> {
                 dataset.system.as_deref().unwrap_or(DEFAULT_SYSTEM),
             )
             .await?;
+        if let Some(spec) = &case.world {
+            surface.seed(&world, &spec.memories, &settings).await?;
+            world.backdate_memories(&spec.memories).await?;
+        }
         let transcript = runner::run(
             &surface,
             &subject,

@@ -36,6 +36,20 @@ const HOST: &[(&str, &str)] = &[
             unique nulls not distinct (plugin_id, scope_kind, scope_id, key)
         )",
     ),
+    (
+        "host__0003_job_run",
+        "create table job_run (
+            id uuid primary key,
+            plugin_id text not null,
+            job text not null,
+            status text not null check (status in ('running', 'succeeded', 'failed')),
+            started_at timestamptz not null default now(),
+            finished_at timestamptz,
+            log text not null default ''
+        );
+        create index if not exists job_run_recent on job_run (plugin_id, job, started_at desc);
+        create unique index if not exists job_run_running on job_run (plugin_id, job) where status = 'running';",
+    ),
 ];
 
 /// Where the host and its plugins keep their applied versions.

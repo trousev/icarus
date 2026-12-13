@@ -88,18 +88,38 @@ struct MockModel {
 async fn mock_model(answer: &'static str) -> MockModel {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = requests.clone();
-    let app = Router::new().route(
-        "/v1/chat/completions",
-        post(move |Json(request): Json<Value>| {
-            let seen = seen.clone();
-            async move {
-                seen.lock().unwrap().push(request);
-                Json(json!({
-                    "choices": [{"message": {"role": "assistant", "content": answer}}]
-                }))
-            }
-        }),
-    );
+    let app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(move |Json(request): Json<Value>| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().unwrap().push(request);
+                    Json(json!({
+                        "choices": [{"message": {"role": "assistant", "content": answer}}]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1/embeddings",
+            post(|Json(request): Json<Value>| async move {
+                let data: Vec<Value> = request["input"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, text)| {
+                        json!({
+                            "index": index,
+                            "embedding": mock_embedding(text.as_str().unwrap_or_default()),
+                        })
+                    })
+                    .collect();
+                Json(json!({"object": "list", "data": data}))
+            }),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -117,7 +137,28 @@ impl MockModel {
     }
 }
 
-/// A provider for the mock endpoint plus the `cheap` role on it.
+/// A bag-of-words vector: shared words make two texts similar, which is all a memory test needs.
+fn mock_embedding(text: &str) -> Vec<f32> {
+    let mut vector = vec![0.0f32; 64];
+    for word in text
+        .to_lowercase()
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+    {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in word.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        vector[(hash % 64) as usize] += 1.0;
+    }
+    if vector.iter().all(|value| *value == 0.0) {
+        vector[0] = 1.0;
+    }
+    vector
+}
+
+/// A provider for the mock endpoint plus the `cheap` and `embedding` roles on it.
 async fn mock_provider(fixture: &Fixture, mock: &MockModel) -> String {
     let provider = fixture
         .add_provider("custom", "Mock", &mock.url, &["mock-model"])
@@ -125,6 +166,15 @@ async fn mock_provider(fixture: &Fixture, mock: &MockModel) -> String {
     repo::set_model_role(
         &fixture.db,
         repo::CHEAP_ROLE,
+        &provider.slug,
+        "mock-model",
+        "off",
+    )
+    .await
+    .unwrap();
+    repo::set_model_role(
+        &fixture.db,
+        repo::EMBEDDING_ROLE,
         &provider.slug,
         "mock-model",
         "off",
@@ -362,8 +412,9 @@ async fn migrations_deploy_every_compiled_plugin(pool: sqlx::PgPool) {
     assert_eq!(
         names,
         vec![
-            "memory__0001_create_note".to_owned(),
-            "memory__0002_note_user_created_index".to_owned(),
+            "memory__0003_create_memory_entry".to_owned(),
+            "memory__0004_create_memory_version".to_owned(),
+            "memory__0005_add_embedding_model".to_owned(),
         ]
     );
 
@@ -379,7 +430,7 @@ async fn migrations_deploy_every_compiled_plugin(pool: sqlx::PgPool) {
     assert!(
         tables
             .iter()
-            .any(|row| row.try_get::<String>("", "table_name").unwrap() == "note")
+            .any(|row| row.try_get::<String>("", "table_name").unwrap() == "memory_entry")
     );
 
     // Starting again is a no-op: migrations are recorded, not replayed. The engine's own
@@ -446,21 +497,6 @@ async fn the_prompt_is_the_persona_the_priority_order_chose(pool: sqlx::PgPool) 
         owner_id: chat.owner_id,
         title: chat.title.clone(),
     };
-    // One remembered fact, written the way the model would write it.
-    let out = fixture
-        .state
-        .plugins
-        .call_tool(
-            "memory_write",
-            json!({"text": "Alice prefers dark mode"}),
-            Some(local.clone()),
-            Access::User,
-            Some(chat_ref.clone()),
-        )
-        .await
-        .unwrap();
-    assert!(!out.is_error, "{out:?}");
-
     // Two group personas apply; the alphabet breaks the tie, and both beat the service one.
     let prompt = fixture
         .state
@@ -474,12 +510,15 @@ async fn the_prompt_is_the_persona_the_priority_order_chose(pool: sqlx::PgPool) 
     assert!(!text.contains("bravo"), "{text}");
     assert!(!text.contains("service"), "{text}");
     assert!(text.contains("## Context"), "{text}");
-    assert!(text.contains("What you remember"), "{text}");
-    assert!(text.contains("- Alice prefers dark mode"), "{text}");
+    assert!(text.contains("You keep a durable memory"), "{text}");
     assert!(
         text.contains(
             "- `rename_chat` — Rename the current chat, only when the person asks for a new name"
         ),
+        "{text}"
+    );
+    assert!(
+        text.contains("- `add_memory` — Remember a durable fact"),
         "{text}"
     );
     assert!(text.contains("## Rules"), "{text}");
@@ -1238,46 +1277,143 @@ async fn a_title_is_refined_by_the_cheap_model(pool: sqlx::PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
-async fn memory_extracts_a_fact_and_exports_it(pool: sqlx::PgPool) {
+async fn memory_stores_searches_updates_and_removes(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
-    let mock = mock_model("Alice prefers dark mode.").await;
+    let mock = mock_model("unused").await;
     mock_provider(&fixture, &mock).await;
     fixture.enable("memory").await;
-
-    let chat = new_chat(&fixture).await;
-    let response = call(
-        fixture.state.clone(),
-        "POST",
-        &format!("/api/chats/{}/messages", chat.id),
-        Some(json!({"text": "I always use dark mode, my eyes hurt otherwise"})),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-
-    let db = fixture.db.clone();
-    let extracted = eventually(move || {
-        let db = db.clone();
-        async move {
-            let rows = db
-                .query_all_raw(Statement::from_string(
-                    DatabaseBackend::Postgres,
-                    "select text from plugin_memory.note".to_owned(),
-                ))
-                .await
-                .unwrap_or_default();
-            rows.len() == 1
-        }
-    })
-    .await;
-    assert!(extracted, "the fact was not extracted");
-
-    // A tool reads the schema back: memory is per person and never cross-person.
     let admin = caller(&fixture, "local").await;
+
     let out = fixture
         .state
         .plugins
         .call_tool(
-            "memory_search",
+            "add_memory",
+            json!({"text": "Alice prefers dark mode.", "section": "preferences"}),
+            Some(admin.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!out.is_error, "{out:?}");
+
+    // Adding the same fact again refreshes it instead of creating a twin.
+    let again = fixture
+        .state
+        .plugins
+        .call_tool(
+            "add_memory",
+            json!({"text": "Alice prefers dark mode.", "section": "preferences"}),
+            Some(admin.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!again.is_error, "{again:?}");
+    assert!(again.text.contains("Already remembered"), "{again:?}");
+    let found = fixture
+        .state
+        .plugins
+        .call_tool(
+            "search_memory",
+            json!({"query": "dark"}),
+            Some(admin.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!found.is_error, "{found:?}");
+    assert!(found.text.contains("Alice prefers dark mode."), "{found:?}");
+    assert!(found.text.contains("preferences"), "{found:?}");
+    let used = fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select last_used_at from plugin_memory.memory_entry".to_owned(),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        used[0]
+            .try_get::<Option<chrono::DateTime<chrono::Utc>>>("", "last_used_at")
+            .unwrap()
+            .is_some()
+    );
+
+    // An update needs the exact stored text and re-embeds the new one.
+    let updated = fixture
+        .state
+        .plugins
+        .call_tool(
+            "update_memory",
+            json!({
+                "old_text": "Alice prefers dark mode.",
+                "new_text": "Alice prefers dark mode with larger type.",
+                "section": "preferences",
+            }),
+            Some(admin.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!updated.is_error, "{updated:?}");
+    let found = fixture
+        .state
+        .plugins
+        .call_tool(
+            "search_memory",
+            json!({"query": "dark"}),
+            Some(admin.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        found
+            .text
+            .contains("Alice prefers dark mode with larger type."),
+        "{found:?}"
+    );
+
+    // A missing exact text fails and tells the model to search and retry.
+    let missing = fixture
+        .state
+        .plugins
+        .call_tool(
+            "update_memory",
+            json!({"old_text": "nothing like this", "new_text": "something"}),
+            Some(admin.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(missing.is_error, "{missing:?}");
+    assert!(missing.text.contains("search_memory"), "{missing:?}");
+
+    let removed = fixture
+        .state
+        .plugins
+        .call_tool(
+            "remove_memory",
+            json!({"text": "Alice prefers dark mode with larger type."}),
+            Some(admin.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!removed.is_error, "{removed:?}");
+    let found = fixture
+        .state
+        .plugins
+        .call_tool(
+            "search_memory",
             json!({"query": "dark"}),
             Some(admin),
             Access::User,
@@ -1285,27 +1421,508 @@ async fn memory_extracts_a_fact_and_exports_it(pool: sqlx::PgPool) {
         )
         .await
         .unwrap();
-    assert!(out.text.contains("Alice prefers dark mode."), "{out:?}");
+    assert!(found.text.contains("No matching memory"), "{found:?}");
+}
 
-    // The job writes the export into the plugin's own directory — the `Files` capability.
-    let jobs = fixture.state.plugins.jobs_of("memory");
-    assert_eq!(jobs.len(), 1);
-    let call = fixture
-        .state
-        .plugins
-        .call("memory", None, Access::Admin, None)
+#[sqlx::test(migrations = false)]
+async fn memory_scopes_are_isolated(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("unused").await;
+    mock_provider(&fixture, &mock).await;
+    fixture.enable("memory").await;
+    let alice = caller(&fixture, "alice").await;
+    let bob = caller(&fixture, "bob").await;
+    let team = repo::create_group(&fixture.db, "Team").await.unwrap();
+    repo::add_group_member(&fixture.db, team.id, alice.id)
         .await
         .unwrap();
-    jobs[0].tick(call).await.unwrap();
-    let export = fixture.data_dir.join("plugins/memory/memory.md");
-    let text = std::fs::read_to_string(&export).expect("the job wrote memory.md");
-    assert!(text.contains("Alice prefers dark mode."), "{text}");
-    assert!(text.starts_with("# Memory"), "{text}");
+
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "add_memory",
+            json!({"text": "Alice likes tea.", "section": "preferences"}),
+            Some(alice.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!out.is_error, "{out:?}");
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "add_memory",
+            json!({
+                "text": "The Team ships on Friday.",
+                "section": "projects",
+                "scope": "group",
+                "group": "Team",
+            }),
+            Some(alice.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!out.is_error, "{out:?}");
+
+    // Bob is not in the group and does not see either entry.
+    for query in ["tea", "Friday"] {
+        let found = fixture
+            .state
+            .plugins
+            .call_tool(
+                "search_memory",
+                json!({"query": query}),
+                Some(bob.clone()),
+                Access::User,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(found.text.contains("No matching memory"), "{found:?}");
+    }
+
+    // Alice sees her own personal fact and the group's shared one.
+    let found = fixture
+        .state
+        .plugins
+        .call_tool(
+            "search_memory",
+            json!({"query": "tea"}),
+            Some(alice.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(found.text.contains("Alice likes tea."), "{found:?}");
+    let found = fixture
+        .state
+        .plugins
+        .call_tool(
+            "search_memory",
+            json!({"query": "Friday"}),
+            Some(alice),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        found.text.contains("The Team ships on Friday."),
+        "{found:?}"
+    );
+    assert!(found.text.contains("group “Team”"), "{found:?}");
+}
+
+#[sqlx::test(migrations = false)]
+async fn memory_search_ignores_vectors_from_another_embedding_model(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("unused").await;
+    let provider = mock_provider(&fixture, &mock).await;
+    fixture.enable("memory").await;
+    let admin = caller(&fixture, "local").await;
+
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "add_memory",
+            json!({"text": "Alice prefers dark mode.", "section": "preferences"}),
+            Some(admin.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!out.is_error, "{out:?}");
+    let found = fixture
+        .state
+        .plugins
+        .call_tool(
+            "search_memory",
+            json!({"query": "dark"}),
+            Some(admin.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(found.text.contains("Alice prefers dark mode."), "{found:?}");
+
+    // A different model with the same dimensions: the row is still visible in the manager, but
+    // its vector is not comparable with the new model's query, so search must ignore it.
+    let existing = repo::find_provider(&fixture.db, &provider)
+        .await
+        .unwrap()
+        .unwrap();
+    let models = ["mock-model", "mock-model-2"]
+        .into_iter()
+        .map(icarus::providers::CatalogModel::text)
+        .collect::<Vec<_>>();
+    repo::save_provider(&fixture.db, existing, "Mock", "custom", &mock.url, &models)
+        .await
+        .unwrap();
+    repo::set_model_role(
+        &fixture.db,
+        repo::EMBEDDING_ROLE,
+        &provider,
+        "mock-model-2",
+        "off",
+    )
+    .await
+    .unwrap();
+    let found = fixture
+        .state
+        .plugins
+        .call_tool(
+            "search_memory",
+            json!({"query": "dark"}),
+            Some(admin.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(found.text.contains("No matching memory"), "{found:?}");
+
+    // Editing the row re-embeds it with the current model, so search finds it again.
+    let updated = fixture
+        .state
+        .plugins
+        .call_tool(
+            "update_memory",
+            json!({
+                "old_text": "Alice prefers dark mode.",
+                "new_text": "Alice prefers dark mode.",
+            }),
+            Some(admin.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!updated.is_error, "{updated:?}");
+    let found = fixture
+        .state
+        .plugins
+        .call_tool(
+            "search_memory",
+            json!({"query": "dark"}),
+            Some(admin),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(found.text.contains("Alice prefers dark mode."), "{found:?}");
+}
+
+#[sqlx::test(migrations = false)]
+async fn changing_the_embedding_model_reindexes_memory(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("unused").await;
+    let provider = mock_provider(&fixture, &mock).await;
+    fixture.enable("memory").await;
+    fixture.state.plugins.spawn_jobs();
+    let admin = caller(&fixture, "local").await;
+
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "add_memory",
+            json!({"text": "Alice prefers dark mode.", "section": "preferences"}),
+            Some(admin.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!out.is_error, "{out:?}");
+
+    let existing = repo::find_provider(&fixture.db, &provider)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut second = icarus::providers::CatalogModel::text("mock-model-2");
+    second.kind = icarus::providers::ModelKind::Embedding;
+    let models = vec![icarus::providers::CatalogModel::text("mock-model"), second];
+    repo::save_provider(&fixture.db, existing, "Mock", "custom", &mock.url, &models)
+        .await
+        .unwrap();
+
+    // The panel's role endpoint is the real trigger: it emits `model_role.changed`, the
+    // memory plugin starts its reindex job, and the old vector is rebuilt with the new model.
+    let response = call(
+        fixture.state.clone(),
+        "PUT",
+        "/api/providers/roles/embedding",
+        Some(json!({
+            "providerSlug": provider,
+            "model": "mock-model-2",
+            "effort": "off",
+        })),
+    )
+    .await;
+    let status = response.status();
+    if status != StatusCode::OK {
+        let detail = body(response).await;
+        panic!("role update failed: {status} {detail}");
+    }
+
+    let reindexed = eventually(|| {
+        let state = fixture.state.clone();
+        async move {
+            let views = state.plugins.job_views().await.unwrap_or_default();
+            views
+                .into_iter()
+                .find(|view| view.plugin == "memory" && view.id == "reindex")
+                .and_then(|view| view.runs.first().map(|run| run.status.clone()))
+                .as_deref()
+                == Some("succeeded")
+        }
+    })
+    .await;
+    assert!(reindexed, "the embedding change did not reindex memory");
+
+    let views = fixture.state.plugins.job_views().await.unwrap();
+    let job = views
+        .iter()
+        .find(|view| view.plugin == "memory" && view.id == "reindex")
+        .unwrap();
+    assert!(
+        job.runs[0].log.contains("Reindexed 1 memories"),
+        "{:?}",
+        job.runs[0].log
+    );
+
+    let found = fixture
+        .state
+        .plugins
+        .call_tool(
+            "search_memory",
+            json!({"query": "dark"}),
+            Some(admin),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(found.text.contains("Alice prefers dark mode."), "{found:?}");
+}
+
+#[sqlx::test(migrations = false)]
+async fn maintenance_lists_jobs_runs_one_and_keeps_its_log(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("unused").await;
+    mock_provider(&fixture, &mock).await;
+    fixture.enable("memory").await;
+    fixture.state.plugins.spawn_jobs();
+    let admin = caller(&fixture, "local").await;
+    fixture
+        .state
+        .plugins
+        .call_tool(
+            "add_memory",
+            json!({"text": "Alice prefers dark mode.", "section": "preferences"}),
+            Some(admin),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let response = call(fixture.state.clone(), "GET", "/api/maintenance", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let listed = body(response).await;
+    let job = listed
+        .as_array()
+        .and_then(|jobs| jobs.iter().find(|job| job["id"] == "reindex"))
+        .unwrap();
+    assert_eq!(job["plugin"], "memory");
+    assert_eq!(job["schedule"], "on_demand");
+    assert_eq!(job["runs"].as_array().unwrap().len(), 0);
+
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/maintenance/memory/reindex",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let done = eventually(|| {
+        let state = fixture.state.clone();
+        async move {
+            let views = state.plugins.job_views().await.unwrap_or_default();
+            views
+                .into_iter()
+                .find(|view| view.plugin == "memory" && view.id == "reindex")
+                .and_then(|view| view.runs.first().map(|run| run.status.clone()))
+                .as_deref()
+                == Some("succeeded")
+        }
+    })
+    .await;
+    assert!(done, "the triggered job did not finish");
+
+    let response = call(fixture.state.clone(), "GET", "/api/maintenance", None).await;
+    let listed = body(response).await;
+    let job = listed
+        .as_array()
+        .and_then(|jobs| jobs.iter().find(|job| job["id"] == "reindex"))
+        .unwrap();
+    let run = &job["runs"][0];
+    assert_eq!(run["status"], "succeeded");
+    assert!(
+        run["log"]
+            .as_str()
+            .unwrap()
+            .contains("Everything already uses this model."),
+        "{run:?}"
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn memory_manager_reads_deletes_and_restores(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("unused").await;
+    mock_provider(&fixture, &mock).await;
+    fixture.enable("memory").await;
+    let admin = caller(&fixture, "local").await;
+
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "add_memory",
+            json!({"text": "Alice prefers dark mode.", "section": "preferences"}),
+            Some(admin.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!out.is_error, "{out:?}");
+
+    let overview = body(
+        call(
+            fixture.state.clone(),
+            "GET",
+            "/api/plugins/memory/data/overview",
+            None,
+        )
+        .await,
+    )
+    .await;
+    let entry = &overview["scopes"][0]["sections"][0]["entries"][0];
+    assert_eq!(entry["text"], "Alice prefers dark mode.");
+    let id = entry["id"].as_str().unwrap().to_owned();
+
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/plugins/memory/data/delete",
+        Some(json!({"ids": [id]})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body(response).await["deleted"], 1);
+    let overview = body(
+        call(
+            fixture.state.clone(),
+            "GET",
+            "/api/plugins/memory/data/overview",
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert!(
+        overview["scopes"][0]["sections"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let history = body(
+        call(
+            fixture.state.clone(),
+            "GET",
+            "/api/plugins/memory/data/history?scope=personal&section=preferences",
+            None,
+        )
+        .await,
+    )
+    .await;
+    let versions = history["versions"].as_array().unwrap();
+    let saved = versions
+        .iter()
+        .find(|version| version["items"][0] == "Alice prefers dark mode.")
+        .expect("the deleted state is in the history");
+    assert!(
+        versions.iter().any(|version| version["kind"] == "remove"),
+        "{history}"
+    );
+
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/plugins/memory/data/history/restore",
+        Some(json!({"versionId": saved["id"]})),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let overview = body(
+        call(
+            fixture.state.clone(),
+            "GET",
+            "/api/plugins/memory/data/overview",
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        overview["scopes"][0]["sections"][0]["entries"][0]["text"],
+        "Alice prefers dark mode."
+    );
+    let history = body(
+        call(
+            fixture.state.clone(),
+            "GET",
+            "/api/plugins/memory/data/history?scope=personal&section=preferences",
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert!(
+        history["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|version| version["kind"] == "restore"),
+        "{history}"
+    );
 }
 
 #[sqlx::test(migrations = false)]
 async fn recall_reads_the_memory_api(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
+    let mock = mock_model("unused").await;
+    mock_provider(&fixture, &mock).await;
     // `recall` requires `memory`: one switch turns both on (D9 closure).
     fixture.enable("recall").await;
     let admin = caller(&fixture, "local").await;
@@ -1316,18 +1933,19 @@ async fn recall_reads_the_memory_api(pool: sqlx::PgPool) {
         .await
         .unwrap();
     let _ = plugin;
-    fixture
+    let out = fixture
         .state
         .plugins
         .call_tool(
-            "memory_write",
-            json!({"text": "The deployment runs on Fridays"}),
+            "add_memory",
+            json!({"text": "The deployment runs on Fridays", "section": "projects"}),
             Some(admin.clone()),
             Access::User,
             None,
         )
         .await
         .unwrap();
+    assert!(!out.is_error, "{out:?}");
 
     let prompt = fixture
         .state
@@ -1357,7 +1975,7 @@ async fn recall_reads_the_memory_api(pool: sqlx::PgPool) {
         .render();
     assert!(!prompt.contains("Earlier notes"), "{prompt}");
     // Memory itself is still on: only the borrowing plugin went away.
-    assert!(prompt.contains("What you remember"), "{prompt}");
+    assert!(prompt.contains("You keep a durable memory"), "{prompt}");
 }
 
 // ------------------------------------------------------------ the vault
