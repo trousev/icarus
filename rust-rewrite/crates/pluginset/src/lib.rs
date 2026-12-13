@@ -17,11 +17,3 @@ pub fn install() -> Vec<Box<dyn Plugin>> {
         Box::new(icarus_plugin_recall::Recall::new()),
     ]
 }
-
-/// [`icarus_plugin_host::Defaults`] from `config.yaml`'s `plugins.enabled`/`plugins.disabled`.
-pub fn defaults(enabled: &[String], disabled: &[String]) -> icarus_plugin_host::Defaults {
-    icarus_plugin_host::Defaults {
-        enabled: enabled.to_vec(),
-        disabled: disabled.to_vec(),
-    }
-}

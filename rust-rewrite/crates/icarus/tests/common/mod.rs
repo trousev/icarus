@@ -184,8 +184,6 @@ impl Fixture {
             panel_dev_role: Some("admin".to_owned()),
             // Off by default: a test that checks the bridge turns it on through `with_config`.
             bridge_socket: None,
-            plugins_enabled: Vec::new(),
-            plugins_disabled: Vec::new(),
         };
         configure(&mut config);
 
@@ -206,9 +204,7 @@ impl Fixture {
         let mut plugins = icarus_pluginset::install();
         plugins.extend(extra);
         let host = Host::new(db.clone(), engine, plugins).unwrap();
-        host.start(&icarus_pluginset::defaults(&[], &[]))
-            .await
-            .unwrap();
+        host.start().await.unwrap();
         pi.attach(host.clone()).await;
         // pi cannot start without a provider, so every test begins with one.
         if seed {

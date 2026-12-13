@@ -24,7 +24,6 @@ static MANIFEST: Manifest = Manifest {
         Capability::Settings,
         Capability::Model,
     ],
-    default_on: false,
 };
 
 const SYSTEM: &str = "Give the conversation a title of three to six words, in the language of the \

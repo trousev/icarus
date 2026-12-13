@@ -36,30 +36,6 @@ use crate::{
     registry::{Registered, Registry},
 };
 
-/// Which plugins a fresh installation starts with: `config.yaml` `plugins.enabled`/`plugins.disabled`
-/// on top of each manifest's `default_on`.
-#[derive(Debug, Default, Clone)]
-pub struct Defaults {
-    pub enabled: Vec<String>,
-    pub disabled: Vec<String>,
-}
-
-impl Defaults {
-    fn of(&self, manifest: &Manifest) -> anyhow::Result<bool> {
-        let on = self.enabled.iter().any(|id| id == manifest.id);
-        let off = self.disabled.iter().any(|id| id == manifest.id);
-        match (on, off) {
-            (true, true) => anyhow::bail!(
-                "plugin `{}` is in both plugins.enabled and plugins.disabled",
-                manifest.id
-            ),
-            (true, false) => Ok(true),
-            (false, true) => Ok(false),
-            (false, false) => Ok(manifest.default_on),
-        }
-    }
-}
-
 /// What the service builds once and hands to every turn.
 pub struct Host {
     pub(crate) registry: Registry,
@@ -131,10 +107,11 @@ impl Host {
     }
 
     /// Deploy every schema, read the switch, then start the plugins that are on, in dependency
-    /// order. Safe to call once.
-    pub async fn start(self: &Arc<Self>, defaults: &Defaults) -> anyhow::Result<()> {
+    /// order. Safe to call once. A plugin without a `plugin_state` row is off: switching it on
+    /// in the panel is the only way to enable it.
+    pub async fn start(self: &Arc<Self>) -> anyhow::Result<()> {
         migrations::apply(&self.db, &self.registry).await?;
-        self.load_state(defaults).await?;
+        self.load_state().await?;
         self.prepare_dirs().await?;
         for index in self.registry.order.clone() {
             let plugin = &self.registry.plugins[index];
@@ -258,7 +235,7 @@ impl Host {
         Ok(())
     }
 
-    async fn load_state(&self, defaults: &Defaults) -> anyhow::Result<()> {
+    async fn load_state(&self) -> anyhow::Result<()> {
         let rows = self
             .db
             .query_all_raw(Statement::from_string(
@@ -275,10 +252,7 @@ impl Host {
         let mut map = HashMap::new();
         for plugin in &self.registry.plugins {
             let manifest = plugin.manifest();
-            let enabled = match stored.get(manifest.id) {
-                Some(enabled) => *enabled,
-                None => defaults.of(manifest)?,
-            };
+            let enabled = stored.get(manifest.id).copied().unwrap_or(false);
             map.insert(manifest.id, enabled);
         }
         *self
@@ -861,7 +835,6 @@ pub struct PluginView {
     pub name: &'static str,
     pub version: &'static str,
     pub enabled: bool,
-    pub default_on: bool,
     pub requires: Vec<&'static str>,
     pub capabilities: Vec<String>,
     pub pages: Vec<PageView>,
@@ -901,7 +874,6 @@ impl Host {
                     name: manifest.name,
                     version: manifest.version,
                     enabled: self.enabled(manifest.id),
-                    default_on: manifest.default_on,
                     requires: manifest.requires.to_vec(),
                     capabilities: manifest
                         .capabilities

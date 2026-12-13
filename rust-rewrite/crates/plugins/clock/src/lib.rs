@@ -15,7 +15,6 @@ static MANIFEST: Manifest = Manifest {
     abi: ABI,
     requires: &[],
     capabilities: &[Capability::Settings, Capability::PiExtension],
-    default_on: false,
 };
 
 const CLOCK_TS: &str = include_str!("clock.ts");

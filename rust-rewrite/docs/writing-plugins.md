@@ -36,7 +36,6 @@ static MANIFEST: Manifest = Manifest {
     abi: ABI,
     requires: &[],                    // plugins whose API this one calls
     capabilities: &[Capability::Tools, Capability::Settings],
-    default_on: false,                // what a fresh installation starts with
 };
 
 #[derive(JsonSchema, serde::Deserialize)]
@@ -473,7 +472,7 @@ a real `icarus-pi:<version>` container, the stock bridge, and a mock model calli
 
 ## Checklist
 
-- [ ] `Manifest` with a lowercase `id`, `abi: ABI`, `default_on` as intended, every capability you use.
+- [ ] `Manifest` with a lowercase `id`, `abi: ABI`, every capability you use.
 - [ ] New crate in `Cargo.toml` members, in `pluginset`, and in the panel set if you have a page.
 - [ ] `#[icarus_plugin_api::async_trait]` on the `impl` when you implement `async` methods.
 - [ ] Migrations are ordered, namespaced by the host, and run for on *and* off.

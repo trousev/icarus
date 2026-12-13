@@ -50,10 +50,6 @@ pub struct Config {
     pub panel_dev_role: Option<String>,
     /// The unix socket the pi containers call the service on. `None` switches the bridge off.
     pub bridge_socket: Option<PathBuf>,
-    /// `plugins.enabled` from `config.yaml`: switch these on whatever the manifest says.
-    pub plugins_enabled: Vec<String>,
-    /// `plugins.disabled`: switch these off whatever the manifest says.
-    pub plugins_disabled: Vec<String>,
 }
 
 /// The part of `config.yaml` the service needs now. The rest arrives with the panel.
@@ -61,16 +57,6 @@ pub struct Config {
 #[serde(default, rename_all = "camelCase")]
 struct FileConfig {
     panel: PanelConfig,
-    plugins: PluginsConfig,
-}
-
-/// The installation's plugin choices. The live answer is `plugin_state`; this is the default a
-/// fresh installation starts with.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct PluginsConfig {
-    enabled: Vec<String>,
-    disabled: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -146,8 +132,6 @@ impl Config {
                 Ok(path) if !path.trim().is_empty() => Some(PathBuf::from(path.trim())),
                 _ => Some(data_dir.join("bridge.sock")),
             },
-            plugins_enabled: file.plugins.enabled,
-            plugins_disabled: file.plugins.disabled,
         })
     }
 }

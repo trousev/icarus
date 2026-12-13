@@ -26,7 +26,6 @@ static MANIFEST: Manifest = Manifest {
         Capability::Settings,
         Capability::Ui,
     ],
-    default_on: false,
 };
 
 /// One voice. The text lives in the crate, not in a table: it is content, not data.

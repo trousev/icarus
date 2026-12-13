@@ -34,7 +34,6 @@ static MANIFEST: Manifest = Manifest {
     abi: ABI,
     requires: &["memory"],
     capabilities: &[Capability::Prompt(icarus_plugin_api::PromptPart::Context)],
-    default_on: false,
 };
 
 #[icarus_plugin_api::async_trait]

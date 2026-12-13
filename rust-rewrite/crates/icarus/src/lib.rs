@@ -95,9 +95,7 @@ impl App {
         ));
         let host =
             icarus_plugin_host::Host::new(self.db.clone(), engine, icarus_pluginset::install())?;
-        let defaults =
-            icarus_pluginset::defaults(&self.config.plugins_enabled, &self.config.plugins_disabled);
-        host.start(&defaults).await?;
+        host.start().await?;
         host.spawn_jobs();
         pi.attach(host.clone()).await;
 
