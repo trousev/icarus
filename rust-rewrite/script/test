@@ -37,7 +37,7 @@ cleanup() {
 trap cleanup EXIT
 
 say 'cargo test'
-DATABASE_URL="$DATABASE_URL" cargo test --workspace
+DATABASE_URL="$DATABASE_URL" "$ROOT/script/limit" cargo test --workspace
 
 say 'panel tests'
-( cd crates/panel && cargo test )
+( cd crates/panel && "$ROOT/script/limit" cargo test )

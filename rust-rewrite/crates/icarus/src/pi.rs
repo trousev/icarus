@@ -42,7 +42,7 @@ use crate::{
     config::Config,
     container::{
         BRIDGE_PATH, BRIDGE_SOCKET_PATH, CONTAINER_PREFIX, ContainerRuntime, ContainerSpec,
-        EXTENSION_PATH,
+        EXTENSION_PATH, volume_mountpoint,
     },
     entity::{chat, pi_instance},
     keys::{Actor, Feature, Module, Owner, Secret, Vault},
@@ -53,6 +53,10 @@ pub struct Pi {
     runtime: Arc<dyn ContainerRuntime>,
     image: String,
     data_dir: PathBuf,
+    /// The same data as the host docker sees it: named volume mountpoints, not our paths.
+    host_data_dir: PathBuf,
+    uid: u32,
+    gid: u32,
     thinking: String,
     /// The plugin host, once the service has built it: sessions, extensions and the bridge.
     host: Mutex<Option<Arc<Host>>>,
@@ -135,11 +139,31 @@ pub struct PiSession {
 }
 
 impl Pi {
-    pub fn new(config: &Config, runtime: Arc<dyn ContainerRuntime>, keys: Arc<Vault>) -> Self {
-        Self {
+    /// Resolves the host path behind `ICARUS_DATA_VOLUME`, if any: pi is started on the host
+    /// docker, and a named volume is not a directory this process can point `docker run` at.
+    pub async fn new(
+        config: &Config,
+        runtime: Arc<dyn ContainerRuntime>,
+        keys: Arc<Vault>,
+    ) -> anyhow::Result<Self> {
+        let host_data_dir = match &config.data_volume {
+            Some(volume) => volume_mountpoint(volume).await?,
+            None => config.data_dir.clone(),
+        };
+        if let Some(volume) = &config.data_volume {
+            tracing::info!(
+                volume = %volume,
+                path = %host_data_dir.display(),
+                "pi mounts use the volume's host path"
+            );
+        }
+        Ok(Self {
             runtime,
             image: config.pi_image.clone(),
             data_dir: config.data_dir.clone(),
+            host_data_dir,
+            uid: config.uid,
+            gid: config.gid,
             thinking: config.pi_thinking.clone(),
             host: Mutex::new(None),
             bridge_socket: config.bridge_socket.clone(),
@@ -147,7 +171,7 @@ impl Pi {
             turns: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             lifecycle: Mutex::new(()),
-        }
+        })
     }
 
     /// Hand the host to pi: called once, after the plugins are started.
@@ -353,12 +377,15 @@ impl Pi {
 
         let dir = self.data_dir.join("chats").join(chat.id.to_string());
         let sessions = dir.join("sessions");
-        let workspace = dir.join("workspace");
+        // One workspace per person: the files a chat writes stay for the owner's other chats.
+        let workspace = self
+            .data_dir
+            .join("users")
+            .join(chat.owner_id.to_string())
+            .join("workspace");
         tokio::fs::create_dir_all(&sessions)
             .await
             .with_context(|| format!("session directory {}", sessions.display()))?;
-        // pi must see an empty folder in /workspace: we clean the leftovers of previous runs.
-        let _ = tokio::fs::remove_dir_all(&workspace).await;
         tokio::fs::create_dir_all(&workspace)
             .await
             .with_context(|| format!("workspace {}", workspace.display()))?;
@@ -404,10 +431,16 @@ impl Pi {
         let name = format!("{CONTAINER_PREFIX}{}-{}", chat.id, &restart[..8]);
         let instance =
             repo::start_instance(db, chat.id, chat.owner_id, &name, &chat.pi_session_id).await?;
+        let host_chat_dir = self.host_data_dir.join("chats").join(chat.id.to_string());
         let dirs = ChatDirs {
-            workspace: &workspace,
-            sessions: &sessions,
-            agent: &agent,
+            // The workspace belongs to the person, the sessions and the agent to the chat.
+            workspace: self
+                .host_data_dir
+                .join("users")
+                .join(chat.owner_id.to_string())
+                .join("workspace"),
+            sessions: host_chat_dir.join("sessions"),
+            agent: host_chat_dir.join("agent"),
         };
         let spec = self.spec(
             chat,
@@ -431,15 +464,15 @@ impl Pi {
         PiSession::start(chat.id, instance.id, history, child, host, token)
     }
 
-    /// Everything that separates pi from the project: read-only workspace, writable sessions,
-    /// an agent directory with models.json and the session manifest, no MCP/skills/context files
+    /// Everything that separates pi from the project: the owner's writable workspace, sessions,
+    /// an agent directory with models.json, the session manifest, no MCP/skills/context files
     /// and no `~/.pi` from the host.
     #[allow(clippy::too_many_arguments)]
     fn spec(
         &self,
         chat: &chat::Model,
         name: String,
-        dirs: &ChatDirs<'_>,
+        dirs: &ChatDirs,
         active: &repo::ActiveProvider,
         key: &Secret,
         session: Option<&icarus_plugin_host::Session>,
@@ -517,21 +550,23 @@ impl Pi {
         ContainerSpec {
             name,
             image: self.image.clone(),
-            workspace: dirs.workspace.to_path_buf(),
-            sessions: dirs.sessions.to_path_buf(),
-            agent: dirs.agent.to_path_buf(),
+            workspace: dirs.workspace.clone(),
+            sessions: dirs.sessions.clone(),
+            agent: dirs.agent.clone(),
             env,
             args,
             bridge_socket: bridge.then(|| self.bridge_socket.clone().unwrap_or_default()),
+            uid: self.uid,
+            gid: self.gid,
         }
     }
 }
 
-/// Where a chat's container keeps its files on the host.
-struct ChatDirs<'a> {
-    workspace: &'a Path,
-    sessions: &'a Path,
-    agent: &'a Path,
+/// Where a chat's container keeps its files on the host. The workspace belongs to the person.
+struct ChatDirs {
+    workspace: PathBuf,
+    sessions: PathBuf,
+    agent: PathBuf,
 }
 
 /// Background task: every `pi.watchdog_interval_seconds` (re-read on each tick)

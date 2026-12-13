@@ -7,9 +7,6 @@ use serde::Deserialize;
 
 use crate::access::Access;
 
-/// The pi version from `pi.version`: the same tag for the `icarus-pi:<version>` image.
-const PI_VERSION: &str = include_str!("../../../pi.version");
-
 /// The header the SSO proxy uses to name the signed-in person (Authelia/nginx — `Remote-User`).
 pub const DEFAULT_PANEL_USER_HEADER: &str = "Remote-User";
 
@@ -28,9 +25,15 @@ pub struct Config {
     pub database: DatabaseSource,
     /// Where to listen for HTTP. The default port comes from `compose.yaml`.
     pub addr: String,
-    /// Installation data: pi sessions, chat workspaces, history snapshots, `.secrets`.
+    /// Installation data: pi sessions, user workspaces, history snapshots, `.secrets`.
     pub data_dir: PathBuf,
-    /// The pi image. Built by `./script/pi-image`, tagged `icarus-pi:<pi.version>`.
+    /// The named volume `data_dir` is a mount of. pi runs on the host docker and needs the
+    /// daemon's path for it, not the one this process sees; resolved at startup.
+    pub data_volume: Option<String>,
+    /// Who the service and pi run as, and who owns the data: one number for the whole install.
+    pub uid: u32,
+    pub gid: u32,
+    /// The pi image. Built by `./script/pi-image`, tagged `icarus-pi:<product version>`.
     pub pi_image: String,
     pub pi_thinking: String,
     /// When set, `/v1` requires `Authorization: Bearer <key>`.
@@ -113,8 +116,14 @@ impl Config {
             database,
             addr: env::var("ICARUS_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_owned()),
             data_dir: data_dir.clone(),
+            data_volume: env::var("ICARUS_DATA_VOLUME")
+                .ok()
+                .map(|volume| volume.trim().to_owned())
+                .filter(|volume| !volume.is_empty()),
+            uid: number("ICARUS_UID", 1000)?,
+            gid: number("ICARUS_GID", 1000)?,
             pi_image: env::var("ICARUS_PI_IMAGE")
-                .unwrap_or_else(|_| format!("icarus-pi:{}", PI_VERSION.trim())),
+                .unwrap_or_else(|_| format!("icarus-pi:{}", env!("ICARUS_VERSION"))),
             pi_thinking: env::var("ICARUS_PI_THINKING").unwrap_or_else(|_| "off".to_owned()),
             api_key: env::var("ICARUS_API_KEY")
                 .ok()
@@ -135,6 +144,17 @@ impl Config {
             plugins_enabled: file.plugins.enabled,
             plugins_disabled: file.plugins.disabled,
         })
+    }
+}
+
+/// A number from the environment, or the default when the variable is absent.
+fn number(name: &str, default: u32) -> anyhow::Result<u32> {
+    match env::var(name) {
+        Ok(value) => value
+            .trim()
+            .parse()
+            .with_context(|| format!("{name} must be a number, not {value}")),
+        Err(_) => Ok(default),
     }
 }
 

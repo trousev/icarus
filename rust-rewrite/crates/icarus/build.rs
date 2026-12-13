@@ -6,6 +6,16 @@
 use std::path::Path;
 
 fn main() {
+    // The product version: MAJOR.MINOR from Cargo.toml plus the commit count (./script/version).
+    // A local build without it reports the Cargo version, which is only a base.
+    let version = std::env::var("ICARUS_VERSION")
+        .ok()
+        .map(|version| version.trim().to_owned())
+        .filter(|version| !version.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+    println!("cargo:rustc-env=ICARUS_VERSION={version}");
+    println!("cargo:rerun-if-env-changed=ICARUS_VERSION");
+
     println!("cargo::rerun-if-changed=../panel/dist");
 
     let dist = Path::new(env!("CARGO_MANIFEST_DIR")).join("../panel/dist");

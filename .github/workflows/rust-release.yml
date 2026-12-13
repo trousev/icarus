@@ -1,0 +1,77 @@
+name: Rust release
+
+# A release is a tag: the version is the commit count (./script/version), and the same version
+# names both images. Pushing a tag is the only thing that publishes.
+on:
+  push:
+    tags: ['v*']
+
+# Two releases must not race for the same GHCR tags; unlike CI, do not cancel an in-flight one.
+concurrency:
+  group: rust-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+defaults:
+  run:
+    working-directory: rust-rewrite
+
+jobs:
+  release:
+    name: images
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The version is the commit count: a shallow clone cannot compute it.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Version
+        id: version
+        run: |
+          version="$(./script/version)"
+          test "v$version" = "$GITHUB_REF_NAME"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: pi version
+        id: pi
+        run: echo "version=$(tr -d '[:space:]' < pi.version)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Service image
+        uses: docker/build-push-action@v6
+        with:
+          context: rust-rewrite
+          file: rust-rewrite/docker/service/Dockerfile
+          platforms: linux/amd64
+          build-args: ICARUS_VERSION=${{ steps.version.outputs.version }}
+          push: true
+          tags: ghcr.io/${{ github.repository }}:${{ steps.version.outputs.version }}
+          cache-from: type=gha,scope=icarus
+          cache-to: type=gha,scope=icarus
+
+      - name: pi image
+        uses: docker/build-push-action@v6
+        with:
+          context: rust-rewrite
+          file: rust-rewrite/docker/pi/Dockerfile
+          platforms: linux/amd64
+          build-args: |
+            PI_VERSION=${{ steps.pi.outputs.version }}
+            PRODUCT_VERSION=${{ steps.version.outputs.version }}
+          push: true
+          tags: ghcr.io/${{ github.repository }}-pi:${{ steps.version.outputs.version }}
+          cache-from: type=gha,scope=icarus-pi
+          cache-to: type=gha,scope=icarus-pi

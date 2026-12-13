@@ -43,6 +43,20 @@ fn enabled() -> bool {
     std::env::var("ICARUS_DOCKER_TESTS").is_ok()
 }
 
+/// The image `./script/pi-image` just built: its tag is the product version, not the pi version.
+fn image() -> String {
+    if let Ok(image) = std::env::var("ICARUS_PI_IMAGE") {
+        return image;
+    }
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../script/version");
+    if let Ok(output) = std::process::Command::new(script).output()
+        && output.status.success()
+    {
+        return format!("icarus-pi:{}", String::from_utf8_lossy(&output.stdout).trim());
+    }
+    format!("icarus-pi:{}", env!("ICARUS_VERSION"))
+}
+
 /// The mock model: an OpenAI-compatible SSE endpoint that first calls the plugin's tool with a
 /// fixed argument, then answers in text once it sees the tool result.
 #[derive(Clone, Default)]
@@ -153,7 +167,11 @@ async fn a_real_pi_container_gets_the_prompt_and_calls_a_plugin_tool(pool: sqlx:
         database: DatabaseSource::External(String::new()),
         addr: String::new(),
         data_dir: data_dir.clone(),
-        pi_image: std::env::var("ICARUS_PI_IMAGE").unwrap_or_else(|_| "icarus-pi:1.8.0".to_owned()),
+        data_volume: None,
+        // The container runs as the owner of the mounted directories: this test's own user.
+        uid: std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&data_dir).unwrap()),
+        gid: std::os::unix::fs::MetadataExt::gid(&std::fs::metadata(&data_dir).unwrap()),
+        pi_image: image(),
         pi_thinking: "off".to_owned(),
         api_key: None,
         panel_user_header: "Remote-User".to_owned(),
@@ -165,7 +183,11 @@ async fn a_real_pi_container_gets_the_prompt_and_calls_a_plugin_tool(pool: sqlx:
     };
     let secrets = Secrets::load_or_create(&data_dir).unwrap();
     let keys = Arc::new(Vault::new(db.clone(), secrets));
-    let pi = Arc::new(Pi::new(&config, Arc::new(DockerRuntime), keys.clone()));
+    let pi = Arc::new(
+        Pi::new(&config, Arc::new(DockerRuntime), keys.clone())
+            .await
+            .unwrap(),
+    );
     let engine = Arc::new(plugin_engine::Service::new(
         db.clone(),
         config.clone(),

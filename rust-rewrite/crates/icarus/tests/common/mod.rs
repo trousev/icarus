@@ -172,6 +172,9 @@ impl Fixture {
             database: DatabaseSource::External(String::new()),
             addr: String::new(),
             data_dir: data_dir.clone(),
+            data_volume: None,
+            uid: 1000,
+            gid: 1000,
             pi_image: "icarus-pi:test".to_owned(),
             pi_thinking: "off".to_owned(),
             api_key: None,
@@ -188,7 +191,11 @@ impl Fixture {
         let runtime = Arc::new(FakeRuntime::new(FAKE_PI.into(), log.clone(), env));
         let secrets = Secrets::load_or_create(&data_dir).unwrap();
         let keys = Arc::new(Vault::new(db.clone(), secrets));
-        let pi = Arc::new(Pi::new(&config, runtime.clone(), keys.clone()));
+        let pi = Arc::new(
+            Pi::new(&config, runtime.clone(), keys.clone())
+                .await
+                .unwrap(),
+        );
         // The real plugin set: a test turns on what it needs and nothing else runs.
         let engine = Arc::new(plugin_engine::Service::new(
             db.clone(),
@@ -261,6 +268,14 @@ impl Fixture {
 
     pub fn chat_dir(&self, chat_id: Uuid) -> PathBuf {
         self.data_dir.join("chats").join(chat_id.to_string())
+    }
+
+    /// The person's only workspace: their chats share it.
+    pub fn user_workspace(&self, user_id: Uuid) -> PathBuf {
+        self.data_dir
+            .join("users")
+            .join(user_id.to_string())
+            .join("workspace")
     }
 }
 

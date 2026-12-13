@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# A build under a memory cap. Several worktrees build at the same time, and one
+# unconstrained build is enough to take the whole machine down with it.
+#
+#   ./script/limit cargo build --release
+#   ./script/limit trunk build --release
+#
+# The cap is a cgroup: 2 GB for the command and everything it spawns. An overgrown
+# rustc dies with the build, not the machine. With `jobs = 4` (.cargo/config.toml) a
+# cold build sits around 1 GB, so the cap catches a runaway instead of being the bill.
+set -euo pipefail
+
+CAP=(systemd-run --user --scope --quiet -p MemoryMax=2G -p MemorySwapMax=0 --)
+# The cgroup comes from the user systemd session; CI has none, and runs uncapped.
+systemd-run --user --scope --quiet -p MemoryMax=2G -p MemorySwapMax=0 -- true 2>/dev/null || CAP=()
+
+exec "${CAP[@]}" "$@"

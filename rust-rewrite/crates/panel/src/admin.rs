@@ -373,11 +373,14 @@ pub fn AdminNav(admin: AdminController, role: String, on_navigate: Callback<()>)
             else {
                 return;
             };
-            let style = if value.bottom < value.top {
+            // The same cap as the chat menu: it hangs off the trigger's right edge and grows
+            // leftwards, so a wide row must not push it off the window's left edge.
+            let anchor = if value.bottom < value.top {
                 format!("right:{}px;bottom:{}px", value.right, value.bottom)
             } else {
                 format!("right:{}px;top:{}px", value.right, value.top)
             };
+            let style = format!("{anchor};max-width:calc(100vw - {}px)", value.right + 8.0);
             let cleanup = untrack(|| {
                 portal_to_body(move || {
                     menu_portal(admin, group, style, menu, renaming, rename_value)

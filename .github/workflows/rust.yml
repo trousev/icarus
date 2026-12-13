@@ -6,6 +6,7 @@ on:
   pull_request:
   push:
     branches: [main]
+    tags: ['v*']
 
 concurrency:
   group: rust-${{ github.workflow }}-${{ github.ref }}
@@ -19,6 +20,21 @@ defaults:
     working-directory: rust-rewrite
 
 jobs:
+  # A release tag must equal v<./script/version>: the patch is the commit count, not a choice.
+  version:
+    name: tag version
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The version is the commit count: a shallow clone cannot compute it.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Tag matches the version
+        run: test "v$(./script/version)" = "$GITHUB_REF_NAME"
+
   # The required branch check: formatting, clippy, translations.
   lint:
     name: linter

@@ -1,7 +1,7 @@
-# The build context of the pi image is the rust-rewrite root: only the Dockerfile and
-# extensions/icarus-history.ts are needed. Everything else stays out of the image and slows the build.
+# Both image builds use the rust-rewrite root as their context. Build output, wasm
+# build products and local data are produced inside the images, not copied from the tree.
 target
-web/node_modules
-web/dist
+crates/panel/target
+crates/panel/dist
 data
 .git
