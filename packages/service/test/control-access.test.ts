@@ -173,7 +173,7 @@ test('the page doesn\'t call native confirm and its script compiles', async () =
 
     // The script is assembled from a template literal with escaping: a typo in the backslashes
     // breaks the whole page, and the tests don't see it. Compilation catches this immediately.
-    const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1];
+    const script = html.match(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/i)?.[1];
     assert.ok(script, 'в странице нет скрипта');
     assert.doesNotThrow(() => new Function(script), 'скрипт панели не компилируется');
   });
