@@ -46,9 +46,9 @@ impl MigrationTrait for Migration {
             .alter_table(
                 Table::alter()
                     .table(chat::Entity)
-                    .add_column(uuid_null(chat::Column::FolderId))
+                    .add_column(uuid_null(Alias::new("folder_id")))
                     .add_column(
-                        ColumnDef::new(chat::Column::Pinned)
+                        ColumnDef::new(Alias::new("pinned"))
                             .boolean()
                             .not_null()
                             .default(false),
@@ -60,7 +60,7 @@ impl MigrationTrait for Migration {
         let foreign_key = TableForeignKey::new()
             .name("chat_folder_fk")
             .from_tbl(chat::Entity)
-            .from_col(chat::Column::FolderId)
+            .from_col(Alias::new("folder_id"))
             .to_tbl(chat_folder::Entity)
             .to_col(chat_folder::Column::Id)
             .on_delete(ForeignKeyAction::SetNull)
@@ -90,8 +90,8 @@ impl MigrationTrait for Migration {
             .alter_table(
                 Table::alter()
                     .table(chat::Entity)
-                    .drop_column(chat::Column::FolderId)
-                    .drop_column(chat::Column::Pinned)
+                    .drop_column(Alias::new("folder_id"))
+                    .drop_column(Alias::new("pinned"))
                     .to_owned(),
             )
             .await?;

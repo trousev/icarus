@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use icarus_panel_kit::{
+use crate::{
     http::{get, post_json},
     i18n::{tr, trp},
     icons::LockIcon,

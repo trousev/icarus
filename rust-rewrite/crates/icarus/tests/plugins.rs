@@ -3374,3 +3374,350 @@ async fn mcp_oauth_resumes_the_call_after_the_person_signs_in(pool: sqlx::PgPool
     .await;
     assert!(body(response).await.is_null(), "the wait is over");
 }
+// ------------------------------------------------------------ artifacts
+
+fn workspace(fixture: &Fixture, user: Uuid) -> std::path::PathBuf {
+    fixture
+        .data_dir
+        .join("users")
+        .join(user.to_string())
+        .join("workspace")
+}
+
+async fn text(response: Response) -> String {
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+#[sqlx::test(migrations = false)]
+async fn an_artifact_is_a_panel_object_with_a_hidden_chat(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("artifact").await;
+
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/plugins/artifact/data/artifacts",
+        Some(json!({"title": "Palette"})),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "{}",
+        body(response).await
+    );
+    let created = body(response).await;
+    let artifact_id = created["artifactId"].as_str().unwrap().to_owned();
+    let item_id = created["itemId"].as_str().unwrap().to_owned();
+    let chat_id: Uuid = created["chatId"].as_str().unwrap().parse().unwrap();
+
+    // The sidebar row is an object of the plugin's kind, not a chat.
+    let list = call(fixture.state.clone(), "GET", "/api/panel/items", None).await;
+    assert_eq!(list.status(), StatusCode::OK);
+    let list = body(list).await;
+    let rows = list.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{list}");
+    let row = &rows[0];
+    assert_eq!(row["id"], json!(item_id));
+    assert_eq!(row["kind"], json!("artifact.html"));
+    assert_eq!(row["plugin"], json!("artifact"));
+    assert_eq!(row["title"], json!("Palette"));
+    assert_eq!(row["chatId"], json!(chat_id.to_string()));
+    assert!(
+        row["icon"]
+            .as_str()
+            .is_some_and(|icon| icon.contains("svg"))
+    );
+    // The conversation behind it is hidden: no chat row carries its id.
+    assert!(
+        rows.iter()
+            .all(|row| row["id"] != json!(chat_id.to_string()))
+    );
+
+    // The hidden chat's prompt names the fetched working copy and the publishing tool.
+    let chat = repo::find_chat(&fixture.db, chat_id)
+        .await
+        .unwrap()
+        .expect("the artifact chat exists");
+    let local = caller(&fixture, "local").await;
+    let chat_ref = icarus_plugin_api::ChatRef {
+        id: chat.id,
+        owner_id: chat.owner_id,
+        title: chat.title.clone(),
+    };
+    let prompt = fixture
+        .state
+        .plugins
+        .prompt(Some(local.clone()), Access::User, Some(chat_ref.clone()))
+        .await
+        .unwrap()
+        .render();
+    assert!(
+        prompt.contains(&format!("/workspace/artifacts/{artifact_id}/index.html")),
+        "{prompt}"
+    );
+    assert!(prompt.contains("`update_artifact`"), "{prompt}");
+    assert!(!prompt.contains("set_artifact_html"), "{prompt}");
+
+    // The prompt materialized the published document; the model edits it as a local file.
+    let file = workspace(&fixture, local.id)
+        .join("artifacts")
+        .join(&artifact_id)
+        .join("index.html");
+    assert!(
+        tokio::fs::read_to_string(&file)
+            .await
+            .unwrap()
+            .contains("Icarus palette")
+    );
+    tokio::fs::write(&file, "<h1>Edited</h1>").await.unwrap();
+    let updated = fixture
+        .state
+        .plugins
+        .call_tool(
+            "update_artifact",
+            json!({
+                "artifact_id": artifact_id,
+                "title": "Edited palette",
+                "local_html": format!("artifacts/{artifact_id}/index.html"),
+            }),
+            Some(local),
+            Access::User,
+            Some(chat_ref),
+        )
+        .await
+        .unwrap();
+    assert!(!updated.is_error, "{}", updated.text);
+
+    let page = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/page"),
+        None,
+    )
+    .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    assert!(text(page).await.contains("<h1>Edited</h1>"));
+    let detail = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(body(detail).await["title"], json!("Edited palette"));
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_panel_object_is_renamed_pinned_and_filed(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("artifact").await;
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/plugins/artifact/data/artifacts",
+        Some(json!({"title": "Palette"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body(response).await;
+    let item_id = created["itemId"].as_str().unwrap().to_owned();
+
+    let response = call(
+        fixture.state.clone(),
+        "PATCH",
+        &format!("/api/panel/items/{item_id}"),
+        Some(json!({"title": "Renamed", "pinned": true})),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let renamed = body(response).await;
+    assert_eq!(renamed["title"], json!("Renamed"));
+    assert_eq!(renamed["pinned"], json!(true));
+    // A non-chat item's title is its own: the hidden chat keeps the title it was created with.
+    let detail = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(body(detail).await["title"], json!("Renamed"));
+
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/folders",
+        Some(json!({"name": "Reports", "itemId": item_id})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let folder = body(response).await;
+    let list = call(fixture.state.clone(), "GET", "/api/panel/items", None).await;
+    let list = body(list).await;
+    let row = &list.as_array().unwrap()[0];
+    assert_eq!(row["folderId"], folder["id"]);
+    assert_eq!(row["pinned"], json!(false));
+}
+
+#[sqlx::test(migrations = false)]
+async fn an_artifact_route_is_off_with_its_plugin(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let response = call(
+        fixture.state.clone(),
+        "GET",
+        "/api/plugins/artifact/data/artifacts",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test(migrations = false)]
+async fn publish_artifact_registers_the_document_and_its_files(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("artifact").await;
+    let chat = new_chat(&fixture).await;
+    let local = caller(&fixture, "local").await;
+    let chat_ref = icarus_plugin_api::ChatRef {
+        id: chat.id,
+        owner_id: chat.owner_id,
+        title: chat.title.clone(),
+    };
+
+    // What the model writes with pi's own tools before publishing.
+    let dir = workspace(&fixture, local.id).join("drafts").join("report");
+    tokio::fs::create_dir_all(&dir).await.unwrap();
+    tokio::fs::write(
+        dir.join("index.html"),
+        "<!doctype html><html><head><link rel=\"stylesheet\" href=\"style.css\"></head><body><h1>Quarterly report</h1><p>Revenue grew.</p></body></html>",
+    )
+    .await
+    .unwrap();
+    tokio::fs::write(dir.join("style.css"), "h1 { color: #ff8a00; }")
+        .await
+        .unwrap();
+
+    let published = fixture
+        .state
+        .plugins
+        .call_tool(
+            "publish_artifact",
+            json!({
+                "title": "Quarterly report",
+                "local_html": "drafts/report/index.html",
+                "additional_files": ["drafts/report/style.css"],
+            }),
+            Some(local.clone()),
+            Access::User,
+            Some(chat_ref),
+        )
+        .await
+        .unwrap();
+    assert!(!published.is_error, "{}", published.text);
+    assert!(
+        published.text.contains("Published artifact"),
+        "{}",
+        published.text
+    );
+
+    let list = call(fixture.state.clone(), "GET", "/api/panel/items", None).await;
+    let list = body(list).await;
+    let rows = list.as_array().unwrap();
+    let current = rows
+        .iter()
+        .find(|row| row["id"] == json!(chat.id.to_string()))
+        .expect("the source chat keeps its own row");
+    assert_eq!(current["kind"], json!("chat"));
+    let item = rows
+        .iter()
+        .find(|row| row["kind"] == json!("artifact.html"))
+        .expect("publishing added an artifact row");
+    assert_eq!(item["title"], json!("Quarterly report"));
+    assert_ne!(item["chatId"], json!(chat.id.to_string()));
+    let item_id = item["id"].as_str().unwrap();
+
+    let page = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/page"),
+        None,
+    )
+    .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let page = text(page).await;
+    assert!(page.starts_with("<!doctype html>"), "{page}");
+    assert!(page.contains("Quarterly report"), "{page}");
+    assert!(
+        page.contains(&format!(
+            "<base href=\"/api/plugins/artifact/data/artifacts/{item_id}/files/\">"
+        )),
+        "{page}"
+    );
+
+    let stylesheet = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/files/style.css"),
+        None,
+    )
+    .await;
+    assert_eq!(stylesheet.status(), StatusCode::OK);
+    assert_eq!(text(stylesheet).await, "h1 { color: #ff8a00; }");
+}
+
+#[sqlx::test(migrations = false)]
+async fn fetch_artifact_fills_a_working_copy(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("artifact").await;
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/plugins/artifact/data/artifacts",
+        Some(json!({"title": "Palette"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body(response).await;
+    let artifact_id = created["artifactId"].as_str().unwrap().to_owned();
+    let chat_id: Uuid = created["chatId"].as_str().unwrap().parse().unwrap();
+    let local = caller(&fixture, "local").await;
+    let chat = repo::find_chat(&fixture.db, chat_id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let fetched = fixture
+        .state
+        .plugins
+        .call_tool(
+            "fetch_artifact",
+            json!({"artifact_id": artifact_id}),
+            Some(local.clone()),
+            Access::User,
+            Some(icarus_plugin_api::ChatRef {
+                id: chat.id,
+                owner_id: chat.owner_id,
+                title: chat.title,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!fetched.is_error, "{}", fetched.text);
+    let file = workspace(&fixture, local.id)
+        .join("artifacts")
+        .join(&artifact_id)
+        .join("index.html");
+    assert!(
+        tokio::fs::read_to_string(&file)
+            .await
+            .unwrap()
+            .contains("Icarus palette")
+    );
+}

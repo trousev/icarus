@@ -30,7 +30,7 @@ pub use event::Event;
 pub use manifest::{Capability, Manifest, PromptPart};
 pub use migration::Migration;
 pub use model::{Model, ModelRequest, Role};
-pub use objects::{ChatRef, FolderRef, GroupRef, MessageRef, Objects, Secrets, UserRef};
+pub use objects::{ChatRef, FolderRef, GroupRef, ItemRef, MessageRef, Objects, Secrets, UserRef};
 pub use plugin::{Extension, HostApi, Job, JobLog, JobSchedule, PageDef, Plugin, SessionFile};
 pub use prompt::{Prompt, Section, ToolInfo};
 pub use route::{RouteEnv, RouteError, RouteHost};

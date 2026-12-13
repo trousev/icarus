@@ -25,6 +25,21 @@ pub struct ChatRef {
     pub title: Option<String>,
 }
 
+/// A row in the left panel. The item owns what the sidebar shows; a chat item points at its
+/// conversation, every other kind at the plugin that renders it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemRef {
+    pub id: Uuid,
+    /// `chat` for a conversation, otherwise the plugin's own type (`artifact.html`).
+    pub kind: String,
+    pub plugin: Option<String>,
+    pub chat_id: Option<Uuid>,
+    pub title: Option<String>,
+    pub icon: Option<String>,
+    pub pinned: bool,
+    pub folder_id: Option<Uuid>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FolderRef {
     pub id: Uuid,
@@ -48,8 +63,25 @@ pub struct MessageRef {
 /// panel API. A person's plugin renames their own chat and gets `None` for someone else's.
 #[async_trait]
 pub trait Objects: Send + Sync {
+    /// Create a conversation. `visible` puts a chat item into the left panel; `false` leaves it
+    /// hidden, and the plugin renders it wherever it likes.
+    async fn create_chat(&self, title: Option<&str>, visible: bool) -> Result<ChatRef>;
     async fn chat(&self, id: Uuid) -> Result<Option<ChatRef>>;
     async fn chats(&self, limit: u32) -> Result<Vec<ChatRef>>;
+    /// Create an item of the plugin's own kind. `kind` must be namespaced by the plugin id
+    /// (`artifact.html`), `chat` links a conversation the caller owns, and `icon` is the SVG
+    /// markup the panel shows in the sidebar.
+    async fn create_item(
+        &self,
+        kind: &str,
+        title: &str,
+        icon: Option<&str>,
+        chat: Option<Uuid>,
+    ) -> Result<ItemRef>;
+    async fn item(&self, id: Uuid) -> Result<Option<ItemRef>>;
+    /// Change the title the sidebar shows for an item of this plugin's own kind.
+    async fn rename_item(&self, id: Uuid, title: &str) -> Result<()>;
+    async fn delete_item(&self, id: Uuid) -> Result<()>;
     async fn history(&self, chat: Uuid) -> Result<Vec<MessageRef>>;
     async fn rename_chat(&self, chat: Uuid, title: &str) -> Result<()>;
     async fn set_folder(&self, chat: Uuid, folder: Option<Uuid>) -> Result<()>;

@@ -9,7 +9,8 @@ use std::{path::PathBuf, sync::Arc};
 use axum::http::HeaderMap;
 use icarus_core::Access;
 use icarus_plugin_api::{
-    ChatRef, FolderRef, GroupRef, MessageRef, ModelRequest, Objects, Role, RouteError, UserRef,
+    ChatRef, FolderRef, GroupRef, ItemRef, MessageRef, ModelRequest, Objects, Role, RouteError,
+    UserRef,
 };
 use icarus_plugin_host::engine::Engine;
 use sea_orm::DatabaseConnection;
@@ -18,7 +19,7 @@ use uuid::Uuid;
 use crate::{
     access,
     config::Config,
-    entity::{app_user, chat},
+    entity::{app_user, chat, panel_item},
     keys::{Actor, Feature, Module, Owner, Vault},
     model_client::ModelClient,
     pi::content_text,
@@ -62,9 +63,15 @@ pub fn caller(user: &app_user::Model) -> UserRef {
 
 #[async_trait::async_trait]
 impl Engine for Service {
-    fn objects(&self, user: Option<&UserRef>, access: Access) -> Arc<dyn Objects> {
+    fn objects(
+        &self,
+        plugin: &'static str,
+        user: Option<&UserRef>,
+        access: Access,
+    ) -> Arc<dyn Objects> {
         Arc::new(ObjectsImpl {
             db: self.db.clone(),
+            plugin,
             user: user.cloned(),
             access,
         })
@@ -185,6 +192,7 @@ impl Engine for Service {
 /// Chats, folders, people and groups with the caller's level applied, exactly like the panel.
 pub struct ObjectsImpl {
     db: DatabaseConnection,
+    plugin: &'static str,
     user: Option<UserRef>,
     access: Access,
 }
@@ -203,10 +211,122 @@ impl ObjectsImpl {
                 .as_ref()
                 .is_some_and(|user| user.id == chat.owner_id)
     }
+
+    fn item_ref(item: &panel_item::Model) -> ItemRef {
+        ItemRef {
+            id: item.id,
+            kind: item.kind.clone(),
+            plugin: item.plugin.clone(),
+            chat_id: item.chat_id,
+            title: item.title.clone(),
+            icon: item.icon.clone(),
+            pinned: item.pinned,
+            folder_id: item.folder_id,
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl Objects for ObjectsImpl {
+    async fn create_chat(&self, title: Option<&str>, visible: bool) -> anyhow::Result<ChatRef> {
+        let user = self.myself()?;
+        let chat = repo::create_chat(
+            &self.db,
+            user.id,
+            &Uuid::new_v4().to_string(),
+            &Uuid::new_v4().to_string(),
+            title,
+        )
+        .await?;
+        if visible {
+            repo::create_chat_item(&self.db, &chat).await?;
+        }
+        Ok(ChatRef {
+            id: chat.id,
+            owner_id: chat.owner_id,
+            title: chat.title,
+        })
+    }
+
+    async fn create_item(
+        &self,
+        kind: &str,
+        title: &str,
+        icon: Option<&str>,
+        chat: Option<Uuid>,
+    ) -> anyhow::Result<ItemRef> {
+        let user = self.myself()?;
+        let prefix = format!("{}.", self.plugin);
+        if !kind.starts_with(&prefix) || kind.len() == prefix.len() {
+            anyhow::bail!("the item kind `{kind}` must be namespaced by this plugin (`{prefix}…`)");
+        }
+        let title = title.trim();
+        if title.is_empty() {
+            anyhow::bail!("an item needs a title");
+        }
+        if let Some(chat_id) = chat {
+            let chat = self
+                .chat(chat_id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("this chat is not yours"))?;
+            if chat.id != chat_id {
+                anyhow::bail!("this chat is not yours");
+            }
+        }
+        let item = repo::create_panel_item(
+            &self.db,
+            user.id,
+            Uuid::new_v4(),
+            kind,
+            Some(self.plugin),
+            chat,
+            Some(title),
+            icon,
+        )
+        .await?;
+        Ok(Self::item_ref(&item))
+    }
+
+    async fn item(&self, id: Uuid) -> anyhow::Result<Option<ItemRef>> {
+        let Some(item) = repo::find_panel_item(&self.db, id).await? else {
+            return Ok(None);
+        };
+        let mine = self.access >= Access::Admin
+            || self
+                .user
+                .as_ref()
+                .is_some_and(|user| user.id == item.owner_id);
+        Ok(mine.then(|| Self::item_ref(&item)))
+    }
+
+    async fn rename_item(&self, id: Uuid, title: &str) -> anyhow::Result<()> {
+        let item = self
+            .item(id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("this item is not yours"))?;
+        if item.plugin.as_deref() != Some(self.plugin) {
+            anyhow::bail!("this item belongs to another plugin");
+        }
+        let title = title.trim();
+        if title.is_empty() {
+            anyhow::bail!("an empty title");
+        }
+        repo::update_panel_item_title(&self.db, id, title).await?;
+        Ok(())
+    }
+
+    async fn delete_item(&self, id: Uuid) -> anyhow::Result<()> {
+        let item = self
+            .item(id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("this item is not yours"))?;
+        if item.plugin.as_deref() != Some(self.plugin) {
+            anyhow::bail!("this item belongs to another plugin");
+        }
+        repo::delete_panel_item(&self.db, item.id).await?;
+        Ok(())
+    }
+
     async fn chat(&self, id: Uuid) -> anyhow::Result<Option<ChatRef>> {
         let Some(chat) = repo::find_chat(&self.db, id).await? else {
             return Ok(None);
@@ -270,7 +390,10 @@ impl Objects for ObjectsImpl {
             .chat(chat_id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("this chat is not yours"))?;
-        repo::set_chat_folder(&self.db, chat.id, folder).await?;
+        let item = repo::panel_item_for_chat(&self.db, chat.id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("this chat has no panel item"))?;
+        repo::set_panel_item_folder(&self.db, item.id, folder).await?;
         Ok(())
     }
 
@@ -279,7 +402,10 @@ impl Objects for ObjectsImpl {
             .chat(chat_id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("this chat is not yours"))?;
-        repo::set_chat_pinned(&self.db, chat.id, pinned).await?;
+        let item = repo::panel_item_for_chat(&self.db, chat.id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("this chat has no panel item"))?;
+        repo::set_panel_item_pinned(&self.db, item.id, pinned).await?;
         Ok(())
     }
 

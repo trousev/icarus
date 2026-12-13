@@ -1,16 +1,20 @@
 # Plugins: the design, and what was built
 
-> Status: **implemented**. Six example plugins are compiled into this installation and every
+> Status: **implemented**. Seven example plugins are compiled into this installation and every
 > capability below is exercised end to end — including one run of a real pi 1.8.0 container with
 > the stock bridge calling a plugin's tool. How to run the evidence: [Running it](#running-it).
-> Decisions taken in the interview are marked **D1–D17**; the log is at the end.
+> Decisions taken in the interview are marked **D1–D19**; the log is at the end.
 > Writing a plugin: [`writing-plugins.md`](writing-plugins.md) is the developer guide
-> (crate skeleton, each capability, pages, pi extensions, testing).
+> (crate skeleton, each capability, pages, pi extensions, testing). The artifact system, with
+> screenshots: [`artifacts/README.md`](artifacts/README.md).
 
 ## In one page
 
 - A plugin is a Rust crate with a manifest (`id`, `name`, `description`, version, `requires`,
   `capabilities`) and a small trait; the host owns everything cross-cutting.
+- A **chat** is a conversation; a **panel item** is a row in the left panel. They are different
+  entities: a chat may be hidden from the sidebar and rendered by a plugin wherever it likes, and
+  an item may be a plugin object (`artifact.html`) that is not a chat at all.
 - The installation picks its plugins in `pluginset`; the administrator switches them globally in
   the panel. That page is the only switch: the config file knows nothing about plugins.
 - By declared capability a plugin gets its own PostgreSQL schema, a typed API to engine objects,
@@ -200,10 +204,19 @@ owner, one namespace, one `DROP SCHEMA … CASCADE` to clean up — not about sa
 Plugins are trusted code, as migrations are today.
 
 `Objects` is a typed layer over what `repo.rs` already does, in plugin terms rather than SeaORM
-models: `chat`, `chats(filter)`, `history`, `rename_chat`, `set_folder`, `set_pinned`, `folders`,
-`users`, `groups`, `members`. The implementation reuses the caller's `Access`: a person's plugin
-renames their own chat and gets `None` for someone else's, exactly like `chat_api` today. Acting as
-the service is only possible for install-scoped jobs, and that path is explicit (`user: None`).
+models: `create_chat`, `chat`, `chats(filter)`, `history`, `rename_chat`, `set_folder`,
+`set_pinned`, `folders`, `create_item`, `item`, `rename_item`, `delete_item`, `users`, `groups`, `members`. The
+implementation reuses the caller's `Access`: a person's plugin renames their own chat and gets
+`None` for someone else's, exactly like `chat_api` today. Acting as the service is only possible
+for install-scoped jobs, and that path is explicit (`user: None`).
+
+`create_chat(title, visible)` is how a plugin owns a conversation. `visible: false` creates a
+chat that never enters the sidebar; its `ChatRef` is the whole handle, and the panel's
+`Conversation` component renders it anywhere (the artifact plugin renders it beside the
+artifact). `create_item(kind, title, icon, chat)` is the other half: a row in the panel whose
+`kind` is namespaced by the plugin (`artifact.html`), whose `icon` is the SVG the sidebar shows,
+and whose `chat` is an optional hidden conversation. The host stores the plugin id on the item, so
+the panel asks exactly that plugin to render the object.
 
 ### Settings and secrets
 
@@ -393,7 +406,7 @@ the dependents named. A compiled-in plugin that is off contributes nothing: no s
 handler, no page, and its routes answer 404. Its schema and data stay, because migrations run for
 every compiled plugin (D9).
 
-## The six examples
+## The seven examples
 
 | Example | Capabilities | What it proves |
 |---|---|---|
@@ -403,6 +416,7 @@ every compiled plugin (D9).
 | **websearch** | `Schema`, `Secrets`, `Tools`, `Prompt(Rules)`, `Ui` | Search and page reading over many providers: the administrator's order and priorities in the plugin's own schema, keys in the vault, quarantines and seven-day counters, two tools and their page. |
 | **memory** | `Schema`, `Objects`, `Prompt(Context)`, `Tools`, `Model`, `PluginApi`, `Ui`, `Jobs`, `Events` | Durable facts in five shelves and two scopes; a write is personal by default, and a group write needs either the person's explicit request for a named group or a group entry a search returned being corrected or extended; every write is embedded, `search_memory` is a pgvector similarity search over the newest 10,000 entries, reranked by meaning and edit date; `last_used_at` records the last prompt appearance; a manager page shows scopes and files, deletes selected entries, keeps a history snapshot per change and restores a version; the "i" button beside History recommends embedding models. Its on-demand **Reindex Knowledge** job re-embeds rows after the embedding model changes, and the Maintenance screen shows its log. Search defaults are hardcoded. |
 | **recall** | `Prompt(Context)`, `PluginApi`, `requires = ["memory"]` | A plugin that borrows another's API: a context section built from `memory.recent(...)` through the host, switched on with its requirement. |
+| **artifact** | `Schema`, `Objects`, `Tools`, `Prompt(Context)`, `Prompt(Rules)`, `Ui` | A panel object (`artifact.html`) that is not a chat, its hidden chat, and the document published into the plugin's table: `publish_artifact`, `update_artifact` and `fetch_artifact` move it between the table and a workspace working copy edited with pi's own `read`, `edit` and `write`. |
 
 **Small mechanics (D12).** Ceremony follows the need, not a rule: the clock is a fine separate
 plugin, while the language rule stays in the engine because the language is already a profile
@@ -518,3 +532,4 @@ clear error until the translation is worth writing.
 | D16 | Plugin page data lives at `/api/plugins/<id>/data/…`, separate from the engine's own `/api/plugins/<id>` so neither can shadow the other. |
 | D17 | `Call` is owned and cloned per call, so events and jobs can outlive the request that caused them. |
 | D18 | Background jobs are a plugin declaration and an engine screen: plugins register types and trigger them, the host owns runs, status and logs. Maintenance lists one row per type; its schedule is read-only. |
+| D19 | A chat and a panel item are different entities. A chat can be hidden from the sidebar and rendered by a plugin; an item can be a plugin object with its own kind, icon and host plugin. |
