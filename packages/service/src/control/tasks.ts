@@ -15,6 +15,7 @@ import {
   deleteTask,
   parseTaskInput,
   readTasks,
+  TaskInputError,
   setTaskEnabled,
   taskView,
   type ScheduledTask,
@@ -36,8 +37,16 @@ function json(res: ServerResponse, status: number, payload: unknown): void {
 }
 
 function fail(res: ServerResponse, error: unknown): void {
-  const message = error instanceof Error ? error.message : String(error);
-  json(res, 400, errorBody(message, 'invalid_request_error'));
+  // A refusal of what was asked for is the answer to the form; anything else is ours, and its
+  // text (with the stack) belongs in the log, not in the response.
+  if (error instanceof TaskInputError) {
+    json(res, 400, errorBody(error.message, 'invalid_request_error'));
+    return;
+  }
+  log.warn('панель: ошибка запроса задач', {
+    error: error instanceof Error ? { name: error.name, message: error.message, stack: error.stack } : String(error),
+  });
+  json(res, 500, errorBody('внутренняя ошибка сервера', 'server_error'));
 }
 
 /** The previous run's conversation: it's what the list's "open" link points to. */
@@ -60,8 +69,9 @@ function workspaceOf(config: IcarusConfig, userId: string, value: unknown): stri
   const user = findUser(config, userId);
   if (!user) throw new Error(`пользователь ${userId} не заведён`);
   const found = findSelectableWorkspace(config, user, wanted);
-  if (found === 'private') throw new Error('в приватном workspace агент только читает — выбери другую папку');
-  if (!found) throw new Error(`нет такого workspace: ${wanted}`);
+  if (found === 'private')
+    throw new TaskInputError('в приватном workspace агент только читает — выбери другую папку');
+  if (!found) throw new TaskInputError(`нет такого workspace: ${wanted}`);
   return found.slug;
 }
 
