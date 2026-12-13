@@ -4,11 +4,12 @@ use icarus_core::{
     ChatAttachment, ChatDetail, ChatFolder, ChatMessage, ChatSummary, GroupSummary, Profile,
     ProviderSummary, UserSummary,
 };
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{Headers, RequestInit, Response};
+use web_sys::{Headers, RequestInit};
+
+use icarus_panel_kit::http::{error_message, fetch, get, json, post_json, request_json, send};
 
 /// One event of a pi turn; the server serialises it with `type` as the tag.
 #[derive(Clone, Debug, Deserialize)]
@@ -366,6 +367,97 @@ pub async fn update_provider(
     request_json("PATCH", &format!("/api/providers/{slug}"), changes).await
 }
 
+/// One compiled plugin, as the Plugins screen sees it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSummary {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub enabled: bool,
+    pub default_on: bool,
+    pub requires: Vec<String>,
+    pub capabilities: Vec<String>,
+    pub pages: Vec<PluginPage>,
+    pub tools: Vec<String>,
+    /// Why the administrator cannot switch it off, when that is the case.
+    pub blocked: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginPage {
+    pub id: String,
+    pub min_access: String,
+}
+
+/// One declared setting of a plugin.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSetting {
+    pub key: String,
+    pub name: String,
+    /// `text`, `bool`, `select` or `secret`.
+    pub kind: String,
+    pub scopes: Vec<String>,
+    pub options: Vec<String>,
+    pub value: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+struct PluginSettings {
+    settings: Vec<PluginSetting>,
+}
+
+pub async fn list_plugins() -> Result<Vec<PluginSummary>, String> {
+    get("/api/plugins").await
+}
+
+pub async fn toggle_plugin(id: &str, enabled: bool) -> Result<(), String> {
+    request_json::<serde_json::Value, _>(
+        "PATCH",
+        &format!("/api/plugins/{id}"),
+        &serde_json::json!({"enabled": enabled}),
+    )
+    .await
+    .map(|_| ())
+}
+
+pub async fn plugin_settings(id: &str) -> Result<Vec<PluginSetting>, String> {
+    get::<PluginSettings>(&format!("/api/plugins/{id}/settings"))
+        .await
+        .map(|view| view.settings)
+}
+
+pub async fn write_plugin_setting(
+    id: &str,
+    key: &str,
+    scope: &str,
+    value: serde_json::Value,
+) -> Result<(), String> {
+    request_json::<serde_json::Value, _>(
+        "PUT",
+        &format!("/api/plugins/{id}/settings"),
+        &serde_json::json!({"key": key, "scope": scope, "value": value}),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// A model role is a provider+model pair: `main` for chats, `cheap` for one-shot calls.
+pub async fn set_provider_role(
+    slug: &str,
+    role: &str,
+    model: &str,
+) -> Result<Vec<ProviderSummary>, String> {
+    request_json(
+        "PUT",
+        &format!("/api/providers/{slug}/roles/{role}"),
+        &serde_json::json!({"model": model}),
+    )
+    .await
+}
+
 pub async fn activate_provider(slug: &str) -> Result<ProviderSummary, String> {
     post_json(&format!("/api/providers/{slug}/activate"), &()).await
 }
@@ -377,100 +469,6 @@ pub async fn list_provider_models(query: &ProviderModels) -> Result<Vec<String>,
 
 pub async fn delete_provider(slug: &str) -> Result<(), String> {
     send("DELETE", &format!("/api/providers/{slug}")).await
-}
-
-async fn get<T: DeserializeOwned>(url: &str) -> Result<T, String> {
-    let init = RequestInit::new();
-    init.set_method("GET");
-    let response = fetch(url, &init).await?;
-    if !response.ok() {
-        return Err(error_message(response).await);
-    }
-    json(response).await
-}
-
-async fn post_json<T: DeserializeOwned, B: Serialize>(url: &str, body: &B) -> Result<T, String> {
-    request_json("POST", url, body).await
-}
-
-async fn request_json<T: DeserializeOwned, B: Serialize>(
-    method: &str,
-    url: &str,
-    body: &B,
-) -> Result<T, String> {
-    let body = serde_json::to_string(body).map_err(|error| error.to_string())?;
-    let init = RequestInit::new();
-    init.set_method(method);
-    let headers = Headers::new().map_err(|error| format!("{error:?}"))?;
-    headers
-        .set("Content-Type", "application/json")
-        .map_err(|error| format!("{error:?}"))?;
-    init.set_headers(&headers);
-    init.set_body(&JsValue::from_str(&body));
-
-    let response = fetch(url, &init).await?;
-    if !response.ok() {
-        return Err(error_message(response).await);
-    }
-    json(response).await
-}
-
-async fn send(method: &str, url: &str) -> Result<(), String> {
-    let init = RequestInit::new();
-    init.set_method(method);
-    let response = fetch(url, &init).await?;
-    if !response.ok() {
-        return Err(error_message(response).await);
-    }
-    Ok(())
-}
-
-async fn fetch(url: &str, init: &RequestInit) -> Result<Response, String> {
-    let window = crate::js::window();
-    let promise = window.fetch_with_str_and_init(url, init);
-    JsFuture::from(promise)
-        .await
-        .map_err(|error| format!("{error:?}"))?
-        .dyn_into()
-        .map_err(|error| format!("{error:?}"))
-}
-
-async fn json<T: DeserializeOwned>(response: Response) -> Result<T, String> {
-    let promise = response.json().map_err(|error| format!("{error:?}"))?;
-    let value = JsFuture::from(promise)
-        .await
-        .map_err(|error| format!("{error:?}"))?;
-    let text = js_sys::JSON::stringify(&value)
-        .ok()
-        .and_then(|text| text.as_string())
-        .unwrap_or_default();
-    serde_json::from_str(&text).map_err(|error| error.to_string())
-}
-
-async fn error_message(response: Response) -> String {
-    let status = response.status();
-    let status_text = response.status_text();
-    let text = match response.text() {
-        Ok(promise) => JsFuture::from(promise)
-            .await
-            .ok()
-            .and_then(|value| value.as_string())
-            .unwrap_or_default(),
-        Err(_) => String::new(),
-    };
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-        if let Some(message) = value
-            .get("error")
-            .and_then(|error| error.get("message"))
-            .and_then(|message| message.as_str())
-        {
-            return message.to_owned();
-        }
-    }
-    if status >= 400 && !status_text.is_empty() {
-        return status_text;
-    }
-    text
 }
 
 use wasm_bindgen::JsCast;

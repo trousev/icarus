@@ -7,6 +7,36 @@ use serde::{Deserialize, Serialize};
 /// accepts exactly these as `ui_language`.
 pub const LANGUAGES: [&str; 2] = ["ru", "en"];
 
+/// Access levels, least privileged first: comparing two levels is the check. The service
+/// enforces them and the panel shows what the level allows; a plugin gets the caller's level
+/// in its `Call`, so both sides compare the same values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Access {
+    Guest,
+    User,
+    Admin,
+}
+
+impl Access {
+    pub fn parse(role: &str) -> Option<Self> {
+        match role {
+            "guest" => Some(Self::Guest),
+            "user" => Some(Self::User),
+            "admin" => Some(Self::Admin),
+            _ => None,
+        }
+    }
+
+    pub fn role(self) -> &'static str {
+        match self {
+            Self::Guest => "guest",
+            Self::User => "user",
+            Self::Admin => "admin",
+        }
+    }
+}
+
 /// Whether a saved or requested value names a language the panel has.
 pub fn is_locale(value: &str) -> bool {
     LANGUAGES.contains(&value)
@@ -165,6 +195,14 @@ pub struct Profile {
     pub impersonating: Option<Impersonation>,
 }
 
+/// One model role of a provider: a role is a property of the provider+model pair.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderRole {
+    /// `main` or `cheap`.
+    pub role: String,
+    pub model: String,
+}
+
 /// An AI provider the panel manages: the address pi may talk to and the models it may use.
 /// The key never leaves the service — only its last four characters do.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -181,6 +219,8 @@ pub struct ProviderSummary {
     pub key_hint: Option<String>,
     /// pi talks to this provider now.
     pub active: bool,
+    /// The roles this provider serves, with the model of each (`main`, `cheap`).
+    pub roles: Vec<ProviderRole>,
     /// The model pi uses from this provider; only for the active one.
     pub model: Option<String>,
 }

@@ -35,14 +35,18 @@ use tokio::{
 };
 use uuid::Uuid;
 
+use icarus_plugin_api::ChatRef;
+use icarus_plugin_host::Host;
+
 use crate::{
     config::Config,
     container::{
-        CONTAINER_PREFIX, ContainerRuntime, ContainerSpec, EXTENSION_PATH, volume_mountpoint,
+        BRIDGE_PATH, BRIDGE_SOCKET_PATH, CONTAINER_PREFIX, ContainerRuntime, ContainerSpec,
+        EXTENSION_PATH, volume_mountpoint,
     },
     entity::{chat, pi_instance},
     keys::{Actor, Feature, Module, Owner, Secret, Vault},
-    providers, repo,
+    plugin_engine, providers, repo,
 };
 
 pub struct Pi {
@@ -60,6 +64,10 @@ pub struct Pi {
     uid: u32,
     gid: u32,
     thinking: String,
+    /// The plugin host, once the service has built it: sessions, extensions and the bridge.
+    host: Mutex<Option<Arc<Host>>>,
+    /// The unix socket the bridge calls. `None` when the service does not serve one.
+    bridge_socket: Option<PathBuf>,
     /// Provider keys: a container gets one at start, sealed until that moment.
     keys: Arc<Vault>,
     /// Per-conversation lock: while a turn runs, a second request does not start pi.
@@ -128,6 +136,10 @@ pub struct PiSession {
     history_path: PathBuf,
     shared: Arc<Shared>,
     stdin: Mutex<ChildStdin>,
+    /// The plugin host and the bridge token of this conversation: the token dies with the
+    /// container, so a leaked one grants nothing after it stops.
+    host: Option<Arc<Host>>,
+    token: Option<String>,
     /// Keeps the `docker run` process: `kill_on_drop` kills it with the session.
     _child: Child,
 }
@@ -164,11 +176,18 @@ impl Pi {
             uid: config.uid,
             gid: config.gid,
             thinking: config.pi_thinking.clone(),
+            host: Mutex::new(None),
+            bridge_socket: config.bridge_socket.clone(),
             keys,
             turns: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             lifecycle: Mutex::new(()),
         })
+    }
+
+    /// Hand the host to pi: called once, after the plugins are started.
+    pub async fn attach(&self, host: Arc<Host>) {
+        *self.host.lock().await = Some(host);
     }
 
     /// Take the conversation for a turn. `None` means a turn is already running and the caller answers 409.
@@ -400,11 +419,37 @@ impl Pi {
             .with_context(|| format!("pi configuration directory {}", agent.display()))?;
         write_models_json(&agent, &active).await?;
 
+        // The plugin host assembles the prompt into the agent directory before `docker run`:
+        // the first turn needs no call, and a dead service still gets a working prompt.
+        let host = self.host.lock().await.clone();
+        let session = match &host {
+            Some(host) => {
+                let caller = repo::find_user(db, chat.owner_id)
+                    .await?
+                    .map(|user| plugin_engine::caller(&user));
+                let access = caller
+                    .as_ref()
+                    .map(|caller| caller.access)
+                    .unwrap_or(crate::access::Access::Admin);
+                let chat_ref = ChatRef {
+                    id: chat.id,
+                    owner_id: chat.owner_id,
+                    title: chat.title.clone(),
+                };
+                Some(
+                    host.prepare_session(caller, access, Some(chat_ref), &agent)
+                        .await?,
+                )
+            }
+            None => None,
+        };
+        let token = host.as_ref().map(|host| host.issue_token(chat.id));
+
         let restart = Uuid::new_v4().simple().to_string();
         let name = format!("{}{}-{}", self.container_prefix, chat.id, &restart[..8]);
         let instance =
             repo::start_instance(db, chat.id, chat.owner_id, &name, &chat.pi_session_id).await?;
-        let host = self.host_data_dir.join("chats").join(chat.id.to_string());
+        let host_chat_dir = self.host_data_dir.join("chats").join(chat.id.to_string());
         let dirs = ChatDirs {
             // The workspace belongs to the person, the sessions and the agent to the chat.
             workspace: self
@@ -412,22 +457,35 @@ impl Pi {
                 .join("users")
                 .join(chat.owner_id.to_string())
                 .join("workspace"),
-            sessions: host.join("sessions"),
-            agent: host.join("agent"),
+            sessions: host_chat_dir.join("sessions"),
+            agent: host_chat_dir.join("agent"),
         };
-        let spec = self.spec(chat, name, &dirs, &active, &key);
+        let spec = self.spec(
+            chat,
+            name,
+            &dirs,
+            &active,
+            &key,
+            session.as_ref(),
+            token.as_deref(),
+        );
         let child = match self.runtime.run(&spec).await {
             Ok(child) => child,
             Err(error) => {
                 let _ = repo::stop_instance(db, instance.id, "exited").await;
+                if let (Some(host), Some(token)) = (&host, &token) {
+                    host.revoke_token(token);
+                }
                 return Err(error);
             }
         };
-        PiSession::start(chat.id, instance.id, history, child)
+        PiSession::start(chat.id, instance.id, history, child, host, token)
     }
 
     /// Everything that separates pi from the project: the owner's writable workspace, sessions,
-    /// an agent directory with models.json, no MCP/skills/context files and no `~/.pi` from the host.
+    /// an agent directory with models.json, the session manifest, no MCP/skills/context files
+    /// and no `~/.pi` from the host.
+    #[allow(clippy::too_many_arguments)]
     fn spec(
         &self,
         chat: &chat::Model,
@@ -435,8 +493,10 @@ impl Pi {
         dirs: &ChatDirs,
         active: &repo::ActiveProvider,
         key: &Secret,
+        session: Option<&icarus_plugin_host::Session>,
+        token: Option<&str>,
     ) -> ContainerSpec {
-        let env = vec![
+        let mut env = vec![
             (
                 "ICARUS_HISTORY_PATH".to_owned(),
                 "/sessions/history.json".to_owned(),
@@ -447,6 +507,22 @@ impl Pi {
                 key.expose().to_owned(),
             ),
         ];
+        let bridge = self.bridge_socket.is_some();
+        if let (true, Some(token)) = (bridge, token) {
+            env.push((
+                "ICARUS_BRIDGE_SOCKET".to_owned(),
+                BRIDGE_SOCKET_PATH.to_owned(),
+            ));
+            env.push(("ICARUS_BRIDGE_TOKEN".to_owned(), token.to_owned()));
+            env.push((
+                "ICARUS_SESSION_PATH".to_owned(),
+                "/agent/session.json".to_owned(),
+            ));
+            env.push(("ICARUS_CHAT_ID".to_owned(), chat.id.to_string()));
+        }
+        if let Some(session) = session {
+            env.extend(session.env.iter().cloned());
+        }
 
         let mut args = ["--mode", "rpc"].map(str::to_owned).to_vec();
         for (flag, value) in [
@@ -465,8 +541,6 @@ impl Pi {
         args.extend(
             [
                 "--no-extensions",
-                "-e",
-                EXTENSION_PATH,
                 "--no-mcp",
                 "--no-skills",
                 "--no-prompt-templates",
@@ -474,6 +548,22 @@ impl Pi {
             ]
             .map(str::to_owned),
         );
+        // The stock extensions first, then the plugins' own: dependency order is the host's,
+        // not the filesystem's.
+        args.push("-e".to_owned());
+        args.push(EXTENSION_PATH.to_owned());
+        if bridge && token.is_some() {
+            args.push("-e".to_owned());
+            args.push(BRIDGE_PATH.to_owned());
+        }
+        for extension in session
+            .map(|session| &session.extensions)
+            .into_iter()
+            .flatten()
+        {
+            args.push("-e".to_owned());
+            args.push(format!("/agent/extensions/{}", extension.file));
+        }
 
         ContainerSpec {
             name,
@@ -483,6 +573,7 @@ impl Pi {
             agent: dirs.agent.clone(),
             env,
             args,
+            bridge_socket: bridge.then(|| self.bridge_socket.clone().unwrap_or_default()),
             uid: self.uid,
             gid: self.gid,
         }
@@ -516,12 +607,22 @@ pub fn spawn_watchdog(pi: Arc<Pi>, db: DatabaseConnection) {
     });
 }
 
+impl Drop for PiSession {
+    fn drop(&mut self) {
+        if let (Some(host), Some(token)) = (&self.host, &self.token) {
+            host.revoke_token(token);
+        }
+    }
+}
+
 impl PiSession {
     fn start(
         chat_id: Uuid,
         instance_id: Uuid,
         history_path: PathBuf,
         mut child: Child,
+        host: Option<Arc<Host>>,
+        token: Option<String>,
     ) -> anyhow::Result<Arc<Self>> {
         let stdin = child.stdin.take().context("pi: no stdin")?;
         let stdout = child.stdout.take().context("pi: no stdout")?;
@@ -547,6 +648,8 @@ impl PiSession {
             history_path,
             shared,
             stdin: Mutex::new(stdin),
+            host,
+            token,
             _child: child,
         }))
     }

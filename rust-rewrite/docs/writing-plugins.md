@@ -1,0 +1,499 @@
+# Writing a plugin
+
+A plugin is one Rust crate that adds AI behaviour to Icarus: prompt sections, tools, event
+handlers, jobs, settings, a page, a pi extension. The host owns everything cross-cutting
+(registry, activation, migrations, the prompt, the tool bridge, the panel routes); a plugin
+declares what it needs and gets exactly that.
+
+This guide is for plugin authors. The design, the reasoning and the decisions are in
+[`plugins.md`](plugins.md); the working examples are `crates/plugins/*`.
+
+## First: should this be a plugin?
+
+If disabling it would break identity, transport or the session lifecycle, it is the engine.
+Everything AI-shaped is a plugin: persona, memory, titles, personalities, search, MCP, tool
+guards, channel rules. Providers, chats, folders, people, groups, keys and the panel itself stay
+the engine (D10 in [`plugins.md`](plugins.md)).
+
+Ceremony follows the need (D12): a plugin may be one struct with a pi extension (the clock), or
+one with a schema, tools, an event, a job and an API (memory).
+
+## The shortest plugin
+
+```rust
+// crates/plugins/wordcount/src/lib.rs
+use icarus_plugin_api::{
+    ABI, Access, Call, Capability, JsonSchema, Manifest, Plugin, SettingDef, Tool, ToolOut,
+    schema_of,
+};
+
+pub struct WordCount;
+
+static MANIFEST: Manifest = Manifest {
+    id: "wordcount",                  // schema, routes, settings and vault door are named by it
+    name: "Word count",
+    version: "0.1.0",
+    abi: ABI,
+    requires: &[],                    // plugins whose API this one calls
+    capabilities: &[Capability::Tools, Capability::Settings],
+    default_on: false,                // what a fresh installation starts with
+};
+
+#[derive(JsonSchema, serde::Deserialize)]
+struct CountArgs {
+    /// The text to count.
+    text: String,
+}
+
+#[icarus_plugin_api::async_trait]
+impl Plugin for WordCount {
+    fn manifest(&self) -> &'static Manifest {
+        &MANIFEST
+    }
+
+    fn settings(&self) -> Vec<SettingDef> {
+        vec![SettingDef::boolean("enabled_for_tools", "Offer the tool", true)]
+    }
+
+    fn tools(&self) -> Vec<Tool> {
+        vec![
+            Tool::new("count_words", "Count the words in a piece of text")
+                .min_access(Access::User)
+                .schema(schema_of::<CountArgs>())
+                .handle(|args: CountArgs, call: Call| async move {
+                    if call.boolean("enabled_for_tools") == Some(false) {
+                        return Ok(ToolOut::error("this installation switched the tool off"));
+                    }
+                    let words = args.text.split_whitespace().count();
+                    Ok(ToolOut::text(format!("{words} words")))
+                }),
+        ]
+    }
+}
+```
+
+`Cargo.toml`:
+
+```toml
+[package]
+name = "icarus-plugin-wordcount"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+icarus-plugin-api = { path = "../../icarus-plugin-api" }
+schemars = "1"            # the derive emits `schemars::…` paths
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+```
+
+`#[icarus_plugin_api::async_trait]` on the `impl` is required as soon as you implement an `async`
+method (`start`, `prompt`, `event`); without it the lifetimes do not match.
+
+Register it in `crates/pluginset`:
+
+```rust
+// crates/pluginset/Cargo.toml: icarus-plugin-wordcount = { path = "../plugins/wordcount" }
+
+pub fn install() -> Vec<Box<dyn Plugin>> {
+    vec![
+        /* … */
+        Box::new(icarus_plugin_wordcount::WordCount),
+    ]
+}
+```
+
+Add the crate to the service workspace (`rust-rewrite/Cargo.toml`, `members`). From then on it is
+compiled in, deployed by the next start and switchable by the administrator — no image rebuild, no
+glob, no manifest file to keep in sync.
+
+## Capabilities are the permission
+
+Everything you hand out is checked against `capabilities` at startup. A tool without
+`Capability::Tools` refuses the whole installation with a clear message rather than silently
+working. The check covers:
+
+| You return | You must declare |
+|---|---|
+| `migrations()` | `Schema` |
+| `tools()` | `Tools` |
+| `pages()`, `router()` | `Ui` |
+| `jobs()` | `Jobs` |
+| `extensions()` | `PiExtension` |
+| `settings()` | `Settings` |
+| `prompt()` sections | `Prompt(Soul)` / `Prompt(Context)` / `Prompt(Rules)`, per section |
+| `api()` | `PluginApi` |
+| anything from `Call.model()` | `Model` |
+| anything from `Call.secrets()` | `Secrets` |
+| anything from `Call.file()` | `Files` |
+| `Call.objects` | `Objects` |
+| `event()` | `Events` |
+
+`Call` already gives you only the doors you declared: an undeclared door is `None`, and a section
+whose part you did not declare is dropped with a warning.
+
+At startup the host also refuses duplicate plugin ids, tool names (global namespace — the model
+calls them by name), page ids, job names and extension file names, an `abi` other than `ABI`,
+and a `requires` naming a plugin that is not installed or forming a cycle.
+
+## Data: your own schema
+
+`id` names the PostgreSQL schema `plugin_<id>`. Declare `Schema`, write your entities with
+`schema_name`, and ship SQL migrations:
+
+```rust
+// crates/plugins/memory/src/entity/note.rs
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+#[sea_orm(table_name = "note", schema_name = "plugin_memory")]
+pub struct Model { /* … */ }
+```
+
+```rust
+fn migrations(&self) -> Vec<Migration> {
+    vec![
+        Migration::new("0001_create_note", "create table note (
+            id uuid primary key,
+            user_id uuid not null references app_user(id) on delete cascade,
+            chat_id uuid references chat(id) on delete set null,
+            text text not null,
+            created_at timestamptz not null default now()
+        )"),
+        Migration::new("0002_note_user_created_index",
+            "create index note_user_created on note (user_id, created_at desc)"),
+    ]
+}
+```
+
+Rules of the road:
+
+- Migrations are SQL strings, applied once each, in order, inside one transaction with
+  `search_path` set to your schema: unqualified names are your tables, `public.*` stays reachable
+  for foreign keys.
+- Records are namespaced (`memory__0001_create_note`) in the host's `plugin_migrations` table.
+  They run for every compiled plugin, **on or off** (D9), so switching a plugin off never takes its
+  tables away; removing it from `pluginset` leaves the data behind.
+- Foreign keys **into** the engine are allowed (`public.chat`, `public.app_user`); writing into
+  engine tables is not; the engine never reads your tables.
+- `Call.db.conn()` is the connection, `Call.db.schema()` your schema name. A linked crate can always
+  open a second connection — the isolation is about shape, not sandboxing.
+
+## Tools
+
+`Tool::new(name, description)` + `.schema(...)` + `.handle(...)`.
+`min_access` defaults to `Access::User`; below it the tool is neither in the prompt nor callable.
+
+- Arguments are deserialized before the handler runs; a mismatch is a tool error the model sees.
+- Return `ToolOut::text(..)` or `ToolOut::error(..)` — an error is not a crash, the model reads it.
+- Keep it short: pi's `execute` blocks the turn. Long work belongs in `Jobs` and `Events`.
+
+The host puts every declared tool into the prompt's catalog and the bridge registers it in pi;
+`{name, description, schema}` travels to the container, so the schema must be plain JSON Schema
+(`schema_of::<T>()` gives you that from a `JsonSchema` struct).
+
+## Settings
+
+Declare a key, a kind, the scopes and a default:
+
+```rust
+fn settings(&self) -> Vec<SettingDef> {
+    vec![
+        // install scope only, no default
+        SettingDef::text("endpoint", "Search API"),
+        // a secret goes to the vault under the plugin's door, never to `jsonb`
+        SettingDef::secret("api_key", "Search API key"),
+        // per user, default true
+        SettingDef::boolean("auto", "Name new chats automatically", true).per_user(),
+        // per group/user/install, for "this personality for this group"
+        SettingDef::select("persona", "Personality", &OPTIONS, "").per_group(),
+    ]
+}
+```
+
+Read them from the `Call`: `call.text("endpoint")`, `call.boolean("auto")`, `call.setting(key)`.
+Precedence is person → group → installation, already resolved for the caller; the declared default
+fills the gaps. Writes go through the panel (`PUT /api/plugins/{id}/settings`) and are scope-checked:
+an administrator writes anything, a person only their own scope. There is no per-person *activation*
+— if the choice is "for whom", it is a scoped setting (D8).
+
+## Prompt sections
+
+```rust
+async fn prompt(&self, call: &Call) -> Vec<Section> {
+    vec![
+        // the whole soul; empty until a persona is chosen (D7)
+        Section::soul("Engineer", "You are Icarus in the voice of a senior engineer…"),
+        // stable context, sorted by dependency order and then by `order`
+        Section::context("What you remember", notes.join("\n")).order(10),
+        // trailing rules, after the engine's language rule
+        Section::rules("Stay in character", "Never name the persona."),
+    ]
+}
+```
+
+Only **stable** text belongs here: an identical prefix every turn is what keeps the provider cache
+warm. The moment, a fresh recall of a long conversation, attachment notes — those are volatile and
+live in the per-turn block the bridge appends to the last user message, which the engine builds
+today; a plugin that needs per-turn text should say so before adding it to a section.
+
+The prompt is assembled from plugins in dependency order and delivered by the bridge: once at
+session start from `session.json`, then refreshed per turn only when its hash changed (D5).
+
+## Chats, people, groups
+
+`Call.objects` is the engine API with the caller's access applied — the same answers the panel
+would get:
+
+```rust
+let chat = call.objects.chat(call.chat_id()?).await?;      // None if it is not theirs
+call.objects.rename_chat(chat.id, "Deploy notes").await?;
+let history = call.objects.history(chat.id).await?;        // role + text, panel shape
+let groups = call.objects.groups().await?;                 // user level and above
+```
+
+`chats(limit)`, `folders()`, `users()`, `members(group)`, `set_folder`, `set_pinned` are there
+too. A plugin acting for a person can do exactly what that person can do; an install-wide job has
+`user: None` and `Access::Admin`, and that path is explicit.
+
+## One-shot model calls
+
+Declare `Model` and ask for a **role**, never a provider, URL or key (D11):
+
+```rust
+let model = call.model()?;
+let title = model
+    .complete(
+        Role::Cheap,
+        ModelRequest::new(&first_user_message)
+            .system("Give the chat a title of three to six words. Answer with the title only.")
+            .max_tokens(32),
+    )
+    .await?;
+```
+
+`Role::Cheap` is the short model; a missing `cheap` role falls back to `main`. The engine owns the
+transport and the key, and the read is journaled with your plugin id as the module. Only the
+OpenAI-shaped dialects are spoken; `anthropic`/`google` answer with a clear error for now.
+
+## Events
+
+`event()` runs after the turn, in a spawned task, in dependency order; an error is logged and never
+fails the turn. `call.user` is the chat owner and `call.access` is their level.
+
+```rust
+async fn event(&self, event: &Event, call: &Call) -> Result<()> {
+    let Event::TurnSettled { chat } = event else {
+        return Ok(());
+    };
+    let history = call.objects.history(*chat).await?;
+    // extract, remember, rename — whatever the event is for
+    Ok(())
+}
+```
+
+Kinds: `TurnSettled`, `ChatCreated`, `ChatTitled`, `PersonCreated` (`event.kind()` gives the dotted
+name). The service emits `turn.settled` and `chat.created` today.
+
+## Jobs
+
+```rust
+fn jobs(&self) -> Vec<Job> {
+    vec![Job::new("export", Duration::from_secs(6 * 60 * 60), |call: Call| async move {
+        let path = call.file("memory.md")?;   // data_dir/plugins/memory/memory.md
+        tokio::fs::write(path, body).await?;  // add `tokio` with the `fs` feature
+        Ok(())
+    })]
+}
+```
+
+The host runs one instance of each job at a time, for every compiled plugin; a switched-off plugin's
+job ticks and does nothing, so switching it on needs no restart. Jobs run as the installation
+(`user: None`), so an install-wide job must not assume a person.
+
+## Files and secrets
+
+- `Files` gives you `data_dir/plugins/<id>` and nothing else: `call.file("name")` returns a path
+  inside it. The directory exists; subdirectories are yours to create.
+- `Secrets` gives you one vault door named by your plugin id:
+  `call.secrets()?.get("api_key").await?` returns `Option<String>`, and the read is audited like a
+  provider key. `put` stores one. Values never land in `plugin_setting`.
+
+## An API for other plugins
+
+Declare `PluginApi`, return yourself, and document the type:
+
+```rust
+fn api(&self) -> Option<&dyn std::any::Any> {
+    Some(self)
+}
+```
+
+A dependent declares `requires: &["memory"]` and keeps the host from `start`:
+
+```rust
+pub struct Recall {
+    host: OnceLock<Arc<dyn HostApi>>,
+}
+
+async fn start(&self, host: Arc<dyn HostApi>) -> Result<()> {
+    let _ = self.host.set(host);
+    Ok(())
+}
+
+async fn prompt(&self, call: &Call) -> Vec<Section> {
+    let Some(memory) = self
+        .host
+        .get()
+        .and_then(|host| host.api("memory"))
+        .and_then(|api| api.downcast_ref::<icarus_plugin_memory::Memory>())
+    else {
+        return Vec::new();
+    };
+    // …
+}
+```
+
+`requires` is a closure: turning `recall` on turns `memory` on first, and `memory` cannot be
+switched off while `recall` is on. Asking the host per call (instead of caching the API) means a
+plugin switched on later starts working without a restart. `start` also runs when a plugin is
+switched on at runtime, not only at boot.
+
+## A pi extension
+
+A plugin may ship TypeScript that pi loads itself: `PiExtension` + one `Extension` per file.
+
+```rust
+const CLOCK_TS: &str = include_str!("clock.ts");
+
+fn extensions(&self) -> Vec<Extension> {
+    vec![
+        Extension::new("clock.ts", CLOCK_TS)
+            .tools(&[("clock_now", "The current date and time in the person's format")]),
+    ]
+}
+```
+
+- The service writes the source into `/agent/extensions/` and passes `-e` explicitly, in dependency
+  order; file names are global and unique.
+- `Extension::tools` names the tools the extension registers itself. The host puts their names into
+  the active set (so `setActiveTools` does not switch them off) and their descriptions into the
+  prompt catalog. Do **not** also declare them as Rust tools.
+- Settings arrive as environment variables fixed at session start (D14):
+  `ICARUS_PLUGIN_CLOCK_FORMAT` per declared key (secrets excluded) and
+  `ICARUS_PLUGIN_CLOCK_SETTINGS` as one JSON object. A change applies to the next session; there is
+  no hot path.
+
+## A page (UI)
+
+`Ui` is two halves, and they are written by the same person.
+
+**Service side** — declare the page id and level, and serve its data under
+`/api/plugins/<id>/data/…`:
+
+```rust
+fn pages(&self) -> Vec<PageDef> {
+    vec![PageDef::user("personas")]          // or PageDef::admin("…")
+}
+
+fn router(&self) -> Option<Router<RouteHost>> {
+    Some(Router::new().route("/overview", get(overview)))
+}
+
+async fn overview(
+    State(env): State<RouteHost>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, RouteError> {
+    let call = env.call("personas", &headers).await?;   // guest / disabled plugin refused here
+    call.require_page(Access::User)?;
+    let groups = call.objects.groups().await?;
+    // env.setting_at("personas", "persona", ScopeKind::Group, Some(group.id)).await?
+    Ok(Json(json!({ "groups": groups })))
+}
+```
+
+**Panel side** — a crate under `crates/panel/plugins/<name>` with `pub fn page() -> impl IntoView`,
+listed in `crates/panel/plugins/src/lib.rs`:
+
+```rust
+pub fn pages() -> Vec<Page> {
+    vec![Page {
+        plugin: "personas",
+        id: "personas",
+        title: "Personalities",
+        min_access: Access::User,
+        view: || icarus_panel_plugin_personas::page().into_any(),
+    }]
+}
+```
+
+The page uses the kit (`icarus_panel_kit`: `tr/trp/trn`, `parts`, `icons`, `http`) and fetches its
+own data; the panel renders it in "AI capabilities" and builds the navigation from
+`GET /api/plugins`, so a page appears exactly when its plugin is on and the person's level is enough.
+The server checks the same level independently.
+
+Texts: write English and wrap it (`tr("…")`, `trp("… {name}", …)`, `trn(…)`); add the Russian
+translation to `crates/panel/locales/ru.json` (`./script/translate` can fill the missing ones with
+`DEEPSEEK_API_KEY`, `--check` is what CI runs). A plugin page makes the panel wasm and therefore the
+service binary rebuild (`./script/panel --release`); a plugin without a page needs none of that.
+
+## Testing
+
+The host is testable without Docker. In `crates/icarus/tests/`:
+
+```rust
+let fixture = Fixture::with_plugins(pool, vec![Box::new(WordCount)]).await;
+fixture.enable("wordcount").await;
+
+// `caller(..)` is the little helper `tests/plugins.rs` defines: an app_user in plugin terms.
+let admin = caller(&fixture, "local").await;
+let prompt = fixture.state.plugins.prompt(Some(admin.clone()), Access::User, None).await?;
+assert!(prompt.render().contains("count_words"));
+
+let out = fixture.state.plugins
+    .call_tool("count_words", json!({"text": "one two"}), Some(admin), Access::User, None)
+    .await?;
+```
+
+`Fixture` gives you the database, the service state and the host: `enable`, `set_enabled`,
+`settings_for`, `write_setting`, `call_tool`, `prompt`, `session`, `jobs_of`, `emit`. Events run in
+a task of their own, and jobs only after `spawn_jobs()`, so wait for the effect instead of asserting
+immediately.
+
+Run:
+
+```bash
+./script/test                                   # everything; needs PostgreSQL (or Docker for it)
+DATABASE_URL=… cargo test -p icarus --test plugins
+```
+
+The full example suite (`crates/icarus/tests/plugins.rs`) shows a plugin being validated, migrated,
+prompted, called, switched, configured and paged. `tests/pi_bridge.rs` is the one that needs Docker:
+a real `icarus-pi:<version>` container, the stock bridge, and a mock model calling a tool.
+
+## Checklist
+
+- [ ] `Manifest` with a lowercase `id`, `abi: ABI`, `default_on` as intended, every capability you use.
+- [ ] New crate in `Cargo.toml` members, in `pluginset`, and in the panel set if you have a page.
+- [ ] `#[icarus_plugin_api::async_trait]` on the `impl` when you implement `async` methods.
+- [ ] Migrations are ordered, namespaced by the host, and run for on *and* off.
+- [ ] Tool names, job names and extension file names are unique across the installation.
+- [ ] Only stable text in prompt sections; volatile text stays out (cache).
+- [ ] No secret in `plugin_setting`; use `SettingDef::secret` and the vault.
+- [ ] `min_access` on tools and pages, and `require_page` in the route.
+- [ ] New English strings translated in `locales/ru.json`; `./script/lint` is clean.
+- [ ] A test that switches the plugin on, calls it, and checks the effect.
+
+## Where to look
+
+| Plugin | Shows |
+|---|---|
+| `crates/plugins/clock` | a pi extension with settings as env (D14), no Rust handler |
+| `crates/plugins/titles` | a tool, an event, `Objects`, the cheap model |
+| `crates/plugins/personas` | soul + rules, a group-scoped setting, a page and its route |
+| `crates/plugins/websearch` | the vault: a secret setting read by a tool |
+| `crates/plugins/memory` | schema + migrations, tools, context, event, job, files, an API |
+| `crates/plugins/recall` | `requires`, another plugin's API |
+
+Read the code next to the design: `crates/icarus-plugin-api` is the whole contract, and
+`crates/icarus-plugin-host` is what happens to what you return.

@@ -290,7 +290,11 @@ fn row_key(provider: &ProviderSummary) -> (String, bool, String, String, Option<
         provider.active,
         provider.name.clone(),
         provider.models.join("\u{1f}"),
-        provider.key_hint.clone(),
+        provider
+            .roles
+            .iter()
+            .find(|role| role.role == "cheap")
+            .map(|role| role.model.clone()),
     )
 }
 
@@ -392,6 +396,18 @@ pub fn Providers() -> impl IntoView {
                 Ok(_) => {
                     error.set(None);
                     reload(providers, error).await;
+                }
+                Err(cause) => error.set(Some(cause)),
+            }
+        });
+    };
+
+    let set_cheap = move |slug: String, model: String| {
+        leptos::task::spawn_local(async move {
+            match api::set_provider_role(&slug, "cheap", &model).await {
+                Ok(list) => {
+                    providers.set(Some(list));
+                    error.set(None);
                 }
                 Err(cause) => error.set(Some(cause)),
             }
@@ -660,6 +676,15 @@ pub fn Providers() -> impl IntoView {
                                         let models = provider.models.clone();
                                         let key_hint = provider.key_hint.clone();
                                         let active = provider.active;
+                                        let cheap = provider
+                                            .roles
+                                            .iter()
+                                            .find(|role| role.role == "cheap")
+                                            .map(|role| role.model.clone())
+                                            .unwrap_or_default();
+                                        let cheap_slug = provider.slug.clone();
+                                        let cheap_setter = set_cheap;
+                                        let cheap_models = provider.models.clone();
                                         let slug = provider.slug.clone();
                                         let edit = {
                                             let provider = provider.clone();
@@ -718,6 +743,37 @@ pub fn Providers() -> impl IntoView {
                                                             </button>
                                                         }
                                                     })}
+                                                <span class="provider-meta">
+                                                    {move || tr("One-shots:")}
+                                                </span>
+                                                <div class="select-wrap provider-cheap">
+                                                    <select
+                                                        class="select"
+                                                        on:change=move |event| {
+                                                            cheap_setter(
+                                                                cheap_slug.clone(),
+                                                                event_target_value(&event),
+                                                            )
+                                                        }
+                                                    >
+                                                        <option value="" selected=cheap.is_empty()>
+                                                            {move || tr("Same as chats")}
+                                                        </option>
+                                                        {cheap_models
+                                                            .iter()
+                                                            .map(|model| {
+                                                                let model_id = model.clone();
+                                                                let model_text = model.clone();
+                                                                let selected = model == &cheap;
+                                                                view! {
+                                                                    <option value=model_id.clone() selected=selected>
+                                                                        {model_text}
+                                                                    </option>
+                                                                }
+                                                            })
+                                                            .collect_view()}
+                                                    </select>
+                                                </div>
                                                 <button
                                                     class="member-remove"
                                                     type="button"

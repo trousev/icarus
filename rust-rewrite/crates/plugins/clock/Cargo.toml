@@ -1,0 +1,10 @@
+[package]
+name = "icarus-plugin-clock"
+description = "The clock: a pi extension of its own and one setting"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+icarus-plugin-api = { path = "../../icarus-plugin-api" }

@@ -16,12 +16,14 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use icarus_core::{
-    ChatAttachment, ChatDetail, ChatFolder, ChatMessage, ChatSummary, ChatTool, title_of,
+    Access, ChatAttachment, ChatDetail, ChatFolder, ChatMessage, ChatSummary, ChatTool, title_of,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::{OwnedMutexGuard, mpsc};
 use tokio_stream::{StreamExt, wrappers::UnboundedReceiverStream};
 use uuid::Uuid;
+
+use icarus_plugin_api::ChatRef;
 
 use crate::{
     access,
@@ -29,7 +31,7 @@ use crate::{
     entity::{app_user, chat, chat_attachment, chat_folder, chat_message},
     http::AppState,
     pi::{ImageInput, PiSession, TurnEvent, content_text, shorten, tool_arg},
-    repo,
+    plugin_engine, repo,
 };
 
 /// Service note appended to the prompt: pi sees file paths, the panel does not.
@@ -191,7 +193,35 @@ pub async fn create(
     )
     .await
     .map_err(ApiError::db)?;
+    emit_chat_created(&state, &user, &chat);
     Ok((StatusCode::CREATED, Json(summary(&chat, false))).into_response())
+}
+
+/// `chat.created`, in a task of its own, like `turn.settled`.
+fn emit_chat_created(state: &AppState, user: &app_user::Model, chat: &chat::Model) {
+    let state = state.clone();
+    let caller = plugin_engine::caller(user);
+    let access = caller.access;
+    let chat_ref = ChatRef {
+        id: chat.id,
+        owner_id: chat.owner_id,
+        title: chat.title.clone(),
+    };
+    let chat_id = chat.id;
+    tokio::spawn(async move {
+        if let Err(error) = state
+            .plugins
+            .emit(
+                &icarus_plugin_api::Event::ChatCreated { chat: chat_id },
+                Some(caller),
+                access,
+                Some(chat_ref),
+            )
+            .await
+        {
+            tracing::error!(error = %error, "chat.created");
+        }
+    });
 }
 
 pub async fn detail(
@@ -356,6 +386,10 @@ fn stream(
         // Release the turn before `done`: after the answer the panel immediately asks for the
         // chat list and must not see itself as "busy".
         drop(turn);
+        let finished = result.is_ok();
+        if finished {
+            emit_turn_settled(&state, chat_id);
+        }
         let event = match result {
             Ok(_) => ChatEvent::Done,
             Err(error) => {
@@ -375,6 +409,42 @@ fn stream(
     Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+/// `turn.settled`, in a task of its own: a slow plugin must never hold the answer back.
+fn emit_turn_settled(state: &AppState, chat_id: Uuid) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        let Ok(Some(chat)) = repo::find_chat(&state.db, chat_id).await else {
+            return;
+        };
+        let user = repo::find_user(&state.db, chat.owner_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|user| plugin_engine::caller(&user));
+        let access = user
+            .as_ref()
+            .map(|user| user.access)
+            .unwrap_or(Access::Admin);
+        let chat_ref = ChatRef {
+            id: chat.id,
+            owner_id: chat.owner_id,
+            title: chat.title.clone(),
+        };
+        if let Err(error) = state
+            .plugins
+            .emit(
+                &icarus_plugin_api::Event::TurnSettled { chat: chat_id },
+                user,
+                access,
+                Some(chat_ref),
+            )
+            .await
+        {
+            tracing::error!(error = %error, "turn.settled");
+        }
+    });
 }
 
 fn summary(chat: &chat::Model, working: bool) -> ChatSummary {
@@ -810,41 +880,12 @@ fn clean_file_name(name: &str) -> String {
     }
 }
 
-/// The SSO proxy names the signed-in person. Without the header — `panel.devUser` from config.yaml,
-/// and only for a local run: in production there must be no direct access to the port.
+/// The SSO proxy names the signed-in person; see [`access::person`].
 pub(crate) async fn current_user(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<app_user::Model, ApiError> {
-    let external_id = headers
-        .get(state.config.panel_user_header.as_str())
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned)
-        .or_else(|| state.config.panel_dev_user.clone())
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                format!(
-                    "the SSO proxy passed no {} header; for a local run set panel.devUser",
-                    state.config.panel_user_header
-                ),
-            )
-        })?;
-    let user = repo::find_or_create_user(&state.db, &external_id, &external_id)
-        .await
-        .map_err(ApiError::db)?;
-    // The development config pins the local profile's level: it is not a real person to promote.
-    if state.config.panel_dev_user.as_deref() == Some(user.external_id.as_str())
-        && let Some(role) = &state.config.panel_dev_role
-        && user.role != *role
-    {
-        return repo::set_user_role(&state.db, user.id, role)
-            .await
-            .map_err(ApiError::db);
-    }
-    Ok(user)
+    access::person(&state.db, &state.config, headers).await
 }
 
 async fn chat_or_404(state: &AppState, id: Uuid, owner_id: Uuid) -> Result<chat::Model, ApiError> {

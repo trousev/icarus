@@ -22,9 +22,10 @@ use icarus::{
     keys::{Actor, Feature, Owner, Vault},
     migration::Migrator,
     pi::Pi,
-    providers, repo,
+    plugin_engine, providers, repo,
     secrets::Secrets,
 };
+use icarus_plugin_host::Host;
 use sea_orm::{ActiveModelTrait, DatabaseConnection, DbErr, Set};
 use sea_orm_migration::MigratorTrait;
 use tokio::process::{Child, Command};
@@ -125,12 +126,20 @@ pub struct Fixture {
 
 impl Fixture {
     pub async fn new(pool: sqlx::PgPool) -> Self {
-        Self::build(pool, Vec::new(), |_| {}, true).await
+        Self::build(pool, Vec::new(), |_| {}, true, Vec::new()).await
+    }
+
+    /// The usual installation plus extra plugins, for testing the contract itself.
+    pub async fn with_plugins(
+        pool: sqlx::PgPool,
+        extra: Vec<Box<dyn icarus_plugin_api::Plugin>>,
+    ) -> Self {
+        Self::build(pool, Vec::new(), |_| {}, true, extra).await
     }
 
     /// No provider and no keys: for the vault tests, which count rows themselves.
     pub async fn bare(pool: sqlx::PgPool) -> Self {
-        Self::build(pool, Vec::new(), |_| {}, false).await
+        Self::build(pool, Vec::new(), |_| {}, false, Vec::new()).await
     }
 
     /// `env` — environment variables of the fake pi on top of `FAKE_PI_LOG`.
@@ -144,7 +153,7 @@ impl Fixture {
         env: Vec<(String, String)>,
         configure: impl FnOnce(&mut Config),
     ) -> Self {
-        Self::build(pool, env, configure, true).await
+        Self::build(pool, env, configure, true, Vec::new()).await
     }
 
     async fn build(
@@ -152,6 +161,7 @@ impl Fixture {
         env: Vec<(String, String)>,
         configure: impl FnOnce(&mut Config),
         seed: bool,
+        extra: Vec<Box<dyn icarus_plugin_api::Plugin>>,
     ) -> Self {
         let db = migrate(pool).await.unwrap();
         let data_dir = std::env::temp_dir().join(format!("icarus-test-{}", Uuid::new_v4()));
@@ -172,6 +182,10 @@ impl Fixture {
             panel_user_header: "Remote-User".to_owned(),
             panel_dev_user: Some("local".to_owned()),
             panel_dev_role: Some("admin".to_owned()),
+            // Off by default: a test that checks the bridge turns it on through `with_config`.
+            bridge_socket: None,
+            plugins_enabled: Vec::new(),
+            plugins_disabled: Vec::new(),
         };
         configure(&mut config);
 
@@ -183,6 +197,19 @@ impl Fixture {
                 .await
                 .unwrap(),
         );
+        // The real plugin set: a test turns on what it needs and nothing else runs.
+        let engine = Arc::new(plugin_engine::Service::new(
+            db.clone(),
+            config.clone(),
+            keys.clone(),
+        ));
+        let mut plugins = icarus_pluginset::install();
+        plugins.extend(extra);
+        let host = Host::new(db.clone(), engine, plugins).unwrap();
+        host.start(&icarus_pluginset::defaults(&[], &[]))
+            .await
+            .unwrap();
+        pi.attach(host.clone()).await;
         // pi cannot start without a provider, so every test begins with one.
         if seed {
             add_provider(
@@ -201,6 +228,7 @@ impl Fixture {
                 config,
                 pi,
                 keys,
+                plugins: host,
             },
             db,
             data_dir,
@@ -228,6 +256,15 @@ impl Fixture {
         raw.lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    /// Switch a plugin on the way the administrator's page would.
+    pub async fn enable(&self, id: &str) {
+        self.state
+            .plugins
+            .set_enabled(id, true, None)
+            .await
+            .unwrap_or_else(|error| panic!("enabling `{id}`: {error:#}"));
     }
 
     pub fn chat_dir(&self, chat_id: Uuid) -> PathBuf {

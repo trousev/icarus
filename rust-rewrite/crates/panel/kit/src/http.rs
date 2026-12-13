@@ -1,0 +1,111 @@
+//! The transport: `fetch` with JSON in and out. A plugin page uses the same one the panel does,
+//! so an error looks the same everywhere.
+
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen_futures::JsFuture;
+use web_sys::{Headers, RequestInit, Response};
+
+/// `GET`, parsed as JSON.
+pub async fn get<T: DeserializeOwned>(url: &str) -> Result<T, String> {
+    let init = RequestInit::new();
+    init.set_method("GET");
+    let response = fetch(url, &init).await?;
+    if !response.ok() {
+        return Err(error_message(response).await);
+    }
+    json(response).await
+}
+
+/// `POST` with a JSON body.
+pub async fn post_json<T: DeserializeOwned, B: Serialize>(
+    url: &str,
+    body: &B,
+) -> Result<T, String> {
+    request_json("POST", url, body).await
+}
+
+/// A JSON body in, JSON out.
+pub async fn request_json<T: DeserializeOwned, B: Serialize>(
+    method: &str,
+    url: &str,
+    body: &B,
+) -> Result<T, String> {
+    let body = serde_json::to_string(body).map_err(|error| error.to_string())?;
+    let init = RequestInit::new();
+    init.set_method(method);
+    let headers = Headers::new().map_err(|error| format!("{error:?}"))?;
+    headers
+        .set("Content-Type", "application/json")
+        .map_err(|error| format!("{error:?}"))?;
+    init.set_headers(&headers);
+    init.set_body(&JsValue::from_str(&body));
+
+    let response = fetch(url, &init).await?;
+    if !response.ok() {
+        return Err(error_message(response).await);
+    }
+    json(response).await
+}
+
+/// A request with no body, for a `PATCH` or a `DELETE`.
+pub async fn send(method: &str, url: &str) -> Result<(), String> {
+    let init = RequestInit::new();
+    init.set_method(method);
+    let response = fetch(url, &init).await?;
+    if !response.ok() {
+        return Err(error_message(response).await);
+    }
+    Ok(())
+}
+
+/// `fetch` with the init the caller built.
+pub async fn fetch(url: &str, init: &RequestInit) -> Result<Response, String> {
+    let window = web_sys::window().expect("no window");
+    let promise = window.fetch_with_str_and_init(url, init);
+    JsFuture::from(promise)
+        .await
+        .map_err(|error| format!("{error:?}"))?
+        .dyn_into()
+        .map_err(|error| format!("{error:?}"))
+}
+
+pub async fn json<T: DeserializeOwned>(response: Response) -> Result<T, String> {
+    let promise = response.json().map_err(|error| format!("{error:?}"))?;
+    let value = JsFuture::from(promise)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    let text = js_sys::JSON::stringify(&value)
+        .ok()
+        .and_then(|text| text.as_string())
+        .unwrap_or_default();
+    serde_json::from_str(&text).map_err(|error| format!("{error}"))
+}
+
+/// The `{"error": …}` body the service sends, or the status line.
+pub async fn error_message(response: Response) -> String {
+    let status = response.status();
+    let Ok(promise) = response.text() else {
+        return format!("HTTP {status}");
+    };
+    let Ok(value) = JsFuture::from(promise).await else {
+        return format!("HTTP {status}");
+    };
+    let text = value.as_string().unwrap_or_default();
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|value| {
+            value["error"]["message"]
+                .as_str()
+                .or_else(|| value["error"].as_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| {
+            if text.is_empty() {
+                format!("HTTP {status}")
+            } else {
+                text
+            }
+        })
+}

@@ -8,7 +8,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::admin::{AdminController, AdminDetail, AdminNav};
-use crate::api;
+use crate::api::{self, PluginSummary};
 use crate::chat::{
     apply_stream_event, ChatMenu, ChatRow, Composer, DraftAttachment, GuestScreen,
     ImpersonationBanner, Lightbox, MessageView, Typing,
@@ -18,8 +18,12 @@ use crate::icons::{ArrowLeftIcon, AttachIcon, ChevronLeftIcon, ChevronUpIcon, Me
 use crate::js;
 use crate::logo::{IcarusDefs, IcarusMark};
 use crate::parts::{tr_signal, RowText};
+use crate::plugins::Plugins as PluginsScreen;
 use crate::providers::Providers;
-use crate::route::{self, Route, SettingsSection, ADMIN_PATH, NEW_CHAT_PATH, PROVIDERS_PATH};
+use crate::route::{
+    self, plugin_page_path, Route, SettingsSection, ADMIN_PATH, NEW_CHAT_PATH, PLUGINS_PATH,
+    PROVIDERS_PATH,
+};
 use crate::section_header::SectionHeader;
 use crate::settings::Settings;
 
@@ -84,6 +88,8 @@ pub fn App() -> impl IntoView {
     let drop_target = RwSignal::new(None::<String>);
     let profile_menu = RwSignal::new(false);
     let profile = RwSignal::new(None::<Profile>);
+    let plugins = RwSignal::new(Vec::<PluginSummary>::new());
+    let plugins_version = RwSignal::new(0u32);
     let identity_version = RwSignal::new(0u32);
     let path = RwSignal::new(js::pathname());
     let thread_ref = NodeRef::<leptos::html::Section>::new();
@@ -105,6 +111,14 @@ pub fn App() -> impl IntoView {
     let is_admin = Memo::new(move |_| matches!(route.get(), Route::Admin));
     let is_settings = Memo::new(move |_| matches!(route.get(), Route::Settings { .. }));
     let is_providers = Memo::new(move |_| matches!(route.get(), Route::Providers));
+    let is_plugins = Memo::new(move |_| matches!(route.get(), Route::Plugins));
+    let plugin_page = Memo::new(move |_| match route.get() {
+        Route::PluginPage { plugin, page } => Some((plugin, page)),
+        _ => None,
+    });
+    // "AI capabilities" is one drawer: providers, the switches, and every plugin page.
+    let capabilities_open =
+        Memo::new(move |_| is_providers.get() || is_plugins.get() || plugin_page.get().is_some());
 
     let signed_in = Memo::new(move |_| {
         profile
@@ -226,6 +240,21 @@ pub fn App() -> impl IntoView {
             }
             if let Ok(list) = folders_result {
                 folders.set(list);
+            }
+        });
+    });
+
+    // The plugin list decides what "AI capabilities" shows; it is reloaded on every navigation
+    // so a switch on the Plugins screen is visible in the sidebar at once.
+    Effect::new(move |_| {
+        let _ = route.get();
+        let _ = plugins_version.get();
+        if !signed_in.get() {
+            return;
+        }
+        leptos::task::spawn_local(async move {
+            if let Ok(list) = api::list_plugins().await {
+                plugins.set(list);
             }
         });
     });
@@ -1148,14 +1177,16 @@ pub fn App() -> impl IntoView {
                                     class="chat-nav admin-nav"
                                     id="providersNav"
                                     aria-label=move || tr("AI capabilities")
-                                    hidden=move || !is_providers.get()
+                                    hidden=move || !capabilities_open.get()
                                 >
                                     <div class="chat-group-label">{move || tr("General")}</div>
                                     <button
-                                        class="admin-row active"
+                                        class=move || {
+                                            if is_providers.get() { "admin-row active" } else { "admin-row" }
+                                        }
                                         type="button"
-                                        aria-current="true"
                                         on:click=move |_| {
+                                            navigate(PROVIDERS_PATH);
                                             if mobile.get() {
                                                 drawer.set(false);
                                             }
@@ -1163,10 +1194,85 @@ pub fn App() -> impl IntoView {
                                     >
                                         <RowText name=tr_signal("Providers")/>
                                     </button>
-                                    <div class="chat-group-label">{move || tr("MCP")}</div>
-                                    <div class="folder-empty">{move || tr("soon")}</div>
-                                    <div class="chat-group-label">{move || tr("Modules")}</div>
-                                    <div class="folder-empty">{move || tr("soon")}</div>
+                                    {move || {
+                                        (profile.get().map(|profile| profile.role == "admin")
+                                            .unwrap_or(false))
+                                            .then(|| {
+                                                view! {
+                                                    <button
+                                                        class=move || {
+                                                            if is_plugins.get() { "admin-row active" } else { "admin-row" }
+                                                        }
+                                                        type="button"
+                                                        on:click=move |_| {
+                                                            navigate(PLUGINS_PATH);
+                                                            if mobile.get() {
+                                                                drawer.set(false);
+                                                            }
+                                                        }
+                                                    >
+                                                        <RowText name=tr_signal("Plugins")/>
+                                                    </button>
+                                                }
+                                            })
+                                    }}
+                                    {move || {
+                                        let pages: Vec<_> = plugins
+                                            .get()
+                                            .into_iter()
+                                            .filter(|plugin| plugin.enabled)
+                                            .flat_map(|plugin| {
+                                                plugin
+                                                    .pages
+                                                    .into_iter()
+                                                    .map(move |page| (plugin.id.clone(), page))
+                                            })
+                                            .filter(|(_, page)| match page.min_access.as_str() {
+                                                "admin" => profile
+                                                    .get()
+                                                    .map(|profile| profile.role == "admin")
+                                                    .unwrap_or(false),
+                                                "guest" => true,
+                                                _ => signed_in.get(),
+                                            })
+                                            .collect();
+                                        (!pages.is_empty())
+                                            .then(|| {
+                                                view! {
+                                                    <div class="chat-group-label">{move || tr("Plugins")}</div>
+                                                    {pages
+                                                        .into_iter()
+                                                        .map(|(plugin, page)| {
+                                                            let active = plugin_page
+                                                                .get()
+                                                                .map(|(current_plugin, current_page)| {
+                                                                    current_plugin == plugin
+                                                                        && current_page == page.id
+                                                                })
+                                                                .unwrap_or(false);
+                                                            let to = plugin_page_path(&plugin, &page.id);
+                                                            let title = icarus_panel_plugins::page(&plugin, &page.id)
+                                                                .map(|page| page.title.to_owned())
+                                                                .unwrap_or_else(|| page.id.clone());
+                                                            view! {
+                                                                <button
+                                                                    class=if active { "admin-row active" } else { "admin-row" }
+                                                                    type="button"
+                                                                    on:click=move |_| {
+                                                                        navigate(&to);
+                                                                        if mobile.get() {
+                                                                            drawer.set(false);
+                                                                        }
+                                                                    }
+                                                                >
+                                                                    <RowText name=Signal::derive(move || tr(&title))/>
+                                                                </button>
+                                                            }
+                                                        })
+                                                        .collect_view()}
+                                                }
+                                            })
+                                    }}
                                 </nav>
 
                                 <nav
@@ -1468,6 +1574,37 @@ pub fn App() -> impl IntoView {
                                                     <div class="admin-inner">
                                                         <Providers />
                                                     </div>
+                                                </div>
+                                            }
+                                        })
+                                }}
+
+                                {move || {
+                                    is_plugins
+                                        .get()
+                                        .then(|| {
+                                            view! {
+                                                <div class="admin" id="pluginsView">
+                                                    <div class="admin-inner">
+                                                        <PluginsScreen on_change=Callback::new(move |()| {
+                                                            plugins_version.update(|value| *value += 1)
+                                                        }) />
+                                                    </div>
+                                                </div>
+                                            }
+                                        })
+                                }}
+
+                                {move || {
+                                    plugin_page
+                                        .get()
+                                        .and_then(|(plugin, page)| {
+                                            icarus_panel_plugins::page(&plugin, &page).map(|page| (page.view)())
+                                        })
+                                        .map(|view| {
+                                            view! {
+                                                <div class="admin" id="pluginPageView">
+                                                    <div class="admin-inner">{view}</div>
                                                 </div>
                                             }
                                         })

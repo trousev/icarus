@@ -10,5 +10,6 @@ pub mod chat_folder;
 pub mod chat_message;
 pub mod group_member;
 pub mod key_use;
+pub mod model_role;
 pub mod pi_instance;
 pub mod service_setting;

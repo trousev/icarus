@@ -1,0 +1,45 @@
+//! The plugin SDK: everything a plugin crate is allowed to touch.
+//!
+//! A plugin is one Rust crate with a [`Manifest`] and a [`Plugin`] implementation. The host
+//! (`icarus-plugin-host`) owns the registry, activation, migrations, the prompt, the tool bridge
+//! and the panel routes; this crate is the contract between them. Nothing here reaches into the
+//! service: the host hands a plugin a [`Call`] and the call carries the plugin's own schema, the
+//! caller, the resolved settings and the few engine doors the plugin declared.
+
+pub mod call;
+pub mod db;
+pub mod event;
+pub mod manifest;
+pub mod migration;
+pub mod model;
+pub mod objects;
+pub mod plugin;
+pub mod prompt;
+pub mod route;
+pub mod settings;
+pub mod tool;
+
+pub use async_trait::async_trait;
+pub use icarus_core::Access;
+pub use schemars::{JsonSchema, schema_for};
+pub use serde_json::{Value, json};
+
+pub use call::Call;
+pub use db::Db;
+pub use event::Event;
+pub use manifest::{Capability, Manifest, PromptPart};
+pub use migration::Migration;
+pub use model::{Model, ModelRequest, Role};
+pub use objects::{ChatRef, FolderRef, GroupRef, MessageRef, Objects, Secrets, UserRef};
+pub use plugin::{Extension, HostApi, Job, PageDef, Plugin};
+pub use prompt::{Prompt, Section, ToolInfo};
+pub use route::{RouteEnv, RouteError, RouteHost};
+pub use settings::{ScopeKind, SettingDef, SettingKind, Settings};
+pub use tool::{Tool, ToolOut, schema_of};
+
+/// The version of this contract. A plugin that declares another one is refused at startup:
+/// a compiled-in crate cannot be linked against a different API, but a stale `abi` in a manifest
+/// is still a mistake worth reporting.
+pub const ABI: u32 = 1;
+
+pub type Result<T, E = anyhow::Error> = std::result::Result<T, E>;

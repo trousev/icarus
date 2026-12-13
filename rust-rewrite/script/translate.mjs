@@ -14,7 +14,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const SOURCE = path.join(ROOT, 'crates', 'panel', 'src');
+// The panel, the kit and every plugin page: one catalog for all of them.
+const SOURCES = ['src', 'kit/src', 'plugins'].map((dir) =>
+  path.join(ROOT, 'crates', 'panel', dir),
+);
+const SOURCE = SOURCES[0];
 const LOCALES = path.join(ROOT, 'crates', 'panel', 'locales');
 const CHECK = process.argv.includes('--check');
 const BATCH = 20;
@@ -30,7 +34,7 @@ function collectMessages() {
   const problems = [];
   const call = /\b(tr|trp|trn|tr_signal)\(\s*"((?:[^"\\]|\\.)*)"\s*(?:,\s*"((?:[^"\\]|\\.)*)")?/g;
 
-  for (const file of sourceFiles(SOURCE)) {
+  for (const file of SOURCES.flatMap(sourceFiles)) {
     const text = fs.readFileSync(file, 'utf8');
     const relative = path.relative(ROOT, file);
     for (const match of text.matchAll(call)) {

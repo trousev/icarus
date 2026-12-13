@@ -1,0 +1,87 @@
+//! What the host needs from the service, and nothing more.
+//!
+//! The host is a crate of its own, so it cannot name `icarus::repo` or `icarus::keys`: the
+//! service implements this trait once and the host uses it for every door a plugin declared.
+
+use std::{path::PathBuf, sync::Arc};
+
+use async_trait::async_trait;
+use axum::http::HeaderMap;
+use icarus_core::Access;
+use icarus_plugin_api::{ChatRef, ModelRequest, Objects, Role, RouteError, UserRef};
+use uuid::Uuid;
+
+#[async_trait]
+pub trait Engine: Send + Sync {
+    /// Chats, folders, people and groups as this caller may see them.
+    fn objects(&self, user: Option<&UserRef>, access: Access) -> Arc<dyn Objects>;
+
+    /// One name behind a plugin's vault door; every read is audited by the engine.
+    async fn secret(
+        &self,
+        plugin: &'static str,
+        name: &str,
+        user: Option<Uuid>,
+    ) -> anyhow::Result<Option<String>>;
+
+    async fn put_secret(
+        &self,
+        plugin: &'static str,
+        name: &str,
+        user: Option<Uuid>,
+        value: &str,
+    ) -> anyhow::Result<()>;
+
+    /// One-shot completion by role: the engine owns the provider, the URL and the key.
+    async fn complete(
+        &self,
+        plugin: &'static str,
+        role: Role,
+        request: ModelRequest,
+    ) -> anyhow::Result<String>;
+
+    /// Where the installation keeps its data (plugin directories live in `plugins/<id>`).
+    fn data_dir(&self) -> PathBuf;
+
+    /// The groups a person belongs to, for resolving group-scoped settings.
+    async fn groups_of(&self, user: Uuid) -> anyhow::Result<Vec<Uuid>>;
+
+    async fn chat(&self, id: Uuid) -> anyhow::Result<Option<ChatRef>>;
+    async fn user(&self, id: Uuid) -> anyhow::Result<Option<UserRef>>;
+
+    /// The signed-in person of a panel request. A guest is refused, as everywhere else.
+    async fn user_for_headers(&self, headers: &HeaderMap) -> Result<UserRef, RouteError>;
+}
+
+/// A `Call`'s secrets door: the plugin id is bound here, so a plugin can only read its own keys.
+pub struct SecretsDoor {
+    pub engine: Arc<dyn Engine>,
+    pub plugin: &'static str,
+    pub user: Option<Uuid>,
+}
+
+#[async_trait]
+impl icarus_plugin_api::Secrets for SecretsDoor {
+    async fn get(&self, name: &str) -> anyhow::Result<Option<String>> {
+        self.engine.secret(self.plugin, name, self.user).await
+    }
+
+    async fn put(&self, name: &str, value: &str) -> anyhow::Result<()> {
+        self.engine
+            .put_secret(self.plugin, name, self.user, value)
+            .await
+    }
+}
+
+/// A `Call`'s model door, for the same reason.
+pub struct ModelDoor {
+    pub engine: Arc<dyn Engine>,
+    pub plugin: &'static str,
+}
+
+#[async_trait]
+impl icarus_plugin_api::Model for ModelDoor {
+    async fn complete(&self, role: Role, request: ModelRequest) -> anyhow::Result<String> {
+        self.engine.complete(self.plugin, role, request).await
+    }
+}

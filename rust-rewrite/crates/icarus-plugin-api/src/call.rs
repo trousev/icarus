@@ -1,0 +1,105 @@
+//! The only way a plugin touches the world: one value, owned, with everything already resolved.
+
+use std::{path::PathBuf, sync::Arc};
+
+use icarus_core::Access;
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::{ChatRef, Db, Model, Objects, Result, Secrets, Settings, UserRef};
+
+/// What a plugin gets per call: who is asking, what the chat is, and the doors it declared.
+///
+/// Owned, not borrowed: events and jobs run after the request that caused them, in a spawned
+/// task, so a `Call` has to outlive the handler.
+#[derive(Clone)]
+pub struct Call {
+    /// The plugin the call is for; the schema, the vault door and the settings above are its own.
+    pub plugin: &'static str,
+    pub user: Option<UserRef>,
+    pub access: Access,
+    pub chat: Option<ChatRef>,
+    pub db: Db,
+    pub objects: Arc<dyn Objects>,
+    pub settings: Arc<Settings>,
+    /// `data_dir/plugins/<id>` when the plugin declares `Files`.
+    pub files: Option<PathBuf>,
+    /// The vault door of this plugin when it declares `Secrets`.
+    pub secrets: Option<Arc<dyn Secrets>>,
+    /// One-shot completions when it declares `Model`.
+    pub model: Option<Arc<dyn Model>>,
+}
+
+impl std::fmt::Debug for Call {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Call")
+            .field("plugin", &self.plugin)
+            .field("user", &self.user.as_ref().map(|user| user.id))
+            .field("access", &self.access)
+            .field("chat", &self.chat.as_ref().map(|chat| chat.id))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Call {
+    /// The chat the call is about; most tools need one.
+    pub fn chat_id(&self) -> Result<Uuid> {
+        self.chat
+            .as_ref()
+            .map(|chat| chat.id)
+            .ok_or_else(|| anyhow::anyhow!("this call has no chat"))
+    }
+
+    pub fn user_id(&self) -> Result<Uuid> {
+        self.user
+            .as_ref()
+            .map(|user| user.id)
+            .ok_or_else(|| anyhow::anyhow!("this call has no person"))
+    }
+
+    /// The chat's owner, if the call has a chat.
+    pub fn owner_id(&self) -> Option<Uuid> {
+        self.chat.as_ref().map(|chat| chat.owner_id)
+    }
+
+    pub fn require(&self, access: Access) -> Result<()> {
+        if self.access >= access {
+            Ok(())
+        } else {
+            anyhow::bail!("this needs the access level `{}`", access.role())
+        }
+    }
+
+    pub fn setting(&self, key: &str) -> Option<&Value> {
+        self.settings.get(key)
+    }
+
+    pub fn text(&self, key: &str) -> Option<String> {
+        self.settings.text(key)
+    }
+
+    pub fn boolean(&self, key: &str) -> Option<bool> {
+        self.settings.boolean(key)
+    }
+
+    pub fn secrets(&self) -> Result<&Arc<dyn Secrets>> {
+        self.secrets
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("this plugin declares no Secrets capability"))
+    }
+
+    pub fn model(&self) -> Result<&Arc<dyn Model>> {
+        self.model
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("this plugin declares no Model capability"))
+    }
+
+    /// A file inside the plugin's own directory.
+    pub fn file(&self, name: &str) -> Result<PathBuf> {
+        let dir = self
+            .files
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("this plugin declares no Files capability"))?;
+        Ok(dir.join(name))
+    }
+}

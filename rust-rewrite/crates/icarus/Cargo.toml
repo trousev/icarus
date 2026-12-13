@@ -15,9 +15,12 @@ chacha20poly1305 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 getrandom = "0.4"
 icarus-core = { path = "../icarus-core" }
+icarus-plugin-api = { path = "../icarus-plugin-api" }
+icarus-plugin-host = { path = "../icarus-plugin-host" }
+icarus-pluginset = { path = "../pluginset" }
 mime_guess = "2"
 pglite-rs = { version = "0.2.7", features = ["pgvector", "multiple-process"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rust-embed = "8.14"
 sea-orm = { version = "2.0.4", default-features = false, features = ["macros", "runtime-tokio", "sqlx-postgres", "with-chrono", "with-json", "with-uuid"] }
 sea-orm-migration = { version = "2.0.4", default-features = false, features = ["runtime-tokio", "sqlx-postgres"] }
@@ -34,5 +37,6 @@ zeroize = "1"
 
 [dev-dependencies]
 http-body-util = "0.1"
+schemars = "1"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros"] }
 tower = { version = "0.5", features = ["util"] }

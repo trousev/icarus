@@ -2380,3 +2380,10 @@ body.lightbox-open { overflow: hidden; }
 }
 .btn-ghost:hover:not(:disabled) { color: var(--ink); border-color: var(--ink); }
 .btn-ghost:disabled { opacity: .4; cursor: not-allowed; }
+
+/* The Plugins screen and the plugin pages: the same rows as the rest, with the plugin's
+   capabilities as badges and its settings under the switch. */
+.plugin-caps { display: flex; flex-wrap: wrap; gap: 6px; }
+.plugin-controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.plugin-setting { display: grid; gap: 6px; padding: 10px 0; }
+.plugin-setting + .plugin-setting { border-top: 1px solid var(--border); }

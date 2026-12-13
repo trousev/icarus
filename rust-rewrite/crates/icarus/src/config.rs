@@ -48,6 +48,12 @@ pub struct Config {
     pub panel_dev_user: Option<String>,
     /// The access level of `panel.devUser`: `guest`, `user` or `admin`. Required with devUser.
     pub panel_dev_role: Option<String>,
+    /// The unix socket the pi containers call the service on. `None` switches the bridge off.
+    pub bridge_socket: Option<PathBuf>,
+    /// `plugins.enabled` from `config.yaml`: switch these on whatever the manifest says.
+    pub plugins_enabled: Vec<String>,
+    /// `plugins.disabled`: switch these off whatever the manifest says.
+    pub plugins_disabled: Vec<String>,
 }
 
 /// The part of `config.yaml` the service needs now. The rest arrives with the panel.
@@ -55,6 +61,16 @@ pub struct Config {
 #[serde(default, rename_all = "camelCase")]
 struct FileConfig {
     panel: PanelConfig,
+    plugins: PluginsConfig,
+}
+
+/// The installation's plugin choices. The live answer is `plugin_state`; this is the default a
+/// fresh installation starts with.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct PluginsConfig {
+    enabled: Vec<String>,
+    disabled: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -97,12 +113,13 @@ impl Config {
         {
             anyhow::bail!("panel.devRole must be guest, user or admin, not {role}");
         }
+        let data_dir: PathBuf = env::var("ICARUS_DATA_DIR")
+            .unwrap_or_else(|_| "./data".to_owned())
+            .into();
         Ok(Self {
             database,
             addr: env::var("ICARUS_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_owned()),
-            data_dir: env::var("ICARUS_DATA_DIR")
-                .unwrap_or_else(|_| "./data".to_owned())
-                .into(),
+            data_dir: data_dir.clone(),
             data_volume: env::var("ICARUS_DATA_VOLUME")
                 .ok()
                 .map(|volume| volume.trim().to_owned())
@@ -124,6 +141,13 @@ impl Config {
                 .unwrap_or_else(|| DEFAULT_PANEL_USER_HEADER.to_owned()),
             panel_dev_user,
             panel_dev_role,
+            bridge_socket: match env::var("ICARUS_BRIDGE_SOCKET") {
+                Ok(path) if path.trim() == "off" => None,
+                Ok(path) if !path.trim().is_empty() => Some(PathBuf::from(path.trim())),
+                _ => Some(data_dir.join("bridge.sock")),
+            },
+            plugins_enabled: file.plugins.enabled,
+            plugins_disabled: file.plugins.disabled,
         })
     }
 }

@@ -1,0 +1,491 @@
+# Plugins: the design, and what was built
+
+> Status: **implemented**. Six example plugins are compiled into this installation and every
+> capability below is exercised end to end — including one run of a real pi 1.8.0 container with
+> the stock bridge calling a plugin's tool. How to run the evidence: [Running it](#running-it).
+> Decisions taken in the interview are marked **D1–D17**; the log is at the end.
+> Writing a plugin: [`writing-plugins.md`](writing-plugins.md) is the developer guide
+> (crate skeleton, each capability, pages, pi extensions, testing).
+
+## In one page
+
+- A plugin is a Rust crate with a manifest (`id`, version, `requires`, `capabilities`) and a
+  small trait; the host owns everything cross-cutting.
+- The installation picks its plugins in `pluginset`; the administrator switches them globally in
+  the panel, with `config.yaml` as the default.
+- By declared capability a plugin gets its own PostgreSQL schema, a typed API to engine objects,
+  prompt sections, tools whose handlers run in the service, one-shot model calls by role, events,
+  jobs, settings, panel pages and pi extensions. The host refuses anything a plugin did not declare.
+- The service assembles the prompt in Rust; one stock pi extension snapshots it per session,
+  refreshes it when its hash changes, and bridges tool calls back over a unix socket.
+- Migrations run for every compiled plugin, on (or off) alike: switching one off stops its
+  behaviour, never takes its tables away. There are no per-person plugin switches: group and
+  person choices are scoped *settings*.
+
+## Why now
+
+In the legacy TypeScript every AI mechanic is a different kind of thing: a pi extension copied
+into the container by glob (`workspace.ts:477-481`) with no manifest, toggle or ordering; a panel
+section hardcoded in `SECTIONS` plus a route regex plus two string dictionaries
+(`control/index.ts:125-158,590-595`); a service-side special case (`http/title.ts`, `mcp/*`);
+whole-prompt replacement by whichever extension loads first (`persona.ts:4-6`). This rewrite made
+the plugin the only unit of AI behaviour: one crate, a manifest, a small trait, and a host that
+owns everything cross-cutting.
+
+## The boundary
+
+**A plugin is AI behaviour. The engine is plumbing (D10).** Engine: authentication and access, the
+router and panel shell, the DB connection and core migrations, the pi lifecycle and RPC, the key
+vault, the plugin host, and — this round's line — providers, chats, folders, people, groups,
+keys and the panel itself. Plugin: persona, memory, titles, personalities, MCP, search, tool
+guards, channel rules.
+
+The test is operational: if disabling it breaks identity, transport or the session lifecycle, it
+is engine. Existing features move only when a plugin replaces them.
+
+## Shape
+
+One dependency direction, and the same layout on both sides of the wire:
+
+```
+crates/icarus-core             wire contract: access levels, panel types, setting descriptors
+crates/icarus-plugin-api       the SDK: Manifest, Plugin, Call, Tool, Section, PageDef, Db, Objects, Model
+crates/icarus-plugin-host      the host: registry, activation, migrations, prompt, tools, sessions
+crates/plugins/<name>          one crate per plugin (service side)
+crates/pluginset               the installation's choice: Cargo.toml + one install() function
+crates/icarus                  the service: builds the host, mounts its routes
+crates/panel/kit               what every panel screen needs: tr/trp/trn, parts, icons, transport
+crates/panel/plugins/<name>    one crate per plugin page (Leptos)
+crates/panel/plugins           the panel's set of pages, exactly like pluginset
+crates/panel                   the panel itself: re-exports the kit, renders the sets
+```
+
+`pluginset` is what "an installation chooses its plugins" means in a compile-time world: the
+administrator edits one `Cargo.toml` and one list of lines. No `dylib`, no ABI drift, and
+cross-plugin calls stay Rust calls.
+
+```rust
+// crates/pluginset/src/lib.rs
+pub fn install() -> Vec<Box<dyn Plugin>> {
+    vec![
+        Box::new(icarus_plugin_clock::Clock),
+        Box::new(icarus_plugin_titles::Titles),
+        Box::new(icarus_plugin_personas::Personas),
+        Box::new(icarus_plugin_websearch::WebSearch),
+        Box::new(icarus_plugin_memory::Memory),
+        Box::new(icarus_plugin_recall::Recall::new()), // requires = ["memory"]
+    ]
+}
+```
+
+Compiled-in but switched off is still migrated and still in the binary: the admin switches
+behaviour, not code. Toggling stays a database write.
+
+## The contract
+
+```rust
+pub struct Manifest {
+    pub id: &'static str,            // "memory": schema, routes, settings, vault door
+    pub name: &'static str,
+    pub version: &'static str,
+    pub abi: u32,                    // icarus_plugin_api::ABI
+    pub requires: &'static [&'static str],
+    pub capabilities: &'static [Capability],
+    pub default_on: bool,            // what a fresh installation starts with
+}
+
+#[async_trait]
+pub trait Plugin: Send + Sync + 'static {
+    fn manifest(&self) -> &'static Manifest;
+    fn migrations(&self) -> Vec<Migration> { vec![] }
+    fn api(&self) -> Option<&dyn Any> { None }        // typed API for dependents
+    async fn start(&self, _: Arc<dyn HostApi>) -> Result<()> { Ok(()) }
+    async fn prompt(&self, _: &Call) -> Vec<Section> { vec![] }
+    fn tools(&self) -> Vec<Tool> { vec![] }
+    fn pages(&self) -> Vec<PageDef> { vec![] }
+    fn router(&self) -> Option<Router<RouteHost>> { None }
+    fn jobs(&self) -> Vec<Job> { vec![] }
+    fn extensions(&self) -> Vec<Extension> { vec![] }
+    fn settings(&self) -> Vec<SettingDef> { vec![] }
+    async fn event(&self, _: &Event, _: &Call) -> Result<()> { Ok(()) }
+}
+```
+
+Everything is defaulted, so a trivial plugin is a struct and a manifest. Every returned item is
+checked against the declared capabilities at startup — `Registry::build` refuses the installation
+with "plugin `sneaky` returns tools without the Tools capability". Tool names are global and
+unique across plugins; page and job names are too.
+
+`Call` is the only way a plugin touches the world. It is **owned**, not borrowed: events and jobs
+run after the request that caused them, in a spawned task, so it has to outlive the handler.
+
+```rust
+#[derive(Clone)]
+pub struct Call {
+    pub plugin: &'static str,
+    pub user: Option<UserRef>,      // None for install-wide jobs
+    pub access: Access,
+    pub chat: Option<ChatRef>,
+    pub db: Db,                     // the connection and this plugin's schema
+    pub objects: Arc<dyn Objects>,  // chats, folders, people, groups — access-filtered
+    pub settings: Arc<Settings>,    // already resolved
+    pub files: Option<PathBuf>,     // data_dir/plugins/<id>, if declared
+    pub secrets: Option<Arc<dyn Secrets>>, // this plugin's vault door
+    pub model: Option<Arc<dyn Model>>,     // one-shot completions, if declared
+}
+```
+
+The doors are `Option` and are filled only for declared capabilities, so asking for a door that
+was never declared is a bug the plugin author sees immediately.
+
+### Capabilities
+
+| Capability | Grants | First user here |
+|---|---|---|
+| `Schema` | a schema of its own, with migrations | memory |
+| `Objects` | the engine API: chats, folders, people, groups | titles, personas |
+| `Files` | `data_dir/plugins/<id>` and nothing else | memory (the export) |
+| `Secrets` | named doors in the vault, audited as today | websearch |
+| `Settings` | declared settings, install/group/user scoped | all six |
+| `Prompt(Soul)` | the identity part of the system prompt | personas |
+| `Prompt(Context)` | stable context: memory core, channel notes | memory, recall |
+| `Prompt(Rules)` | trailing rules: output format, character | personas |
+| `Tools` | tools and their handlers | titles, memory, websearch |
+| `Model` | one-shot completions by role (`main`, `cheap`) | titles, memory |
+| `Events` | `turn.settled`, `chat.created`, `chat.titled`, `person.created` | titles, memory |
+| `Jobs` | periodic work, single-flight | memory |
+| `Ui` | pages in "AI capabilities", and their routes | personas |
+| `PluginApi` | a typed API other plugins may call | memory (`recall` uses it) |
+| `PiExtension` | a TypeScript extension shipped into the container | clock |
+
+`Prompt(Soul)` and `Tools` are deliberately separate: a tool-only plugin and a voice-only plugin
+are different products and should not ask for each other's privileges. `Model` is separate too:
+titles and memory extraction both need a cheap completion, which is not the same right as
+speaking to the user's chat.
+
+### Data (D4)
+
+Each plugin owns one PostgreSQL schema, `plugin_<id>`. Its entities live in its own crate with
+`#[sea_orm(schema_name = "plugin_memory")]`; foreign keys into the engine are allowed, writes into
+engine tables are not, and the engine never reads plugin tables:
+
+```sql
+-- crates/plugins/memory/src/lib.rs, a Migration
+create table note (
+    id uuid primary key,
+    user_id uuid not null references app_user(id) on delete cascade,
+    chat_id uuid references chat(id) on delete set null,
+    text text not null,
+    created_at timestamptz not null default now()
+)
+```
+
+Migrations are SQL strings (`Migration::new("0001_create_note", sql)`) applied by the host inside
+one transaction with `search_path` set to the plugin's schema, so `public.chat` still resolves and
+unqualified names mean the plugin's own tables. Records are namespaced (`memory__0001_create_note`) and live in the host's own
+`plugin_migrations` table: the engine's `seaql_migrations` stays the engine's, because sea-orm
+refuses to start when it finds a version there that its own list does not know. Removing a plugin
+from `pluginset` leaves its schema and its rows: the data outlives the code. The host's own two
+tables (`plugin_state`, `plugin_setting`) are deployed the same way, under `host__…` names.
+
+Honesty: a linked crate can always open a second connection. Isolation is about *shape* — one
+owner, one namespace, one `DROP SCHEMA … CASCADE` to clean up — not about sandboxing hostile code.
+Plugins are trusted code, as migrations are today.
+
+`Objects` is a typed layer over what `repo.rs` already does, in plugin terms rather than SeaORM
+models: `chat`, `chats(filter)`, `history`, `rename_chat`, `set_folder`, `set_pinned`, `folders`,
+`users`, `groups`, `members`. The implementation reuses the caller's `Access`: a person's plugin
+renames their own chat and gets `None` for someone else's, exactly like `chat_api` today. Acting as
+the service is only possible for install-scoped jobs, and that path is explicit (`user: None`).
+
+### Settings and secrets
+
+Most plugins need a switch, not a table. One engine table
+`plugin_setting(plugin_id, scope_kind, scope_id, key, value jsonb)` with a
+`UNIQUE NULLS NOT DISTINCT` key; the plugin declares keys, scopes and kinds (`text`, `bool`,
+`select`, `secret`). Precedence is user → group → install, resolved on every `Call`. So
+"personality X for group Y" is one declared setting, not a table and a page:
+
+```rust
+SettingDef::select("persona", "Personality", &OPTIONS, "").per_group()
+```
+
+`secret` values never land in `jsonb`: they go to the vault under the plugin's feature
+(`Feature::Plugin(id)`; `api_key.feature` was already a string), already audited. The websearch
+example reads its key through `Call::secrets` and the journal shows `used_by = websearch`.
+Writing is scope-checked: an administrator writes anything, a person writes their own scope only;
+`GET/PUT /api/plugins/{id}/settings` is the panel's door.
+
+## The prompt manager (D1, D5, D7)
+
+The prompt is the product and it had no owner. The host assembles it in Rust:
+
+1. **Soul** — empty for now (D7): pi's default prompt is a coding-assistant prompt and Icarus must
+   not inherit it, so the soul is replaced rather than appended to. A plugin that generates a
+   persona comes later; `personas` contributes through `Prompt(Soul)` and replaces the soul whole.
+2. **Context** — memory core, channel, workspace: sorted by plugin dependency order, then by a
+   declared `order`.
+3. **Tools** — generated from the enabled tool set (name + description), so a tool cannot be
+   missing from the prompt or described twice. This is what keeps the agent working while the soul
+   is empty.
+4. **Rules** — output, channel and safety rules. The language rule is the engine's and comes first:
+   the language is already a profile setting (D12).
+
+**Delivery (D5).** Before `docker run` the service writes the assembled prompt, its hash, the tool
+set, the volatile context and the tool declarations into `/agent/session.json`; the bridge reads
+that at load, so the first turn needs no call and a dead service still gets a working prompt. From
+`before_agent_start`, once per run, the bridge calls `POST /internal/turn` with the hash it has and
+gets `{promptHash, prompt?, tools, context, toolDefs}`: the prompt is present only when the hash
+changed. The bridge returns `{systemPrompt}` every run regardless, because otherwise pi falls back
+to its own default prompt (`types.d.ts:1125-1129`); it calls `pi.setActiveTools(tools)`
+(`types.d.ts:1291`), registers newly declared tools, and its `context` hook appends the volatile
+block to the last user message (`types.d.ts:679-691`).
+
+**Why this keeps the cache.** Only deterministic, stable text goes into the system prompt;
+volatile things (the moment, attachments) go into the tail of the last user message, which changes
+anyway. Identical text across turns means an identical prefix, so the provider cache is untouched.
+The legacy reached the same conclusion from a measurement: `ICARUS_LANGUAGE` as a separate message,
+`TIME_INSTRUCTION` without a date, date and time in `clock.ts`'s `context` hook. The hash is what
+lets the prompt change only when it genuinely changed: a personality switch takes effect on the
+next turn, not on a container restart.
+
+`GET /api/prompt/preview?chatId=…` renders it for the administrator, and every assembled prompt is
+logged at `debug` with a content hash.
+
+The extension API was verified against pi **1.8.0** — the tag the image is built from — before
+anything was written: `before_agent_start` returning `{systemPrompt}`, `context`, `setActiveTools`,
+`registerTool`, and `Type.Unsafe`-style plain JSON Schema for parameters all behave as used here.
+
+## Model roles (D6)
+
+Plugins that need a short model call (AI titles, memory extraction) do not talk to a provider
+themselves. Providers gain *roles*: `main` is what pi talks to, `cheap` is the model for one-shot
+calls; more roles (a vision one, say) can come later. `model_role(role, provider_slug → ai_provider,
+model)` is the table; `pi.rs` starts containers from the `main` role, falling back to the old
+`ai_provider`/`ai_model` settings for an installation that has not set one. `PUT
+/api/providers/{slug}/roles/{role}` sets a role on the provider+model pair, because a role is a
+property of the pair, not of the provider.
+
+`Model` in the `Call` is then `complete(role, request) -> String` — the plugin asks the engine for a
+one-shot and never sees a provider, a URL or a key (D11), audited like a key read with the plugin as
+the module. Transport: a direct OpenAI-compatible HTTP client for the OpenAI-shaped kinds (openai,
+deepseek, mistral, openrouter, deepinfra, custom). For a dialect the service does not speak
+(anthropic, google) the answer is a clear "the service does not speak the `anthropic` dialect yet"
+error instead of a half-implemented translation. A missing `cheap` role falls back to `main`, so an
+installation that never chose a cheap model still gets titles.
+
+## Tools and the bridge (D2)
+
+A tool is a Rust function in the service with typed arguments and the same `Call`:
+
+```rust
+Tool::new("rename_chat", "Name the current chat from what it is about")
+    .min_access(Access::User)
+    .schema(schema_of::<RenameArgs>())          // schemars → plain JSON Schema
+    .handle(|args: RenameArgs, call| async move {
+        call.objects.rename_chat(call.chat_id()?, &args.title).await?;
+        Ok(ToolOut::text(format!("The chat is now called “{}”.", args.title)))
+    })
+```
+
+The bridge registers the tools declared in `session.json` at load, and any newly declared one on
+each turn — so switching a plugin on takes effect on the next turn without a container restart. A
+pi extension's own tools (registered in TypeScript) are declared in the plugin's `Extension::tools`
+and join the same active set, so `setActiveTools` does not switch them off.
+
+**Reachability, and why a unix socket.** The bridge talks to the service over its own unix socket,
+`data/bridge.sock`, mounted at `/tmp/icarus-bridge.sock` in the container. Every call carries a
+per-chat token, issued when the container starts and revoked when it stops. This is deliberately
+not a TCP port: the service listens on loopback by default, a container cannot reach loopback, and
+publishing a bridge port would expose it to the network. The socket is one file with the container's
+own mount, `--read-only` still holds, and the token — not the file mode — is the permission.
+
+**Long tools.** pi's `execute` is blocking. A tool that has to wait (a subagent, a sweep) gets a
+timeout and returns a partial result; background work belongs to `Jobs` and `Events`, not to a tool
+call.
+
+pi extensions a plugin ships are handled differently: the plugin declares TS files, the service
+writes them into `/agent/extensions/` and passes `-e` explicitly, in dependency order. No host
+directory, no glob, no image rebuild — and the "persona overwrites an appender" class of bug
+disappears because the host orders the hooks, not the filesystem. Their configuration is the
+plugin's declared settings, resolved by the service and written as environment variables at session
+start (D14): `ICARUS_PLUGIN_CLOCK_FORMAT=short` and one JSON object per plugin,
+`ICARUS_PLUGIN_CLOCK_SETTINGS`. A pi extension reads `process.env` once at load, so a change takes
+effect on the next session and needs no hot path.
+
+## Events, jobs, UI (D3)
+
+Events run after the turn, in a spawned task, in dependency order; a failure is logged, never fails
+the turn. This is where auto-titles and memory extraction live. The service emits `turn.settled`
+after a finished turn and `chat.created` when the panel creates a chat; `chat.titled` and
+`person.created` are part of the same contract and are dispatched the same way — the test emits all
+four and checks what each handler received. Jobs declare an interval and run
+single-flight; a switched-off plugin's job ticks and does nothing, so switching it on needs no
+restart.
+
+The UI decision is Leptos components in a plugin's own UI crate. The mechanics:
+
+- `crates/panel/kit` holds what every screen needs: `tr/trp/trn` with the catalog, `parts`, `icons`
+  and the transport (`get`, `post_json`, `request_json`, `send`). The panel re-exports them; a
+  plugin page imports the kit. The catalog stays the panel's one `locales/ru.json`, and the
+  translation check scans the kit and the page crates too.
+- `crates/panel/plugins/<name>` is a panel-workspace member with `page() -> impl IntoView`; the
+  panel has a `panel-plugins` set crate listing them, exactly like `pluginset`. The service side
+  declares only `PageDef { id, min_access }`, so the server stays authoritative for who may see
+  what; the title and the markup live in the panel crate.
+- A page fetches its own data through the kit transport from `/api/plugins/<id>/data/…`. Plugin
+  routers live under `/data` because the engine owns `/api/plugins/{id}` itself (the switch and the
+  settings form), and a nested service at the same prefix would swallow them. The router's state is
+  `RouteHost`: a handler asks for its own `Call` (`env.call("personas", &headers)`) and the host
+  refuses a guest, a disabled plugin and an unknown id in one place.
+- The panel asks `GET /api/plugins` for `{id, enabled, pages, …}` and renders only pages of enabled
+  plugins the person may see. The server enforces the same access independently.
+- Nav: the "AI capabilities" group (`app.rs`) has Providers, the administrator's **Plugins** row and
+  one row per plugin page. The "MCP"/"Modules soon" placeholders are gone.
+
+The cost is explicit: a plugin with a page rebuilds the panel wasm and therefore the service binary
+(`./script/panel --release`), and its strings go into the one `locales/ru.json`. A plugin without a
+page needs none of that. The service side stays generic only in what it *knows* (which plugins are
+enabled, who may open which page), never in markup.
+
+The Plugins admin page (D13) is the one screen the engine adds: a row per compiled plugin with its
+version, capabilities, dependencies, the on/off switch, the reason it cannot be switched, the
+tools it contributes, its settings form and — through the nav — a link to the plugin's own page. It
+lives in "AI capabilities", because "which of these exist" belongs next to "what each of them
+shows". The providers screen stays native: it is engine-shaped and is where plugin pages sit beside.
+
+## Activation (D8)
+
+Enablement is **global**: the administrator switches a plugin for the whole installation (D8), and
+`config.yaml` `plugins.enabled`/`disabled` gives the build-time default while `plugin_state`
+(`plugin_id`, `enabled`, `changed_at`, `changed_by`) is the live answer; the Plugins page is the
+interface (D13) and `default_on` lives in the manifest. There is no per-group or per-person plugin
+switch — that is what *settings* are for: a personality assigned to a group and a search endpoint
+set for the installation are scoped settings of an enabled plugin, not activations (D8).
+
+Dependencies are a closure: turning a plugin on turns its requirements on (`recall` turns on
+`memory`), and a plugin switched on after startup is started right then, so `start` is where it
+resolves its requirements' APIs. Turning one off is refused while an enabled plugin needs it, with
+the dependents named. A compiled-in plugin that is off contributes nothing: no section, no tools, no
+handler, no page, and its routes answer 404. Its schema and data stay, because migrations run for
+every compiled plugin (D9).
+
+## The six examples
+
+| Example | Capabilities | What it proves |
+|---|---|---|
+| **clock** | `Settings`, `PiExtension` | A TypeScript tool shipped by a plugin, configured by a setting that arrives as an env var (D14). No prompt section, no handler in Rust. |
+| **titles** | `Tools`, `Objects`, `Events`, `Settings`, `Model` | A `rename_chat` tool the model calls, and a `turn.settled` handler that refines the engine's placeholder with the cheap model. The legacy sentinel request (`http/title.ts`) is now a tool plus an event. |
+| **personas** | `Prompt(Soul)`, `Prompt(Rules)`, `Settings`, `Ui` | The soul of the prompt, a group-scoped setting (a personality for a group), and a page that edits it. Until it exists the soul is empty and that is a valid installation (D7). |
+| **websearch** | `Tools`, `Secrets`, `Settings` | A key that lives in the vault under the plugin's own door, read through `Call::secrets`, audited, and used by a tool. |
+| **memory** | `Schema`, `Files`, `Prompt(Context)`, `Tools`, `Events`, `Jobs`, `Model`, `PluginApi` | Its own schema with a foreign key into `public.chat`, tools, a context section, a debounced extraction on `turn.settled`, a nightly export into the plugin's directory, and a typed API. |
+| **recall** | `Prompt(Context)`, `PluginApi`, `requires = ["memory"]` | A plugin that borrows another's API: a context section built from `memory.recent(...)` through the host, switched on with its requirement. |
+
+**Small mechanics (D12).** Ceremony follows the need, not a rule: the clock is a fine separate
+plugin, while the language rule stays in the engine because the language is already a profile
+setting the engine writes into the prompt. A multi-plugin crate (`core-behaviour` with several
+small manifests) is allowed when one crate is all they share; nothing forces one file per switch.
+
+## Running it
+
+```bash
+./script/server                 # service + panel on :8080, plugins from config.development.yaml
+./script/test                   # the service's integration tests and the panel's unit tests
+./script/lint                   # formatting, clippy, translations, English-only
+
+# the plugin system itself
+DATABASE_URL=… cargo test -p icarus --test plugins
+
+# the real thing: a pi 1.8.0 container, the bridge, a plugin tool called by the model
+./script/pi-image
+ICARUS_DOCKER_TESTS=1 DATABASE_URL=… cargo test -p icarus --test pi_bridge
+```
+
+`tests/plugins.rs` covers, in fourteen tests: a capability mismatch is refused; every compiled
+plugin's schema is deployed while it is switched off; the prompt is soul + context + tools + rules
+with the language rule; the preview endpoint matches what pi gets; tools run in the service and a
+bad token does nothing; the bridge delivers the prompt once and then only the hash; activation is a
+closure and administrator-only; settings resolve user → group → install through the API; the cheap
+model titles a chat and the key read is in the journal; memory extracts, searches and exports; a
+job writes into the plugin's directory; `recall` reads memory's API; websearch sends its vault key
+and the read is audited; clock's extension and env reach the container spec; a plugin page declares
+its level, serves its data and answers 404 when switched off; every declared event kind reaches
+its handler and the service emits `chat.created` by itself; a job's scheduler runs only while its
+plugin is switched on.
+
+`tests/pi_bridge.rs` is the one that needs Docker: it starts a real `icarus-pi:1.8.0` container
+against a mock OpenAI-compatible SSE endpoint, and asserts that the model received the assembled
+system prompt and both tools (`rename_chat` and the TypeScript `clock_now`), that the volatile
+context was appended to the last user message, that pi called the bridged tool, that the service
+renamed the chat, and that the tool result came back to the model.
+
+## What changes in the service
+
+- `Cargo.toml`: the SDK, the host, the plugin crates and `pluginset`; `reqwest` for one-shot calls.
+- `lib.rs::serve`: build the engine and the host after `db::connect`, deploy and start the plugins,
+  spawn the jobs, attach the host to pi, and serve the bridge on its unix socket.
+- `http.rs`: `AppState` gains `plugins: Arc<Host>`; the panel's plugin API, the `/internal` bridge
+  router (socket only) and a nested service per plugin page.
+- `migration/m20261212_000010_create_model_role.rs`: the `model_role` table.
+- `repo.rs`: roles (`main`, `cheap`), `model_role`, `user_groups`; `active_provider` starts from
+  the `main` role.
+- `model_client.rs`: the one-shot client and its audit.
+- `plugin_engine.rs`: the service's implementation of the host's `Engine` and `Objects`.
+- `plugins_api.rs`: `GET/PATCH /api/plugins`, `GET/PUT /api/plugins/{id}/settings`,
+  `GET /api/prompt/preview`, `POST /internal/turn`, `POST /internal/tools/{name}`.
+- `pi.rs`/`container.rs`: the session manifest, the plugin extension list and environment, the
+  bridge socket mount and token, and `main`-role provider selection.
+- `chat_api.rs`: `turn.settled` after a finished turn.
+- `keys.rs`: `Feature::Plugin(id)` and `Module::Plugin(id)` — a plugin's vault door is its id.
+- `providers_api.rs`: `PUT /api/providers/{slug}/roles/{role}` and roles in the provider summary.
+- `access.rs`: the signed-in person lookup moved here, so the host's engine can use it too.
+- `icarus-core`: `Access` and `ProviderRole` for both sides.
+- `panel`: the kit crate, the page crates and the `panel-plugins` set, `Route::Plugins` and
+  `Route::PluginPage`, the Plugins screen, the nav built from `GET /api/plugins`.
+
+## Phases
+
+1. **Host** — registry and validation, migrations, activation, prompt, tools, the bridge, the
+   internal routes. Done.
+2. **Settings, roles, one-shots, panel kit** — done, and `titles` is the first real user.
+3. **Memory** — done as an example: schema, tools, context, event, job, API.
+4. **Personas** — the soul and the group setting are done; a persona *generator* (a model that
+   writes the text) is still the next product.
+5. **MCP and search** — not built. The shape is settled: servers as settings, secrets under the
+   plugin's door, per-person on/off as a user-scoped setting, and a pi extension or a generated
+   `mcp.json` shipped by the plugin.
+
+**Non-goals.** Hot reload of Rust plugins, dynamic libraries, a sandbox for untrusted plugin code,
+a marketplace, a second UI stack, and moving engine features (people, groups, chats, providers)
+into plugins.
+
+## What is deliberately not designed yet
+
+The persona generator (D7) is deferred: when it comes it is a plugin with `Prompt(Soul)`, a
+group-scoped setting and a page, and it will reuse exactly what `personas` does today. Likewise the
+first real MCP plugin, the memory schema at scale (vectors, consolidation) and the title prompt
+itself: this document settles the host, not the products on top of it. Anthropic and Google remain
+unspoken dialects for one-shot calls; pi talks to them, but a plugin's `Model` call refuses with a
+clear error until the translation is worth writing.
+
+## Decision log
+
+| # | Decision |
+|---|---|
+| D1 | The prompt is assembled in Rust by the host, not by a pi extension. |
+| D2 | Tools live in the service; one stock pi extension bridges them over HTTP. |
+| D3 | A plugin page is a Leptos crate in the panel workspace, rendered through a shared panel kit. |
+| D4 | One PostgreSQL schema per plugin, `plugin_<id>`, with foreign keys into the engine allowed. |
+| D5 | The prompt is snapshotted into `session.json` at start and refreshed per run only when its hash changed. |
+| D6 | Providers gain model roles (`main`, `cheap`); `pi.rs` starts from `main`. |
+| D7 | The soul is empty until a persona-generating plugin exists; the prompt is still tool catalog + context + rules. |
+| D8 | Plugin activation is global; group- and person-level choices are scoped *settings*, not activations. |
+| D9 | Migrations run for every compiled plugin, so toggling never leaves a plugin without its schema. |
+| D10 | Strict boundary: AI behaviour is a plugin; providers, chats, folders, people, groups, keys, panel stay engine. |
+| D11 | One-shot model calls go through the `Model` capability; the engine owns the transport and the key. |
+| D12 | Ceremony follows the need: the clock is a plugin, the language rule stays in the engine. |
+| D13 | Plugins are switched on one administrator page inside "AI capabilities", beside per-plugin pages. |
+| D14 | A plugin's pi extension reads its settings as environment variables fixed at session start. |
+| D15 | The bridge talks over a unix socket mounted into the container, with a per-chat token: no published port, no loopback problem. |
+| D16 | Plugin page data lives at `/api/plugins/<id>/data/…`, separate from the engine's own `/api/plugins/<id>` so neither can shadow the other. |
+| D17 | `Call` is owned and cloned per call, so events and jobs can outlive the request that caused them. |

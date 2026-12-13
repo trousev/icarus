@@ -31,6 +31,23 @@ the panel is not a permission.
   header and an `anonymous` fallback. Classify it together with its authentication before
   relying on it.
 
+## Plugins and AI behaviour
+
+AI behaviour is a plugin, not a special case in the service: a Rust crate with a manifest, a
+`Plugin` implementation and declared capabilities, compiled into the installation through
+`rust-rewrite/crates/pluginset`. The host owns the prompt, the tool bridge, model roles, events,
+jobs, migrations and the panel routes. The engine keeps identity, transport, chats, people, groups,
+providers and the panel shell.
+
+- Writing one: `rust-rewrite/docs/writing-plugins.md` — crate skeleton, capabilities, each API,
+  pages, pi extensions, testing, checklist.
+- The design and its decisions (D1–D17): `rust-rewrite/docs/plugins.md`.
+- The examples: `rust-rewrite/crates/plugins/*` (clock, titles, personas, websearch, memory, recall).
+
+Tests that must stay green when the host or a plugin changes: `cargo test -p icarus --test plugins`
+(needs `DATABASE_URL`, or `./script/test`), and `ICARUS_DOCKER_TESTS=1 cargo test -p icarus --test
+pi_bridge` after `./script/pi-image` for the real pi container.
+
 ## Working on the panel
 
 The panel is a wasm bundle (`rust-rewrite/crates/panel`), built into `crates/panel/dist` and
