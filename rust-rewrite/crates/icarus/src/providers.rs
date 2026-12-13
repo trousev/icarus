@@ -34,8 +34,8 @@ pub fn speaks_openai(kind: &str) -> bool {
     )
 }
 
-/// The variable that carries the key of a provider the service describes itself.
-pub const CUSTOM_KEY_ENV: &str = "ICARUS_PROVIDER_KEY";
+/// The thinking efforts a role may ask pi for.
+pub const EFFORTS: [&str; 5] = ["off", "low", "medium", "high", "max"];
 
 /// A name longer than this is a paste, not a name.
 const NAME_LIMIT: usize = 120;
@@ -58,17 +58,23 @@ pub fn pi_id<'a>(kind: &'a str, slug: &'a str) -> &'a str {
     if is_builtin(kind) { kind } else { slug }
 }
 
-/// The variable pi reads the key from.
-pub fn key_env(kind: &str) -> &'static str {
+/// The variable pi reads the key from. A described provider gets a variable of its own: more
+/// than one of them may be connected, each with its own key.
+pub fn key_env(kind: &str, slug: &str) -> String {
     match kind {
-        "openai" => "OPENAI_API_KEY",
-        "anthropic" => "ANTHROPIC_API_KEY",
-        "google" => "GEMINI_API_KEY",
-        "mistral" => "MISTRAL_API_KEY",
-        "openrouter" => "OPENROUTER_API_KEY",
-        "deepseek" => "DEEPSEEK_API_KEY",
-        _ => CUSTOM_KEY_ENV,
+        "openai" => "OPENAI_API_KEY".to_owned(),
+        "anthropic" => "ANTHROPIC_API_KEY".to_owned(),
+        "google" => "GEMINI_API_KEY".to_owned(),
+        "mistral" => "MISTRAL_API_KEY".to_owned(),
+        "openrouter" => "OPENROUTER_API_KEY".to_owned(),
+        "deepseek" => "DEEPSEEK_API_KEY".to_owned(),
+        _ => format!("ICARUS_PROVIDER_{}_KEY", slug.to_ascii_uppercase()),
     }
+}
+
+/// Whether the panel may ask for this thinking effort.
+pub fn is_effort(effort: &str) -> bool {
+    EFFORTS.contains(&effort)
 }
 
 /// The API address must be absolute: without a host the provider is useless.
@@ -255,7 +261,10 @@ mod tests {
     fn builtin_providers_keep_pis_names() {
         assert_eq!(pi_id("openai", "apiopenaicomv1"), "openai");
         assert_eq!(pi_id("custom", "apiexamplecomv1"), "apiexamplecomv1");
-        assert_eq!(key_env("openai"), "OPENAI_API_KEY");
-        assert_eq!(key_env("custom"), CUSTOM_KEY_ENV);
+        assert_eq!(key_env("openai", "apiopenaicomv1"), "OPENAI_API_KEY");
+        assert_eq!(
+            key_env("custom", "apiexamplecomv1"),
+            "ICARUS_PROVIDER_APIEXAMPLECOMV1_KEY"
+        );
     }
 }

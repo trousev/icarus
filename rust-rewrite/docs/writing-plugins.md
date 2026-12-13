@@ -271,7 +271,8 @@ let title = model
     .await?;
 ```
 
-`Role::Cheap` is the short model; a missing `cheap` role falls back to `main`. The engine owns the
+`Role::Cheap` is the short model, configured with its own thinking effort; a missing `cheap` role
+falls back to `main`. The engine owns the
 transport and the key, and the read is journaled with your plugin id as the module. Only the
 OpenAI-shaped dialects are spoken; `anthropic`/`google` answer with a clear error for now.
 

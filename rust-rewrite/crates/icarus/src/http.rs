@@ -96,15 +96,9 @@ fn api(state: AppState) -> Router {
             "/api/providers/{slug}",
             patch(providers_api::update).delete(providers_api::delete),
         )
-        .route(
-            "/api/providers/{slug}/activate",
-            post(providers_api::activate),
-        )
         .route("/api/providers/models", post(providers_api::models))
-        .route(
-            "/api/providers/{slug}/roles/{role}",
-            put(providers_api::set_role),
-        )
+        .route("/api/providers/roles", get(providers_api::roles))
+        .route("/api/providers/roles/{role}", put(providers_api::set_role))
         .route(
             "/api/profile",
             get(profile_api::get).patch(profile_api::update),

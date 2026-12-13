@@ -195,14 +195,6 @@ pub struct Profile {
     pub impersonating: Option<Impersonation>,
 }
 
-/// One model role of a provider: a role is a property of the provider+model pair.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProviderRole {
-    /// `main` or `cheap`.
-    pub role: String,
-    pub model: String,
-}
-
 /// An AI provider the panel manages: the address pi may talk to and the models it may use.
 /// The key never leaves the service — only its last four characters do.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -217,12 +209,21 @@ pub struct ProviderSummary {
     pub models: Vec<String>,
     /// The last four characters of the stored key; `None` when the provider has no key.
     pub key_hint: Option<String>,
-    /// pi talks to this provider now.
-    pub active: bool,
-    /// The roles this provider serves, with the model of each (`main`, `cheap`).
-    pub roles: Vec<ProviderRole>,
-    /// The model pi uses from this provider; only for the active one.
+}
+
+/// One model role of the installation: the provider, the model and the thinking effort.
+/// `main` is what pi talks to; `cheap` is what one-shot calls use.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRoleSummary {
+    /// `main` or `cheap`.
+    pub role: String,
+    /// `None` while the role is not configured.
+    pub provider_slug: Option<String>,
+    /// `None` while the role is not configured.
     pub model: Option<String>,
+    /// `off`, `low`, `medium`, `high` or `max`.
+    pub effort: String,
 }
 
 #[cfg(test)]

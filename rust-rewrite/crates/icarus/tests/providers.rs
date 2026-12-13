@@ -54,6 +54,12 @@ async fn providers(state: AppState) -> Vec<Value> {
     body(response).await.as_array().unwrap().clone()
 }
 
+async fn roles(state: AppState) -> Vec<Value> {
+    let response = call(state, "GET", "/api/providers/roles", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    body(response).await.as_array().unwrap().clone()
+}
+
 fn new_provider(url: &str, key: &str) -> Value {
     json!({
         "kind": "openai",
@@ -65,7 +71,7 @@ fn new_provider(url: &str, key: &str) -> Value {
 }
 
 #[sqlx::test(migrations = false)]
-async fn the_fixture_provider_is_visible_and_active(pool: sqlx::PgPool) {
+async fn the_fixture_provider_and_its_default_role_are_visible(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     let list = providers(fixture.state.clone()).await;
     assert_eq!(list.len(), 1);
@@ -74,8 +80,25 @@ async fn the_fixture_provider_is_visible_and_active(pool: sqlx::PgPool) {
     assert_eq!(list[0]["url"], "https://api.deepseek.com");
     assert_eq!(list[0]["models"], json!(["deepseek-flash"]));
     assert_eq!(list[0]["keyHint"], "test");
-    assert_eq!(list[0]["active"], true);
-    assert_eq!(list[0]["model"], "deepseek-flash");
+
+    let roles = roles(fixture.state.clone()).await;
+    assert_eq!(
+        json!(roles),
+        json!([
+            {
+                "role": "main",
+                "providerSlug": "apideepseekcom",
+                "model": "deepseek-flash",
+                "effort": "off",
+            },
+            {
+                "role": "cheap",
+                "providerSlug": null,
+                "model": null,
+                "effort": "off",
+            },
+        ])
+    );
 }
 
 #[sqlx::test(migrations = false)]
@@ -92,10 +115,6 @@ async fn an_admin_adds_a_provider_with_its_key(pool: sqlx::PgPool) {
     let created = body(response).await;
     assert_eq!(created["slug"], "apiopenaicomv1");
     assert_eq!(created["keyHint"], "1234");
-    assert_eq!(
-        created["active"], false,
-        "the fixture provider is still the one pi uses"
-    );
 
     let list = providers(fixture.state.clone()).await;
     assert_eq!(list.len(), 2);
@@ -204,7 +223,7 @@ async fn editing_keeps_the_slug_and_rotates_the_key(pool: sqlx::PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
-async fn activating_switches_pi_to_the_provider(pool: sqlx::PgPool) {
+async fn a_role_is_chosen_independently_of_the_provider(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     call(
         fixture.state.clone(),
@@ -216,30 +235,118 @@ async fn activating_switches_pi_to_the_provider(pool: sqlx::PgPool) {
 
     let response = call(
         fixture.state.clone(),
-        "POST",
-        "/api/providers/apiopenaicomv1/activate",
-        None,
+        "PUT",
+        "/api/providers/roles/main",
+        Some(json!({
+            "providerSlug": "apiopenaicomv1",
+            "model": "o3",
+            "effort": "high",
+        })),
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let active = body(response).await;
-    assert_eq!(active["active"], true);
-    assert_eq!(active["model"], "gpt-4o");
+    let roles = body(response).await;
+    assert_eq!(
+        roles[0],
+        json!({
+            "role": "main",
+            "providerSlug": "apiopenaicomv1",
+            "model": "o3",
+            "effort": "high",
+        })
+    );
 
-    let chosen = repo::active_provider(&fixture.db).await.unwrap().unwrap();
-    assert_eq!(chosen.provider.slug, "apiopenaicomv1");
-    assert_eq!(chosen.model, "gpt-4o");
-
-    let list = providers(fixture.state.clone()).await;
-    let seeded = list
-        .iter()
-        .find(|provider| provider["slug"] == "apideepseekcom")
+    let chosen = repo::model_role(&fixture.db, repo::MAIN_ROLE)
+        .await
+        .unwrap()
         .unwrap();
-    assert_eq!(seeded["active"], false);
+    assert_eq!(chosen.provider.slug, "apiopenaicomv1");
+    assert_eq!(chosen.model, "o3");
+    assert_eq!(chosen.effort, "high");
+
+    // The other role is untouched, and the provider itself has no "active" state.
+    assert_eq!(roles[1]["role"], "cheap");
+    assert_eq!(roles[1]["providerSlug"], Value::Null);
 }
 
 #[sqlx::test(migrations = false)]
-async fn deleting_forgets_the_key_and_the_setting(pool: sqlx::PgPool) {
+async fn a_role_can_be_changed_and_cleared(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    call(
+        fixture.state.clone(),
+        "POST",
+        "/api/providers",
+        Some(new_provider("https://api.openai.com/v1", "sk-openai-1234")),
+    )
+    .await;
+
+    let cheap = || {
+        call(
+            fixture.state.clone(),
+            "PUT",
+            "/api/providers/roles/cheap",
+            Some(json!({
+                "providerSlug": "apiopenaicomv1",
+                "model": "gpt-4o",
+                "effort": "low",
+            })),
+        )
+    };
+    assert_eq!(cheap().await.status(), StatusCode::OK);
+
+    let cleared = call(
+        fixture.state.clone(),
+        "PUT",
+        "/api/providers/roles/cheap",
+        Some(json!({"providerSlug": "", "model": "", "effort": "off"})),
+    )
+    .await;
+    assert_eq!(cleared.status(), StatusCode::OK);
+    let roles = body(cleared).await;
+    assert_eq!(roles[1]["providerSlug"], Value::Null);
+    assert_eq!(roles[1]["model"], Value::Null);
+    assert_eq!(roles[1]["effort"], "off");
+    assert!(
+        repo::model_role(&fixture.db, repo::CHEAP_ROLE)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_role_choice_is_validated(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    for (body, status, why) in [
+        (
+            json!({"providerSlug": "apideepseekcom", "model": "deepseek-flash", "effort": "huge"}),
+            StatusCode::BAD_REQUEST,
+            "an unknown effort",
+        ),
+        (
+            json!({"providerSlug": "nowhere", "model": "deepseek-flash", "effort": "off"}),
+            StatusCode::NOT_FOUND,
+            "an unknown provider",
+        ),
+        (
+            json!({"providerSlug": "apideepseekcom", "model": "not-on-the-list", "effort": "off"}),
+            StatusCode::BAD_REQUEST,
+            "a model the provider does not offer",
+        ),
+    ] {
+        let response = call(
+            fixture.state.clone(),
+            "PUT",
+            "/api/providers/roles/main",
+            Some(body),
+        )
+        .await;
+        assert_eq!(response.status(), status, "should reject {why}");
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn deleting_forgets_the_key_and_the_role(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     call(
         fixture.state.clone(),
@@ -250,9 +357,13 @@ async fn deleting_forgets_the_key_and_the_setting(pool: sqlx::PgPool) {
     .await;
     call(
         fixture.state.clone(),
-        "POST",
-        "/api/providers/apiopenaicomv1/activate",
-        None,
+        "PUT",
+        "/api/providers/roles/main",
+        Some(json!({
+            "providerSlug": "apiopenaicomv1",
+            "model": "gpt-4o",
+            "effort": "off",
+        })),
     )
     .await;
 
@@ -268,12 +379,12 @@ async fn deleting_forgets_the_key_and_the_setting(pool: sqlx::PgPool) {
     let list = providers(fixture.state.clone()).await;
     assert_eq!(list.len(), 1);
     assert_eq!(list[0]["slug"], "apideepseekcom");
-    assert_eq!(
-        repo::setting_text(&fixture.db, repo::AI_PROVIDER_KEY)
+    assert!(
+        repo::model_role(&fixture.db, repo::MAIN_ROLE)
             .await
-            .unwrap(),
-        None,
-        "a setting that names a deleted provider must not survive"
+            .unwrap()
+            .is_none(),
+        "the role goes with the provider"
     );
     assert!(
         !fixture

@@ -122,9 +122,15 @@ async fn mock_provider(fixture: &Fixture, mock: &MockModel) -> String {
     let provider = fixture
         .add_provider("custom", "Mock", &mock.url, &["mock-model"])
         .await;
-    repo::set_model_role(&fixture.db, repo::CHEAP_ROLE, &provider.slug, "mock-model")
-        .await
-        .unwrap();
+    repo::set_model_role(
+        &fixture.db,
+        repo::CHEAP_ROLE,
+        &provider.slug,
+        "mock-model",
+        "off",
+    )
+    .await
+    .unwrap();
     provider.slug
 }
 
@@ -700,7 +706,10 @@ async fn settings_resolve_user_then_group_then_install(pool: sqlx::PgPool) {
 async fn a_title_is_refined_by_the_cheap_model(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     let mock = mock_model("Deploying the app").await;
-    mock_provider(&fixture, &mock).await;
+    let slug = mock_provider(&fixture, &mock).await;
+    repo::set_model_role(&fixture.db, repo::CHEAP_ROLE, &slug, "mock-model", "low")
+        .await
+        .unwrap();
     fixture.enable("titles").await;
 
     let chat = new_chat(&fixture).await;
@@ -733,6 +742,10 @@ async fn a_title_is_refined_by_the_cheap_model(pool: sqlx::PgPool) {
     let requests = mock.requests();
     assert_eq!(requests.len(), 1, "{requests:?}");
     assert_eq!(requests[0]["model"], "mock-model");
+    assert_eq!(
+        requests[0]["reasoning_effort"], "low",
+        "the cheap role's effort reaches the provider"
+    );
     let system = requests[0]["messages"][0]["content"].as_str().unwrap();
     assert!(system.contains("title"), "{system}");
     assert_eq!(
