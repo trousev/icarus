@@ -5,19 +5,39 @@ name: Dependabot auto-merge
 on: pull_request_target
 
 # pull_request_target, not pull_request: a run triggered by a Dependabot PR gets a
-# read-only GITHUB_TOKEN, and arming auto-merge needs pull-requests: write. Nothing of
-# the PR is checked out here, so the write token only ever touches the pull request.
-permissions:
-  contents: write
-  pull-requests: write
+# read-only GITHUB_TOKEN, and arming auto-merge needs a write one. Nothing of the PR is
+# checked out here, so that token only ever touches the pull request.
+# GitHub blocks the event in public repositories unless an Actions policy allows it, so
+# the repository carries one for this file.
+permissions: {}
 
 jobs:
-  automerge:
+  # A run with no jobs is reported as "No jobs were run" and mailed, so something has to
+  # start on every pull request. This job only evaluates the event, holds no token
+  # permissions and hands the answer to the job below.
+  check:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    if: >-
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.repository == 'trousev/icarus'
+    outputs:
+      dependabot: ${{ steps.check.outputs.dependabot }}
+    steps:
+      - id: check
+        if: >-
+          github.event.pull_request.user.login == 'dependabot[bot]' &&
+          github.repository == 'trousev/icarus'
+        run: echo "dependabot=true" >> "$GITHUB_OUTPUT"
+
+  automerge:
+    # Permissions cannot be granted conditionally inside a job, but a job that does not
+    # run has no token at all: the write token exists only for the runs `check` let
+    # through, never for a pull request opened by someone else.
+    needs: check
+    if: needs.check.outputs.dependabot == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
       - name: Enable auto-merge
         run: gh pr merge --auto --merge "$PR_URL"
