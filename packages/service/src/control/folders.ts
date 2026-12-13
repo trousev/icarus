@@ -81,6 +81,7 @@ export async function handleFoldersApi(
       json(res, error.status, errorBody(error.message));
       return;
     }
-    json(res, 400, errorBody(error instanceof Error ? error.message : String(error)));
+    console.error('Unexpected error in folders API', error);
+    json(res, 500, errorBody('внутренняя ошибка сервера'));
   }
 }
