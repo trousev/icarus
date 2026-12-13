@@ -8,7 +8,8 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
 };
-use icarus_core::{ModelRoleSummary, ProviderModel, ProviderSummary};
+use icarus_core::{Access, ModelRoleSummary, ProviderModel, ProviderSummary};
+use icarus_plugin_api::Event;
 use serde::Deserialize;
 
 use crate::{
@@ -315,9 +316,33 @@ pub async fn set_role(
             required.as_str()
         )));
     }
+    let before = repo::model_role(&state.db, &role)
+        .await
+        .map_err(ApiError::db)?;
+    let changed = before
+        .as_ref()
+        .map(|current| (current.provider.slug.as_str(), current.model.as_str()))
+        != Some((provider.slug.as_str(), model.as_str()));
     repo::set_model_role(&state.db, &role, &provider.slug, &model, &effort)
         .await
         .map_err(ApiError::db)?;
+    if changed
+        && let Err(error) = state
+            .plugins
+            .emit(
+                &Event::ModelRoleChanged {
+                    role: role.clone(),
+                    provider: provider.slug.clone(),
+                    model: model.clone(),
+                },
+                None,
+                Access::Admin,
+                None,
+            )
+            .await
+    {
+        tracing::error!(%error, "dispatching model_role.changed");
+    }
     Ok(Json(role_view(&state).await?))
 }
 

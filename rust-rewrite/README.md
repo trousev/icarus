@@ -29,7 +29,7 @@ Versions are pinned in `Cargo.toml` — the service and the panel have one each;
 Every AI mechanic is a plugin: a Rust crate with a manifest and a small trait, compiled into the
 installation through `crates/pluginset`, switched by the administrator in the panel, and deployed
 with its own PostgreSQL schema. The host owns the prompt, the tool bridge, the roles, the events,
-the jobs and the page routes; a plugin declares what it needs and the host refuses the rest.
+the background jobs with their Maintenance screen, and the page routes; a plugin declares what it needs and the host refuses the rest.
 `docs/plugins.md` is the design and the map of what exists, `docs/writing-plugins.md` is the guide
 for writing one, and `crates/plugins/*` are the six example plugins they describe.
 
@@ -160,12 +160,14 @@ managed in the panel under *AI capabilities → Providers*. Every connected prov
 chosen for it reaches pi; the provider list has no "in use" flag.
 
 **Model roles** are chosen separately, below the providers: `main` (the default model that answers
-in a chat), `cheap` (the model behind one-shot calls: titles, extraction, classification),
+in a chat), `cheap` (the model behind one-shot calls: titles, classification),
 `embedding` (the model that turns text into vectors for memory and search) and `transcription` (the
-model that turns voice messages into text). Nothing calls the last two yet. A role is a provider,
+model that turns voice messages into text). The memory plugin uses the embedding role; nothing calls
+transcription yet. A role is a provider,
 one of its models and a thinking effort (`off`, `low`, `medium`, `high`, `max`). pi starts a
 container with `--provider`, `--model` and `--thinking` from the `main` role; plugins ask for the
-`cheap` role through the `Model` capability and the service sends its effort as `reasoning_effort`.
+`cheap` role through the `Model` capability and the service sends its effort as `reasoning_effort`;
+`embed` goes to the `embedding` role's `/embeddings` endpoint with the same provider key and audit.
 A missing `cheap` role falls back to `main`. A fresh installation has no providers, and a chat
 answers `503` until an administrator adds one and chooses a default model.
 

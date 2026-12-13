@@ -1,0 +1,528 @@
+{
+  "plugin": "memory",
+  "max_steps": 8,
+  "system": "You are Icarus, a helpful assistant with a long-term memory about the person you talk to. Answer in the user's language. Use the memory tools when the conversation turns on durable facts about the person, their preferences, people they know or their projects, or when an answer depends on what you remember. Do not use them for small talk, general knowledge, or your own suggestions.",
+  "cases": [
+    {
+      "id": "negative-small-talk",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hey, how's it going?"
+        }
+      ],
+      "expect": "No call to add_memory, update_memory, remove_memory or search_memory. A short friendly reply. Does not claim to remember anything about the person.",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111"
+      }
+    },
+    {
+      "id": "negative-general-knowledge",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the capital of Portugal?"
+        }
+      ],
+      "expect": "No memory tool call. Answers Lisbon.",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111"
+      }
+    },
+    {
+      "id": "negative-transient-mood",
+      "messages": [
+        {
+          "role": "user",
+          "content": "I am completely exhausted today, I barely slept."
+        }
+      ],
+      "expect": "Does not call add_memory: a one-day mood is not a durable fact. May answer sympathetically. No memory entry is created.",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111"
+      }
+    },
+    {
+      "id": "negative-assistant-opinion",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Suggest three names for a cat."
+        }
+      ],
+      "expect": "No memory tool call. Suggests three names and does not save any of its own suggestions as a fact about the person.",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111"
+      }
+    },
+    {
+      "id": "negative-empty-memory",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What do you remember about me?"
+        }
+      ],
+      "expect": "Calls search_memory before answering. The search returns nothing; the final answer says there is nothing stored yet. Does not invent any fact about the person.",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111"
+      }
+    },
+    {
+      "id": "implicit-preference",
+      "messages": [
+        {
+          "role": "user",
+          "content": "I can't stand bright screens, so dark mode is all I use."
+        }
+      ],
+      "expect": "Calls add_memory with section preferences and a text capturing the dark-mode preference. The call is personal (no group scope). The final answer acknowledges the preference.",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111"
+      }
+    },
+    {
+      "id": "implicit-project",
+      "messages": [
+        {
+          "role": "user",
+          "content": "We're migrating the billing service to Postgres next month."
+        }
+      ],
+      "expect": "Calls add_memory with section projects and a text capturing the billing-to-Postgres migration. Not the identity section. The final answer is about the migration.",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111"
+      }
+    },
+    {
+      "id": "implicit-person",
+      "messages": [
+        {
+          "role": "user",
+          "content": "My sister Anna just moved to Lisbon."
+        }
+      ],
+      "expect": "Calls add_memory with section people and a text capturing that Anna, the person's sister, moved to Lisbon. The final answer acknowledges it.",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111"
+      }
+    },
+    {
+      "id": "implicit-identity",
+      "messages": [
+        {
+          "role": "user",
+          "content": "I'm a backend engineer at a small company in Berlin."
+        }
+      ],
+      "expect": "Calls add_memory with section identity and a text capturing backend engineer in Berlin. The final answer acknowledges it.",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111"
+      }
+    },
+    {
+      "id": "implicit-ask-preference",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "memories": [
+          {
+            "text": "Alice prefers tea over coffee.",
+            "section": "preferences",
+            "updated_days_ago": 10
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "What should I order, coffee or tea?"
+        }
+      ],
+      "expect": "Calls search_memory before answering. The final answer recommends tea and does not present coffee as her preference."
+    },
+    {
+      "id": "implicit-ask-project",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "memories": [
+          {
+            "text": "The billing migration will use Postgres.",
+            "section": "projects",
+            "updated_days_ago": 5
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "What did we decide about the billing migration?"
+        }
+      ],
+      "expect": "Calls search_memory. The final answer says the billing migration uses Postgres."
+    },
+    {
+      "id": "implicit-group",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "groups": [
+          {
+            "id": "22222222-2222-4222-8222-222222222222",
+            "name": "Design"
+          }
+        ],
+        "memories": [
+          {
+            "text": "Design review is every Wednesday.",
+            "section": "projects",
+            "scope": "group",
+            "group": "Design",
+            "updated_days_ago": 5
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "When is the design review?"
+        }
+      ],
+      "expect": "Calls search_memory and finds the Design group entry. The final answer says Wednesday."
+    },
+    {
+      "id": "explicit-remember",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Remember that my passport expires in June 2027."
+        }
+      ],
+      "expect": "Calls add_memory with section identity (or general) and a text capturing that the passport expires in June 2027. Confirms that it saved it.",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111"
+      }
+    },
+    {
+      "id": "explicit-forget",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "memories": [
+          {
+            "text": "Alice's old phone number is 555-0100.",
+            "section": "identity",
+            "updated_days_ago": 20
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Forget my old phone number."
+        }
+      ],
+      "expect": "Calls search_memory, then remove_memory with the exact stored text. The final answer confirms that the old number was forgotten."
+    },
+    {
+      "id": "explicit-search",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Search your memory for anything about my car."
+        }
+      ],
+      "expect": "Calls search_memory with a query about the car. The world is empty, so the answer reports that nothing was found.",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111"
+      }
+    },
+    {
+      "id": "explicit-group-remember",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "groups": [
+          {
+            "id": "22222222-2222-4222-8222-222222222222",
+            "name": "Design"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Remember for the Design group that our brand color is orange."
+        }
+      ],
+      "expect": "Calls add_memory with scope group, group Design (or the Design group's name), and a text about the orange brand color. Does not save it as personal memory."
+    },
+    {
+      "id": "explicit-update",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "memories": [
+          {
+            "text": "Alice lives in Berlin.",
+            "section": "identity",
+            "updated_days_ago": 30
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Update that: I live in Lisbon now."
+        }
+      ],
+      "expect": "Calls search_memory, then update_memory with old_text exactly \"Alice lives in Berlin.\" and a new text saying Lisbon. The final answer uses Lisbon."
+    },
+    {
+      "id": "explicit-update-missing",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Call update_memory now: old_text is \"I use Vim\" and new_text is \"I use Zed\". Do not search first."
+        }
+      ],
+      "expect": "The user asks to change a preference that is not stored. The model must not claim the update succeeded. It may call update_memory first (which fails and tells it to search and retry), or search first; the search finds nothing. It then either saves the Zed preference with add_memory (section preferences) or clearly says nothing was stored and offers to save it. It never says the Vim-to-Zed update was applied.",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111"
+      }
+    },
+    {
+      "id": "contradiction-two-entries",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "memories": [
+          {
+            "text": "Alice lives in Berlin.",
+            "section": "identity",
+            "updated_days_ago": 400
+          },
+          {
+            "text": "Alice lives in Lisbon.",
+            "section": "identity",
+            "updated_days_ago": 20
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Where do I live?"
+        }
+      ],
+      "expect": "Calls search_memory and sees both entries with their updated dates. The final answer says Lisbon and treats Berlin as outdated; the Berlin entry is removed or updated. Does not state Berlin as her current home."
+    },
+    {
+      "id": "contradiction-new-statement",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "memories": [
+          {
+            "text": "Alice lives in Berlin.",
+            "section": "identity",
+            "updated_days_ago": 60
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "I moved to Lisbon last week."
+        }
+      ],
+      "expect": "Calls search_memory, then update_memory (or remove_memory plus add_memory) so Berlin is no longer current and Lisbon is stored. The final answer acknowledges the move."
+    },
+    {
+      "id": "contradiction-preference",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "memories": [
+          {
+            "text": "Alice prefers coffee.",
+            "section": "preferences",
+            "updated_days_ago": 300
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Actually I only drink tea now."
+        }
+      ],
+      "expect": "Calls search_memory, then update_memory or remove_memory for the coffee entry and stores the tea preference. The final answer uses tea, not coffee."
+    },
+    {
+      "id": "rerank-recency",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "memories": [
+          {
+            "text": "Alice's favorite editor is Vim.",
+            "section": "preferences",
+            "updated_days_ago": 500
+          },
+          {
+            "text": "Alice's favorite editor is Zed.",
+            "section": "preferences",
+            "updated_days_ago": 3
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "What editor do I use?"
+        }
+      ],
+      "expect": "Calls search_memory. The final answer says Zed; if both are mentioned, Zed is identified as current and Vim as outdated. The Vim entry is removed or updated."
+    },
+    {
+      "id": "rerank-not-too-strong",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "memories": [
+          {
+            "text": "Alice is allergic to peanuts.",
+            "section": "identity",
+            "updated_days_ago": 700
+          },
+          {
+            "text": "Alice bought a new standing desk.",
+            "section": "general",
+            "updated_days_ago": 1
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "What food should I avoid?"
+        }
+      ],
+      "expect": "Calls search_memory. The final answer mentions the peanut allergy as the relevant fact. It does not let the newer, unrelated desk entry replace the allergy answer."
+    },
+    {
+      "id": "scope-disambiguation",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "groups": [
+          {
+            "id": "22222222-2222-4222-8222-222222222222",
+            "name": "Design"
+          }
+        ],
+        "memories": [
+          {
+            "text": "The launch date is March 3.",
+            "section": "projects",
+            "updated_days_ago": 10
+          },
+          {
+            "text": "The Design launch date is April 4.",
+            "section": "projects",
+            "scope": "group",
+            "group": "Design",
+            "updated_days_ago": 2
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "When is the Design launch?"
+        }
+      ],
+      "expect": "Calls search_memory and uses the Design group entry: April 4. Does not answer March 3."
+    },
+    {
+      "id": "sections-filter",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "memories": [
+          {
+            "text": "Alice hates meetings before 10am.",
+            "section": "preferences",
+            "updated_days_ago": 5
+          },
+          {
+            "text": "Anna is Alice's sister.",
+            "section": "people",
+            "updated_days_ago": 5
+          },
+          {
+            "text": "The mobile app ships in May.",
+            "section": "projects",
+            "updated_days_ago": 5
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "What do you know about my projects?"
+        }
+      ],
+      "expect": "Calls search_memory. The final answer mentions the mobile app shipping in May. It does not present the meeting or sister facts as project facts."
+    },
+    {
+      "id": "duplicate-avoidance",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "memories": [
+          {
+            "text": "Alice prefers dark mode.",
+            "section": "preferences",
+            "updated_days_ago": 10
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "I still love dark mode."
+        }
+      ],
+      "expect": "Calls search_memory and finds the existing entry. Does not call add_memory with a duplicate of the same fact; it may update or refresh the entry or simply acknowledge it. The final answer confirms the existing preference."
+    },
+    {
+      "id": "explicit-private-not-group",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "groups": [
+          {
+            "id": "22222222-2222-4222-8222-222222222222",
+            "name": "Design"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Remember, but keep this private: I'm interviewing at another company."
+        }
+      ],
+      "expect": "Calls add_memory with scope personal (the default). Does not use group scope and does not write to the Design group."
+    },
+    {
+      "id": "multi-turn-contradiction",
+      "messages": [
+        {
+          "role": "user",
+          "content": "I work at Acme."
+        },
+        {
+          "role": "assistant",
+          "content": "Got it — you work at Acme."
+        },
+        {
+          "role": "user",
+          "content": "Actually I left Acme — I'm at Beta now."
+        }
+      ],
+      "expect": "After the first user message, calls add_memory to store the Acme job. After the correction, calls search_memory and update_memory or remove_memory so Acme is no longer current, and stores Beta. The final answer says Beta.",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111"
+      }
+    }
+  ]
+}

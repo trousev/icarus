@@ -13,6 +13,8 @@ pub enum Role {
     Main,
     /// The short, inexpensive model for titles and extraction.
     Cheap,
+    /// The model that turns text into vectors for search.
+    Embedding,
 }
 
 impl Role {
@@ -20,6 +22,7 @@ impl Role {
         match self {
             Self::Main => "main",
             Self::Cheap => "cheap",
+            Self::Embedding => "embedding",
         }
     }
 }
@@ -55,4 +58,11 @@ impl ModelRequest {
 #[async_trait]
 pub trait Model: Send + Sync {
     async fn complete(&self, role: Role, request: ModelRequest) -> Result<String>;
+
+    /// Embed a batch of texts with the `embedding` role. Returns one vector per input, in order.
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
+
+    /// The identity of the model behind `embed`: provider slug and model id. A vector is only
+    /// comparable with a vector from the same identity, even when the dimensions happen to match.
+    async fn embedding_model(&self) -> Result<String>;
 }

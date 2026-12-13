@@ -16,7 +16,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 icarus-core = { path = "../icarus-core" }
 icarus-plugin-api = { path = "../icarus-plugin-api" }
 icarus-pluginset = { path = "../pluginset" }
-pglite-rs = "0.2.7"
+pglite-rs = { version = "0.2.7", features = ["pgvector"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 sea-orm = { version = "2.0.4", default-features = false, features = ["runtime-tokio", "sqlx-postgres", "with-chrono", "with-json", "with-uuid"] }
 serde = { version = "1", features = ["derive"] }

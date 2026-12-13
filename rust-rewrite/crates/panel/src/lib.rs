@@ -5,6 +5,7 @@ mod chat;
 mod format;
 mod i18n;
 mod logo;
+mod maintenance;
 mod markdown;
 mod plugins;
 mod providers;

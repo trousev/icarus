@@ -138,6 +138,14 @@ impl Engine for Service {
         self.model.complete(plugin, role, request).await
     }
 
+    async fn embed(&self, plugin: &'static str, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+        self.model.embed(plugin, texts).await
+    }
+
+    async fn embedding_model(&self, plugin: &'static str) -> anyhow::Result<String> {
+        self.model.embedding_model(plugin).await
+    }
+
     fn data_dir(&self) -> PathBuf {
         self.config.data_dir.clone()
     }

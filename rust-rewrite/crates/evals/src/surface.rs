@@ -16,7 +16,7 @@ use icarus_plugin_api::{
 use serde_json::{Map, Value, json};
 
 use crate::{
-    dataset::Case,
+    dataset::{Case, SeedMemory},
     extension::{ExtensionRunner, RegisteredTool},
     world::World,
 };
@@ -274,7 +274,31 @@ impl Surface {
         }
     }
 
-    fn settings_for(&self, case: &Case) -> anyhow::Result<Settings> {
+    /// Seed the case's memories through the plugin's own `add_memory`, so they get vectors.
+    pub async fn seed(
+        &self,
+        world: &World,
+        memories: &[SeedMemory],
+        settings: &Settings,
+    ) -> anyhow::Result<()> {
+        for seed in memories {
+            let args = json!({
+                "text": seed.text,
+                "section": seed.section,
+                "scope": seed.scope.clone().unwrap_or_else(|| "personal".to_owned()),
+                "group": seed.group,
+            });
+            let (text, is_error) = self
+                .call_tool("add_memory", &args.to_string(), settings, world)
+                .await?;
+            if is_error {
+                bail!("seeding {:?} failed: {text}", seed.text);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn settings_for(&self, case: &Case) -> anyhow::Result<Settings> {
         let declared = self.plugin.settings();
         for key in case.settings.keys() {
             if !declared.iter().any(|def| def.key == key) {

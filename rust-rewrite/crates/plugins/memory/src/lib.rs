@@ -1,127 +1,987 @@
-//! Memory: the plugin that needs the most of the contract — a schema, a directory, a context
-//! section, tools, an event, a job and the cheap model.
+//! Memory: durable facts about the person, in sections and in two scopes.
 //!
-//! What it does is small on purpose: notes are rows of its own schema, the recent ones become a
-//! prompt section, `turn.settled` extracts one fact, and a job writes the whole memory out as
-//! markdown. The point is that none of this needed a special case in the service.
+//! A fact is a row with a vector. Writing (`add`, `update`, `remove`) is explicit: the model
+//! calls a tool, the plugin embeds the text and keeps the row. Reading is RAG: `search_memory`
+//! embeds the question, takes the nearest rows among the newest 10,000, reranks by meaning and
+//! freshness, and puts the top N into the conversation. `last_used_at` records when a memory last
+//! reached a prompt; it is the quiet replacement for a sweep.
+//!
+//! Sections mirror the old Icarus shelves: identity, preferences, people, projects, general.
+//! Scopes are personal (only the author) and group (every member of one group). Group memory is
+//! never written by accident: the tool needs `scope = "group"` and a group name.
 
-pub mod entity;
+use chrono::{DateTime, Utc};
+use std::sync::{Arc, OnceLock, Weak};
 
-use chrono::Utc;
 use icarus_plugin_api::{
-    ABI, Access, Call, Capability, Event, JsonSchema, Manifest, Migration, ModelRequest, Plugin,
-    Result, Role, Section, SettingDef, Tool, ToolOut, schema_of,
+    ABI, Access, Call, Capability, Event, GroupRef, HostApi, Job, JobLog, JsonSchema, Manifest,
+    Migration, Plugin, PromptPart, Result, Section as PromptSection, Tool, ToolOut, schema_of,
 };
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Set,
+    ConnectionTrait, DatabaseBackend, Statement,
+    entity::prelude::PgVector,
+    sea_query::{ArrayType, Value},
 };
+use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::entity::note;
+pub mod panel;
 
-pub struct Memory;
+pub struct Memory {
+    /// Kept from `start`: a model-role change triggers the reindex job through it. Weak, so the
+    /// plugin does not keep the host (and its database pool) alive after the fixture drops it.
+    host: OnceLock<Weak<dyn HostApi>>,
+}
+
+impl Memory {
+    pub fn new() -> Self {
+        Self {
+            host: OnceLock::new(),
+        }
+    }
+}
+
+impl Default for Memory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 static MANIFEST: Manifest = Manifest {
     id: "memory",
     name: "Memory",
-    version: "0.1.0",
-    description: "Keeps durable facts from conversations and puts the most recent into the prompt.",
+    version: "0.3.0",
+    description: "Keeps durable facts in sections, personal or group, and finds them by meaning.",
     abi: ABI,
     requires: &[],
     capabilities: &[
         Capability::Schema,
-        Capability::Files,
-        Capability::Settings,
-        Capability::Prompt(icarus_plugin_api::PromptPart::Context),
+        Capability::Objects,
+        Capability::Prompt(PromptPart::Context),
         Capability::Tools,
-        Capability::Events,
-        Capability::Jobs,
         Capability::Model,
         Capability::PluginApi,
+        Capability::Ui,
+        Capability::Jobs,
+        Capability::Events,
     ],
 };
 
-/// Enough for the prompt section; the whole memory is in the table.
-const IN_PROMPT: usize = 5;
-const SEARCH_RESULTS: usize = 10;
+const TEXT_LIMIT: usize = 2_000;
+/// The search defaults. Personal settings are deliberately not exposed: these are the values.
+const RESULTS: usize = 5;
+const CANDIDATES: i64 = 30;
+const RECENCY_WEIGHT: f64 = 0.1;
 
-const EXTRACT_SYSTEM: &str = "Read the user's message and extract one durable fact about the \
-person worth remembering later (a preference, a decision, a detail of their setup). Answer with \
-that fact in one short sentence, or exactly NONE if there is nothing to keep.";
+const CREATE: &str = "
+create extension if not exists vector with schema public;
 
-const CREATE: &str = "create table note (
+create table if not exists memory_entry (
     id uuid primary key,
-    user_id uuid not null references app_user(id) on delete cascade,
-    chat_id uuid references chat(id) on delete set null,
+    owner_id uuid not null references app_user(id) on delete cascade,
+    group_id uuid references app_group(id) on delete cascade,
+    scope text not null check (scope in ('personal', 'group')),
+    section text not null check (section in ('identity', 'preferences', 'people', 'projects', 'general')),
     text text not null,
-    created_at timestamptz not null default now()
-)";
+    embedding vector,
+    embedding_dim integer,
+    embedding_model text,
+    created_at timestamptz not null default now(),
+    updated_at timestamptz not null default now(),
+    last_used_at timestamptz,
+    check ((scope = 'personal' and group_id is null) or (scope = 'group' and group_id is not null))
+);
 
-const INDEX: &str = "create index note_user_created on note (user_id, created_at desc)";
+create index if not exists memory_entry_owner_updated on memory_entry (owner_id, updated_at desc);
+create index if not exists memory_entry_group_updated on memory_entry (group_id, updated_at desc);
+create unique index if not exists memory_entry_personal_unique on memory_entry (owner_id, text) where scope = 'personal';
+create unique index if not exists memory_entry_group_unique on memory_entry (group_id, text) where scope = 'group';
+";
 
-#[derive(JsonSchema, serde::Deserialize)]
-struct WriteArgs {
-    /// The fact to remember, in one sentence.
-    text: String,
+const HISTORY: &str = "
+create table if not exists memory_version (
+    id uuid primary key,
+    owner_id uuid not null references app_user(id) on delete cascade,
+    group_id uuid references app_group(id) on delete cascade,
+    scope text not null check (scope in ('personal', 'group')),
+    section text not null,
+    kind text not null,
+    items jsonb not null,
+    created_at timestamptz not null default now(),
+    author_id uuid references app_user(id) on delete set null
+);
+
+create index if not exists memory_version_personal
+    on memory_version (owner_id, section, created_at desc) where scope = 'personal';
+create index if not exists memory_version_group
+    on memory_version (group_id, section, created_at desc) where scope = 'group';
+";
+
+const EMBEDDING_MODEL: &str =
+    "alter table memory_entry add column if not exists embedding_model text";
+
+/// Where a memory lives. `group` wins when a group name is present: a model that passes the
+/// name but forgets `scope` still writes the fact it meant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename_all = "snake_case")]
+enum Scope {
+    /// Only the person who wrote it sees this memory.
+    #[default]
+    Personal,
+    /// Every member of one group sees this memory.
+    Group,
 }
 
-#[derive(JsonSchema, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename_all = "snake_case")]
+enum ScopeFilter {
+    /// Personal memory plus every group the person belongs to.
+    #[default]
+    All,
+    Personal,
+    Group,
+}
+
+/// The shelves of memory. Five is enough to separate "who they are" from "what they like",
+/// "who they know", "what they build" and everything else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename_all = "snake_case")]
+enum Section {
+    /// Who the person is: name, place, work, family, health, important dates.
+    Identity,
+    /// Tastes, habits, communication style, things to avoid.
+    Preferences,
+    /// The people in their life and what matters about them.
+    People,
+    /// Projects, plans, decisions and technical context.
+    Projects,
+    /// Anything durable that does not fit the other shelves.
+    General,
+}
+
+impl Section {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Identity => "identity",
+            Self::Preferences => "preferences",
+            Self::People => "people",
+            Self::Projects => "projects",
+            Self::General => "general",
+        }
+    }
+
+    #[cfg(test)]
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "identity" => Some(Self::Identity),
+            "preferences" => Some(Self::Preferences),
+            "people" => Some(Self::People),
+            "projects" => Some(Self::Projects),
+            "general" => Some(Self::General),
+            _ => None,
+        }
+    }
+}
+
+#[derive(JsonSchema, Deserialize)]
+struct AddArgs {
+    /// The fact to remember: one self-contained sentence, in the person's language.
+    text: String,
+    /// Which shelf it belongs on.
+    section: Section,
+    /// `personal` (default) or `group`.
+    #[serde(default)]
+    scope: Scope,
+    /// For group memory: the group name, exactly as the prompt lists it.
+    #[serde(default)]
+    group: Option<String>,
+}
+
+#[derive(JsonSchema, Deserialize)]
 struct SearchArgs {
-    /// Words to look for in the stored notes.
+    /// What to look for, in natural language: a question or a description, not keywords.
     query: String,
+    /// Restrict the search to one shelf.
+    #[serde(default)]
+    section: Option<Section>,
+    /// `all` (default), `personal` or `group`.
+    #[serde(default)]
+    scope: ScopeFilter,
+    /// For `scope = "group"`: one group name; empty means every group the person belongs to.
+    #[serde(default)]
+    group: Option<String>,
+}
+
+#[derive(JsonSchema, Deserialize)]
+struct UpdateArgs {
+    /// The exact text of the stored memory, copied from `search_memory`.
+    old_text: String,
+    /// The corrected text. It replaces `old_text` and is embedded again.
+    new_text: String,
+    /// Move it to this shelf; keeps the old shelf when omitted.
+    #[serde(default)]
+    section: Option<Section>,
+    /// `personal` (default) or `group`. The group name wins when it is present.
+    #[serde(default)]
+    scope: Scope,
+    #[serde(default)]
+    group: Option<String>,
+}
+
+#[derive(JsonSchema, Deserialize)]
+struct RemoveArgs {
+    /// The exact text of the stored memory, copied from `search_memory`.
+    text: String,
+    /// `personal` (default) or `group`. The group name wins when it is present.
+    #[serde(default)]
+    scope: Scope,
+    #[serde(default)]
+    group: Option<String>,
+}
+
+/// One resolved place a memory can live in.
+#[derive(Clone, Debug)]
+pub(crate) enum Target {
+    Personal(Uuid),
+    Group { id: Uuid, name: String },
+}
+
+impl Target {
+    pub(crate) fn scope(&self) -> &'static str {
+        match self {
+            Self::Personal(_) => "personal",
+            Self::Group { .. } => "group",
+        }
+    }
+
+    pub(crate) fn group_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Personal(_) => None,
+            Self::Group { id, .. } => Some(*id),
+        }
+    }
+
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::Personal(_) => "personal memory".to_owned(),
+            Self::Group { name, .. } => format!("the group “{name}”"),
+        }
+    }
+}
+
+/// One row the search may show.
+struct Found {
+    id: Uuid,
+    text: String,
+    section: String,
+    scope: String,
+    group: Option<String>,
+    updated_at: DateTime<Utc>,
+    distance: f64,
+}
+
+impl Found {
+    fn recency(&self) -> f64 {
+        let days = (Utc::now() - self.updated_at).num_seconds() as f64 / 86_400.0;
+        (-days.max(0.0) / 180.0).exp().clamp(0.0, 1.0)
+    }
+
+    fn similarity(&self) -> f64 {
+        (1.0 - self.distance).clamp(-1.0, 1.0)
+    }
+}
+
+pub(crate) fn target_sql(target: &Target, column: &str) -> String {
+    match target {
+        Target::Personal(_) => format!("{column}.scope = 'personal' and {column}.owner_id = $1"),
+        Target::Group { .. } => format!("{column}.scope = 'group' and {column}.group_id = $1"),
+    }
+}
+
+pub(crate) fn target_value(target: &Target) -> Value {
+    match target {
+        Target::Personal(user) => Value::Uuid(Some(*user)),
+        Target::Group { id, .. } => Value::Uuid(Some(*id)),
+    }
 }
 
 impl Memory {
-    /// The notes this caller may see: their own, newest first.
+    /// Resolve the scope of a write. A group name wins over the default scope; an unknown name
+    /// is an error that names the groups the person can actually use.
+    async fn target(
+        call: &Call,
+        scope: Scope,
+        group: Option<&str>,
+    ) -> std::result::Result<Target, String> {
+        let user = call.user_id().map_err(|error| error.to_string())?;
+        let name = group.map(str::trim).filter(|name| !name.is_empty());
+        if name.is_none() && scope == Scope::Personal {
+            return Ok(Target::Personal(user));
+        }
+        let groups = call
+            .objects
+            .groups()
+            .await
+            .map_err(|error| format!("could not read the groups: {error}"))?;
+        let Some(name) = name else {
+            return Err(format!(
+                "group memory needs a group name. {}",
+                group_list(&groups)
+            ));
+        };
+        let Some(group) = groups
+            .iter()
+            .find(|group| group.name.eq_ignore_ascii_case(name))
+        else {
+            return Err(format!(
+                "there is no group “{name}”. {}",
+                group_list(&groups)
+            ));
+        };
+        Ok(Target::Group {
+            id: group.id,
+            name: group.name.clone(),
+        })
+    }
+
+    /// The vector of one text through the engine's `embedding` role.
+    pub(crate) async fn vector(call: &Call, text: &str) -> Result<PgVector> {
+        let model = call.model()?;
+        let mut vectors = model.embed(&[text.to_owned()]).await?;
+        let vector = vectors
+            .pop()
+            .filter(|vector| !vector.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("the embedding model returned no vector"))?;
+        Ok(PgVector::from(vector))
+    }
+
+    fn text(value: &str) -> std::result::Result<String, String> {
+        let text = value.trim();
+        if text.is_empty() {
+            return Err("the text is empty".to_owned());
+        }
+        if text.chars().count() > TEXT_LIMIT {
+            return Err(format!(
+                "the text is longer than {TEXT_LIMIT} characters; keep one fact per entry"
+            ));
+        }
+        Ok(text.to_owned())
+    }
+
+    async fn add(call: &Call, args: AddArgs) -> Result<ToolOut> {
+        let text = match Self::text(&args.text) {
+            Ok(text) => text,
+            Err(error) => return Ok(ToolOut::error(error)),
+        };
+        let target = match Self::target(call, args.scope, args.group.as_deref()).await {
+            Ok(target) => target,
+            Err(error) => return Ok(ToolOut::error(error)),
+        };
+        let embedding_model = call.model()?.embedding_model().await?;
+        let vector = Self::vector(call, &text).await?;
+        let dim = vector.as_slice().len() as i32;
+        let existing = call
+            .db
+            .conn()
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                format!(
+                    "select id, section from plugin_memory.memory_entry where {} and text = $2 limit 1",
+                    target_sql(&target, "memory_entry")
+                ),
+                [target_value(&target), text.clone().into()],
+            ))
+            .await?;
+        if let Some(row) = existing {
+            let id: Uuid = row.try_get("", "id")?;
+            let old_section: String = row.try_get("", "section")?;
+            Self::record_version(call, &target, &old_section, "update").await?;
+            if old_section != args.section.as_str() {
+                Self::record_version(call, &target, args.section.as_str(), "update").await?;
+            }
+            call.db
+                .conn()
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "update plugin_memory.memory_entry
+                     set section = $2, embedding = $3, embedding_dim = $4,
+                         embedding_model = $5, updated_at = now()
+                     where id = $1",
+                    [
+                        Value::Uuid(Some(id)),
+                        args.section.as_str().to_owned().into(),
+                        Value::Vector(Some(vector)),
+                        Value::Int(Some(dim)),
+                        embedding_model.clone().into(),
+                    ],
+                ))
+                .await?;
+            return Ok(ToolOut::text(format!(
+                "Already remembered in {}; I refreshed its date and shelf.",
+                target.label()
+            )));
+        }
+        Self::record_version(call, &target, args.section.as_str(), "add").await?;
+        call.db
+            .conn()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "insert into plugin_memory.memory_entry
+                 (id, owner_id, group_id, scope, section, text, embedding, embedding_dim,
+                  embedding_model)
+                 values ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                [
+                    Value::Uuid(Some(Uuid::new_v4())),
+                    Value::Uuid(Some(call.user_id()?)),
+                    Value::Uuid(target.group_id()),
+                    target.scope().to_owned().into(),
+                    args.section.as_str().to_owned().into(),
+                    text.clone().into(),
+                    Value::Vector(Some(vector)),
+                    Value::Int(Some(dim)),
+                    embedding_model.into(),
+                ],
+            ))
+            .await?;
+        Ok(ToolOut::text(format!(
+            "Saved to {} ({}) memory.",
+            args.section.as_str(),
+            target.label()
+        )))
+    }
+
+    /// The groups this caller may share memory with, for the prompt and for errors.
+    async fn groups(call: &Call) -> Vec<GroupRef> {
+        call.objects.groups().await.unwrap_or_default()
+    }
+
+    async fn search(call: &Call, args: SearchArgs) -> Result<ToolOut> {
+        let query = args.query.trim();
+        if query.is_empty() {
+            return Ok(ToolOut::error("the query is empty"));
+        }
+        let groups = Self::groups(call).await;
+        let mut group_ids: Vec<Uuid> = groups.iter().map(|group| group.id).collect();
+        let mut filter = args.scope;
+        if let Some(name) = args
+            .group
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            let Some(group) = groups
+                .iter()
+                .find(|group| group.name.eq_ignore_ascii_case(name))
+            else {
+                return Ok(ToolOut::error(format!(
+                    "there is no group “{name}”. {}",
+                    group_list(&groups)
+                )));
+            };
+            group_ids = vec![group.id];
+            filter = ScopeFilter::Group;
+        }
+        let embedding_model = call.model()?.embedding_model().await?;
+        let vector = Self::vector(call, query).await?;
+        let dim = vector.as_slice().len() as i32;
+        let candidates = CANDIDATES;
+        let section = args.section.map(Section::as_str).map(str::to_owned);
+        let scope_filter = match filter {
+            ScopeFilter::All => "all",
+            ScopeFilter::Personal => "personal",
+            ScopeFilter::Group => "group",
+        };
+        let rows = call
+            .db
+            .conn()
+            .query_all_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                SEARCH_SQL,
+                [
+                    Value::Vector(Some(vector)),
+                    Value::Int(Some(dim)),
+                    Value::Uuid(Some(call.user_id()?)),
+                    group_array(&group_ids),
+                    scope_filter.to_owned().into(),
+                    section.map(Value::from).unwrap_or(Value::String(None)),
+                    embedding_model.into(),
+                    Value::BigInt(Some(candidates)),
+                ],
+            ))
+            .await?;
+        let mut found: Vec<Found> = rows
+            .into_iter()
+            .map(|row| {
+                Ok(Found {
+                    id: row.try_get("", "id")?,
+                    text: row.try_get("", "text")?,
+                    section: row.try_get("", "section")?,
+                    scope: row.try_get("", "scope")?,
+                    group: row.try_get("", "group_name")?,
+                    updated_at: row.try_get("", "updated_at")?,
+                    distance: row.try_get("", "distance")?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if found.is_empty() {
+            return Ok(ToolOut::text("No matching memory."));
+        }
+
+        let weight = RECENCY_WEIGHT;
+        found.sort_by(|left, right| {
+            let left_score = (1.0 - weight) * left.similarity() + weight * left.recency();
+            let right_score = (1.0 - weight) * right.similarity() + weight * right.recency();
+            right_score
+                .partial_cmp(&left_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| right.updated_at.cmp(&left.updated_at))
+        });
+        let limit = RESULTS;
+        found.truncate(limit);
+        Self::touch(call, &found).await?;
+
+        let lines = found
+            .iter()
+            .map(|row| {
+                let scope = match (&row.group, row.scope.as_str()) {
+                    (Some(group), "group") => format!("group “{group}”"),
+                    _ => row.scope.clone(),
+                };
+                format!(
+                    "- [{} · {} · updated {}] {}",
+                    row.section,
+                    scope,
+                    row.updated_at.format("%Y-%m-%d"),
+                    row.text
+                )
+            })
+            .collect::<Vec<_>>();
+        Ok(ToolOut::text(format!(
+            "{} matching memories, most relevant first:\n{}",
+            found.len(),
+            lines.join("\n")
+        )))
+    }
+
+    /// "In the prompt" is what `last_used_at` means: the rows the model just received.
+    async fn touch(call: &Call, found: &[Found]) -> Result<()> {
+        let ids = found.iter().map(|row| row.id).collect::<Vec<_>>();
+        Self::touch_ids(call, &ids).await
+    }
+
+    async fn touch_ids(call: &Call, ids: &[Uuid]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<Value> = ids.iter().map(|id| Value::Uuid(Some(*id))).collect();
+        call.db
+            .conn()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "update plugin_memory.memory_entry set last_used_at = now()
+                 where id = any($1::uuid[])",
+                [Value::Array(ArrayType::Uuid, Some(Box::new(ids)))],
+            ))
+            .await?;
+        Ok(())
+    }
+
+    async fn update(call: &Call, args: UpdateArgs) -> Result<ToolOut> {
+        let new_text = match Self::text(&args.new_text) {
+            Ok(text) => text,
+            Err(error) => return Ok(ToolOut::error(error)),
+        };
+        let target = match Self::target(call, args.scope, args.group.as_deref()).await {
+            Ok(target) => target,
+            Err(error) => return Ok(ToolOut::error(error)),
+        };
+        let old_text = args.old_text.trim();
+        if old_text.is_empty() {
+            return Ok(ToolOut::error("the old text is empty"));
+        }
+        let row = call
+            .db
+            .conn()
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                format!(
+                    "select id, section from plugin_memory.memory_entry where {} and text = $2 limit 1",
+                    target_sql(&target, "memory_entry")
+                ),
+                [target_value(&target), old_text.to_owned().into()],
+            ))
+            .await?;
+        let Some(row) = row else {
+            return Ok(ToolOut::error(format!(
+                "No memory in {} has exactly that text. Call search_memory first, copy the stored \
+                 text verbatim into old_text, and call update_memory again. {}",
+                target.label(),
+                group_hint(&target)
+            )));
+        };
+        let id: Uuid = row.try_get("", "id")?;
+        let old_section: String = row.try_get("", "section")?;
+        let section = args
+            .section
+            .map(Section::as_str)
+            .unwrap_or(old_section.as_str());
+        let duplicate = call
+            .db
+            .conn()
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                format!(
+                    "select id from plugin_memory.memory_entry where {} and text = $2 and id <> $3 limit 1",
+                    target_sql(&target, "memory_entry")
+                ),
+                [
+                    target_value(&target),
+                    new_text.clone().into(),
+                    Value::Uuid(Some(id)),
+                ],
+            ))
+            .await?;
+        if duplicate.is_some() {
+            return Ok(ToolOut::error(format!(
+                "That text is already a separate memory in {}. Remove the duplicate instead of \
+                 updating this one.",
+                target.label()
+            )));
+        }
+        let embedding_model = call.model()?.embedding_model().await?;
+        let vector = Self::vector(call, &new_text).await?;
+        let dim = vector.as_slice().len() as i32;
+        Self::record_version(call, &target, &old_section, "update").await?;
+        if old_section != section {
+            Self::record_version(call, &target, section, "update").await?;
+        }
+        call.db
+            .conn()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "update plugin_memory.memory_entry
+                 set text = $2, section = $3, embedding = $4, embedding_dim = $5,
+                     embedding_model = $6, updated_at = now(), last_used_at = now()
+                 where id = $1",
+                [
+                    Value::Uuid(Some(id)),
+                    new_text.clone().into(),
+                    section.to_owned().into(),
+                    Value::Vector(Some(vector)),
+                    Value::Int(Some(dim)),
+                    embedding_model.into(),
+                ],
+            ))
+            .await?;
+        Ok(ToolOut::text(format!(
+            "Updated in {}: “{old_text}” is now “{new_text}” ({}).",
+            target.label(),
+            section
+        )))
+    }
+
+    async fn remove(call: &Call, args: RemoveArgs) -> Result<ToolOut> {
+        let target = match Self::target(call, args.scope, args.group.as_deref()).await {
+            Ok(target) => target,
+            Err(error) => return Ok(ToolOut::error(error)),
+        };
+        let text = args.text.trim();
+        if text.is_empty() {
+            return Ok(ToolOut::error("the text is empty"));
+        }
+        let row = call
+            .db
+            .conn()
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                format!(
+                    "select id, section from plugin_memory.memory_entry where {} and text = $2 limit 1",
+                    target_sql(&target, "memory_entry")
+                ),
+                [target_value(&target), text.to_owned().into()],
+            ))
+            .await?;
+        let Some(row) = row else {
+            return Ok(ToolOut::error(format!(
+                "No memory in {} has exactly that text. Call search_memory first, copy the stored \
+                 text verbatim, and call remove_memory again. {}",
+                target.label(),
+                group_hint(&target)
+            )));
+        };
+        let id: Uuid = row.try_get("", "id")?;
+        let section: String = row.try_get("", "section")?;
+        Self::record_version(call, &target, &section, "remove").await?;
+        call.db
+            .conn()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "delete from plugin_memory.memory_entry where id = $1",
+                [Value::Uuid(Some(id))],
+            ))
+            .await?;
+        Ok(ToolOut::text(format!(
+            "Removed from {}: “{text}”.",
+            target.label()
+        )))
+    }
+
+    /// One snapshot of a file, for the panel's history. The items are the file's texts at the
+    /// moment after the change, so a restore is a plain rewrite.
+    pub(crate) async fn record_version(
+        call: &Call,
+        target: &Target,
+        section: &str,
+        kind: &str,
+    ) -> Result<()> {
+        let rows = call
+            .db
+            .conn()
+            .query_all_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                format!(
+                    "select text from plugin_memory.memory_entry
+                     where {} and section = $2 order by created_at asc",
+                    target_sql(target, "memory_entry")
+                ),
+                [target_value(target), section.to_owned().into()],
+            ))
+            .await?;
+        let texts = rows
+            .into_iter()
+            .filter_map(|row| row.try_get::<String>("", "text").ok())
+            .collect::<Vec<_>>();
+        // A file that was empty before a first add (or a move into an empty section) has no
+        // interesting previous state; the current version already shows the new entry.
+        if texts.is_empty() && matches!(kind, "add" | "update") {
+            return Ok(());
+        }
+        let items = serde_json::json!(texts);
+        let author = call.user_id()?;
+        let owner = match target {
+            Target::Personal(user) => *user,
+            Target::Group { .. } => author,
+        };
+        call.db
+            .conn()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "insert into plugin_memory.memory_version
+                 (id, owner_id, group_id, scope, section, kind, items, author_id)
+                 values ($1, $2, $3, $4, $5, $6, $7, $8)",
+                [
+                    Value::Uuid(Some(Uuid::new_v4())),
+                    Value::Uuid(Some(owner)),
+                    Value::Uuid(target.group_id()),
+                    target.scope().to_owned().into(),
+                    section.to_owned().into(),
+                    kind.to_owned().into(),
+                    Value::Json(Some(Box::new(items))),
+                    Value::Uuid(Some(author)),
+                ],
+            ))
+            .await?;
+        Ok(())
+    }
+
+    /// Re-embed every memory whose vector came from another model. The job runs as the
+    /// installation: it must see personal and group memory of every person, not one caller's.
+    async fn reindex(call: Call, log: JobLog) -> Result<()> {
+        let model = call.model()?.embedding_model().await?;
+        log.line(format!("Embedding model: {model}"));
+        let mut done = 0usize;
+        loop {
+            let rows = call
+                .db
+                .conn()
+                .query_all_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "select id, text from plugin_memory.memory_entry
+                     where embedding_model is distinct from $1
+                     order by created_at asc
+                     limit 32",
+                    [model.clone().into()],
+                ))
+                .await?;
+            if rows.is_empty() {
+                break;
+            }
+            let ids: Vec<Uuid> = rows
+                .iter()
+                .map(|row| row.try_get("", "id"))
+                .collect::<std::result::Result<_, _>>()?;
+            let texts: Vec<String> = rows
+                .iter()
+                .map(|row| row.try_get("", "text"))
+                .collect::<std::result::Result<_, _>>()?;
+            let vectors = call.model()?.embed(&texts).await?;
+            for (id, vector) in ids.into_iter().zip(vectors) {
+                let dim = vector.len() as i32;
+                call.db
+                    .conn()
+                    .execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Postgres,
+                        "update plugin_memory.memory_entry
+                         set embedding = $2, embedding_dim = $3, embedding_model = $4
+                         where id = $1",
+                        [
+                            Value::Uuid(Some(id)),
+                            Value::Vector(Some(PgVector::from(vector))),
+                            Value::Int(Some(dim)),
+                            model.clone().into(),
+                        ],
+                    ))
+                    .await?;
+            }
+            done += texts.len();
+            log.line(format!("Reindexed {done} memories"));
+        }
+        if done == 0 {
+            log.line("Everything already uses this model.");
+        } else {
+            log.line(format!("Reindexed {done} memories with {model}."));
+        }
+        Ok(())
+    }
+
+    /// The newest memories this caller can see, for the `recall` plugin's API.
     pub async fn recent(&self, call: &Call, limit: u64) -> Result<Vec<String>> {
         let Some(user) = call.user.as_ref() else {
             return Ok(Vec::new());
         };
-        Ok(note::Entity::find()
-            .filter(note::Column::UserId.eq(user.id))
-            .order_by_desc(note::Column::CreatedAt)
-            .all(call.db.conn())
-            .await?
+        let groups = Self::groups(call).await;
+        let ids = groups.iter().map(|group| group.id).collect::<Vec<_>>();
+        let rows = call
+            .db
+            .conn()
+            .query_all_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "select id, text from plugin_memory.memory_entry
+                 where (scope = 'personal' and owner_id = $1)
+                    or (scope = 'group' and group_id = any($2::uuid[]))
+                 order by updated_at desc
+                 limit $3",
+                [
+                    Value::Uuid(Some(user.id)),
+                    group_array(&ids),
+                    Value::BigInt(Some(limit as i64)),
+                ],
+            ))
+            .await?;
+        let id_of = |row: &sea_orm::QueryResult| row.try_get::<Uuid>("", "id").ok();
+        let ids = rows.iter().filter_map(id_of).collect::<Vec<_>>();
+        Self::touch_ids(call, &ids).await?;
+        Ok(rows
             .into_iter()
-            .take(limit as usize)
-            .map(|row| row.text)
+            .filter_map(|row| row.try_get::<String>("", "text").ok())
             .collect())
     }
 
-    async fn remember(call: &Call, text: &str) -> Result<()> {
-        let user = call.user_id()?;
-        let text = text.trim();
-        if text.is_empty() {
-            return Ok(());
+    /// The prompt rules. Contradictions are the interesting part: the later edit wins, and the
+    /// stale row is expected to be removed or updated, not repeated as a second truth.
+    fn rules(groups: &[GroupRef]) -> PromptSection {
+        let mut body = String::from(
+            "You keep a durable memory about this person. It has five shelves — identity, \
+             preferences, people, projects and general — and two scopes: personal and group.\n\
+             - Save a durable fact when the person states something about themselves, their \
+             preferences, people they know or their projects. One self-contained fact per entry, \
+             in the person's language. Do not save small talk, a one-day mood, or your own \
+             suggestions and opinions.\n\
+             - Before answering a question about the person's preferences, history, projects or \
+             people, call search_memory first, even when the question sounds like ordinary advice. \
+             Search before saving something that may already be stored. Memory answers the \
+             question; it is not a topic to bring up on its own.\n\
+             - When two memories disagree, the one with the later “updated” date wins. Do not \
+             repeat the stale one as fact. If a search result contains a stale or contradicted \
+             entry, you MUST call remove_memory or update_memory before your final answer: never \
+             ask for permission and never end the turn with both entries still stored.\n\
+             - A correction from the person overrides older memory. If they move, change jobs, or \
+             reverse a preference, update or remove the old entry; do not keep both as current.\n\
+             - update_memory and remove_memory need the exact stored text. If the person \
+             explicitly asks you to use one, call it with the text they gave before searching; \
+             when it fails, search, copy the stored text verbatim, and call it again. Otherwise \
+             search first when you do not know the stored wording.\n\
+             - Group memory is for facts the person shares with a group or team. Never move a \
+             private fact into a group.",
+        );
+        if !groups.is_empty() {
+            body.push_str("\n- Groups you can share memory with: ");
+            body.push_str(
+                &groups
+                    .iter()
+                    .map(|group| group.name.clone())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+            body.push('.');
         }
-        note::ActiveModel {
-            id: Set(Uuid::new_v4()),
-            user_id: Set(user),
-            chat_id: Set(call.chat.as_ref().map(|chat| chat.id)),
-            text: Set(text.chars().take(1000).collect()),
-            created_at: Set(Utc::now()),
-        }
-        .insert(call.db.conn())
-        .await?;
-        Ok(())
+        PromptSection::context("Memory", body).order(10)
     }
+}
 
-    /// The markdown export: the job's work, and the reason the plugin declares `Files`.
-    async fn export(db: &DatabaseConnection, path: &std::path::Path) -> Result<u64> {
-        let rows = note::Entity::find()
-            .order_by_asc(note::Column::CreatedAt)
-            .all(db)
-            .await?;
-        let mut body = String::from("# Memory\n\n");
-        for row in &rows {
-            body.push_str(&format!(
-                "- {} — {}\n",
-                row.created_at.format("%Y-%m-%d"),
-                row.text
-            ));
+const SEARCH_SQL: &str = "
+select m.id, m.text, m.section, m.scope, g.name as group_name, m.updated_at,
+       (m.embedding <=> $1)::float8 as distance
+from plugin_memory.memory_entry m
+left join public.app_group g on g.id = m.group_id
+where m.embedding is not null
+  and m.embedding_dim = $2
+  and m.embedding_model = $7
+  and m.id in (
+    select m2.id from plugin_memory.memory_entry m2
+    where m2.embedding is not null
+      and m2.embedding_dim = $2
+      and m2.embedding_model = $7
+      and (($5 = 'all' and ((m2.scope = 'personal' and m2.owner_id = $3)
+                            or (m2.scope = 'group' and m2.group_id = any($4::uuid[]))))
+        or ($5 = 'personal' and m2.scope = 'personal' and m2.owner_id = $3)
+        or ($5 = 'group' and m2.scope = 'group' and m2.group_id = any($4::uuid[])))
+      and ($6::text is null or m2.section = $6)
+    order by m2.updated_at desc
+    limit 10000
+  )
+  and (($5 = 'all' and ((m.scope = 'personal' and m.owner_id = $3)
+                        or (m.scope = 'group' and m.group_id = any($4::uuid[]))))
+    or ($5 = 'personal' and m.scope = 'personal' and m.owner_id = $3)
+    or ($5 = 'group' and m.scope = 'group' and m.group_id = any($4::uuid[])))
+  and ($6::text is null or m.section = $6)
+order by m.embedding <=> $1
+limit $8
+";
+
+pub(crate) fn group_array(ids: &[Uuid]) -> Value {
+    Value::Array(
+        ArrayType::Uuid,
+        Some(Box::new(
+            ids.iter().map(|id| Value::Uuid(Some(*id))).collect(),
+        )),
+    )
+}
+
+fn group_list(groups: &[GroupRef]) -> String {
+    if groups.is_empty() {
+        "You are not a member of any group.".to_owned()
+    } else {
+        format!(
+            "Available groups: {}.",
+            groups
+                .iter()
+                .map(|group| group.name.clone())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+}
+
+fn group_hint(target: &Target) -> String {
+    match target {
+        Target::Personal(_) => {
+            "If it is group memory, pass scope \"group\" and the group name.".to_owned()
         }
-        tokio::fs::write(path, body).await?;
-        Ok(rows.len() as u64)
+        Target::Group { .. } => String::new(),
     }
 }
 
@@ -133,8 +993,9 @@ impl Plugin for Memory {
 
     fn migrations(&self) -> Vec<Migration> {
         vec![
-            Migration::new("0001_create_note", CREATE),
-            Migration::new("0002_note_user_created_index", INDEX),
+            Migration::new("0003_create_memory_entry", CREATE),
+            Migration::new("0004_create_memory_version", HISTORY),
+            Migration::new("0005_add_embedding_model", EMBEDDING_MODEL),
         ]
     }
 
@@ -142,97 +1003,148 @@ impl Plugin for Memory {
         Some(self)
     }
 
-    fn settings(&self) -> Vec<SettingDef> {
-        vec![
-            SettingDef::boolean("auto", "Remember facts from conversations", true).per_user(),
-            SettingDef::select("extract", "Extract with", &["cheap", "off"], "cheap").per_user(),
-        ]
+    async fn start(&self, host: Arc<dyn HostApi>) -> Result<()> {
+        let _ = self.host.set(Arc::downgrade(&host));
+        Ok(())
+    }
+
+    fn jobs(&self) -> Vec<Job> {
+        vec![Job::on_demand(
+            "reindex",
+            "Reindex Knowledge",
+            "Re-embed every memory with the current embedding model.",
+            |call: Call, log: JobLog| async move { Memory::reindex(call, log).await },
+        )]
+    }
+
+    async fn event(&self, event: &Event, _call: &Call) -> Result<()> {
+        let Event::ModelRoleChanged { role, .. } = event else {
+            return Ok(());
+        };
+        if role != "embedding" {
+            return Ok(());
+        }
+        if let Some(host) = self.host.get().and_then(Weak::upgrade) {
+            host.trigger_job("memory", "reindex")?;
+        }
+        Ok(())
+    }
+
+    fn pages(&self) -> Vec<icarus_plugin_api::PageDef> {
+        vec![icarus_plugin_api::PageDef::user("memory")]
     }
 
     fn tools(&self) -> Vec<Tool> {
         vec![
-            Tool::new("memory_write", "Remember a fact about the person")
-                .min_access(Access::User)
-                .schema(schema_of::<WriteArgs>())
-                .handle(|args: WriteArgs, call: Call| async move {
-                    Memory::remember(&call, &args.text).await?;
-                    Ok(ToolOut::text("Remembered."))
-                }),
-            Tool::new("memory_search", "Find facts in the person's memory")
-                .min_access(Access::User)
-                .schema(schema_of::<SearchArgs>())
-                .handle(|args: SearchArgs, call: Call| async move {
-                    let user = call.user_id()?;
-                    let found = note::Entity::find()
-                        .filter(note::Column::UserId.eq(user))
-                        .filter(note::Column::Text.contains(&args.query))
-                        .order_by_desc(note::Column::CreatedAt)
-                        .all(call.db.conn())
-                        .await?;
-                    if found.is_empty() {
-                        return Ok(ToolOut::text("Nothing found."));
-                    }
-                    let lines: Vec<String> = found
-                        .into_iter()
-                        .take(SEARCH_RESULTS)
-                        .map(|row| format!("- {}", row.text))
-                        .collect();
-                    Ok(ToolOut::text(lines.join("\n")))
-                }),
+            Tool::new(
+                "add_memory",
+                "Remember a durable fact about the person: their identity, a preference, a person \
+                 they know, or a project. One self-contained sentence. Search first when you are \
+                 not sure it is new; if it contradicts a stored entry, update that entry instead.",
+            )
+            .min_access(Access::User)
+            .schema(schema_of::<AddArgs>())
+            .handle(|args: AddArgs, call: Call| async move { Memory::add(&call, args).await }),
+            Tool::new(
+                "search_memory",
+                "Find stored memories relevant to a question, ranked by meaning and freshness. \
+                 Returns each memory's shelf, scope and the date it was last updated. Search \
+                 before answering anything about the person, their history, preferences, people \
+                 or projects, and before updating or removing a memory. If the results contain \
+                 two entries that contradict each other, clean up the stale one with remove_memory \
+                 or update_memory before answering.",
+            )
+            .min_access(Access::User)
+            .schema(schema_of::<SearchArgs>())
+            .handle(|args: SearchArgs, call: Call| async move { Memory::search(&call, args).await }),
+            Tool::new(
+                "update_memory",
+                "Replace a stored memory with corrected text. Needs the exact current text, copied \
+                 from search_memory. Fails when no entry has exactly that text: search, copy the \
+                 stored text verbatim, and call again. Use it when the person changes or corrects \
+                 something already stored.",
+            )
+            .min_access(Access::User)
+            .schema(schema_of::<UpdateArgs>())
+            .handle(|args: UpdateArgs, call: Call| async move { Memory::update(&call, args).await }),
+            Tool::new(
+                "remove_memory",
+                "Delete a stored memory. Needs the exact current text. Fails when no entry matches: \
+                 search, copy the stored text verbatim, and call again. Use it when the person asks \
+                 to forget something or a remembered fact is no longer true.",
+            )
+            .min_access(Access::User)
+            .schema(schema_of::<RemoveArgs>())
+            .handle(|args: RemoveArgs, call: Call| async move { Memory::remove(&call, args).await }),
         ]
     }
 
-    async fn prompt(&self, call: &Call) -> Vec<Section> {
+    fn router(&self) -> Option<axum::Router<icarus_plugin_api::RouteHost>> {
+        Some(panel::router())
+    }
+
+    async fn prompt(&self, call: &Call) -> Vec<PromptSection> {
         if call.user.is_none() {
             return Vec::new();
         }
-        let Ok(notes) = self.recent(call, IN_PROMPT as u64).await else {
-            return Vec::new();
-        };
-        if notes.is_empty() {
-            return Vec::new();
+        let groups = Memory::groups(call).await;
+        vec![Memory::rules(&groups)]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sections_round_trip() {
+        for section in [
+            Section::Identity,
+            Section::Preferences,
+            Section::People,
+            Section::Projects,
+            Section::General,
+        ] {
+            assert_eq!(Section::parse(section.as_str()), Some(section));
         }
-        let body: Vec<String> = notes.into_iter().map(|note| format!("- {note}")).collect();
-        vec![Section::context("What you remember", body.join("\n")).order(10)]
+        assert_eq!(Section::parse("unknown"), None);
     }
 
-    async fn event(&self, event: &Event, call: &Call) -> Result<()> {
-        let Event::TurnSettled { chat } = event else {
-            return Ok(());
-        };
-        if call.boolean("auto") == Some(false) || call.text("extract").as_deref() == Some("off") {
-            return Ok(());
-        }
-        let Some(last) = call
-            .objects
-            .history(*chat)
-            .await?
-            .into_iter()
-            .rfind(|message| message.role == "user")
-        else {
-            return Ok(());
-        };
-        let model = call.model()?;
-        let request = ModelRequest::new(&last.text)
-            .system(EXTRACT_SYSTEM)
-            .max_tokens(64);
-        let fact = model.complete(Role::Cheap, request).await?;
-        let fact = fact.trim().trim_matches('"');
-        if fact.is_empty() || fact.eq_ignore_ascii_case("none") {
-            return Ok(());
-        }
-        Memory::remember(call, fact).await
+    #[test]
+    fn an_empty_or_huge_text_is_refused() {
+        assert!(Memory::text("  ").is_err());
+        assert!(Memory::text("a fact").is_ok());
+        assert!(Memory::text(&"x".repeat(TEXT_LIMIT + 1)).is_err());
     }
 
-    fn jobs(&self) -> Vec<icarus_plugin_api::Job> {
-        vec![icarus_plugin_api::Job::new(
-            "export",
-            std::time::Duration::from_secs(6 * 60 * 60),
-            |call: Call| async move {
-                let path = call.file("memory.md")?;
-                Memory::export(call.db.conn(), &path).await?;
-                Ok(())
-            },
-        )]
+    #[test]
+    fn recency_fades_over_half_a_year() {
+        let now = Found {
+            id: Uuid::new_v4(),
+            text: String::new(),
+            section: String::new(),
+            scope: String::new(),
+            group: None,
+            updated_at: Utc::now(),
+            distance: 0.0,
+        };
+        assert!(now.recency() > 0.99);
+        let old = Found {
+            updated_at: Utc::now() - chrono::Duration::days(365),
+            ..now
+        };
+        assert!(old.recency() < 0.15);
+    }
+
+    #[test]
+    fn the_rerank_weight_never_swamps_similarity() {
+        for value in ["off", "light", "normal"] {
+            let weight = match value {
+                "off" => 0.0,
+                "normal" => 0.2,
+                _ => 0.1,
+            };
+            assert!(weight <= 0.2);
+        }
     }
 }

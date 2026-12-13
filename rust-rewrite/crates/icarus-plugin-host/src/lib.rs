@@ -14,18 +14,18 @@ use std::{
     any::Any,
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{Arc, OnceLock, RwLock},
 };
 
 use anyhow::Context;
 use axum::Router;
 use axum::http::HeaderMap;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use icarus_core::Access;
 use icarus_plugin_api::{
-    Call, Capability, ChatRef, Db, Event, Extension, Job, Manifest, Model, Prompt, PromptPart,
-    Result, RouteError, RouteHost, Secrets, Section, SettingDef, Settings, Tool, ToolInfo, ToolOut,
-    UserRef,
+    Call, Capability, ChatRef, Db, Event, Extension, Job, JobLog, JobSchedule, Manifest, Model,
+    Prompt, PromptPart, Result, RouteError, RouteHost, Secrets, Section, SettingDef, Settings,
+    Tool, ToolInfo, ToolOut, UserRef,
 };
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 use serde_json::{Value, json};
@@ -44,6 +44,8 @@ pub struct Host {
     enabled: RwLock<HashMap<&'static str, bool>>,
     /// Bridge tokens: one per running conversation, revoked when the container stops.
     tokens: RwLock<HashMap<String, Uuid>>,
+    /// Where `HostApi::trigger_job` hands a request to `spawn_jobs`' runner.
+    job_trigger: OnceLock<tokio::sync::mpsc::UnboundedSender<(String, String)>>,
 }
 
 /// What a pi container needs at start: the prompt it snapshots, the tool set, the volatile
@@ -103,6 +105,7 @@ impl Host {
             engine,
             enabled: RwLock::new(HashMap::new()),
             tokens: RwLock::new(HashMap::new()),
+            job_trigger: OnceLock::new(),
         }))
     }
 
@@ -111,6 +114,15 @@ impl Host {
     /// in the panel is the only way to enable it.
     pub async fn start(self: &Arc<Self>) -> anyhow::Result<()> {
         migrations::apply(&self.db, &self.registry).await?;
+        // A previous process may have died mid-run: the row would otherwise keep the job
+        // locked as "running" forever.
+        self.db
+            .execute_unprepared(
+                "update job_run set status = 'failed', finished_at = now(),
+                    log = log || E'\nInterrupted by a service restart.\n'
+                 where status = 'running'",
+            )
+            .await?;
         self.load_state().await?;
         self.prepare_dirs().await?;
         for index in self.registry.order.clone() {
@@ -678,39 +690,216 @@ impl Host {
         Ok(())
     }
 
-    /// One background task per job of every compiled plugin. A switched-off plugin's job ticks
-    /// and does nothing, so switching it on needs no restart.
+    /// The scheduled half of the job runner: one task per interval job, plus the channel that
+    /// `HostApi::trigger_job` and the panel use. A switched-off plugin's job ticks and does
+    /// nothing, so switching it on needs no restart.
     pub fn spawn_jobs(self: &Arc<Self>) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
+        let _ = self.job_trigger.set(tx);
+        // Weak: the runner must not keep a host (and its database pool) alive after the caller
+        // drops it. A test fixture drops its host at the end; the tasks then stop by themselves.
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Some((plugin, job)) = rx.recv().await {
+                let Some(host) = weak.upgrade() else {
+                    break;
+                };
+                if let Err(error) = host.trigger_job(&plugin, &job).await {
+                    tracing::error!(%plugin, %job, error = %error, "triggered job");
+                }
+            }
+        });
+
         for plugin in &self.registry.plugins {
             for (position, job) in plugin.jobs.iter().enumerate() {
-                let host = self.clone();
+                let JobSchedule::Every(interval) = job.schedule else {
+                    continue;
+                };
+                let weak = Arc::downgrade(self);
                 let index = plugin.index;
-                let interval = job.interval;
                 let name = job.name;
                 tokio::spawn(async move {
                     loop {
                         tokio::time::sleep(interval).await;
+                        let Some(host) = weak.upgrade() else {
+                            break;
+                        };
                         let plugin = &host.registry.plugins[index];
                         if !host.enabled(plugin.id()) {
                             continue;
                         }
-                        let Some(job) = plugin.jobs.get(position) else {
+                        if plugin.jobs.get(position).is_none() {
                             break;
-                        };
-                        let call = match host.call_index(index, None, Access::Admin, None).await {
-                            Ok(call) => call,
-                            Err(error) => {
-                                tracing::error!(job = name, error = %error, "job call");
-                                continue;
-                            }
-                        };
-                        if let Err(error) = job.tick(call).await {
+                        }
+                        if let Err(error) = host.run_scheduled(index, position).await {
                             tracing::error!(job = name, error = %error, "plugin job");
                         }
                     }
                 });
             }
         }
+    }
+
+    /// Start a job now. The maintenance page and `HostApi::trigger_job` both land here.
+    pub async fn trigger_job(self: &Arc<Self>, plugin: &str, job: &str) -> anyhow::Result<Uuid> {
+        let index = self
+            .registry
+            .index_of(plugin)
+            .ok_or_else(|| anyhow::anyhow!("there is no plugin `{plugin}`"))?;
+        let position = self.registry.plugins[index]
+            .jobs
+            .iter()
+            .position(|candidate| candidate.name == job)
+            .ok_or_else(|| anyhow::anyhow!("plugin `{plugin}` has no job `{job}`"))?;
+        if !self.enabled(plugin) {
+            anyhow::bail!("plugin `{plugin}` is switched off");
+        }
+        let run = self.start_run(index, position).await?;
+        let host = self.clone();
+        let plugin = plugin.to_owned();
+        let job = job.to_owned();
+        tokio::spawn(async move {
+            if let Err(error) = host.execute_job(index, position, run).await {
+                tracing::error!(%plugin, %job, error = %error, "plugin job");
+            }
+        });
+        Ok(run)
+    }
+
+    /// The maintenance page: every job type, its read-only schedule, and its recent runs.
+    pub async fn job_views(&self) -> anyhow::Result<Vec<JobView>> {
+        let mut views = Vec::new();
+        for plugin in &self.registry.plugins {
+            if !self.enabled(plugin.id()) {
+                continue;
+            }
+            for job in &plugin.jobs {
+                let rows = self
+                    .db
+                    .query_all_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Postgres,
+                        "select id, status, started_at, finished_at, log
+                         from job_run where plugin_id = $1 and job = $2
+                         order by started_at desc limit 10",
+                        [plugin.id().to_owned().into(), job.name.to_owned().into()],
+                    ))
+                    .await?;
+                let runs = rows
+                    .into_iter()
+                    .map(|row| {
+                        Ok(JobRunView {
+                            id: row.try_get::<Uuid>("", "id")?.to_string(),
+                            status: row.try_get("", "status")?,
+                            started_at: row.try_get::<DateTime<Utc>>("", "started_at")?,
+                            finished_at: row.try_get::<Option<DateTime<Utc>>>("", "finished_at")?,
+                            log: row.try_get("", "log")?,
+                        })
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                views.push(JobView {
+                    plugin: plugin.id(),
+                    id: job.name,
+                    title: job.title,
+                    description: job.description,
+                    schedule: match job.schedule {
+                        JobSchedule::OnDemand => "on_demand",
+                        JobSchedule::Every(_) => "every",
+                    },
+                    interval_seconds: match job.schedule {
+                        JobSchedule::OnDemand => None,
+                        JobSchedule::Every(interval) => Some(interval.as_secs()),
+                    },
+                    runs,
+                });
+            }
+        }
+        Ok(views)
+    }
+
+    async fn run_scheduled(self: &Arc<Self>, index: usize, position: usize) -> anyhow::Result<()> {
+        let run = self.start_run(index, position).await?;
+        self.execute_job(index, position, run).await
+    }
+
+    async fn start_run(&self, index: usize, position: usize) -> anyhow::Result<Uuid> {
+        let plugin = &self.registry.plugins[index];
+        let job = plugin
+            .jobs
+            .get(position)
+            .ok_or_else(|| anyhow::anyhow!("the job went away"))?;
+        let running = self
+            .db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "select 1 from job_run
+                 where plugin_id = $1 and job = $2 and status = 'running'",
+                [plugin.id().to_owned().into(), job.name.to_owned().into()],
+            ))
+            .await?;
+        if running.is_some() {
+            anyhow::bail!("`{}` is already running", job.title);
+        }
+        let id = Uuid::new_v4();
+        self.db
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "insert into job_run (id, plugin_id, job, status)
+                 values ($1, $2, $3, 'running')",
+                [
+                    id.into(),
+                    plugin.id().to_owned().into(),
+                    job.name.to_owned().into(),
+                ],
+            ))
+            .await?;
+        Ok(id)
+    }
+
+    async fn execute_job(
+        self: &Arc<Self>,
+        index: usize,
+        position: usize,
+        run: Uuid,
+    ) -> anyhow::Result<()> {
+        let call = self.call_index(index, None, Access::Admin, None).await?;
+        let (log, mut lines) = JobLog::new();
+        let db = self.db.clone();
+        let writer = tokio::spawn(async move {
+            while let Some(line) = lines.recv().await {
+                let _ = db
+                    .execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Postgres,
+                        "update job_run set log = log || $2 || E'\n' where id = $1",
+                        [run.into(), line.into()],
+                    ))
+                    .await;
+            }
+        });
+
+        let job = self.registry.plugins[index]
+            .jobs
+            .get(position)
+            .ok_or_else(|| anyhow::anyhow!("the job went away"))?;
+        let result = job.tick(call, log.clone()).await;
+        if let Err(error) = &result {
+            log.line(format!("Error: {error:#}"));
+        }
+        drop(log);
+        let _ = writer.await;
+
+        let status = if result.is_ok() {
+            "succeeded"
+        } else {
+            "failed"
+        };
+        self.db
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "update job_run set status = $2, finished_at = now() where id = $1",
+                [run.into(), status.to_owned().into()],
+            ))
+            .await?;
+        result
     }
 
     /// The bridge token of a conversation: the container mounts one private channel.
@@ -780,6 +969,15 @@ impl icarus_plugin_api::HostApi for Host {
         Ok(settings.get(key).cloned().unwrap_or(Value::Null))
     }
 
+    fn trigger_job(&self, plugin: &'static str, job: &'static str) -> Result<()> {
+        let Some(tx) = self.job_trigger.get() else {
+            anyhow::bail!("the job runner is not started");
+        };
+        tx.send((plugin.to_owned(), job.to_owned()))
+            .map_err(|_| anyhow::anyhow!("the job runner is not running"))?;
+        Ok(())
+    }
+
     fn db(&self) -> &DatabaseConnection {
         &self.db
     }
@@ -825,6 +1023,30 @@ fn language_rule(language: &str) -> Section {
 /// prefix every turn is what keeps the provider cache warm.
 fn volatile_context() -> String {
     format!("Now: {}", Utc::now().format("%A, %-d %B %Y, %H:%M UTC"))
+}
+
+/// One job type on the maintenance page, with its read-only schedule and recent runs.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobView {
+    pub plugin: &'static str,
+    pub id: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    /// `on_demand` or `every`.
+    pub schedule: &'static str,
+    pub interval_seconds: Option<u64>,
+    pub runs: Vec<JobRunView>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobRunView {
+    pub id: String,
+    pub status: String,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub log: String,
 }
 
 /// The panel's view of one plugin: what exists, what it may do and whether it is on.

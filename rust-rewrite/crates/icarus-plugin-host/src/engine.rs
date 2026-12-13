@@ -46,6 +46,12 @@ pub trait Engine: Send + Sync {
         request: ModelRequest,
     ) -> anyhow::Result<String>;
 
+    /// Embeddings by the `embedding` role: the engine owns the provider, the URL and the key.
+    async fn embed(&self, plugin: &'static str, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>>;
+
+    /// Which model the `embedding` role resolves to, as `provider/model`.
+    async fn embedding_model(&self, plugin: &'static str) -> anyhow::Result<String>;
+
     /// Where the installation keeps its data (plugin directories live in `plugins/<id>`).
     fn data_dir(&self) -> PathBuf;
 
@@ -93,5 +99,13 @@ pub struct ModelDoor {
 impl icarus_plugin_api::Model for ModelDoor {
     async fn complete(&self, role: Role, request: ModelRequest) -> anyhow::Result<String> {
         self.engine.complete(self.plugin, role, request).await
+    }
+
+    async fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+        self.engine.embed(self.plugin, texts).await
+    }
+
+    async fn embedding_model(&self) -> anyhow::Result<String> {
+        self.engine.embedding_model(self.plugin).await
     }
 }
