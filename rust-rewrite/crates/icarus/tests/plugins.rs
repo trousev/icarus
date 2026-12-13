@@ -1286,4 +1286,12 @@ async fn a_job_runs_only_while_its_plugin_is_on(pool: sqlx::PgPool) {
         TICKS.load(std::sync::atomic::Ordering::SeqCst) > 0,
         "the job did not run after the plugin was switched on"
     );
+
+    // The task outlives the test; switched off it idles instead of querying a closed database.
+    fixture
+        .state
+        .plugins
+        .set_enabled("ticker", false, None)
+        .await
+        .unwrap();
 }

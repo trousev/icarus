@@ -52,7 +52,10 @@ fn image() -> String {
     if let Ok(output) = std::process::Command::new(script).output()
         && output.status.success()
     {
-        return format!("icarus-pi:{}", String::from_utf8_lossy(&output.stdout).trim());
+        return format!(
+            "icarus-pi:{}",
+            String::from_utf8_lossy(&output.stdout).trim()
+        );
     }
     format!("icarus-pi:{}", env!("ICARUS_VERSION"))
 }
