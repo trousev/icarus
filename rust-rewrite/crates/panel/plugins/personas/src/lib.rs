@@ -7,7 +7,6 @@ use icarus_panel_kit::{
     http::{get, post_json, request_json, send},
     i18n::{tr, trp},
     icons::LockIcon,
-    parts::{tr_signal, BlockTitle},
 };
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -128,15 +127,8 @@ pub fn page() -> impl IntoView {
     });
 
     view! {
-        <div class="admin-head">
-            <BlockTitle title=tr_signal("Personality") />
-            <p class="settings-row-desc">
-                {move || {
-                    tr(
-                        "Personas set the assistant's character. A persona may speak only to its author, to a group or to the whole service; who may edit it follows from that.",
-                    )
-                }}
-            </p>
+        <div class="cap-head">
+            <h2 class="cap-title">{move || tr("Personality")}</h2>
         </div>
         {move || {
             error
