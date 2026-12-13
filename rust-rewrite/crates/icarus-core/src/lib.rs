@@ -42,8 +42,8 @@ pub fn is_locale(value: &str) -> bool {
     LANGUAGES.contains(&value)
 }
 
-/// Title length in "Recent" — as in the prototype.
-const TITLE_LIMIT: usize = 34;
+/// Title length in "Recent" — as in the prototype. An AI title is cut to the same width.
+pub const TITLE_LIMIT: usize = 34;
 
 /// The title of a chat from the first line of the prompt: whitespace collapsed, cut at
 /// [`TITLE_LIMIT`] characters, the cut marked with an ellipsis instead of trailing punctuation.

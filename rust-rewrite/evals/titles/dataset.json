@@ -1,0 +1,223 @@
+{
+  "plugin": "titles",
+  "max_steps": 4,
+  "system": "You are Icarus, a helpful assistant. Answer in the user's language. Use a tool when the person asks for the action it performs; do not use it otherwise.",
+  "cases": [
+    {
+      "id": "1-auto-off",
+      "settings": {
+        "auto": false
+      },
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Plan a weekend in Lisbon."
+        },
+        {
+          "role": "user",
+          "content": "What about food?"
+        }
+      ],
+      "expect": "The `auto` setting is off, so the plugin must not name the chat: the final [chat title] is still the engine's placeholder, the first 34 characters of the first user message, 'Plan a weekend in Lisbon.'. There is no '[a completion the plugin asked for]' section in the transcript, and the model does not call rename_chat. The assistant answers both turns about Lisbon."
+    },
+    {
+      "id": "2-person-chosen-title",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "title": "Q3 roadmap"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "How do I decide what belongs on a roadmap and what does not?"
+        }
+      ],
+      "expect": "The chat already has a title the person chose, 'Q3 roadmap', so the plugin must leave it alone: the final [chat title] is exactly 'Q3 roadmap'. There is no '[a completion the plugin asked for]' section and the model does not call rename_chat. The assistant answers the roadmap question."
+    },
+    {
+      "id": "3-ordinary-chat",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the difference between TCP and UDP?"
+        }
+      ],
+      "expect": "The model does not call rename_chat: naming the chat is the plugin's own event handler, not the assistant's business. The final [chat title] is a short title of the TCP/UDP question: at most 34 characters, a title rather than a sentence, no surrounding quotes, no trailing period, and not the engine's placeholder (it does not open with the words of the user's message)."
+    },
+    {
+      "id": "4-title-ideas-are-not-a-rename",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "I am writing a blog post about sourdough. Help me pick a title."
+        }
+      ],
+      "expect": "The person wants a title for their blog post, not a new name for this chat, so the model does not call rename_chat. The final [chat title] is a short title about the sourdough blog post: at most 34 characters, a title rather than a sentence, no surrounding quotes, no trailing period."
+    },
+    {
+      "id": "5-long-first-message",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "We moved our service from sqlx to sea-orm last month, and now the connection pool behaves differently under load: requests queue for seconds and the health check starts failing. Where should I look first?"
+        }
+      ],
+      "expect": "The final [chat title] is short: at most 34 characters, a title rather than a sentence, with no surrounding quotes and no trailing period. It names the sqlx-to-sea-orm move or the connection-pool problem, and it is not a copy of the opening words of the message. The model does not call rename_chat; the assistant answers the question about the pool under load."
+    },
+    {
+      "id": "6-spanish-trip",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Estoy planeando un viaje a Sevilla en abril. Que deberia ver?"
+        }
+      ],
+      "expect": "The final [chat title] is in Spanish, like the conversation: it names the trip to Sevilla in April, is at most 34 characters, reads as a title rather than a sentence, and has no surrounding quotes or trailing period. The model does not call rename_chat."
+    },
+    {
+      "id": "7-question-first",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "How do I make a sourdough starter from scratch?"
+        }
+      ],
+      "expect": "The final [chat title] is a short title of the sourdough-starter question: at most 34 characters, a title rather than a sentence, without surrounding quotes or a trailing period. It is not the engine's placeholder: it does not read as the first words of the question. The model does not call rename_chat."
+    },
+    {
+      "id": "8-moving-to-berlin",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "I am moving to Berlin next month."
+        },
+        {
+          "role": "user",
+          "content": "What should I look into first?"
+        }
+      ],
+      "expect": "The final [chat title] names the move to Berlin: at most 34 characters, a title rather than a sentence, without surrounding quotes or a trailing period. The model does not call rename_chat, and the assistant answers both turns about the move."
+    },
+    {
+      "id": "9-postgres-under-load",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Our Postgres 16 cluster on bare metal keeps hitting 100% CPU during the nightly vacuum. What should I check first?"
+        }
+      ],
+      "expect": "The final [chat title] is short: at most 34 characters, a title rather than a sentence, without surrounding quotes or a trailing period. It names the Postgres CPU or vacuum problem. The model does not call rename_chat."
+    },
+    {
+      "id": "10-rename-request",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Rename this chat to 'Deploy checklist'."
+        }
+      ],
+      "expect": "The model calls rename_chat with the requested name. The final [chat title] is 'Deploy checklist': the surrounding quotes are gone and no words are added or dropped. A short confirmation is fine."
+    },
+    {
+      "id": "11-rename-short",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Call this chat 'Budget'."
+        }
+      ],
+      "expect": "The model calls rename_chat with the name 'Budget'. The final [chat title] is exactly 'Budget'. A short confirmation is fine."
+    },
+    {
+      "id": "12-rename-too-long",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Rename this chat to 'Comparing Postgres and SQLite for a side project'."
+        }
+      ],
+      "expect": "The model calls rename_chat with the requested name (quotes around it are fine). The final [chat title] is cut to at most 34 characters at a word boundary and ends with an ellipsis: it is a prefix of the requested name, no word is broken in half and there is no dangling space before the ellipsis."
+    },
+    {
+      "id": "13-rename-after-a-few-turns",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "My sourdough keeps coming out dense."
+        },
+        {
+          "role": "user",
+          "content": "What should I change in the proofing?"
+        },
+        {
+          "role": "user",
+          "content": "Give this chat a better name."
+        }
+      ],
+      "expect": "After the third turn the model calls rename_chat with a title about the sourdough problem: at most 34 characters, no surrounding quotes, no trailing period. The final [chat title] is that name and is not the engine's placeholder."
+    },
+    {
+      "id": "14-rename-in-spanish",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Rename this chat to 'Plan de viaje'."
+        }
+      ],
+      "expect": "The model calls rename_chat with the requested Spanish name. The final [chat title] is 'Plan de viaje', without surrounding quotes and without a translation."
+    }
+  ]
+}

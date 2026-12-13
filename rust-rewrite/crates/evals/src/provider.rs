@@ -15,6 +15,7 @@ pub enum Role {
     Judge,
 }
 
+#[derive(Clone)]
 pub struct Model {
     http: Client,
     base_url: String,
@@ -74,11 +75,40 @@ impl Model {
 
     /// One completion. Returns the message object: `content` and `tool_calls` when they exist.
     pub async fn chat(&self, messages: &[Value], tools: &[Value]) -> anyhow::Result<Value> {
+        self.request(messages, tools, self.max_tokens).await
+    }
+
+    /// One plain completion the way a plugin asks for it: a prompt, an optional system message
+    /// and the cap the plugin chose.
+    pub async fn complete(
+        &self,
+        request: &icarus_plugin_api::ModelRequest,
+    ) -> anyhow::Result<String> {
+        let mut messages = Vec::new();
+        if let Some(system) = &request.system {
+            messages.push(json!({"role": "system", "content": system}));
+        }
+        messages.push(json!({"role": "user", "content": request.prompt}));
+        let max_tokens = request.max_tokens.unwrap_or(self.max_tokens);
+        let answer = self.request(&messages, &[], max_tokens).await?;
+        Ok(answer["content"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_owned())
+    }
+
+    async fn request(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        max_tokens: u32,
+    ) -> anyhow::Result<Value> {
         let mut body = json!({
             "model": self.name,
             "messages": messages,
             "temperature": self.temperature,
-            "max_tokens": self.max_tokens,
+            "max_tokens": max_tokens,
         });
         if !tools.is_empty() {
             body["tools"] = json!(tools);
