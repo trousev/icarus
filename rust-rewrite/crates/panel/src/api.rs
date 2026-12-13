@@ -367,6 +367,45 @@ pub async fn update_provider(
     request_json("PATCH", &format!("/api/providers/{slug}"), changes).await
 }
 
+/// One voice the chat may speak with.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct PersonaChoice {
+    pub id: String,
+    pub name: String,
+}
+
+/// What the persona picker shows: who a chat may speak with, and who it speaks with now.
+#[derive(Clone, Debug, Deserialize)]
+pub struct PersonaPicker {
+    pub choices: Vec<PersonaChoice>,
+    pub active: Option<PersonaChoice>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BindPersona<'a> {
+    persona_id: &'a str,
+}
+
+/// The plugin's own route: a switched-off plugin answers 404 and the chat keeps "Icarus".
+pub async fn persona_picker(chat_id: Option<&str>) -> Result<PersonaPicker, String> {
+    let url = match chat_id {
+        Some(id) => format!("/api/plugins/personas/data/picker?chatId={id}"),
+        None => "/api/plugins/personas/data/picker".to_owned(),
+    };
+    get(&url).await
+}
+
+pub async fn bind_persona(chat_id: &str, persona_id: &str) -> Result<(), String> {
+    request_json::<serde_json::Value, _>(
+        "PUT",
+        &format!("/api/plugins/personas/data/chat/{chat_id}"),
+        &BindPersona { persona_id },
+    )
+    .await
+    .map(|_| ())
+}
+
 /// One compiled plugin, as the Plugins screen sees it.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]

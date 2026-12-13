@@ -292,9 +292,12 @@ impl Objects for ObjectsImpl {
         if self.access < Access::User {
             anyhow::bail!("this needs the access level `user`");
         }
+        let user = self.myself()?;
+        let mine = repo::user_groups(&self.db, user.id).await?;
         Ok(repo::list_groups(&self.db)
             .await?
             .into_iter()
+            .filter(|(group, _)| mine.contains(&group.id))
             .map(|(group, _)| GroupRef {
                 id: group.id,
                 name: group.name,

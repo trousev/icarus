@@ -17,7 +17,7 @@ use http_body_util::BodyExt;
 use icarus::http::{AppState, router};
 use icarus::{plugin_engine, repo};
 use icarus_plugin_api::{
-    ABI, Access, Call, Capability, Manifest, Plugin, Tool, ToolOut, schema_of,
+    ABI, Access, Call, Capability, Manifest, Plugin, SettingDef, Tool, ToolOut, schema_of,
 };
 use icarus_plugin_host::Host;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
@@ -165,6 +165,103 @@ async fn new_chat(fixture: &Fixture) -> icarus::entity::chat::Model {
     repo::find_chat(&fixture.db, id).await.unwrap().unwrap()
 }
 
+// ---------------------------------------------------------------- personas
+
+async fn user_with_role(fixture: &Fixture, login: &str, role: &str) -> Uuid {
+    let user = repo::find_or_create_user(&fixture.db, login, login)
+        .await
+        .unwrap();
+    repo::set_user_role(&fixture.db, user.id, role)
+        .await
+        .unwrap();
+    user.id
+}
+
+async fn create_persona(
+    fixture: &Fixture,
+    login: Option<&str>,
+    name: &str,
+    instruction: &str,
+    kind: &str,
+    group: Option<Uuid>,
+) -> String {
+    let response = call_as(
+        fixture.state.clone(),
+        login,
+        "POST",
+        "/api/plugins/personas/data/personas",
+        Some(json!({
+            "name": name,
+            "instruction": instruction,
+            "target": {"kind": kind, "id": group},
+        })),
+    )
+    .await;
+    let status = response.status();
+    let payload = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    payload["id"].as_str().unwrap().to_owned()
+}
+
+async fn update_persona(
+    fixture: &Fixture,
+    login: Option<&str>,
+    id: &str,
+    name: &str,
+    instruction: &str,
+    kind: &str,
+    group: Option<Uuid>,
+) -> Response {
+    call_as(
+        fixture.state.clone(),
+        login,
+        "PUT",
+        &format!("/api/plugins/personas/data/personas/{id}"),
+        Some(json!({
+            "name": name,
+            "instruction": instruction,
+            "target": {"kind": kind, "id": group},
+        })),
+    )
+    .await
+}
+
+async fn picker(state: AppState, login: &str, chat: Option<String>) -> Value {
+    let uri = match chat {
+        Some(id) => format!("/api/plugins/personas/data/picker?chatId={id}"),
+        None => "/api/plugins/personas/data/picker".to_owned(),
+    };
+    let response = call_as(state, Some(login), "GET", &uri, None).await;
+    let status = response.status();
+    let payload = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    payload
+}
+
+async fn overview_as(fixture: &Fixture, login: Option<&str>) -> Value {
+    let response = call_as(
+        fixture.state.clone(),
+        login,
+        "GET",
+        "/api/plugins/personas/data/overview",
+        None,
+    )
+    .await;
+    let status = response.status();
+    let payload = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    payload
+}
+
+fn names(overview: &Value) -> Vec<String> {
+    overview["personas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|persona| persona["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
 // ------------------------------------------------------------ validation
 
 /// A plugin that hands out a tool without declaring the capability.
@@ -301,26 +398,48 @@ async fn migrations_deploy_every_compiled_plugin(pool: sqlx::PgPool) {
 // ------------------------------------------------------------ prompt
 
 #[sqlx::test(migrations = false)]
-async fn the_prompt_is_soul_context_tools_and_rules(pool: sqlx::PgPool) {
+async fn the_prompt_is_the_persona_the_priority_order_chose(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     for plugin in ["personas", "titles", "memory"] {
         fixture.enable(plugin).await;
     }
-    fixture
-        .state
-        .plugins
-        .write_setting(
-            "personas",
-            "persona",
-            icarus_plugin_api::ScopeKind::Install,
-            None,
-            &json!("engineer"),
-            None,
-        )
+    let local = caller(&fixture, "local").await;
+    let bravo = repo::create_group(&fixture.db, "Bravo").await.unwrap();
+    repo::add_group_member(&fixture.db, bravo.id, local.id)
         .await
         .unwrap();
+    let alpha = repo::create_group(&fixture.db, "Alpha").await.unwrap();
+    repo::add_group_member(&fixture.db, alpha.id, local.id)
+        .await
+        .unwrap();
+    create_persona(
+        &fixture,
+        None,
+        "Bravo",
+        "Speak as the bravo voice.",
+        "group",
+        Some(bravo.id),
+    )
+    .await;
+    create_persona(
+        &fixture,
+        None,
+        "Alpha",
+        "Speak as the alpha voice.",
+        "group",
+        Some(alpha.id),
+    )
+    .await;
+    let service = create_persona(
+        &fixture,
+        None,
+        "Service",
+        "Speak as the service voice.",
+        "system",
+        None,
+    )
+    .await;
 
-    let admin = caller(&fixture, "local").await;
     let chat = new_chat(&fixture).await;
     let chat_ref = icarus_plugin_api::ChatRef {
         id: chat.id,
@@ -334,7 +453,7 @@ async fn the_prompt_is_soul_context_tools_and_rules(pool: sqlx::PgPool) {
         .call_tool(
             "memory_write",
             json!({"text": "Alice prefers dark mode"}),
-            Some(admin.clone()),
+            Some(local.clone()),
             Access::User,
             Some(chat_ref.clone()),
         )
@@ -342,14 +461,18 @@ async fn the_prompt_is_soul_context_tools_and_rules(pool: sqlx::PgPool) {
         .unwrap();
     assert!(!out.is_error, "{out:?}");
 
+    // Two group personas apply; the alphabet breaks the tie, and both beat the service one.
     let prompt = fixture
         .state
         .plugins
-        .prompt(Some(admin.clone()), Access::User, Some(chat_ref.clone()))
+        .prompt(Some(local.clone()), Access::User, Some(chat_ref.clone()))
         .await
         .unwrap();
     let text = prompt.render();
-    assert!(text.contains("senior engineer"), "{text}");
+    assert!(text.contains("Speak as the alpha voice."), "{text}");
+    assert!(text.contains("Your name is Alpha."), "{text}");
+    assert!(!text.contains("bravo"), "{text}");
+    assert!(!text.contains("service"), "{text}");
     assert!(text.contains("## Context"), "{text}");
     assert!(text.contains("What you remember"), "{text}");
     assert!(text.contains("- Alice prefers dark mode"), "{text}");
@@ -359,6 +482,28 @@ async fn the_prompt_is_soul_context_tools_and_rules(pool: sqlx::PgPool) {
     );
     assert!(text.contains("## Rules"), "{text}");
     assert!(text.contains("Language"), "{text}");
+
+    // A personal persona outranks every group and the service, whatever its name.
+    create_persona(
+        &fixture,
+        None,
+        "Zeta",
+        "Speak as the personal voice.",
+        "user",
+        None,
+    )
+    .await;
+    let personal = fixture
+        .state
+        .plugins
+        .prompt(Some(local.clone()), Access::User, Some(chat_ref.clone()))
+        .await
+        .unwrap();
+    assert!(
+        personal.render().contains("Speak as the personal voice."),
+        "{}",
+        personal.render()
+    );
 
     // The same prompt through the panel: what the administrator previews is what pi gets.
     let preview = call(
@@ -370,31 +515,342 @@ async fn the_prompt_is_soul_context_tools_and_rules(pool: sqlx::PgPool) {
     .await;
     assert_eq!(preview.status(), StatusCode::OK);
     let preview = body(preview).await;
-    assert_eq!(preview["prompt"].as_str().unwrap(), text);
-    assert_eq!(preview["hash"].as_str().unwrap(), prompt.hash());
+    assert_eq!(preview["prompt"].as_str().unwrap(), personal.render());
+    assert_eq!(preview["hash"].as_str().unwrap(), personal.hash());
 
-    // A persona switch changes the hash, so the bridge refreshes on the next turn (D5).
-    fixture
-        .state
-        .plugins
-        .write_setting(
-            "personas",
-            "persona",
-            icarus_plugin_api::ScopeKind::Install,
-            None,
-            &json!("critic"),
-            None,
-        )
-        .await
-        .unwrap();
+    // Choosing a persona for the chat overrides the default; the hash changes, so the bridge
+    // refreshes on the next turn (D5).
+    let response = call(
+        fixture.state.clone(),
+        "PUT",
+        &format!("/api/plugins/personas/data/chat/{}", chat.id),
+        Some(json!({"personaId": service})),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
     let next = fixture
         .state
         .plugins
-        .prompt(Some(admin), Access::User, Some(chat_ref))
+        .prompt(Some(local), Access::User, Some(chat_ref))
         .await
         .unwrap();
-    assert_ne!(next.hash(), prompt.hash());
-    assert!(next.render().contains("weakest part"), "{}", next.render());
+    assert_ne!(next.hash(), personal.hash());
+    assert!(
+        next.render().contains("Speak as the service voice."),
+        "{}",
+        next.render()
+    );
+}
+
+// ------------------------------------------------------------ personas
+
+#[sqlx::test(migrations = false)]
+async fn personas_respect_visibility_and_edit_rights(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("personas").await;
+    let alice = user_with_role(&fixture, "alice", "user").await;
+    let bob = user_with_role(&fixture, "bob", "user").await;
+    user_with_role(&fixture, "carol", "user").await;
+    let team = repo::create_group(&fixture.db, "Team").await.unwrap();
+    repo::add_group_member(&fixture.db, team.id, alice)
+        .await
+        .unwrap();
+    repo::add_group_member(&fixture.db, team.id, bob)
+        .await
+        .unwrap();
+
+    let draft = create_persona(
+        &fixture,
+        Some("alice"),
+        "Draft",
+        "A draft nobody speaks with.",
+        "draft",
+        None,
+    )
+    .await;
+    let personal = create_persona(
+        &fixture,
+        Some("alice"),
+        "Personal",
+        "Alice's own voice.",
+        "user",
+        None,
+    )
+    .await;
+    let group = create_persona(
+        &fixture,
+        Some("alice"),
+        "Group",
+        "The team's voice.",
+        "group",
+        Some(team.id),
+    )
+    .await;
+    let system = create_persona(
+        &fixture,
+        None,
+        "System",
+        "Everyone's voice.",
+        "system",
+        None,
+    )
+    .await;
+
+    // Only an administrator may assign a persona to the whole service.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        "/api/plugins/personas/data/personas",
+        Some(json!({
+            "name": "Mine for everyone",
+            "instruction": "Nope.",
+            "target": {"kind": "system"},
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // Visibility: the author sees everything they wrote, a group member sees the group's and the
+    // system personas, an outsider sees only the system one.
+    let alice_view = overview_as(&fixture, Some("alice")).await;
+    assert_eq!(
+        names(&alice_view),
+        vec!["Draft", "Group", "Personal", "System"]
+    );
+    let bob_view = overview_as(&fixture, Some("bob")).await;
+    assert_eq!(names(&bob_view), vec!["Group", "System"]);
+    let carol_view = overview_as(&fixture, Some("carol")).await;
+    assert_eq!(names(&carol_view), vec!["System"]);
+
+    let can_edit = |view: &Value, name: &str| {
+        view["personas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|persona| persona["name"] == name)
+            .unwrap()["canEdit"]
+            .clone()
+    };
+    assert_eq!(can_edit(&bob_view, "Group"), json!(true));
+    assert_eq!(can_edit(&bob_view, "System"), json!(false));
+    assert_eq!(can_edit(&alice_view, "Draft"), json!(true));
+
+    // A group member edits the group persona; the author's own persona is not theirs to touch.
+    let response = update_persona(
+        &fixture,
+        Some("bob"),
+        &group,
+        "Group edited",
+        "Edited by a member.",
+        "group",
+        Some(team.id),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let response = update_persona(
+        &fixture,
+        Some("bob"),
+        &personal,
+        "Hijacked",
+        "Nope.",
+        "user",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // A plain user does not edit a system persona...
+    let response = update_persona(
+        &fixture,
+        Some("bob"),
+        &system,
+        "System",
+        "Changed by a user.",
+        "system",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // ... an administrator does, but still may not change who it is for: that is the author's.
+    user_with_role(&fixture, "bob", "admin").await;
+    let bob_admin = overview_as(&fixture, Some("bob")).await;
+    assert_eq!(names(&bob_admin), vec!["Group edited", "System"]);
+    assert_eq!(can_edit(&bob_admin, "System"), json!(true));
+    let response = update_persona(
+        &fixture,
+        Some("bob"),
+        &system,
+        "System",
+        "Changed by an administrator.",
+        "system",
+        None,
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let response = update_persona(
+        &fixture,
+        Some("bob"),
+        &system,
+        "System",
+        "Everyone's voice.",
+        "group",
+        Some(team.id),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // The author edits their group persona, and a member may delete it.
+    let response = update_persona(
+        &fixture,
+        Some("alice"),
+        &group,
+        "Group again",
+        "The author's edit.",
+        "group",
+        Some(team.id),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "DELETE",
+        &format!("/api/plugins/personas/data/personas/{group}"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    // A draft is the author's alone even for an administrator.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "DELETE",
+        &format!("/api/plugins/personas/data/personas/{draft}"),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[sqlx::test(migrations = false)]
+async fn the_picker_offers_only_a_real_choice(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("personas").await;
+    user_with_role(&fixture, "alice", "user").await;
+    user_with_role(&fixture, "bob", "user").await;
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        "/api/chats",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let chat = body(response).await;
+    let chat_id = chat["id"].as_str().unwrap().to_owned();
+
+    // Nothing to choose from: no personas, no active voice.
+    let view = picker(fixture.state.clone(), "alice", None).await;
+    assert_eq!(view["choices"], json!([]));
+    assert_eq!(view["active"], Value::Null);
+
+    // A draft is not offered: it is nobody's voice yet.
+    create_persona(&fixture, Some("alice"), "Draft", "Not yet.", "draft", None).await;
+    assert_eq!(
+        picker(fixture.state.clone(), "alice", None).await["choices"],
+        json!([])
+    );
+
+    let service = create_persona(
+        &fixture,
+        None,
+        "Service",
+        "Everyone's voice.",
+        "system",
+        None,
+    )
+    .await;
+    let view = picker(fixture.state.clone(), "alice", None).await;
+    assert_eq!(view["choices"].as_array().unwrap().len(), 1);
+    assert_eq!(view["active"]["id"], json!(service));
+
+    let personal = create_persona(
+        &fixture,
+        Some("alice"),
+        "Zeta",
+        "Alice's own voice.",
+        "user",
+        None,
+    )
+    .await;
+    let view = picker(fixture.state.clone(), "alice", None).await;
+    let choices: Vec<&str> = view["choices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|choice| choice["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(choices, vec!["Service", "Zeta"]);
+    // Personal outranks the service one, even alphabetically later.
+    assert_eq!(view["active"]["id"], json!(personal));
+
+    // A chat keeps the persona it was bound to.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "PUT",
+        &format!("/api/plugins/personas/data/chat/{chat_id}"),
+        Some(json!({"personaId": service})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let view = picker(fixture.state.clone(), "alice", Some(chat_id.clone())).await;
+    assert_eq!(view["active"]["id"], json!(service));
+
+    // Someone else's chat is not a place to look.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "GET",
+        &format!("/api/plugins/personas/data/picker?chatId={chat_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // A guest has no picker at all.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("stranger"),
+        "GET",
+        "/api/plugins/personas/data/picker",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
 // ------------------------------------------------------------ activation
@@ -561,34 +1017,55 @@ async fn tools_run_in_the_service_and_the_bridge_delivers_the_prompt(pool: sqlx:
 
 // ------------------------------------------------------------ settings
 
+/// Only settings need a probe now: the personas have their own table.
+struct SettingsProbe;
+
+static SETTINGS_PROBE: Manifest = Manifest {
+    id: "settings_probe",
+    name: "Settings probe",
+    description: "Declares one scoped setting for the settings tests.",
+    version: "0.1.0",
+    abi: ABI,
+    requires: &[],
+    capabilities: &[Capability::Settings],
+};
+
+#[icarus_plugin_api::async_trait]
+impl Plugin for SettingsProbe {
+    fn manifest(&self) -> &'static Manifest {
+        &SETTINGS_PROBE
+    }
+
+    fn settings(&self) -> Vec<SettingDef> {
+        vec![SettingDef::select("voice", "Voice", &["one", "two"], "one").per_group()]
+    }
+}
+
 #[sqlx::test(migrations = false)]
 async fn settings_resolve_user_then_group_then_install(pool: sqlx::PgPool) {
     use icarus_plugin_api::ScopeKind;
 
-    let fixture = Fixture::new(pool).await;
-    fixture.enable("personas").await;
+    let fixture = Fixture::with_plugins(pool, vec![Box::new(SettingsProbe)]).await;
     let plugins = fixture.state.plugins.clone();
 
     plugins
         .write_setting(
-            "personas",
-            "persona",
+            "settings_probe",
+            "voice",
             ScopeKind::Install,
             None,
-            &json!("archivist"),
+            &json!("two"),
             None,
         )
         .await
         .unwrap();
-    let alice = repo::find_or_create_user(&fixture.db, "alice", "alice")
+    let alice_id = user_with_role(&fixture, "alice", "user").await;
+    let bob_id = user_with_role(&fixture, "bob", "user").await;
+    let alice = repo::find_user(&fixture.db, alice_id)
         .await
+        .unwrap()
         .unwrap();
-    repo::set_user_role(&fixture.db, alice.id, "user")
-        .await
-        .unwrap();
-    let bob = repo::find_or_create_user(&fixture.db, "bob", "bob")
-        .await
-        .unwrap();
+    let bob = repo::find_user(&fixture.db, bob_id).await.unwrap().unwrap();
     let group = repo::create_group(&fixture.db, "Team").await.unwrap();
     repo::add_group_member(&fixture.db, group.id, alice.id)
         .await
@@ -598,23 +1075,23 @@ async fn settings_resolve_user_then_group_then_install(pool: sqlx::PgPool) {
 
     assert_eq!(
         plugins
-            .settings_for("personas", Some(&alice_ref))
+            .settings_for("settings_probe", Some(&alice_ref))
             .await
             .unwrap()
-            .text("persona"),
-        Some("archivist".to_owned())
+            .text("voice"),
+        Some("two".to_owned())
     );
 
-    // The group assignment, through the panel API: a personality for a group (D8).
+    // The group assignment, through the panel API.
     let response = call(
         fixture.state.clone(),
         "PUT",
-        "/api/plugins/personas/settings",
+        "/api/plugins/settings_probe/settings",
         Some(json!({
-            "key": "persona",
+            "key": "voice",
             "scope": "group",
             "scopeId": group.id,
-            "value": "engineer",
+            "value": "one",
         })),
     )
     .await;
@@ -626,20 +1103,20 @@ async fn settings_resolve_user_then_group_then_install(pool: sqlx::PgPool) {
     );
     assert_eq!(
         plugins
-            .settings_for("personas", Some(&alice_ref))
+            .settings_for("settings_probe", Some(&alice_ref))
             .await
             .unwrap()
-            .text("persona"),
-        Some("engineer".to_owned())
+            .text("voice"),
+        Some("one".to_owned())
     );
     // A person outside the group keeps the installation's choice.
     assert_eq!(
         plugins
-            .settings_for("personas", Some(&bob_ref))
+            .settings_for("settings_probe", Some(&bob_ref))
             .await
             .unwrap()
-            .text("persona"),
-        Some("archivist".to_owned())
+            .text("voice"),
+        Some("two".to_owned())
     );
 
     // The person's own choice wins over the group.
@@ -647,8 +1124,8 @@ async fn settings_resolve_user_then_group_then_install(pool: sqlx::PgPool) {
         fixture.state.clone(),
         Some("alice"),
         "PUT",
-        "/api/plugins/personas/settings",
-        Some(json!({"key": "persona", "scope": "user", "value": "critic"})),
+        "/api/plugins/settings_probe/settings",
+        Some(json!({"key": "voice", "scope": "user", "value": "two"})),
     )
     .await;
     assert_eq!(
@@ -657,31 +1134,22 @@ async fn settings_resolve_user_then_group_then_install(pool: sqlx::PgPool) {
         "{}",
         body(response).await
     );
-    let prompt = plugins
-        .prompt(Some(alice_ref.clone()), Access::User, None)
-        .await
-        .unwrap()
-        .render();
-    assert!(prompt.contains("weakest part"), "{prompt}");
-    // ... and nobody else's.
-    let bob_prompt = plugins
-        .prompt(Some(bob_ref), Access::User, None)
-        .await
-        .unwrap()
-        .render();
-    assert!(
-        bob_prompt.contains("archivist") || bob_prompt.contains("careful about"),
-        "{bob_prompt}"
+    assert_eq!(
+        plugins
+            .settings_for("settings_probe", Some(&alice_ref))
+            .await
+            .unwrap()
+            .text("voice"),
+        Some("two".to_owned())
     );
-    assert!(!bob_prompt.contains("weakest part"), "{bob_prompt}");
 
     // A plain member does not write the installation's settings.
     let response = call_as(
         fixture.state.clone(),
         Some("alice"),
         "PUT",
-        "/api/plugins/personas/settings",
-        Some(json!({"key": "persona", "scope": "install", "value": "engineer"})),
+        "/api/plugins/settings_probe/settings",
+        Some(json!({"key": "voice", "scope": "install", "value": "one"})),
     )
     .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
@@ -690,16 +1158,16 @@ async fn settings_resolve_user_then_group_then_install(pool: sqlx::PgPool) {
     let response = call(
         fixture.state.clone(),
         "GET",
-        "/api/plugins/personas/settings",
+        "/api/plugins/settings_probe/settings",
         None,
     )
     .await;
     let view = body(response).await;
-    let persona = &view["settings"][0];
-    assert_eq!(persona["key"], "persona");
-    assert_eq!(persona["kind"], "select");
-    assert_eq!(persona["scopes"], json!(["group", "user", "install"]));
-    assert_eq!(persona["options"][1], "archivist");
+    let voice = &view["settings"][0];
+    assert_eq!(voice["key"], "voice");
+    assert_eq!(voice["kind"], "select");
+    assert_eq!(voice["scopes"], json!(["group", "user", "install"]));
+    assert_eq!(voice["options"][1], "two");
 }
 
 // ------------------------------------------------------------ events and the model
@@ -1124,8 +1592,15 @@ async fn a_plugin_page_declares_its_level_and_serves_its_own_data(pool: sqlx::Pg
             .unwrap()
             .contains(&json!("prompt:soul"))
     );
+    assert!(
+        personas["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("schema"))
+    );
 
-    // The page's data comes from the plugin's own route.
+    // The page's data comes from the plugin's own route: no personas yet, the administrator flag
+    // and the groups the caller may assign to.
     let overview = call(
         fixture.state.clone(),
         "GET",
@@ -1135,8 +1610,33 @@ async fn a_plugin_page_declares_its_level_and_serves_its_own_data(pool: sqlx::Pg
     .await;
     assert_eq!(overview.status(), StatusCode::OK);
     let overview = body(overview).await;
-    assert_eq!(overview["personas"].as_array().unwrap().len(), 3);
-    assert_eq!(overview["effective"], "");
+    assert_eq!(overview["personas"], json!([]));
+    assert_eq!(overview["admin"], true);
+
+    create_persona(
+        &fixture,
+        None,
+        "Engineer",
+        "Speak like an engineer.",
+        "user",
+        None,
+    )
+    .await;
+    let overview = call(
+        fixture.state.clone(),
+        "GET",
+        "/api/plugins/personas/data/overview",
+        None,
+    )
+    .await;
+    let overview = body(overview).await;
+    assert_eq!(overview["personas"].as_array().unwrap().len(), 1);
+    let persona = &overview["personas"][0];
+    assert_eq!(persona["name"], "Engineer");
+    assert_eq!(persona["instruction"], "Speak like an engineer.");
+    assert_eq!(persona["target"], json!({"kind": "user", "id": null}));
+    assert_eq!(persona["canEdit"], true);
+    assert_eq!(persona["isOwner"], true);
 
     // A guest cannot open a page: the host refuses before the handler runs.
     let response = call_as(

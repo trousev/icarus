@@ -19,7 +19,7 @@ pub fn pages() -> Vec<Page> {
     vec![Page {
         plugin: "personas",
         id: "personas",
-        title: "Personalities",
+        title: "Personality",
         min_access: Access::User,
         view: || icarus_panel_plugin_personas::page().into_any(),
     }]

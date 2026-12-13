@@ -61,6 +61,12 @@ impl From<anyhow::Error> for RouteError {
     }
 }
 
+impl From<sea_orm::DbErr> for RouteError {
+    fn from(error: sea_orm::DbErr) -> Self {
+        Self::from(anyhow::Error::from(error))
+    }
+}
+
 impl IntoResponse for RouteError {
     fn into_response(self) -> Response {
         (

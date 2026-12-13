@@ -56,6 +56,7 @@ pub trait Objects: Send + Sync {
     async fn set_pinned(&self, chat: Uuid, pinned: bool) -> Result<()>;
     async fn folders(&self) -> Result<Vec<FolderRef>>;
     async fn users(&self) -> Result<Vec<UserRef>>;
+    /// The groups the caller is a member of: a persona may be assigned to one of them.
     async fn groups(&self) -> Result<Vec<GroupRef>>;
     async fn members(&self, group: Uuid) -> Result<Vec<UserRef>>;
 }

@@ -204,10 +204,10 @@ Most plugins need a switch, not a table. One engine table
 `plugin_setting(plugin_id, scope_kind, scope_id, key, value jsonb)` with a
 `UNIQUE NULLS NOT DISTINCT` key; the plugin declares keys, scopes and kinds (`text`, `bool`,
 `select`, `secret`). Precedence is user → group → install, resolved on every `Call`. So
-"personality X for group Y" is one declared setting, not a table and a page:
+"tone X for group Y" is one declared setting when there is one choice per scope:
 
 ```rust
-SettingDef::select("persona", "Personality", &OPTIONS, "").per_group()
+SettingDef::select("tone", "Tone", &TONES, "").per_group()
 ```
 
 `secret` values never land in `jsonb`: they go to the vault under the plugin's feature
@@ -220,9 +220,9 @@ Writing is scope-checked: an administrator writes anything, a person writes thei
 
 The prompt is the product and it had no owner. The host assembles it in Rust:
 
-1. **Soul** — empty for now (D7): pi's default prompt is a coding-assistant prompt and Icarus must
-   not inherit it, so the soul is replaced rather than appended to. A plugin that generates a
-   persona comes later; `personas` contributes through `Prompt(Soul)` and replaces the soul whole.
+1. **Soul** — empty until a persona applies (D7): pi's default prompt is a coding-assistant
+   prompt and Icarus must not inherit it, so the soul is replaced rather than appended to.
+   `personas` contributes through `Prompt(Soul)` and replaces the soul whole.
 2. **Context** — memory core, channel, workspace: sorted by plugin dependency order, then by a
    declared `order`.
 3. **Tools** — generated from the enabled tool set (name + description), so a tool cannot be
@@ -246,7 +246,7 @@ volatile things (the moment, attachments) go into the tail of the last user mess
 anyway. Identical text across turns means an identical prefix, so the provider cache is untouched.
 The legacy reached the same conclusion from a measurement: `ICARUS_LANGUAGE` as a separate message,
 `TIME_INSTRUCTION` without a date, date and time in `clock.ts`'s `context` hook. The hash is what
-lets the prompt change only when it genuinely changed: a personality switch takes effect on the
+lets the prompt change only when it genuinely changed: a persona switch takes effect on the
 next turn, not on a container restart.
 
 `GET /api/prompt/preview?chatId=…` renders it for the administrator, and every assembled prompt is
@@ -363,9 +363,9 @@ Enablement is **global**: the administrator switches a plugin for the whole inst
 `plugin_state` (`plugin_id`, `enabled`, `changed_at`, `changed_by`) is the live and only answer.
 Every plugin starts off; switching it on in the panel (D13) is a deliberate administrative step,
 and there is no `config.yaml` key or environment variable that can do it instead. There is no
-per-group or per-person plugin switch — that is what *settings* are for: a personality assigned to
-a group and a search endpoint set for the installation are scoped settings of an enabled plugin,
-not activations (D8).
+per-group or per-person plugin switch — that is what *settings* are for: a tone set for a group
+and a search endpoint set for the installation are scoped settings of an enabled plugin, not
+activations (D8).
 
 Dependencies are a closure: turning a plugin on turns its requirements on (`recall` turns on
 `memory`), and a plugin switched on after startup is started right then, so `start` is where it
@@ -380,7 +380,7 @@ every compiled plugin (D9).
 |---|---|---|
 | **clock** | `Settings`, `PiExtension` | A TypeScript tool shipped by a plugin, configured by a setting that arrives as an env var (D14). No prompt section, no handler in Rust. |
 | **titles** | `Tools`, `Objects`, `Events`, `Settings`, `Model` | A `rename_chat` tool the model calls, and a `turn.settled` handler that refines the engine's placeholder with the cheap model. The legacy sentinel request (`http/title.ts`) is now a tool plus an event. |
-| **personas** | `Prompt(Soul)`, `Prompt(Rules)`, `Settings`, `Ui` | The soul of the prompt, a group-scoped setting (a personality for a group), and a page that edits it. Until it exists the soul is empty and that is a valid installation (D7). |
+| **personas** | `Schema`, `Objects`, `Prompt(Soul)`, `Prompt(Rules)`, `Ui` | Personas of its own schema assigned to nobody, one person, a group or everyone; edit rights follow the audience; a chat keeps the persona it was created with. Until one applies the soul is empty and that is a valid installation (D7). |
 | **websearch** | `Tools`, `Secrets`, `Settings` | A key that lives in the vault under the plugin's own door, read through `Call::secrets`, audited, and used by a tool. |
 | **memory** | `Schema`, `Files`, `Prompt(Context)`, `Tools`, `Events`, `Jobs`, `Model`, `PluginApi` | Its own schema with a foreign key into `public.chat`, tools, a context section, a debounced extraction on `turn.settled`, a nightly export into the plugin's directory, and a typed API. |
 | **recall** | `Prompt(Context)`, `PluginApi`, `requires = ["memory"]` | A plugin that borrows another's API: a context section built from `memory.recent(...)` through the host, switched on with its requirement. |
@@ -454,8 +454,8 @@ renamed the chat, and that the tool result came back to the model.
    internal routes. Done.
 2. **Settings, roles, one-shots, panel kit** — done, and `titles` is the first real user.
 3. **Memory** — done as an example: schema, tools, context, event, job, API.
-4. **Personas** — the soul and the group setting are done; a persona *generator* (a model that
-   writes the text) is still the next product.
+4. **Personas** — done: several authored personas, an audience each, permissions, a chat picker
+   and the assistant's name in the chat.
 5. **MCP and search** — not built. The shape is settled: servers as settings, secrets under the
    plugin's door, per-person on/off as a user-scoped setting, and a pi extension or a generated
    `mcp.json` shipped by the plugin.
@@ -466,10 +466,9 @@ into plugins.
 
 ## What is deliberately not designed yet
 
-The persona generator (D7) is deferred: when it comes it is a plugin with `Prompt(Soul)`, a
-group-scoped setting and a page, and it will reuse exactly what `personas` does today. Likewise the
-first real MCP plugin, the memory schema at scale (vectors, consolidation) and the title prompt
-itself: this document settles the host, not the products on top of it. Anthropic and Google remain
+A model that *writes* a persona is deferred; authoring and assigning one is what `personas` does
+today. Likewise the first real MCP plugin, the memory schema at scale (vectors, consolidation) and
+the title prompt itself: this document settles the host, not the products on top of it. Anthropic and Google remain
 unspoken dialects for one-shot calls; pi talks to them, but a plugin's `Model` call refuses with a
 clear error until the translation is worth writing.
 
@@ -483,7 +482,7 @@ clear error until the translation is worth writing.
 | D4 | One PostgreSQL schema per plugin, `plugin_<id>`, with foreign keys into the engine allowed. |
 | D5 | The prompt is snapshotted into `session.json` at start and refreshed per run only when its hash changed. |
 | D6 | The installation gains model roles (`main`, `cheap`) with a provider, model and thinking effort; `pi.rs` starts from `main`, plugins ask for `cheap`. |
-| D7 | The soul is empty until a persona-generating plugin exists; the prompt is still tool catalog + context + rules. |
+| D7 | The soul is empty until a persona applies; the prompt is still tool catalog + context + rules. |
 | D8 | Plugin activation is global; group- and person-level choices are scoped *settings*, not activations. |
 | D9 | Migrations run for every compiled plugin, so toggling never leaves a plugin without its schema. |
 | D10 | Strict boundary: AI behaviour is a plugin; providers, chats, folders, people, groups, keys, panel stay engine. |

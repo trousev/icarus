@@ -109,7 +109,7 @@ impl SettingDef {
         }
     }
 
-    /// Also writable per group: "this personality for this group".
+    /// Also writable per group: "this tone for this group".
     pub const fn per_group(mut self) -> Self {
         self.scopes = &[ScopeKind::Group, ScopeKind::User, ScopeKind::Install];
         self

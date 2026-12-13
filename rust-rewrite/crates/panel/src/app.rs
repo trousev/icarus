@@ -11,7 +11,7 @@ use crate::admin::{AdminController, AdminDetail, AdminNav};
 use crate::api::{self, PluginSummary};
 use crate::chat::{
     apply_stream_event, ChatMenu, ChatRow, Composer, DraftAttachment, GuestScreen,
-    ImpersonationBanner, Lightbox, MessageView, Typing,
+    ImpersonationBanner, Lightbox, MessageView, PersonaPicker, Typing,
 };
 use crate::i18n::{has_locale_override, is_locale, set_locale, tr};
 use crate::icons::{ArrowLeftIcon, AttachIcon, ChevronLeftIcon, ChevronUpIcon, MenuIcon, PlusIcon};
@@ -74,6 +74,8 @@ pub fn App() -> impl IntoView {
     let draft = RwSignal::new(String::new());
     let pending_chat_id = RwSignal::new(None::<String>);
     let drafts = RwSignal::new(Vec::<DraftAttachment>::new());
+    let persona_picker = RwSignal::new(None::<api::PersonaPicker>);
+    let persona_choice = RwSignal::new(None::<String>);
     let uploading = RwSignal::new(false);
     let dragging = RwSignal::new(false);
     let lightbox = RwSignal::new(None::<(Vec<ChatAttachment>, usize)>);
@@ -133,6 +135,34 @@ pub fn App() -> impl IntoView {
         pending_chat_id.get().is_some() && pending_chat_id.get() == active_id.get()
     });
     let any_working = Memo::new(move |_| chats.get().iter().any(|chat| chat.working));
+    // The voice of the open chat: the persona it was bound to, or the author's choice on a new
+    // one; "Icarus" when the personas plugin is switched off or has nothing to say.
+    let active_persona = Memo::new(move |_| {
+        let data = persona_picker.get();
+        if active_id.get().is_none() {
+            if let Some(id) = persona_choice.get() {
+                if let Some(found) = data
+                    .as_ref()
+                    .and_then(|data| data.choices.iter().find(|choice| choice.id == id))
+                {
+                    return Some(found.clone());
+                }
+            }
+        }
+        data.and_then(|data| data.active)
+    });
+    let persona_choices = Memo::new(move |_| {
+        persona_picker
+            .get()
+            .map(|data| data.choices)
+            .unwrap_or_default()
+    });
+    let assistant_name = Memo::new(move |_| {
+        active_persona
+            .get()
+            .map(|persona| persona.name)
+            .unwrap_or_else(|| "Icarus".to_owned())
+    });
 
     let pinned_chats = Memo::new(move |_| {
         chats
@@ -255,6 +285,23 @@ pub fn App() -> impl IntoView {
         leptos::task::spawn_local(async move {
             if let Ok(list) = api::list_plugins().await {
                 plugins.set(list);
+            }
+        });
+    });
+
+    // The persona picker belongs to the chat: the plugin resolves its default and remembers the
+    // chosen one. A switched-off plugin answers 404, and the chat keeps the product's own name.
+    Effect::new(move |_| {
+        let _ = identity_version.get();
+        let chat = active_id.get();
+        if !signed_in.get() {
+            return;
+        }
+        persona_choice.set(None);
+        leptos::task::spawn_local(async move {
+            match api::persona_picker(chat.as_deref()).await {
+                Ok(picker) => persona_picker.set(Some(picker)),
+                Err(_) => persona_picker.set(None),
             }
         });
     });
@@ -562,6 +609,7 @@ pub fn App() -> impl IntoView {
     let new_chat = move || {
         navigate(NEW_CHAT_PATH);
         draft.set(String::new());
+        persona_choice.set(None);
         drafts.update(|list| {
             for item in list.drain(..) {
                 let _ = web_sys::Url::revoke_object_url(&item.url);
@@ -842,6 +890,24 @@ pub fn App() -> impl IntoView {
         }));
     };
 
+    let select_persona = move |id: String| {
+        if let Some(chat) = active_id.get_untracked() {
+            let bind_id = id.clone();
+            leptos::task::spawn_local(async move {
+                if let Err(cause) = api::bind_persona(&chat, &bind_id).await {
+                    error.set(Some(cause));
+                }
+            });
+            persona_picker.update(|data| {
+                if let Some(data) = data {
+                    data.active = data.choices.iter().find(|choice| choice.id == id).cloned();
+                }
+            });
+        } else {
+            persona_choice.set(Some(id));
+        }
+    };
+
     let send = move |raw: Option<String>| {
         let text = raw.unwrap_or_else(|| draft.get()).trim().to_owned();
         let initial_drafts = drafts.get();
@@ -861,8 +927,29 @@ pub fn App() -> impl IntoView {
                     text.clone()
                 };
                 let title = api::make_title(&source);
+                let chosen = persona_choice.get_untracked().or_else(|| {
+                    persona_picker
+                        .get_untracked()
+                        .and_then(|data| data.active.map(|persona| persona.id))
+                });
                 match api::create_chat(&title).await {
                     Ok(chat) => {
+                        if let Some(persona) = chosen {
+                            let _ = api::bind_persona(&chat.id, &persona).await;
+                            let active = persona_picker.with_untracked(|data| {
+                                data.as_ref().and_then(|data| {
+                                    data.choices
+                                        .iter()
+                                        .find(|choice| choice.id == persona)
+                                        .cloned()
+                                })
+                            });
+                            persona_picker.update(|data| {
+                                if let Some(data) = data {
+                                    data.active = active;
+                                }
+                            });
+                        }
                         active_ref.set_value(Some(chat.id.clone()));
                         chat_id = Some(chat.id.clone());
                         chats.update(|list| list.insert(0, chat.clone()));
@@ -1709,6 +1796,19 @@ pub fn App() -> impl IntoView {
                                                                         })
                                                                         .collect_view()}
                                                                 </div>
+                                                                <PersonaPicker
+                                                                    choices=Signal::derive(move || {
+                                                                        persona_choices.get()
+                                                                    })
+                                                                    active=Signal::derive(move || {
+                                                                        active_persona
+                                                                            .get()
+                                                                            .map(|persona| persona.id)
+                                                                    })
+                                                                    on_select=Callback::new(move |id| {
+                                                                        select_persona(id)
+                                                                    })
+                                                                />
                                                             </div>
                                                         }
                                                             .into_any()
@@ -1723,6 +1823,7 @@ pub fn App() -> impl IntoView {
                                                                     <MessageView
                                                                         index=index
                                                                         messages=messages
+                                                                        assistant_name=assistant_name
                                                                         on_image_click=Callback::new(move |attachment: ChatAttachment| {
                                                                             open_image(attachment)
                                                                         })
@@ -1730,7 +1831,11 @@ pub fn App() -> impl IntoView {
                                                                 </For>
                                                             </div>
                                                             {move || {
-                                                                typing.get().then(|| view! { <Typing /> })
+                                                                typing
+                                                                    .get()
+                                                                    .then(|| {
+                                                                        view! { <Typing assistant_name=assistant_name /> }
+                                                                    })
                                                             }}
                                                         }
                                                             .into_any()
@@ -1747,7 +1852,9 @@ pub fn App() -> impl IntoView {
                                                                         <span class="msg-avatar" aria-hidden="true">
                                                                             <IcarusMark />
                                                                         </span>
-                                                                        <span class="msg-name">"Icarus"</span>
+                                                                        <span class="msg-name">
+                                                                            {move || assistant_name.get()}
+                                                                        </span>
                                                                     </div>
                                                                     <div class="msg-error" role="alert">{message}</div>
                                                                 </article>
