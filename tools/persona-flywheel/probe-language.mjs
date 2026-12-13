@@ -37,8 +37,17 @@ import { languageOverride } from "../../packages/extensions/language.ts";
 // The persona is read from the file, the "Language" section is taken FROM THE SERVICE (languageRule), not
 // as a copy: a copy would eventually drift from the production text, and the rig would start checking something
 // other than what ships to the person.
-const PERSONA = readFileSync(join(ROOT, "../../icarus.md"), "utf8")
-  .replace(/<!--[\s\S]*?-->/g, "")
+const stripHtmlComments = (input) => {
+  let previous;
+  let current = input;
+  do {
+    previous = current;
+    current = current.replace(/<!--[\s\S]*?-->/g, "");
+  } while (current !== previous);
+  return current;
+};
+
+const PERSONA = stripHtmlComments(readFileSync(join(ROOT, "../../icarus.md"), "utf8"))
   .trim();
 
 /** In production this is AGENTS.md: the environment map assembled by the service. A section is enough for us. */
