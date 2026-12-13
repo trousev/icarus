@@ -337,12 +337,22 @@ fn status_of(draft: &Draft) -> String {
     tr("Ready to save.")
 }
 
+/// Every word of the query has to be somewhere in the model — in its id or in its type. `meta
+/// llama` finds `meta-systems/LLama-0.5-text`, `embedding` finds the embedding models.
+fn model_matches(model: &ProviderModel, query: &str) -> bool {
+    let id = model.id.to_lowercase();
+    let kind = model_type(model);
+    query
+        .split_whitespace()
+        .all(|word| id.contains(word) || kind.contains(word))
+}
+
 fn visible_models(draft: &Draft) -> Vec<ProviderModel> {
     let query = draft.query.trim().to_lowercase();
     draft
         .available
         .iter()
-        .filter(|model| query.is_empty() || model.id.to_lowercase().contains(&query))
+        .filter(|model| model_matches(model, &query))
         .cloned()
         .collect()
 }
@@ -1341,6 +1351,7 @@ fn ModelPicker(draft: RwSignal<Option<Draft>>) -> impl IntoView {
                                             }
                                             type="button"
                                             role="checkbox"
+                                            title=id.clone()
                                             aria-checked=move || selected_aria().to_string()
                                             on:click=toggle_model
                                         >
@@ -1349,13 +1360,17 @@ fn ModelPicker(draft: RwSignal<Option<Draft>>) -> impl IntoView {
                                                     selected_check().then(|| view! { <CheckIcon /> })
                                                 }}
                                             </span>
-                                            <span class="model-name">{id}</span>
-                                            <span class="model-meta">
-                                                {price
-                                                    .map(|text| {
-                                                        view! { <span class="model-price">{text}</span> }
-                                                    })}
-                                                <span class="model-type">{kind}</span>
+                                            <span class="model-body">
+                                                <span class="model-line">
+                                                    <span class="model-name">{id.clone()}</span>
+                                                    {price
+                                                        .map(|text| {
+                                                            view! { <span class="model-price">{text}</span> }
+                                                        })}
+                                                </span>
+                                                <span class="model-tags">
+                                                    <span class="model-type">{kind}</span>
+                                                </span>
                                             </span>
                                         </button>
                                     }
@@ -1418,7 +1433,7 @@ fn ModelPicker(draft: RwSignal<Option<Draft>>) -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use super::{model_type, price_text};
+    use super::{model_matches, model_type, price_text};
     use icarus_core::ProviderModel;
 
     fn model(kind: &str, input: Option<f64>, output: Option<f64>) -> ProviderModel {
@@ -1446,6 +1461,20 @@ mod tests {
             "transcription"
         );
         assert_eq!(model_type(&model("other", None, None)), "rerank");
+    }
+
+    #[test]
+    fn a_query_is_every_word_anywhere() {
+        let mut scout = model("chat", None, None);
+        scout.id = "meta-systems/LLama-0.5-text".to_owned();
+        assert!(model_matches(&scout, ""));
+        assert!(model_matches(&scout, "meta llama"));
+        assert!(model_matches(&scout, "  llama  "));
+        assert!(!model_matches(&scout, "meta nope"));
+
+        let embed = model("embedding", None, None);
+        assert!(model_matches(&embed, "embedding"));
+        assert!(!model_matches(&embed, "meta"));
     }
 
     #[test]
