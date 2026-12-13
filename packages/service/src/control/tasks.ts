@@ -36,8 +36,10 @@ function json(res: ServerResponse, status: number, payload: unknown): void {
 }
 
 function fail(res: ServerResponse, error: unknown): void {
-  const message = error instanceof Error ? error.message : String(error);
-  json(res, 400, errorBody(message, 'invalid_request_error'));
+  log.warn('панель: ошибка запроса задач', {
+    error: error instanceof Error ? { name: error.name, message: error.message, stack: error.stack } : String(error),
+  });
+  json(res, 400, errorBody('не удалось обработать запрос', 'invalid_request_error'));
 }
 
 /** The previous run's conversation: it's what the list's "open" link points to. */
