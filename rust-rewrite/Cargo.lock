@@ -1477,10 +1477,12 @@ name = "icarus-plugin-personas"
 version = "0.1.0"
 dependencies = [
  "axum",
- "icarus-core",
+ "chrono",
  "icarus-plugin-api",
+ "sea-orm",
  "serde",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]

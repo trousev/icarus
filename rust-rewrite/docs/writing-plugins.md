@@ -11,7 +11,7 @@ This guide is for plugin authors. The design, the reasoning and the decisions ar
 ## First: should this be a plugin?
 
 If disabling it would break identity, transport or the session lifecycle, it is the engine.
-Everything AI-shaped is a plugin: persona, memory, titles, personalities, search, MCP, tool
+Everything AI-shaped is a plugin: personas, memory, titles, search, MCP, tool
 guards, channel rules. Providers, chats, folders, people, groups, keys and the panel itself stay
 the engine (D10 in [`plugins.md`](plugins.md)).
 
@@ -205,8 +205,8 @@ fn settings(&self) -> Vec<SettingDef> {
         SettingDef::secret("api_key", "Search API key"),
         // per user, default true
         SettingDef::boolean("auto", "Name new chats automatically", true).per_user(),
-        // per group/user/install, for "this personality for this group"
-        SettingDef::select("persona", "Personality", &OPTIONS, "").per_group(),
+        // per group/user/install, for "this tone for this group"
+        SettingDef::select("tone", "Tone", &TONES, "").per_group(),
     ]
 }
 ```
@@ -408,7 +408,7 @@ async fn overview(
     let call = env.call("personas", &headers).await?;   // guest / disabled plugin refused here
     call.require_page(Access::User)?;
     let groups = call.objects.groups().await?;
-    // env.setting_at("personas", "persona", ScopeKind::Group, Some(group.id)).await?
+    // env.setting_at("titles", "auto", ScopeKind::User, Some(user.id)).await?
     Ok(Json(json!({ "groups": groups })))
 }
 ```
@@ -421,7 +421,7 @@ pub fn pages() -> Vec<Page> {
     vec![Page {
         plugin: "personas",
         id: "personas",
-        title: "Personalities",
+        title: "Personality",
         min_access: Access::User,
         view: || icarus_panel_plugin_personas::page().into_any(),
     }]
@@ -491,7 +491,7 @@ a real `icarus-pi:<version>` container, the stock bridge, and a mock model calli
 |---|---|
 | `crates/plugins/clock` | a pi extension with settings as env (D14), no Rust handler |
 | `crates/plugins/titles` | a tool, an event, `Objects`, the cheap model |
-| `crates/plugins/personas` | soul + rules, a group-scoped setting, a page and its route |
+| `crates/plugins/personas` | a schema, audiences and permissions, the soul and rules, a page and its routes |
 | `crates/plugins/websearch` | the vault: a secret setting read by a tool |
 | `crates/plugins/memory` | schema + migrations, tools, context, event, job, files, an API |
 | `crates/plugins/recall` | `requires`, another plugin's API |

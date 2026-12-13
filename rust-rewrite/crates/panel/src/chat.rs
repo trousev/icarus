@@ -3,7 +3,7 @@
 use icarus_core::{ChatAttachment, ChatFolder, ChatMessage, ChatSummary, ChatTool, Impersonation};
 use leptos::prelude::*;
 
-use crate::api::StreamEvent;
+use crate::api::{PersonaChoice, StreamEvent};
 use crate::i18n::{format_bytes, format_time, tr, trn, trp};
 use crate::icons::{
     AttachIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, DotsIcon,
@@ -512,6 +512,9 @@ pub fn DraftTile(draft: DraftAttachment, on_remove: Callback<()>) -> impl IntoVi
 pub fn MessageView(
     index: usize,
     messages: RwSignal<Vec<ChatMessage>>,
+    /// The name of the persona the chat speaks with; "Icarus" when there is none.
+    #[prop(into)]
+    assistant_name: Signal<String>,
     on_image_click: Callback<ChatAttachment>,
 ) -> impl IntoView {
     let message = messages.with(|list| list.get(index).cloned());
@@ -560,7 +563,7 @@ pub fn MessageView(
                         }
                     })}
                 <span class="msg-name">
-                    {move || if user { tr("You") } else { "Icarus".to_owned() }}
+                    {move || if user { tr("You") } else { assistant_name.get() }}
                 </span>
                 <span class="msg-time">{format_time(ts)}</span>
             </div>
@@ -893,14 +896,68 @@ pub fn ToolRow(tool: ChatTool) -> impl IntoView {
     }
 }
 
+/// The voice a new chat speaks with: shown only when there is a choice.
 #[component]
-pub fn Typing() -> impl IntoView {
+pub fn PersonaPicker(
+    choices: Signal<Vec<PersonaChoice>>,
+    active: Signal<Option<String>>,
+    on_select: Callback<String>,
+) -> impl IntoView {
+    view! {
+        <div class="persona-picker" id="personaPicker" hidden=move || choices.get().len() < 2>
+            <span class="persona-picker-label">{move || tr("Speak with")}</span>
+            <div class="persona-chips">
+                <For each=move || choices.get() key=|choice| choice.id.clone() let:choice>
+                    {
+                        let id = choice.id.clone();
+                        let initial = choice
+                            .name
+                            .trim()
+                            .chars()
+                            .next()
+                            .map(|letter| letter.to_uppercase().to_string())
+                            .unwrap_or_else(|| "?".to_owned());
+                        let name = choice.name.clone();
+                        let picked = id.clone();
+                        let is_active = Signal::derive(move || {
+                            active.get().as_deref() == Some(id.as_str())
+                        });
+                        view! {
+                            <button
+                                class=move || {
+                                    if is_active.get() {
+                                        "persona-chip is-active"
+                                    } else {
+                                        "persona-chip"
+                                    }
+                                }
+                                type="button"
+                                aria-pressed=move || is_active.get().to_string()
+                                on:click=move |_| on_select.run(picked.clone())
+                            >
+                                <span class="persona-chip-dot" aria-hidden="true">
+                                    {initial}
+                                </span>
+                                <span class="persona-chip-name">{name}</span>
+                            </button>
+                        }
+                    }
+                </For>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+pub fn Typing(#[prop(into)] assistant_name: Signal<String>) -> impl IntoView {
     view! {
         <div class="typing" id="typing" role="status" aria-live="polite">
             <span class="msg-avatar" aria-hidden="true">
                 <IcarusMark />
             </span>
-            <span class="typing-label">{move || tr("Icarus is typing")}</span>
+            <span class="typing-label">
+                {move || trp("{name} is typing", &[("name", &assistant_name.get())])}
+            </span>
             <span class="dots" aria-hidden="true">
                 <i></i>
                 <i></i>
