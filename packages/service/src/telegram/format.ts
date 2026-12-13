@@ -68,8 +68,15 @@ export function escapeHtml(text: string): string {
 
 /** Text from ready HTML: we substitute it into the message if Telegram rejected the markup. */
 export function htmlToPlain(html: string): string {
-  return html
-    .replace(/<[^>]*>/g, '')
+  let plain = html;
+  let previous: string;
+
+  do {
+    previous = plain;
+    plain = plain.replace(/<[^>]*>/g, '');
+  } while (plain !== previous);
+
+  return plain
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
