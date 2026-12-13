@@ -88,7 +88,13 @@ function decodeEntities(text) {
 function plainText(raw) {
   const decoded = decodeEntities(raw);
   const withBreaks = decoded.replace(/<br\s*\/?>/gi, '\n').replace(/<\/(p|div|li|h[1-6]|tr)>/gi, '\n\n');
-  return tidy(withBreaks.replace(/<[^>]+>/g, ''));
+  let stripped = withBreaks;
+  let previous;
+  do {
+    previous = stripped;
+    stripped = stripped.replace(/<[^>]+>/g, '');
+  } while (stripped !== previous);
+  return tidy(stripped);
 }
 
 function tidy(text) {
