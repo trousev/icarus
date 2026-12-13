@@ -40,8 +40,9 @@ pub const CUSTOM_KEY_ENV: &str = "ICARUS_PROVIDER_KEY";
 /// A name longer than this is a paste, not a name.
 const NAME_LIMIT: usize = 120;
 
-/// Enough models for a real catalog and too few for a mistake.
-const MODEL_LIMIT: usize = 50;
+/// Enough models for a whole catalog — providers like OpenRouter list hundreds — and few enough
+/// for a mistake.
+const MODEL_LIMIT: usize = 500;
 
 pub fn is_known(kind: &str) -> bool {
     KINDS.contains(&kind)
@@ -117,6 +118,51 @@ pub fn clean_models(models: &[String]) -> Vec<String> {
     clean
 }
 
+/// Where a provider lists its models: the dialects put the list in different places.
+pub fn models_url(kind: &str, url: &str) -> String {
+    let base = url.trim().trim_end_matches('/');
+    match kind {
+        "anthropic" => format!("{}/v1/models", base.strip_suffix("/v1").unwrap_or(base)),
+        "google" => format!("{base}/v1beta/models"),
+        _ => format!("{base}/models"),
+    }
+}
+
+/// The headers that carry the key, in the dialect of the provider.
+pub fn key_headers(kind: &str, key: &str) -> Vec<(&'static str, String)> {
+    match kind {
+        "anthropic" => vec![
+            ("x-api-key", key.to_owned()),
+            ("anthropic-version", "2023-06-01".to_owned()),
+        ],
+        "google" => vec![("x-goog-api-key", key.to_owned())],
+        _ => vec![("authorization", format!("Bearer {key}"))],
+    }
+}
+
+/// The model ids of a `/models` answer: OpenAI's `data[].id` or Google's `models[].name`.
+pub fn model_ids(body: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let entries = value
+        .get("data")
+        .or_else(|| value.get("models"))
+        .and_then(serde_json::Value::as_array);
+    let ids: Vec<String> = entries
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry
+                .get("id")
+                .or_else(|| entry.get("name"))
+                .and_then(serde_json::Value::as_str)?;
+            Some(id.strip_prefix("models/").unwrap_or(id).to_owned())
+        })
+        .collect();
+    clean_models(&ids)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,6 +201,54 @@ mod tests {
             "o3".to_owned(),
         ];
         assert_eq!(clean_models(&models), vec!["gpt-4o", "o3"]);
+    }
+
+    #[test]
+    fn the_model_list_sits_where_the_dialect_puts_it() {
+        assert_eq!(
+            models_url("openai", "https://api.openai.com/v1"),
+            "https://api.openai.com/v1/models"
+        );
+        assert_eq!(
+            models_url("openai", "https://api.openai.com/v1/"),
+            "https://api.openai.com/v1/models"
+        );
+        assert_eq!(
+            models_url("anthropic", "https://api.anthropic.com"),
+            "https://api.anthropic.com/v1/models"
+        );
+        assert_eq!(
+            models_url("anthropic", "https://api.anthropic.com/v1"),
+            "https://api.anthropic.com/v1/models"
+        );
+        assert_eq!(
+            models_url("google", "https://generativelanguage.googleapis.com"),
+            "https://generativelanguage.googleapis.com/v1beta/models"
+        );
+    }
+
+    #[test]
+    fn each_dialect_carries_the_key_its_own_way() {
+        let openai = key_headers("openai", "sk-one");
+        assert_eq!(openai, vec![("authorization", "Bearer sk-one".to_owned())]);
+        let anthropic = key_headers("anthropic", "sk-ant");
+        assert_eq!(anthropic[0], ("x-api-key", "sk-ant".to_owned()));
+        let google = key_headers("google", "AIza");
+        assert_eq!(google, vec![("x-goog-api-key", "AIza".to_owned())]);
+    }
+
+    #[test]
+    fn the_model_ids_come_from_either_shape() {
+        let openai = r#"{"object":"list","data":[{"id":"gpt-4o"},{"id":"o3"}]}"#;
+        assert_eq!(model_ids(openai), vec!["gpt-4o", "o3"]);
+        let google =
+            r#"{"models":[{"name":"models/gemini-2.5-pro"},{"name":"models/gemini-2.5-flash"}]}"#;
+        assert_eq!(
+            model_ids(google),
+            vec!["gemini-2.5-pro", "gemini-2.5-flash"]
+        );
+        assert!(model_ids("not json").is_empty());
+        assert!(model_ids(r#"{"error":{"message":"no"}}"#).is_empty());
     }
 
     #[test]

@@ -59,6 +59,10 @@ build that matches the question:
 - `./script/server --debug` serves the debug bundle (~62 MB, a second or two of a blank page per
   reload) with readable names, panic messages and Leptos warnings; use it when the console has to
   explain something. Those warnings exist only in debug builds (`debug_assertions`).
+- In a worktree always run the service on its own port: `./script/server --port <port>`. Port 8080
+  and `~/.icarus/data` belong to the main checkout; the first start on a port copies that data
+  directory into `~/.icarus/data-<port>` (own database, shared master key). `trunk serve` proxies to
+  `127.0.0.1:8080`, so its live loop is the main checkout's.
 - Tight loop: keep the service running and start `cd crates/panel && trunk serve` — it rebuilds on
   save, listens on `:5173` and proxies `/api` and `/v1` to the service on `:8080`.
 - The bundle is embedded into the service at compile time, so after a panel change the service

@@ -144,6 +144,7 @@ Config besides `DATABASE_URL` and `ICARUS_ADDR`:
 | `ICARUS_UID`, `ICARUS_GID` | `1000` | who the service and pi run as, and who owns the data |
 | `ICARUS_PI_IMAGE` | `icarus-pi:<product version>` | the pi image |
 | `ICARUS_PI_THINKING` | `off` | thinking level |
+| `ICARUS_PI_ORPHANS` | `all` | `own` removes at start only this installation's pi containers, not every `icarus-pi-*` (`./script/server` sets it) |
 | `ICARUS_API_KEY` | not set | when set, `/v1` requires `Authorization: Bearer` |
 | `ICARUS_CONFIG` | `config.yaml` | the YAML config of the service; `./script/server` substitutes `config.development.yaml` |
 
@@ -159,6 +160,14 @@ pi talks to an **AI provider**: an API address, a key and a list of models. Prov
 database and are managed in the panel under *AI capabilities → Providers*. The provider marked as
 in use is the one a container starts with; there is no provider in the environment, so a fresh
 installation has none and a chat answers `503` until an administrator adds one.
+
+The models are the provider's own, not a catalog in the panel. The list is asked for as soon as
+there is a key: pasting one, pressing Enter in the field or leaving it sends
+`POST /api/providers/models`, and opening a saved provider sends the same request with its stored
+key. The service reads the list from the provider (`/models` for the OpenAI-compatible kinds,
+`/v1/models` for Anthropic, `/v1beta/models` for Google). A host that refuses the key or does not
+list its models says so in the editor, and the models can still be typed by hand for a `custom`
+provider.
 
 `kind` is either a provider pi knows itself — `openai`, `anthropic`, `google`, `mistral`,
 `openrouter`, `deepseek` — or `deepinfra` / `custom`, which the service describes for pi in
@@ -388,7 +397,10 @@ the oldest by `last_active_at` are killed (LRU), and the row gets `stop_reason =
 `last_active_at` is updated on an accepted prompt and after `agent_settled`. An idle container
 (`now - last_active_at >= idle_timeout_seconds`) gets `stop_reason = 'idle'`. A container that died on
 its own gets `stop_reason = 'exited'` on the next turn or tick; at service start every `icarus-pi-*`
-container is removed, and the open rows — `stop_reason = 'restart'`.
+container is removed (an update leaves no garbage), and the open rows get `stop_reason = 'restart'`.
+Container names carry a tag of the data directory (`icarus-pi-<tag>-…`), so with `ICARUS_PI_ORPHANS=own`
+a start removes only its installation's containers: `./script/server` sets it, because another instance
+on the same daemon (another port, a copy of the database with the same chat ids) may be running a chat.
 
 The watchdog is a background tokio task in `App::serve`; on every tick it re-reads the settings, so
 `pi.idle_timeout_seconds` and `pi.watchdog_interval_seconds` apply without a restart. It does not run
@@ -471,6 +483,12 @@ In `.env` you can put the key and the provider choice, for example for DeepSeek:
 `./script/server` keeps the data in `~/.icarus/data` and creates it when it is missing: pi sessions,
 user workspaces and the master key are the same for every worktree, so they are not copied around.
 `ICARUS_DATA_DIR` overrides the path; the service itself still defaults to `./data`.
+
+`./script/server --port 8081` starts a second instance next to the first one — two panel builds in two
+browser tabs. The first start on a port copies `~/.icarus/data` into `~/.icarus/data-<port>`: the same
+people, chats and provider keys, but a database of its own (one embedded cluster per directory). The
+master key stays a link to `~/.icarus/data/.secrets`; a live default cluster makes the copy a crash
+snapshot, which PostgreSQL recovers. `./script/server --help` lists the flags.
 
 The database is the service's own PostgreSQL (`--embedded`, the binaries come from the crate), so no
 container is started for it. `ICARUS_DATABASE=external ./script/server` brings back the one from

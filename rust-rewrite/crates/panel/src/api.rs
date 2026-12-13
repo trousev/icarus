@@ -106,6 +106,17 @@ pub struct ProviderChanges {
     pub models: Option<Vec<String>>,
 }
 
+/// Which provider to ask for its models: the key being typed, or the stored one of `slug`.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderModels {
+    pub kind: String,
+    pub url: String,
+    pub key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+}
+
 /// A chat change: rename, pin, move. `None` leaves the field alone.
 #[derive(Default, Clone)]
 pub struct ChatChangesOwned {
@@ -449,6 +460,11 @@ pub async fn set_provider_role(
 
 pub async fn activate_provider(slug: &str) -> Result<ProviderSummary, String> {
     post_json(&format!("/api/providers/{slug}/activate"), &()).await
+}
+
+/// The models the provider itself lists for this key.
+pub async fn list_provider_models(query: &ProviderModels) -> Result<Vec<String>, String> {
+    post_json("/api/providers/models", query).await
 }
 
 pub async fn delete_provider(slug: &str) -> Result<(), String> {

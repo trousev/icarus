@@ -9,8 +9,10 @@ FROM rust:1.97.1-bookworm AS build
 
 # pglite-rs downloads its prebuilt engine during the build; linking it needs zlib.
 # Trunk downloads wasm-bindgen and wasm-opt, so it needs curl, tar, unzip and xz.
+# The TLS library behind the provider model lists (aws-lc-rs, through reqwest) builds its C code
+# with cmake.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl tar unzip xz-utils zlib1g-dev \
+ && apt-get install -y --no-install-recommends ca-certificates cmake curl tar unzip xz-utils zlib1g-dev \
  && rm -rf /var/lib/apt/lists/* \
  && rustup target add wasm32-unknown-unknown
 

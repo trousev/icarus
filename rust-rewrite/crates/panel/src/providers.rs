@@ -4,6 +4,7 @@
 
 use icarus_core::ProviderSummary;
 use leptos::prelude::*;
+use wasm_bindgen::JsCast;
 
 use crate::api;
 use crate::i18n::{tr, trn, trp};
@@ -15,99 +16,53 @@ struct Template {
     key: &'static str,
     label: fn() -> String,
     url: &'static str,
-    /// What a key of this provider looks like; empty means "anything long enough".
-    prefix: &'static str,
-    models: &'static [&'static str],
-    custom: bool,
 }
 
 const OPENAI: Template = Template {
     key: "openai",
     label: || "OpenAI".to_owned(),
     url: "https://api.openai.com/v1",
-    prefix: "sk-",
-    models: &["gpt-4o", "gpt-4o-mini", "o3", "o4-mini"],
-    custom: false,
 };
 
-/// Any OpenAI-compatible host: the model ids are typed by hand.
+/// Any OpenAI-compatible host.
 const CUSTOM: Template = Template {
     key: "custom",
     label: || tr("Custom URL…"),
     url: "",
-    prefix: "",
-    models: &[],
-    custom: true,
 };
 
-/// The providers the panel knows, with the default address and a model catalog each.
+/// The providers the panel knows, with the address each of them listens on.
 const TEMPLATES: [Template; 8] = [
     OPENAI,
     Template {
         key: "anthropic",
         label: || "Anthropic".to_owned(),
         url: "https://api.anthropic.com",
-        prefix: "sk-ant-",
-        models: &["claude-sonnet-4", "claude-opus-4", "claude-haiku-3.5"],
-        custom: false,
     },
     Template {
         key: "google",
         label: || "Google Gemini".to_owned(),
         url: "https://generativelanguage.googleapis.com",
-        prefix: "AIza",
-        models: &[
-            "gemini-2.5-pro",
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-lite",
-        ],
-        custom: false,
     },
     Template {
         key: "mistral",
         label: || "Mistral".to_owned(),
         url: "https://api.mistral.ai/v1",
-        prefix: "",
-        models: &[
-            "mistral-large-latest",
-            "mistral-small-latest",
-            "codestral-latest",
-        ],
-        custom: false,
     },
     Template {
         key: "openrouter",
         label: || "OpenRouter".to_owned(),
         url: "https://openrouter.ai/api/v1",
-        prefix: "sk-or-",
-        models: &[
-            "openai/gpt-4o",
-            "anthropic/claude-sonnet-4",
-            "google/gemini-2.5-pro",
-        ],
-        custom: false,
     },
     Template {
         key: "deepseek",
         label: || "DeepSeek".to_owned(),
         url: "https://api.deepseek.com",
-        prefix: "sk-",
-        models: &["deepseek-chat", "deepseek-reasoner"],
-        custom: false,
     },
     Template {
         key: "deepinfra",
         label: || "DeepInfra".to_owned(),
         url: "https://api.deepinfra.com/v1/openai",
-        prefix: "",
-        models: &[
-            "deepseek-ai/DeepSeek-V4.1-Flash",
-            "deepseek-ai/DeepSeek-V4-Flash-0731",
-            "deepseek-ai/DeepSeek-V4-Pro-0813",
-            "zai-org/GLM-5.2",
-            "zai-org/GLM-5.3-Flash",
-        ],
-        custom: false,
     },
     CUSTOM,
 ];
@@ -121,10 +76,18 @@ struct Draft {
     key: String,
     /// Chosen model ids.
     models: Vec<String>,
-    /// Everything the picker offers: the template catalog plus the provider's own models.
+    /// Everything the picker offers: the models the provider listed plus the chosen ones.
     available: Vec<String>,
     custom_model: String,
     query: String,
+    /// A model list is on its way from the provider.
+    loading: bool,
+    /// Why the provider did not give its models.
+    error: Option<String>,
+    /// The key the list on screen came from: a key that changed is worth asking about again.
+    loaded_key: String,
+    /// Counts the requests: an answer to a request the form has moved past is dropped.
+    request: u64,
 }
 
 fn template_for(kind: &str) -> Template {
@@ -169,19 +132,6 @@ fn url_valid(url: &str) -> bool {
     false
 }
 
-fn key_looks_valid(draft: &Draft) -> bool {
-    let key = draft.key.trim();
-    if key.is_empty() {
-        return false;
-    }
-    let template = template_for(&draft.kind);
-    if !template.prefix.is_empty() {
-        return key.starts_with(template.prefix)
-            && key.chars().count() >= template.prefix.chars().count() + 4;
-    }
-    key.chars().count() >= if template.custom { 10 } else { 12 }
-}
-
 fn new_draft() -> Draft {
     Draft {
         slug: None,
@@ -189,38 +139,30 @@ fn new_draft() -> Draft {
         url: OPENAI.url.to_owned(),
         key: String::new(),
         models: Vec::new(),
-        available: OPENAI
-            .models
-            .iter()
-            .map(|model| (*model).to_owned())
-            .collect(),
+        available: Vec::new(),
         custom_model: String::new(),
         query: String::new(),
+        loading: false,
+        error: None,
+        loaded_key: String::new(),
+        request: 0,
     }
 }
 
 fn draft_for(provider: &ProviderSummary) -> Draft {
-    let template = template_for(&provider.kind);
-    let mut available: Vec<String> = Vec::new();
-    for model in template
-        .models
-        .iter()
-        .copied()
-        .chain(provider.models.iter().map(String::as_str))
-    {
-        if !available.iter().any(|known| known == model) {
-            available.push(model.to_owned());
-        }
-    }
     Draft {
         slug: Some(provider.slug.clone()),
         kind: provider.kind.clone(),
         url: provider.url.clone(),
         key: String::new(),
         models: provider.models.clone(),
-        available,
+        available: provider.models.clone(),
         custom_model: String::new(),
         query: String::new(),
+        loading: false,
+        error: None,
+        loaded_key: String::new(),
+        request: 0,
     }
 }
 
@@ -228,10 +170,7 @@ fn can_save(draft: &Draft) -> bool {
     if !url_valid(&draft.url) || draft.models.is_empty() {
         return false;
     }
-    if !draft.key.trim().is_empty() {
-        return key_looks_valid(draft);
-    }
-    draft.slug.is_some()
+    !draft.key.trim().is_empty() || draft.slug.is_some()
 }
 
 fn status_of(draft: &Draft) -> String {
@@ -240,9 +179,6 @@ fn status_of(draft: &Draft) -> String {
     }
     if draft.models.is_empty() {
         return tr("Choose at least one model.");
-    }
-    if !draft.key.trim().is_empty() && !key_looks_valid(draft) {
-        return tr("The key does not look right: check it.");
     }
     if draft.key.trim().is_empty() && draft.slug.is_none() {
         return tr("Paste the key to store it.");
@@ -258,6 +194,70 @@ fn visible_models(draft: &Draft) -> Vec<String> {
         .filter(|model| query.is_empty() || model.to_lowercase().contains(&query))
         .cloned()
         .collect()
+}
+
+/// Ask the provider for its models: the key that was typed, or — with an empty field — the stored
+/// one of the provider being edited. There is no catalog in the panel: until the answer is here,
+/// there is nothing to pick from.
+fn load_models(draft: RwSignal<Option<Draft>>) {
+    let Some(current) = draft.get() else {
+        return;
+    };
+    let key = current.key.trim().to_owned();
+    if key.is_empty() && current.slug.is_none() {
+        return;
+    }
+    let query = api::ProviderModels {
+        kind: current.kind.clone(),
+        url: current.url.trim().to_owned(),
+        key: key.clone(),
+        slug: current.slug.clone(),
+    };
+    let request = current.request + 1;
+    draft.update(|slot| {
+        if let Some(current) = slot {
+            current.request = request;
+            current.loading = true;
+            current.error = None;
+            current.loaded_key = key.clone();
+        }
+    });
+    leptos::task::spawn_local(async move {
+        let result = api::list_provider_models(&query).await;
+        draft.update(|slot| {
+            let Some(current) = slot else {
+                return;
+            };
+            if current.request != request {
+                // The form moved on while the answer was on its way: it is about a key or a
+                // provider that is no longer on screen.
+                return;
+            }
+            current.loading = false;
+            match result {
+                Ok(models) => {
+                    // A chosen model stays in the list even when the provider no longer offers
+                    // it: the choice belongs to the human, not to the catalog.
+                    let mut available = models;
+                    for chosen in current.models.clone() {
+                        if !available.contains(&chosen) {
+                            available.push(chosen);
+                        }
+                    }
+                    current.available = available;
+                }
+                Err(cause) => current.error = Some(cause),
+            }
+        });
+    });
+}
+
+/// Whether the browser put the character in by pasting: a pasted key needs no Enter.
+fn inserted_by_paste(event: &web_sys::Event) -> bool {
+    event
+        .clone()
+        .dyn_into::<web_sys::InputEvent>()
+        .is_ok_and(|event| event.input_type().contains("Paste"))
 }
 
 fn meta_text(models: &[String], key_hint: &Option<String>) -> String {
@@ -441,12 +441,12 @@ pub fn Providers() -> impl IntoView {
             current.url = template.url.to_owned();
             current.key = String::new();
             current.models = Vec::new();
-            current.available = template
-                .models
-                .iter()
-                .map(|model| (*model).to_owned())
-                .collect();
+            current.available = Vec::new();
             current.custom_model = String::new();
+            current.error = None;
+            current.loading = false;
+            current.loaded_key = String::new();
+            current.request += 1;
         });
     };
 
@@ -519,35 +519,37 @@ pub fn Providers() -> impl IntoView {
                                         <ChevronDownIcon />
                                     </span>
                                 </div>
-                                {show_url
-                                    .get()
-                                    .then(|| {
-                                        view! {
-                                            <label class="field">
-                                                <span class="field-prefix">{"URL"}</span>
-                                                <input
-                                                    type="url"
-                                                    prop:value=move || {
-                                                        draft
-                                                            .get()
-                                                            .map(|current| current.url)
-                                                            .unwrap_or_default()
-                                                    }
-                                                    placeholder="https://api.example.com/v1"
-                                                    autocomplete="off"
-                                                    spellcheck="false"
-                                                    on:input=move |event| {
-                                                        draft
-                                                            .update(|slot| {
-                                                                if let Some(current) = slot {
-                                                                    current.url = event_target_value(&event);
-                                                                }
-                                                            })
-                                                    }
-                                                />
-                                            </label>
-                                        }
-                                    })}
+                                {move || {
+                                    show_url
+                                        .get()
+                                        .then(|| {
+                                            view! {
+                                                <label class="field">
+                                                    <span class="field-prefix">{"URL"}</span>
+                                                    <input
+                                                        type="url"
+                                                        prop:value=move || {
+                                                            draft
+                                                                .get()
+                                                                .map(|current| current.url)
+                                                                .unwrap_or_default()
+                                                        }
+                                                        placeholder="https://api.example.com/v1"
+                                                        autocomplete="off"
+                                                        spellcheck="false"
+                                                        on:input=move |event| {
+                                                            draft
+                                                                .update(|slot| {
+                                                                    if let Some(current) = slot {
+                                                                        current.url = event_target_value(&event);
+                                                                    }
+                                                                })
+                                                        }
+                                                    />
+                                                </label>
+                                            }
+                                        })
+                                }}
                             </SettingRow>
 
                             <SettingRow
@@ -577,12 +579,35 @@ pub fn Providers() -> impl IntoView {
                                         autocomplete="off"
                                         spellcheck="false"
                                         on:input=move |event| {
+                                            let pasted = inserted_by_paste(&event);
                                             draft
                                                 .update(|slot| {
                                                     if let Some(current) = slot {
                                                         current.key = event_target_value(&event);
+                                                        // The list on screen is about the old key.
+                                                        current.request += 1;
+                                                        current.loading = false;
+                                                        current.error = None;
                                                     }
-                                                })
+                                                });
+                                            if pasted {
+                                                load_models(draft);
+                                            }
+                                        }
+                                        on:keydown=move |event| {
+                                            if event.key() == "Enter" {
+                                                event.prevent_default();
+                                                load_models(draft);
+                                            }
+                                        }
+                                        on:blur=move |_| {
+                                            let changed = draft
+                                                .get()
+                                                .map(|current| current.key.trim() != current.loaded_key)
+                                                .unwrap_or(false);
+                                            if changed {
+                                                load_models(draft);
+                                            }
                                         }
                                     />
                                 </label>
@@ -595,19 +620,7 @@ pub fn Providers() -> impl IntoView {
                                 <ModelPicker draft=draft />
                             </SettingRow>
 
-                            <p class=move || {
-                                let invalid = draft
-                                    .get()
-                                    .map(|current| {
-                                        !current.key.trim().is_empty() && !key_looks_valid(&current)
-                                    })
-                                    .unwrap_or(false);
-                                if invalid {
-                                    "provider-status is-error"
-                                } else {
-                                    "provider-status"
-                                }
-                            }>
+                            <p class="provider-status">
                                 {move || {
                                     draft.get().map(|current| status_of(&current)).unwrap_or_default()
                                 }}
@@ -675,7 +688,10 @@ pub fn Providers() -> impl IntoView {
                                         let slug = provider.slug.clone();
                                         let edit = {
                                             let provider = provider.clone();
-                                            move |_| draft.set(Some(draft_for(&provider)))
+                                            move |_| {
+                                                draft.set(Some(draft_for(&provider)));
+                                                load_models(draft);
+                                            }
                                         };
                                         let use_now = {
                                             let slug = slug.clone();
@@ -915,6 +931,18 @@ fn ModelPicker(draft: RwSignal<Option<Draft>>) -> impl IntoView {
                     </button>
                 </div>
             </div>
+            {move || {
+                draft
+                    .get()
+                    .and_then(|current| current.error)
+                    .map(|message| {
+                        view! {
+                            <p class="provider-status is-error" role="alert">
+                                {message}
+                            </p>
+                        }
+                    })
+            }}
             <div class=move || {
                 if visible().is_empty() {
                     "model-list is-empty"
@@ -925,15 +953,19 @@ fn ModelPicker(draft: RwSignal<Option<Draft>>) -> impl IntoView {
                 {move || {
                     if visible().is_empty() {
                         let empty = move || {
-                            let none = draft
-                                .get()
-                                .map(|current| current.available.is_empty())
-                                .unwrap_or(false);
-                            if none {
-                                tr("No models for this provider yet.")
-                            } else {
-                                tr("Nothing found.")
+                            let Some(current) = draft.get() else {
+                                return String::new();
+                            };
+                            if current.loading {
+                                return tr("Loading the models…");
                             }
+                            if current.key.trim().is_empty() && current.slug.is_none() {
+                                return tr("Paste the key: the models come from the provider.");
+                            }
+                            if current.available.is_empty() {
+                                return tr("Press Enter to load the models.");
+                            }
+                            tr("Nothing found.")
                         };
                         view! {
                             <div class="model-empty">{empty}</div>
@@ -990,8 +1022,9 @@ fn ModelPicker(draft: RwSignal<Option<Draft>>) -> impl IntoView {
                     }
                 }}
             </div>
-            {custom_kind
-                .get()
+            {move || {
+                custom_kind
+                    .get()
                     .then(|| {
                         view! {
                             <div class="model-add">
@@ -1033,7 +1066,8 @@ fn ModelPicker(draft: RwSignal<Option<Draft>>) -> impl IntoView {
                                 </button>
                             </div>
                         }
-                    })}
+                    })
+            }}
         </div>
     }
 }

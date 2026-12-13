@@ -1,7 +1,7 @@
 //! AI providers: the panel's provider screen. The key of a provider lives in the vault under
 //! `ai_provider` / `<slug>`; this module never returns it, only its hint.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use axum::{
     Json,
@@ -16,9 +16,12 @@ use crate::{
     api_error::ApiError,
     entity::ai_provider,
     http::AppState,
-    keys::{Actor, Feature, Owner},
+    keys::{Actor, Feature, Module, Owner},
     providers, repo,
 };
+
+/// How long the service waits for a model list before it gives up on the provider.
+const MODELS_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The body of "add a provider".
 #[derive(Deserialize)]
@@ -40,6 +43,17 @@ pub struct ProviderChanges {
     url: Option<String>,
     key: Option<String>,
     models: Option<Vec<String>>,
+}
+
+/// Which provider to ask for its models: a key that is being typed, or the stored one of `slug`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelQuery {
+    kind: String,
+    url: String,
+    #[serde(default)]
+    key: String,
+    slug: Option<String>,
 }
 
 pub async fn list(
@@ -280,6 +294,115 @@ pub async fn activate(
     let roles = repo::model_roles(&state.db).await.map_err(ApiError::db)?;
     let hints = state.keys.hints(Feature::AiProvider, Owner::System).await?;
     Ok(Json(summary(&provider, &hints, active.as_ref(), &roles)))
+}
+
+/// The models a provider offers: the panel asks before a provider is saved, so that the list it
+/// shows is the provider's own and not a catalog baked into the panel.
+pub async fn models(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<ModelQuery>,
+) -> Result<Json<Vec<String>>, ApiError> {
+    access::admin(&state, &headers).await?;
+    let kind = request.kind.trim();
+    if !providers::is_known(kind) {
+        return Err(ApiError::bad_request(format!(
+            "unknown provider kind: {kind}"
+        )));
+    }
+    let url = request.url.trim();
+    if !providers::valid_url(url) {
+        return Err(ApiError::bad_request(
+            "the API URL must be absolute, like https://api.example.com/v1",
+        ));
+    }
+    // A key that is being typed wins; otherwise the stored one of the provider being edited.
+    let key = match request.key.trim() {
+        "" => {
+            let slug = request
+                .slug
+                .as_deref()
+                .ok_or_else(|| ApiError::bad_request("paste the key to load the models"))?;
+            let reason = format!("list the models of {slug}");
+            state
+                .keys
+                .read(
+                    Actor::Service,
+                    Feature::AiProvider,
+                    slug,
+                    Owner::System,
+                    Module::Pi,
+                    &reason,
+                )
+                .await?
+                .expose()
+                .to_owned()
+        }
+        key => key.to_owned(),
+    };
+
+    let models = fetch_models(kind, url, &key)
+        .await
+        .map_err(|message| ApiError::new(StatusCode::BAD_GATEWAY, message))?;
+    Ok(Json(models))
+}
+
+/// Ask the provider for its model list with this key. Every failure is a message for the panel:
+/// a refused key, a host that does not list its models, or no answer at all.
+async fn fetch_models(kind: &str, url: &str, key: &str) -> Result<Vec<String>, String> {
+    let request = providers::key_headers(kind, key)
+        .into_iter()
+        .fold(
+            reqwest::Client::new().get(providers::models_url(kind, url)),
+            |request, (name, value)| request.header(name, value),
+        )
+        .timeout(MODELS_TIMEOUT);
+    let response = request.send().await.map_err(transport_error)?;
+
+    let status = response.status();
+    let body = response.text().await.map_err(transport_error)?;
+    if !status.is_success() {
+        return Err(provider_error(&body, status));
+    }
+    let models = providers::model_ids(&body);
+    if models.is_empty() {
+        return Err("the provider listed no models".to_owned());
+    }
+    Ok(models)
+}
+
+/// Why the request never reached the provider, without the URL the panel already shows: the
+/// chain of causes is what tells a refused connection from a timeout.
+fn transport_error(error: reqwest::Error) -> String {
+    let mut causes = Vec::new();
+    let mut cause = std::error::Error::source(&error);
+    while let Some(source) = cause {
+        causes.push(source.to_string());
+        cause = source.source();
+    }
+    let mut message = format!("the provider did not answer: {}", error.without_url());
+    for cause in causes {
+        message.push_str(&format!(": {cause}"));
+    }
+    message
+}
+
+/// The provider's own words when it explains a refusal; its status otherwise.
+fn provider_error(body: &str, status: StatusCode) -> String {
+    let message = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .pointer("/error/message")
+                .or_else(|| value.get("message"))
+                .or_else(|| value.get("error"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        });
+    match message {
+        Some(message) => format!("the provider answered {status}: {message}"),
+        None => format!("the provider answered {status}"),
+    }
 }
 
 async fn view(state: &AppState) -> Result<Vec<ProviderSummary>, ApiError> {

@@ -177,6 +177,7 @@ impl Fixture {
             gid: 1000,
             pi_image: "icarus-pi:test".to_owned(),
             pi_thinking: "off".to_owned(),
+            pi_orphans_own: false,
             api_key: None,
             panel_user_header: "Remote-User".to_owned(),
             panel_dev_user: Some("local".to_owned()),

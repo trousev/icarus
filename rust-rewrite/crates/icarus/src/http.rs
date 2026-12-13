@@ -100,6 +100,7 @@ fn api(state: AppState) -> Router {
             "/api/providers/{slug}/activate",
             post(providers_api::activate),
         )
+        .route("/api/providers/models", post(providers_api::models))
         .route(
             "/api/providers/{slug}/roles/{role}",
             put(providers_api::set_role),
