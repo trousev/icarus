@@ -364,7 +364,6 @@ pub fn ChatMenu(
 pub fn Composer(
     value: Signal<String>,
     disabled: Signal<bool>,
-    error: Signal<Option<String>>,
     attachments: Signal<Vec<DraftAttachment>>,
     textarea_ref: NodeRef<leptos::html::Textarea>,
     on_change: Callback<String>,
@@ -465,11 +464,6 @@ pub fn Composer(
                         input.set_value("");
                     }
                 />
-                {move || {
-                    error
-                        .get()
-                        .map(|error| view! { <p class="composer-hint" role="status">{error}</p> })
-                }}
             </div>
         </footer>
     }

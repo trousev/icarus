@@ -1676,7 +1676,6 @@ pub fn App() -> impl IntoView {
                                                                     <Composer
                                                                         value=Signal::derive(move || draft.get())
                                                                         disabled=Signal::derive(move || busy.get())
-                                                                        error=Signal::derive(move || error.get())
                                                                         attachments=Signal::derive(move || drafts.get())
                                                                         textarea_ref=textarea_ref
                                                                         on_change=Callback::new(move |value| draft.set(value))
@@ -1737,6 +1736,24 @@ pub fn App() -> impl IntoView {
                                                             .into_any()
                                                     }
                                                 }}
+                                                // A failure is a message too: it stands in the feed, not under the composer.
+                                                {move || {
+                                                    error
+                                                        .get()
+                                                        .map(|message| {
+                                                            view! {
+                                                                <article class="msg assistant thread-error">
+                                                                    <div class="msg-head">
+                                                                        <span class="msg-avatar" aria-hidden="true">
+                                                                            <IcarusMark />
+                                                                        </span>
+                                                                        <span class="msg-name">"Icarus"</span>
+                                                                    </div>
+                                                                    <div class="msg-error" role="alert">{message}</div>
+                                                                </article>
+                                                            }
+                                                        })
+                                                }}
                                             </div>
                                         </section>
 
@@ -1747,7 +1764,6 @@ pub fn App() -> impl IntoView {
                                                         <Composer
                                                             value=Signal::derive(move || draft.get())
                                                             disabled=Signal::derive(move || busy.get())
-                                                            error=Signal::derive(move || error.get())
                                                             attachments=Signal::derive(move || drafts.get())
                                                             textarea_ref=textarea_ref
                                                             on_change=Callback::new(move |value| draft.set(value))
