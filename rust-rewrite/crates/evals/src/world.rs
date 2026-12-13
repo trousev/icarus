@@ -5,11 +5,12 @@
 //! `--embedded` mode, a fresh schema per case, the plugin's own migrations and the case's SQL.
 //! The engine itself is not here: only the two tables a plugin may point a foreign key at.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::Context;
 use icarus_plugin_api::{
-    ChatRef, Db, FolderRef, GroupRef, MessageRef, Objects, Plugin, Result, UserRef, async_trait,
+    ChatRef, Db, FolderRef, GroupRef, MessageRef, Model, ModelRequest, Objects, Plugin, Result,
+    Role, UserRef, async_trait,
 };
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DatabaseConnectionType,
@@ -17,7 +18,7 @@ use sea_orm::{
 };
 use uuid::Uuid;
 
-use crate::dataset::WorldSpec;
+use crate::{dataset::WorldSpec, provider, runner::Step};
 
 /// The embedded engine, kept alive for the whole run.
 pub struct Embedded {
@@ -85,13 +86,13 @@ impl Embedded {
             language: "en".to_owned(),
             access: icarus_plugin_api::Access::User,
         });
+        let chat = spec.chat.map(|id| ChatRef {
+            id,
+            owner_id: spec.user.unwrap_or(id),
+            title: spec.title.clone(),
+        });
         Ok(World {
             user,
-            chat: spec.chat.map(|id| ChatRef {
-                id,
-                owner_id: spec.user.unwrap_or(id),
-                title: None,
-            }),
             groups: spec
                 .groups
                 .iter()
@@ -101,6 +102,11 @@ impl Embedded {
                 })
                 .collect(),
             db: Db::new(conn.clone(), schema),
+            state: Arc::new(Mutex::new(State {
+                chat,
+                ..State::default()
+            })),
+            model: None,
         })
     }
 
@@ -129,12 +135,14 @@ impl Embedded {
     }
 }
 
-/// What a plugin sees of the engine in one case: the caller, the chat and their groups.
+/// What a plugin sees of the engine in one case: the caller, the chat and their groups, its
+/// database, and the model door once the case attached one.
 pub struct World {
     user: Option<UserRef>,
-    chat: Option<ChatRef>,
     groups: Vec<GroupRef>,
     db: Db,
+    state: Arc<Mutex<State>>,
+    model: Option<provider::Model>,
 }
 
 impl World {
@@ -142,56 +150,164 @@ impl World {
     pub fn empty() -> Self {
         Self {
             user: None,
-            chat: None,
             groups: Vec::new(),
             db: Db::new(DatabaseConnectionType::Disconnected.into(), String::new()),
+            state: Arc::new(Mutex::new(State::default())),
+            model: None,
         }
+    }
+
+    /// The engine's one-shot completions, for a plugin that declares `Model`.
+    pub fn with_model(mut self, model: provider::Model) -> Self {
+        self.model = Some(model);
+        self
     }
 
     pub fn user(&self) -> Option<&UserRef> {
         self.user.as_ref()
     }
 
-    pub fn chat(&self) -> Option<&ChatRef> {
-        self.chat.as_ref()
+    /// The chat with its current title, or `None` when the case declares no chat.
+    pub fn chat(&self) -> Option<ChatRef> {
+        self.state().chat.clone()
     }
 
     pub fn db(&self) -> &Db {
         &self.db
     }
 
+    /// The chat title after the plugin's event handlers.
+    pub fn title(&self) -> Option<String> {
+        self.state()
+            .chat
+            .as_ref()
+            .and_then(|chat| chat.title.clone())
+    }
+
+    /// The completions the plugin asked the engine for, in order.
+    pub fn plugin_calls(&self) -> Vec<PluginCall> {
+        self.state().calls.clone()
+    }
+
+    /// The conversation as the engine would have saved it after the turn; the chat gets the
+    /// placeholder title the engine writes from the first prompt.
+    pub fn save(&self, steps: &[Step]) {
+        let mut state = self.state();
+        for step in steps {
+            if step.role == "user" || step.role == "assistant" {
+                state.history.push(MessageRef {
+                    role: step.role.clone(),
+                    text: step.content.clone(),
+                });
+            }
+        }
+        if let Some(chat) = &mut state.chat
+            && chat.title.is_none()
+            && let Some(first) = steps.iter().find(|step| step.role == "user")
+        {
+            chat.title = Some(icarus_core::title_of(&first.content));
+        }
+    }
+
+    pub fn model(&self) -> Option<Arc<dyn Model>> {
+        self.model.clone().map(|model| {
+            Arc::new(ModelDoor {
+                model,
+                state: Arc::clone(&self.state),
+            }) as Arc<dyn Model>
+        })
+    }
+
     pub fn objects(&self) -> Arc<dyn Objects> {
         Arc::new(WorldObjects {
             user: self.user.clone(),
-            chat: self.chat.clone(),
             groups: self.groups.clone(),
+            state: Arc::clone(&self.state),
         })
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+}
+
+/// The chat, its saved history and the completions a plugin made: one case's mutable engine.
+#[derive(Default)]
+struct State {
+    chat: Option<ChatRef>,
+    history: Vec<MessageRef>,
+    calls: Vec<PluginCall>,
+}
+
+/// One completion a plugin asked the engine for: the prompt and what came back.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct PluginCall {
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
+    pub prompt: String,
+    pub answer: String,
+}
+
+/// The engine's model door: one completion by role, recorded so the judge and a failing report
+/// can see what the plugin asked and got.
+struct ModelDoor {
+    model: provider::Model,
+    state: Arc<Mutex<State>>,
+}
+
+#[async_trait]
+impl Model for ModelDoor {
+    async fn complete(&self, role: Role, request: ModelRequest) -> Result<String> {
+        let answer = self.model.complete(&request).await?;
+        self.state.lock().unwrap().calls.push(PluginCall {
+            role: role.slug().to_owned(),
+            system: request.system.clone(),
+            prompt: request.prompt.clone(),
+            answer: answer.clone(),
+        });
+        Ok(answer)
     }
 }
 
 /// The empty engine plus the people, chats and groups the world declares.
 struct WorldObjects {
     user: Option<UserRef>,
-    chat: Option<ChatRef>,
     groups: Vec<GroupRef>,
+    state: Arc<Mutex<State>>,
+}
+
+impl WorldObjects {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
 }
 
 #[async_trait]
 impl Objects for WorldObjects {
     async fn chat(&self, id: Uuid) -> Result<Option<ChatRef>> {
-        Ok(self.chat.clone().filter(|chat| chat.id == id))
+        Ok(self.state().chat.clone().filter(|chat| chat.id == id))
     }
 
     async fn chats(&self, _limit: u32) -> Result<Vec<ChatRef>> {
-        Ok(self.chat.clone().into_iter().collect())
+        Ok(self.state().chat.clone().into_iter().collect())
     }
 
-    async fn history(&self, _chat: Uuid) -> Result<Vec<MessageRef>> {
-        Ok(Vec::new())
+    async fn history(&self, chat: Uuid) -> Result<Vec<MessageRef>> {
+        let state = self.state();
+        Ok(match &state.chat {
+            Some(known) if known.id == chat => state.history.clone(),
+            _ => Vec::new(),
+        })
     }
 
-    async fn rename_chat(&self, _chat: Uuid, _title: &str) -> Result<()> {
-        anyhow::bail!("the eval world has no chats")
+    async fn rename_chat(&self, chat: Uuid, title: &str) -> Result<()> {
+        let mut state = self.state();
+        let Some(known) = state.chat.as_mut().filter(|known| known.id == chat) else {
+            anyhow::bail!("the eval world has no chat {chat}");
+        };
+        known.title = Some(title.to_owned());
+        Ok(())
     }
 
     async fn set_folder(&self, _chat: Uuid, _folder: Option<Uuid>) -> Result<()> {

@@ -10,8 +10,8 @@ use std::{
 
 use anyhow::{Context, bail};
 use icarus_plugin_api::{
-    Access, Call, Extension, Plugin, Prompt, PromptPart, Section, SettingKind, Settings, Tool,
-    ToolInfo,
+    Access, Call, Capability, Event, Extension, Plugin, Prompt, PromptPart, Section, SettingKind,
+    Settings, Tool, ToolInfo,
 };
 use serde_json::{Map, Value, json};
 
@@ -239,20 +239,38 @@ impl Surface {
         }
     }
 
+    /// Run one event the way the host does: every plugin that declared `Events` gets it.
+    pub async fn emit(
+        &self,
+        event: &Event,
+        settings: &Settings,
+        world: &World,
+    ) -> anyhow::Result<()> {
+        if !self.plugin.manifest().has(Capability::Events) {
+            return Ok(());
+        }
+        self.plugin.event(event, &self.call(settings, world)).await
+    }
+
     /// One `Call` with this case's settings and world. The world is what the dataset declares:
     /// a person, a chat, groups and the plugin's own rows; nothing else is faked.
     fn call(&self, settings: &Settings, world: &World) -> Call {
+        let manifest = self.plugin.manifest();
         Call {
-            plugin: self.plugin.manifest().id,
+            plugin: manifest.id,
             user: world.user().cloned(),
             access: world.user().map(|user| user.access).unwrap_or(Access::User),
-            chat: world.chat().cloned(),
+            chat: world.chat(),
             db: world.db().clone(),
             objects: world.objects(),
             settings: Arc::new(settings.clone()),
             files: None,
             secrets: None,
-            model: None,
+            model: if manifest.has(Capability::Model) {
+                world.model()
+            } else {
+                None
+            },
         }
     }
 

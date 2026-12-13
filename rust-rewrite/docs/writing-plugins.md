@@ -266,7 +266,7 @@ let title = model
     .complete(
         Role::Cheap,
         ModelRequest::new(&first_user_message)
-            .system("Give the chat a title of three to six words. Answer with the title only.")
+            .system("Give the chat a short title of two to four words. Answer with the title only.")
             .max_tokens(32),
     )
     .await?;

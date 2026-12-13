@@ -1,10 +1,15 @@
 //! One case: the conversation, the model loop and the tool calls, recorded step by step.
 
-use icarus_plugin_api::Settings;
+use icarus_plugin_api::{Event, Settings};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::{dataset::Case, provider::Model, surface::Surface, world::World};
+use crate::{
+    dataset::Case,
+    provider::Model,
+    surface::Surface,
+    world::{PluginCall, World},
+};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct CallView {
@@ -70,6 +75,12 @@ fn is_false(value: &bool) -> bool {
 pub struct CaseRun {
     pub system: String,
     pub steps: Vec<Step>,
+    /// The chat title after the plugin's event handlers, when the case had a chat.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Completions the plugin asked the engine for, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugin_calls: Vec<PluginCall>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -106,6 +117,8 @@ pub async fn run(
                     return CaseRun {
                         system: system.to_owned(),
                         steps,
+                        title: None,
+                        plugin_calls: Vec::new(),
                         error: Some(format!("{error:#}")),
                     };
                 }
@@ -145,9 +158,24 @@ pub async fn run(
         }
     }
 
+    // The turn is saved and settled: the same point where the service hands `turn.settled` to
+    // every plugin that declared `Events`, titles and memory among them.
+    if error.is_none() {
+        world.save(&steps);
+        if let Some(chat) = world.chat()
+            && let Err(failure) = surface
+                .emit(&Event::TurnSettled { chat: chat.id }, settings, world)
+                .await
+        {
+            error = Some(format!("the plugin's turn.settled handler: {failure:#}"));
+        }
+    }
+
     CaseRun {
         system: system.to_owned(),
         steps,
+        title: world.title(),
+        plugin_calls: world.plugin_calls(),
         error,
     }
 }
@@ -232,6 +260,23 @@ pub fn render(run: &CaseRun) -> String {
                 lines.push(step.content.clone());
             }
         }
+        lines.push(String::new());
+    }
+    if let Some(title) = &run.title {
+        lines.push("[chat title]".to_owned());
+        lines.push(title.clone());
+        lines.push(String::new());
+    }
+    for call in &run.plugin_calls {
+        lines.push(format!(
+            "[a completion the plugin asked for: {}]",
+            call.role
+        ));
+        if let Some(system) = &call.system {
+            lines.push(format!("[its system prompt] {system}"));
+        }
+        lines.push(format!("[its prompt] {}", call.prompt));
+        lines.push(format!("[its answer] {}", call.answer));
         lines.push(String::new());
     }
     if let Some(error) = &run.error {

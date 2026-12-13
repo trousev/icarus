@@ -477,7 +477,9 @@ async fn the_prompt_is_the_persona_the_priority_order_chose(pool: sqlx::PgPool) 
     assert!(text.contains("What you remember"), "{text}");
     assert!(text.contains("- Alice prefers dark mode"), "{text}");
     assert!(
-        text.contains("- `rename_chat` — Name the current chat from what it is about"),
+        text.contains(
+            "- `rename_chat` — Rename the current chat, only when the person asks for a new name"
+        ),
         "{text}"
     );
     assert!(text.contains("## Rules"), "{text}");

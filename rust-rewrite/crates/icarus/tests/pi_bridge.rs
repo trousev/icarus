@@ -326,7 +326,7 @@ async fn a_real_pi_container_gets_the_prompt_and_calls_a_plugin_tool(pool: sqlx:
         .as_str()
         .unwrap();
     assert!(
-        description.contains("Name the current chat"),
+        description.contains("Rename the current chat"),
         "{description}"
     );
 

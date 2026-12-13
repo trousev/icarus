@@ -148,7 +148,8 @@ async fn run() -> anyhow::Result<ExitCode> {
         let world = match (&embedded, &case.world) {
             (Some(embedded), Some(spec)) => embedded.world(surface.plugin.as_ref(), spec).await?,
             _ => world::World::empty(),
-        };
+        }
+        .with_model(subject.clone());
         let (system, settings) = surface
             .system_prompt(
                 &world,

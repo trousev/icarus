@@ -17,8 +17,9 @@ plugin's prompt, tools, extensions or settings is not finished — until:
 1. `rust-rewrite/evals/<plugin>/dataset.json` exists (10–20 labelled conversations);
 2. `./script/evals --plugin <plugin>` passes, or every failure is understood and fixed.
 
-A plugin without a dataset is a plugin whose behaviour nobody has checked. The clock is the
-first dataset; the other plugins get theirs as they are touched. A new plugin starts with one.
+A plugin without a dataset is a plugin whose behaviour nobody has checked. Clock, personas,
+websearch and titles have theirs; the other plugins get one as they are touched, and a new plugin
+starts with one.
 
 ## The three parts
 
@@ -130,6 +131,16 @@ makes, and records every step. A case without a `world` gets an empty engine: no
 people, no vault, no database. A plugin that needs more of the engine than the world carries
 needs the harness extended, not a fake in the dataset.
 
+After the conversation the harness does what the service does after a finished turn: it saves
+the messages as the chat's history (the engine's placeholder title comes from the first prompt)
+and hands `turn.settled` to every plugin that declares `Events`. A plugin that declares `Model`
+gets the real one-shot door, and every completion it makes is recorded with its prompt and answer.
+The transcript ends with the chat's title after those handlers ran and the completions they made,
+in `[chat title]` and `[a completion the plugin asked for: <role>]` — that is what an auto-title,
+a rename or an extraction produces, so the label can check it. `chat.created`, `chat.titled`,
+`person.created`, jobs and pages are not fired; say so in the change when the behaviour lives
+there.
+
 ### The world
 
 `cases[].world` is the state the conversation happens in, and every case gets a fresh one:
@@ -138,6 +149,7 @@ needs the harness extended, not a fake in the dataset.
 {
   "user": "11111111-1111-4111-8111-111111111111",
   "chat": "22222222-2222-4222-8222-222222222222",
+  "title": "Q3 roadmap",
   "groups": [{ "id": "33333333-3333-4333-8333-333333333331", "name": "Writers" }],
   "sql": [
     "insert into persona (id, owner_id, name, instruction, target_kind, target_id) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'Ada', 'You are Ada, a punctilious librarian.', 'user', '11111111-1111-4111-8111-111111111111')"
@@ -147,6 +159,8 @@ needs the harness extended, not a fake in the dataset.
 
 - `user` — the person the call belongs to.
 - `chat` — the chat the conversation happens in, with the person as its owner.
+- `title` — the title the chat already has, as when a person renamed it themselves; without it the
+  engine's placeholder is written from the first prompt when the turn settles.
 - `groups` — the groups the person is a member of.
 - `sql` — statements run in the plugin's own schema, in order, after its migrations. This is how
   a case puts rows into a plugin's tables: the fixture is explicit, and the plugin reads it with
@@ -176,8 +190,9 @@ and the full transcript for failures; the JSON is what to read when a run is sur
 
 ## The judge
 
-The judge receives the label, the transcript (including tool calls and results) and the run time.
-It answers one JSON object: `{"pass": true|false, "reason": "..."}`.
+The judge receives the label, the transcript (including tool calls and results, the chat title
+after the plugin's events and the completions it asked for) and the run time. It answers one JSON
+object: `{"pass": true|false, "reason": "..."}`.
 
 Rules the judge is given:
 
@@ -240,12 +255,13 @@ and keep the extension visible and testable:
 
 - the world's missing engine: other people, history and folders in `world.rs`, and the engine
   tables a migration points a foreign key at;
-- a scripted `Model` or `Secrets` door for plugins that call a role or read the vault;
+- a `Secrets` door for plugins that read the vault (the `Model` door is there: a plugin that
+  declares `Model` gets real completions, recorded in the transcript);
 - files under `target/evals/` for plugins that declare `Files`.
 
-Events, jobs and pages are not exercised yet. A plugin whose behaviour lives there still needs
-evals; write the smallest fixture that reaches the behaviour and say what the harness does not
-cover.
+Events and jobs: `turn.settled` is fired, the other events and the jobs are not. A plugin whose
+behaviour lives there still needs evals; write the smallest fixture that reaches the behaviour and
+say what the harness does not cover.
 
 ## Anti-patterns
 

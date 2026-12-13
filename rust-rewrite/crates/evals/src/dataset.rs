@@ -48,6 +48,9 @@ pub struct WorldSpec {
     /// The chat the conversation happens in, bound to its persona when the plugin has one.
     #[serde(default)]
     pub chat: Option<Uuid>,
+    /// The title the chat already has, as when a person renamed it themselves.
+    #[serde(default)]
+    pub title: Option<String>,
     /// The groups the person is a member of.
     #[serde(default)]
     pub groups: Vec<GroupSpec>,
