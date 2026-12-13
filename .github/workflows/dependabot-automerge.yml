@@ -1,0 +1,26 @@
+name: Dependabot auto-merge
+
+# Every Dependabot PR gets auto-merge: it lands by itself once the required checks on
+# main pass, and stays open while they fail.
+on: pull_request_target
+
+# pull_request_target, not pull_request: a run triggered by a Dependabot PR gets a
+# read-only GITHUB_TOKEN, and arming auto-merge needs pull-requests: write. Nothing of
+# the PR is checked out here, so the write token only ever touches the pull request.
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  automerge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.repository == 'trousev/icarus'
+    steps:
+      - name: Enable auto-merge
+        run: gh pr merge --auto --merge "$PR_URL"
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
