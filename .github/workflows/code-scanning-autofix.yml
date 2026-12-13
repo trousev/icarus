@@ -1,0 +1,127 @@
+name: Code scanning autofix
+
+# Clicks "Generate fix" on the alerts a CodeQL analysis of main has just found: Copilot Autofix
+# writes the patch, the job commits it to its own branch and opens a pull request labelled
+# `autofix`. code-scanning-automerge.yml takes that label from there.
+on:
+  # An analysis is the moment a new alert exists, so the run fixes only what it brought. An alert
+  # that a merged fix did not cure keeps its old creation time and is left alone, which is what
+  # keeps the fix from opening a fresh pull request on every analysis.
+  workflow_run:
+    workflows: [CodeQL]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      alert:
+        description: "Alert number to fix; empty means every open alert without a pull request"
+        required: false
+        type: string
+
+# Two runs would race for the same branches: the fresh one waits instead of cancelling.
+concurrency:
+  group: code-scanning-autofix
+  cancel-in-progress: false
+
+# The job talks to the API through AUTOFIX_TOKEN, never through the GITHUB_TOKEN: a pull request
+# created by the GITHUB_TOKEN starts no workflows at all, so its checks would never report and
+# auto-merge would never fire. Nothing of the repository is checked out, so the token only ever
+# touches branches, pull requests and alerts. The secret is a fine-grained token with "Contents",
+# "Pull requests", "Code scanning alerts" and "Issues" (the label) read and write.
+permissions: {}
+
+jobs:
+  autofix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # The token is an environment secret, not a repository one, and the environment allows main
+    # only: a workflow run from any other branch never gets to read it.
+    environment: autofix
+    steps:
+      - name: Generate fixes
+        env:
+          GH_TOKEN: ${{ secrets.AUTOFIX_TOKEN }}
+          ALERT: ${{ inputs.alert }}
+          SINCE: ${{ github.event.workflow_run.created_at }}
+          LABEL: autofix
+        run: |
+          set -euo pipefail
+
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "AUTOFIX_TOKEN is not set: the repository needs a token that may open pull requests" >&2
+            exit 1
+          fi
+
+          repo="$GITHUB_REPOSITORY"
+          main_sha=$(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha)
+
+          # One request for the whole list: an alert that already has a pull request is left alone.
+          open_heads=$(gh pr list --repo "$repo" --state open --limit 200 \
+            --json headRefName --jq '.[].headRefName')
+
+          if [ -n "${ALERT:-}" ]; then
+            alerts="$ALERT"
+          else
+            # `created_at` of an alert is the analysis that found it: the run keeps the ones this
+            # analysis created and nothing older, with the timestamps cut to their seconds so a
+            # plain string comparison stays honest.
+            alerts=$(gh api --paginate \
+              "repos/$repo/code-scanning/alerts?state=open&ref=refs/heads/main&per_page=100" |
+              jq -r --arg since "${SINCE:-}" \
+                '.[] | select($since == "" or .created_at[0:19] >= $since[0:19]) | .number')
+          fi
+
+          gh label list --repo "$repo" --limit 200 --json name --jq '.[].name' | grep -qx "$LABEL" ||
+            gh label create "$LABEL" --repo "$repo" --color 8250df \
+              --description "Copilot Autofix for a code scanning alert"
+
+          for n in $alerts; do
+            # GitHub's own button names its branch alert-autofix-<n>: both spellings count.
+            if printf '%s\n' "$open_heads" | grep -qx -e "autofix/alert-$n" -e "alert-autofix-$n"; then
+              echo "alert $n: a pull request is already open"
+              continue
+            fi
+
+            # Some rules have no autofix at all ("Alert is not supported by autofix", 422).
+            if ! out=$(gh api -X POST "repos/$repo/code-scanning/alerts/$n/autofix" 2>&1); then
+              echo "alert $n: $out"
+              continue
+            fi
+
+            attempts=0
+            while [ "$(jq -r .status <<<"$out")" = pending ] && [ "$attempts" -lt 24 ]; do
+              sleep 5
+              attempts=$((attempts + 1))
+              out=$(gh api "repos/$repo/code-scanning/alerts/$n/autofix")
+            done
+            if [ "$(jq -r .status <<<"$out")" != success ]; then
+              echo "alert $n: autofix is $(jq -r .status <<<"$out")"
+              continue
+            fi
+
+            description=$(jq -r .description <<<"$out")
+            rule=$(gh api "repos/$repo/code-scanning/alerts/$n" --jq .rule.description)
+            title="Potential fix for code scanning alert no. $n: $rule"
+
+            branch="autofix/alert-$n"
+            # A branch from an earlier run (a merged or closed pull request) is thrown away, so the
+            # fix lands on the current main instead of an old base.
+            if gh api "repos/$repo/git/ref/heads/$branch" >/dev/null 2>&1; then
+              gh api -X DELETE "repos/$repo/git/refs/heads/$branch"
+            fi
+            gh api -X POST "repos/$repo/git/refs" \
+              -f ref="refs/heads/$branch" -f sha="$main_sha" >/dev/null
+
+            if ! out=$(gh api -X POST "repos/$repo/code-scanning/alerts/$n/autofix/commits" \
+                -f target_ref="refs/heads/$branch" -f message="$title" 2>&1); then
+              echo "alert $n: $out"
+              # Drop the empty branch, so the next run does not skip the alert as already fixed.
+              gh api -X DELETE "repos/$repo/git/refs/heads/$branch" || true
+              continue
+            fi
+
+            body=$(printf '%s\n\nFixes https://github.com/%s/security/code-scanning/%s\n\n_Suggested fix generated by Copilot Autofix. Review carefully before merging._' \
+              "$description" "$repo" "$n")
+            gh pr create --repo "$repo" --base main --head "$branch" --label "$LABEL" \
+              --title "$title" --body "$body"
+          done
