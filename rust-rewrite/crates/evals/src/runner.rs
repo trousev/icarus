@@ -4,7 +4,7 @@ use icarus_plugin_api::Settings;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::{dataset::Case, provider::Model, surface::Surface};
+use crate::{dataset::Case, provider::Model, surface::Surface, world::World};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct CallView {
@@ -78,6 +78,7 @@ pub async fn run(
     surface: &Surface,
     model: &Model,
     case: &Case,
+    world: &World,
     system: &str,
     settings: &Settings,
     max_steps: usize,
@@ -122,7 +123,7 @@ pub async fn run(
             messages.push(assistant_message(&content, &calls));
             for call in &calls {
                 let (text, is_error) = match surface
-                    .call_tool(&call.name, &call.arguments, settings)
+                    .call_tool(&call.name, &call.arguments, settings, world)
                     .await
                 {
                     Ok(result) => result,

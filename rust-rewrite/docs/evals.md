@@ -87,6 +87,8 @@ belongs where a reviewer can read it.
   and tool calls are the result, never part of the dataset.
 - `cases[].expect` — the labelled correct behaviour, in English. This is what the judge reads.
 - `cases[].settings` — declared plugin settings for this case; the defaults fill the rest.
+- `cases[].world` — optional engine state for this case (see below). Without it the plugin gets
+  an empty world and no database.
 
 ### What a good dataset looks like
 
@@ -124,8 +126,38 @@ belongs where a reviewer can read it.
 
 The harness adds the tool catalog to the system prompt exactly like the host, sends the
 conversation to DeepInfra's OpenAI-compatible endpoint, executes every tool call the model
-makes, and records every step. The world is empty: no chats, no people, no vault, no database.
-A plugin that needs engine state needs the harness extended, not a fake in the dataset.
+makes, and records every step. A case without a `world` gets an empty engine: no chats, no
+people, no vault, no database. A plugin that needs more of the engine than the world carries
+needs the harness extended, not a fake in the dataset.
+
+### The world
+
+`cases[].world` is the state the conversation happens in, and every case gets a fresh one:
+
+```json
+{
+  "user": "11111111-1111-4111-8111-111111111111",
+  "chat": "22222222-2222-4222-8222-222222222222",
+  "groups": [{ "id": "33333333-3333-4333-8333-333333333331", "name": "Writers" }],
+  "sql": [
+    "insert into persona (id, owner_id, name, instruction, target_kind, target_id) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'Ada', 'You are Ada, a punctilious librarian.', 'user', '11111111-1111-4111-8111-111111111111')"
+  ]
+}
+```
+
+- `user` — the person the call belongs to.
+- `chat` — the chat the conversation happens in, with the person as its owner.
+- `groups` — the groups the person is a member of.
+- `sql` — statements run in the plugin's own schema, in order, after its migrations. This is how
+  a case puts rows into a plugin's tables: the fixture is explicit, and the plugin reads it with
+  its own code instead of through a fake.
+
+The harness starts the same embedded PostgreSQL as `--embedded` (pglite, a temporary data
+directory), creates `public.app_user` and `public.chat` with just an id for the foreign keys a
+plugin migration may point at, and drops and recreates the plugin's schema for every case. It
+boots only when a case declares a world, so a database-free plugin pays nothing at run time.
+What the world does not carry, the harness does not fake: a second person, history, folders and
+the vault are not there yet.
 
 ```bash
 cd rust-rewrite
@@ -206,14 +238,14 @@ dataset grows by cases that caught a real decision, not by examples generated to
 The harness is deliberately small. Extend it when a plugin genuinely needs more of the engine,
 and keep the extension visible and testable:
 
-- a dataset `world` (user, chat, history, groups) fed into an in-memory `Objects` instead of the
-  empty one in `surface.rs`;
+- the world's missing engine: other people, history and folders in `world.rs`, and the engine
+  tables a migration points a foreign key at;
 - a scripted `Model` or `Secrets` door for plugins that call a role or read the vault;
 - files under `target/evals/` for plugins that declare `Files`.
 
-Events, jobs, pages and the real database are not exercised yet. A plugin whose behaviour lives
-there still needs evals; write the smallest fixture that reaches the behaviour and say what the
-harness does not cover.
+Events, jobs and pages are not exercised yet. A plugin whose behaviour lives there still needs
+evals; write the smallest fixture that reaches the behaviour and say what the harness does not
+cover.
 
 ## Anti-patterns
 
@@ -233,6 +265,7 @@ harness does not cover.
 - [ ] All three bands: negative, implicit, explicit.
 - [ ] At least one multi-turn case.
 - [ ] At least one non-default setting, if the plugin has settings.
+- [ ] A `world` with the rows the cases need, if the plugin keeps state.
 - [ ] Labels say what the transcript must show, in checkable terms; conversations in English.
 - [ ] `./script/evals --plugin <id>` is green (or every failure is fixed, not hidden).
 - [ ] Result path and summary are in the change description.
