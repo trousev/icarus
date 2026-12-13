@@ -206,17 +206,20 @@ pub struct ProviderSummary {
     /// pi's provider id or `custom`.
     pub kind: String,
     pub url: String,
-    pub models: Vec<String>,
+    pub models: Vec<ProviderModel>,
     /// The last four characters of the stored key; `None` when the provider has no key.
     pub key_hint: Option<String>,
 }
 
-/// One model a provider lists. Prices are in USD per million tokens; `None` when the provider
-/// lists no price for it (most of them say nothing).
+/// One model a provider lists: what the catalog said it is for and, when it prices the model,
+/// what a million input and output tokens cost.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderModel {
     pub id: String,
+    /// `chat`, `embedding`, `image`, `video`, `speech`, `transcription` or `other`. A role takes
+    /// only what it can do: chat, embeddings or transcription.
+    pub kind: String,
     pub input: Option<f64>,
     pub output: Option<f64>,
 }

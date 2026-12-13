@@ -13,6 +13,7 @@ use icarus::{
     container::{ContainerRuntime, ContainerSpec},
     entity::{pi_instance, service_setting},
     pi::Pi,
+    providers::{CatalogModel, ModelCost, ModelKind},
     repo,
 };
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
@@ -187,20 +188,34 @@ async fn container_spec_is_hardened_and_mounts_chat_dirs(pool: sqlx::PgPool) {
 #[sqlx::test(migrations = false)]
 async fn deepinfra_models_json_describes_custom_provider(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
-    // DeepInfra is not in pi's catalog: the service describes it in models.json.
+    // DeepInfra is not in pi's catalog: the service describes it in models.json from the
+    // capabilities the catalog gave the model when the administrator saved the provider.
     let deepinfra = fixture
-        .add_provider(
+        .add_provider_with(
             "deepinfra",
             "DeepInfra",
             "https://api.deepinfra.com/v1/openai",
-            &["deepseek-ai/DeepSeek-V4.1-Flash"],
+            &[CatalogModel {
+                id: "deepseek-ai/DeepSeek-V4.1-Flash-1017".to_owned(),
+                kind: ModelKind::Chat,
+                reasoning: true,
+                vision: true,
+                context_window: 1_048_576,
+                max_tokens: 65_536,
+                cost: Some(ModelCost {
+                    input: 0.2,
+                    output: 0.6,
+                    cache_read: 0.006,
+                    cache_write: 0.2,
+                }),
+            }],
         )
         .await;
     repo::set_model_role(
         &fixture.db,
         repo::MAIN_ROLE,
         &deepinfra.slug,
-        "deepseek-ai/DeepSeek-V4.1-Flash",
+        "deepseek-ai/DeepSeek-V4.1-Flash-1017",
         "high",
     )
     .await
@@ -246,11 +261,12 @@ async fn deepinfra_models_json_describes_custom_provider(pool: sqlx::PgPool) {
     assert_eq!(provider["compat"]["thinkingFormat"], "openai");
 
     let model = &provider["models"][0];
-    assert_eq!(model["id"], "deepseek-ai/DeepSeek-V4.1-Flash");
+    assert_eq!(model["id"], "deepseek-ai/DeepSeek-V4.1-Flash-1017");
     assert_eq!(model["reasoning"], true);
     assert_eq!(model["input"], json!(["text", "image"]));
     assert_eq!(model["thinkingLevelMap"]["off"], "none");
     assert_eq!(model["contextWindow"], 1_048_576);
+    assert_eq!(model["cost"]["output"], 0.6);
 
     let args = spec.docker_args().join(" ");
     assert!(

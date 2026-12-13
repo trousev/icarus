@@ -106,6 +106,8 @@ impl App {
             keys: self.keys,
             plugins: host,
         };
+        // A provider saved before its catalog was stored gets one refresh at boot.
+        providers_api::spawn_refresh(state.clone());
         if let Some(path) = state.config.bridge_socket.clone() {
             let bridge = state.clone();
             tokio::spawn(async move {

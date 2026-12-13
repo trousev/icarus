@@ -149,7 +149,17 @@ struct RoleChange {
 struct ModelChoice {
     provider_slug: String,
     provider_name: String,
-    model: String,
+    model: ProviderModel,
+}
+
+/// What the role needs a model to be; a chat role takes chat models, an embedding role takes
+/// embedding ones.
+fn role_kind(role: &str) -> &'static str {
+    match role {
+        "embedding" => "embedding",
+        "transcription" => "transcription",
+        _ => "chat",
+    }
 }
 
 fn model_choices(providers: &[ProviderSummary]) -> Vec<ModelChoice> {
@@ -170,36 +180,17 @@ fn model_value(provider: &str, model: &str) -> String {
     format!("{provider}::{model}")
 }
 
-/// What a model does, as its id tells it. Providers describe their lists differently and some
-/// say nothing but the id, so the id is what every list has in common. The fallback is `text`:
-/// a chat model is what a provider lists most.
-fn model_type(model: &str) -> &'static str {
-    let id = model.to_ascii_lowercase();
-    let has = |needles: &[&str]| needles.iter().any(|needle| id.contains(needle));
-    if has(&["rerank"]) {
-        "rerank"
-    } else if has(&["embed", "bge", "e5-", "gte-", "minilm", "mpnet", "voyage"]) {
-        "embedding"
-    } else if has(&[
-        "dall-e",
-        "gpt-image",
-        "imagen",
-        "flux",
-        "stable-diffusion",
-        "sdxl",
-        "sd3",
-        "image",
-        "banana",
-        "seedream",
-        "recraft",
-    ]) {
-        "text2image"
-    } else if has(&["whisper", "tts", "speech", "audio", "voice", "transcribe"]) {
-        "speech"
-    } else if has(&["veo", "sora", "video"]) {
-        "video"
-    } else {
-        "text"
+/// What a model does, as the provider's catalog told the service. The token is technical, not
+/// translated: it is what the provider calls the model.
+fn model_type(model: &ProviderModel) -> &'static str {
+    match model.kind.as_str() {
+        "embedding" => "embedding",
+        "image" => "text2image",
+        "video" => "video",
+        "speech" => "speech",
+        "transcription" => "transcription",
+        "other" => "rerank",
+        _ => "text",
     }
 }
 
@@ -311,16 +302,12 @@ fn draft_for(provider: &ProviderSummary) -> Draft {
         kind: provider.kind.clone(),
         url: provider.url.clone(),
         key: String::new(),
-        models: provider.models.clone(),
-        available: provider
+        models: provider
             .models
             .iter()
-            .map(|id| ProviderModel {
-                id: id.clone(),
-                input: None,
-                output: None,
-            })
+            .map(|model| model.id.clone())
             .collect(),
+        available: provider.models.clone(),
         custom_model: String::new(),
         query: String::new(),
         loading: false,
@@ -404,9 +391,10 @@ fn load_models(draft: RwSignal<Option<Draft>>) {
                     // it: the choice belongs to the human, not to the catalog.
                     let mut available = models;
                     for chosen in current.models.clone() {
-                        if !available.iter().any(|known| known.id == chosen) {
+                        if !available.iter().any(|model| model.id == chosen) {
                             available.push(ProviderModel {
                                 id: chosen,
+                                kind: "chat".to_owned(),
                                 input: None,
                                 output: None,
                             });
@@ -456,7 +444,12 @@ fn row_key(provider: &ProviderSummary) -> (String, String, String, Option<String
     (
         provider.slug.clone(),
         provider.name.clone(),
-        provider.models.join("\u{1f}"),
+        provider
+            .models
+            .iter()
+            .map(|model| model.id.clone())
+            .collect::<Vec<_>>()
+            .join("\u{1f}"),
         provider.key_hint.clone(),
     )
 }
@@ -835,7 +828,11 @@ pub fn Providers() -> impl IntoView {
                                         let name_text = provider.name.clone();
                                         let name_edit = provider.name.clone();
                                         let name_delete = provider.name.clone();
-                                        let models = provider.models.clone();
+                                        let models: Vec<String> = provider
+                                            .models
+                                            .iter()
+                                            .map(|model| model.id.clone())
+                                            .collect();
                                         let key_hint = provider.key_hint.clone();
                                         let slug = provider.slug.clone();
                                         let edit = {
@@ -1081,19 +1078,25 @@ fn RoleRow(
                                             {items
                                                 .into_iter()
                                                 .map(|choice| {
-                                                    let kind = model_type(&choice.model);
-                                                    // A chat model needs no label: the odd ones out
-                                                    // are what a wrong pick usually is.
-                                                    let label = if kind == "text" {
-                                                        choice.model.clone()
+                                                    let required = role_kind(def.key);
+                                                    let disabled = choice.model.kind != required;
+                                                    let label = if disabled {
+                                                        format!(
+                                                            "{} · {}",
+                                                            choice.model.id,
+                                                            model_type(&choice.model),
+                                                        )
                                                     } else {
-                                                        format!("{} · {kind}", choice.model)
+                                                        choice.model.id.clone()
                                                     };
                                                     view! {
-                                                        <option value=model_value(
-                                                            &choice.provider_slug,
-                                                            &choice.model,
-                                                        )>{label}</option>
+                                                        <option
+                                                            value=model_value(
+                                                                &choice.provider_slug,
+                                                                &choice.model.id,
+                                                            )
+                                                            disabled=disabled
+                                                        >{label}</option>
                                                     }
                                                 })
                                                 .collect_view()}
@@ -1204,9 +1207,10 @@ fn ModelPicker(draft: RwSignal<Option<Draft>>) -> impl IntoView {
             if !current.models.contains(&model) {
                 current.models.push(model.clone());
             }
-            if !current.available.iter().any(|known| known.id == model) {
+            if !current.available.iter().any(|offered| offered.id == model) {
                 current.available.push(ProviderModel {
                     id: model,
+                    kind: "chat".to_owned(),
                     input: None,
                     output: None,
                 });
@@ -1307,10 +1311,11 @@ fn ModelPicker(draft: RwSignal<Option<Draft>>) -> impl IntoView {
                                 each=visible
                                 key=|model| model.id.clone()
                                 children=move |model| {
-                                    let kind = model_type(&model.id);
+                                    let id = model.id.clone();
+                                    let kind = model_type(&model);
                                     let price = price_text(&model);
                                     let selected = {
-                                        let id = model.id.clone();
+                                        let id = id.clone();
                                         move || {
                                             draft
                                                 .get()
@@ -1322,7 +1327,7 @@ fn ModelPicker(draft: RwSignal<Option<Draft>>) -> impl IntoView {
                                     let selected_aria = selected.clone();
                                     let selected_check = selected;
                                     let toggle_model = {
-                                        let id = model.id.clone();
+                                        let id = id.clone();
                                         move |_| toggle(id.clone())
                                     };
                                     view! {
@@ -1344,7 +1349,7 @@ fn ModelPicker(draft: RwSignal<Option<Draft>>) -> impl IntoView {
                                                     selected_check().then(|| view! { <CheckIcon /> })
                                                 }}
                                             </span>
-                                            <span class="model-name">{model.id.clone()}</span>
+                                            <span class="model-name">{id}</span>
                                             <span class="model-meta">
                                                 {price
                                                     .map(|text| {
@@ -1416,29 +1421,31 @@ mod tests {
     use super::{model_type, price_text};
     use icarus_core::ProviderModel;
 
-    fn priced(input: Option<f64>, output: Option<f64>) -> ProviderModel {
+    fn model(kind: &str, input: Option<f64>, output: Option<f64>) -> ProviderModel {
         ProviderModel {
             id: "a-model".to_owned(),
+            kind: kind.to_owned(),
             input,
             output,
         }
     }
 
+    fn priced(input: Option<f64>, output: Option<f64>) -> ProviderModel {
+        model("chat", input, output)
+    }
+
     #[test]
-    fn a_model_type_is_read_from_the_id() {
-        assert_eq!(model_type("deepseek-v4-pro"), "text");
-        assert_eq!(model_type("gpt-4o"), "text");
-        assert_eq!(model_type("text-embedding-3-small"), "embedding");
-        assert_eq!(model_type("BAAI/bge-m3"), "embedding");
-        assert_eq!(model_type("intfloat/e5-mistral-7b-instruct"), "embedding");
-        assert_eq!(model_type("gpt-image-1"), "text2image");
-        assert_eq!(model_type("dall-e-3"), "text2image");
-        assert_eq!(model_type("gemini-2.5-flash-image"), "text2image");
-        assert_eq!(model_type("whisper-1"), "speech");
-        assert_eq!(model_type("gpt-4o-mini-tts"), "speech");
-        assert_eq!(model_type("colbert-rerank-v1"), "rerank");
-        assert_eq!(model_type("bge-reranker-v2-m3"), "rerank");
-        assert_eq!(model_type("veo-3"), "video");
+    fn a_model_type_comes_from_the_catalog() {
+        assert_eq!(model_type(&model("chat", None, None)), "text");
+        assert_eq!(model_type(&model("embedding", None, None)), "embedding");
+        assert_eq!(model_type(&model("image", None, None)), "text2image");
+        assert_eq!(model_type(&model("video", None, None)), "video");
+        assert_eq!(model_type(&model("speech", None, None)), "speech");
+        assert_eq!(
+            model_type(&model("transcription", None, None)),
+            "transcription"
+        );
+        assert_eq!(model_type(&model("other", None, None)), "rerank");
     }
 
     #[test]

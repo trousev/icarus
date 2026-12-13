@@ -91,17 +91,23 @@ pub async fn models(
     let providers = repo::list_providers(&state.db)
         .await
         .map_err(ApiError::db)?;
+    let models = repo::all_provider_models(&state.db)
+        .await
+        .map_err(ApiError::db)?;
     let data: Vec<Value> = providers
         .iter()
         .flat_map(|provider| {
-            provider.models().into_iter().map(move |model| {
-                json!({
-                    "id": model,
-                    "object": "model",
-                    "created": created(),
-                    "owned_by": provider.slug,
+            models
+                .iter()
+                .filter(|model| model.provider_slug == provider.slug)
+                .map(|model| {
+                    json!({
+                        "id": model.model_id,
+                        "object": "model",
+                        "created": created(),
+                        "owned_by": model.provider_slug,
+                    })
                 })
-            })
         })
         .collect();
     Ok(Json(json!({ "object": "list", "data": data })))

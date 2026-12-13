@@ -22,7 +22,9 @@ use icarus::{
     keys::{Actor, Feature, Owner, Vault},
     migration::Migrator,
     pi::Pi,
-    plugin_engine, providers, repo,
+    plugin_engine,
+    providers::{self, CatalogModel},
+    repo,
     secrets::Secrets,
 };
 use icarus_plugin_host::Host;
@@ -243,6 +245,17 @@ impl Fixture {
         add_provider(&self.db, &self.state.keys, kind, name, url, models).await
     }
 
+    /// The same, for models that arrive with the capabilities of a provider catalog.
+    pub async fn add_provider_with(
+        &self,
+        kind: &str,
+        name: &str,
+        url: &str,
+        models: &[CatalogModel],
+    ) -> ai_provider::Model {
+        add_provider_with(&self.db, &self.state.keys, kind, name, url, models).await
+    }
+
     /// The messages the fake pi received (one per turn).
     pub fn prompts(&self) -> Vec<String> {
         let Ok(raw) = std::fs::read_to_string(&self.log) else {
@@ -291,6 +304,22 @@ async fn add_provider(
     url: &str,
     models: &[&str],
 ) -> ai_provider::Model {
+    let models: Vec<CatalogModel> = models
+        .iter()
+        .map(|model| CatalogModel::text(model))
+        .collect();
+    add_provider_with(db, keys, kind, name, url, &models).await
+}
+
+/// A provider whose models carry the capabilities a catalog gave them.
+async fn add_provider_with(
+    db: &DatabaseConnection,
+    keys: &Vault,
+    kind: &str,
+    name: &str,
+    url: &str,
+    models: &[CatalogModel],
+) -> ai_provider::Model {
     let admin = repo::find_or_create_user(db, "local", "local")
         .await
         .unwrap();
@@ -299,8 +328,7 @@ async fn add_provider(
     let admin = row.update(db).await.unwrap();
 
     let slug = providers::slug(url).unwrap();
-    let models: Vec<String> = models.iter().map(|model| (*model).to_owned()).collect();
-    let provider = repo::create_provider(db, &slug, name, kind, url, &models)
+    let provider = repo::create_provider(db, &slug, name, kind, url, models)
         .await
         .unwrap();
     keys.put(
@@ -312,7 +340,7 @@ async fn add_provider(
     )
     .await
     .unwrap();
-    repo::set_model_role(db, repo::MAIN_ROLE, &provider.slug, &models[0], "off")
+    repo::set_model_role(db, repo::MAIN_ROLE, &provider.slug, &models[0].id, "off")
         .await
         .unwrap();
     provider

@@ -44,7 +44,7 @@ use crate::{
         BRIDGE_PATH, BRIDGE_SOCKET_PATH, CONTAINER_PREFIX, ContainerRuntime, ContainerSpec,
         EXTENSION_PATH, volume_mountpoint,
     },
-    entity::{ai_provider, chat, pi_instance},
+    entity::{ai_provider, ai_provider_model, chat, pi_instance},
     keys::{Actor, Feature, Module, Owner, Vault},
     plugin_engine, providers, repo,
 };
@@ -428,7 +428,8 @@ impl Pi {
         tokio::fs::create_dir_all(&agent)
             .await
             .with_context(|| format!("pi configuration directory {}", agent.display()))?;
-        write_models_json(&agent, &connected).await?;
+        let described = repo::all_provider_models(db).await?;
+        write_models_json(&agent, &connected, &described).await?;
 
         // The plugin host assembles the prompt into the agent directory before `docker run`:
         // the first turn needs no call, and a dead service still gets a working prompt.
@@ -867,7 +868,11 @@ fn container_tag(data_dir: &Path, data_volume: Option<&str>) -> String {
 
 /// Providers pi's catalog does not have: the service describes them itself. A built-in
 /// provider gets no such file, otherwise it outlives a change of the provider.
-async fn write_models_json(agent: &Path, connected: &[ai_provider::Model]) -> anyhow::Result<()> {
+async fn write_models_json(
+    agent: &Path,
+    connected: &[ai_provider::Model],
+    described: &[ai_provider_model::Model],
+) -> anyhow::Result<()> {
     let path = agent.join("models.json");
     if connected
         .iter()
@@ -876,22 +881,28 @@ async fn write_models_json(agent: &Path, connected: &[ai_provider::Model]) -> an
         let _ = tokio::fs::remove_file(&path).await;
         return Ok(());
     }
-    tokio::fs::write(&path, provider_models_json(connected))
+    tokio::fs::write(&path, provider_models_json(connected, described))
         .await
         .with_context(|| format!("models.json for {}", path.display()))
 }
 
 /// The `models.json` description of the OpenAI-compatible hosts pi does not know.
-fn provider_models_json(connected: &[ai_provider::Model]) -> String {
+fn provider_models_json(
+    connected: &[ai_provider::Model],
+    described: &[ai_provider_model::Model],
+) -> String {
     let mut providers_map = serde_json::Map::new();
     for provider in connected
         .iter()
         .filter(|provider| !providers::is_builtin(&provider.kind))
     {
-        let models: Vec<Value> = provider
-            .models()
+        let models: Vec<Value> = described
             .iter()
-            .map(|model| model_entry(&provider.kind, model))
+            .filter(|model| model.provider_slug == provider.slug)
+            .filter(|model| {
+                providers::ModelKind::from(model.model_type.as_str()) == providers::ModelKind::Chat
+            })
+            .map(model_json)
             .collect();
         let mut entry = json!({
             "name": provider.name,
@@ -918,80 +929,24 @@ fn provider_models_json(connected: &[ai_provider::Model]) -> String {
     serde_json::to_string_pretty(&file).unwrap_or_default() + "\n"
 }
 
-/// Metadata of one model: DeepInfra's catalog for DeepInfra, cautious defaults for a
-/// custom host (text, no reasoning, 128k context).
-fn model_entry(kind: &str, id: &str) -> Value {
-    if kind == "deepinfra" {
-        deepinfra_model(id)
+/// One `models.json` entry: what the provider's catalog said about the model when the
+/// administrator saved it.
+fn model_json(model: &ai_provider_model::Model) -> Value {
+    let input = if model.vision {
+        json!(["text", "image"])
     } else {
-        json!({
-            "id": id,
-            "name": id,
-            "reasoning": false,
-            "input": ["text"],
-            "contextWindow": 131_072,
-            "maxTokens": 16_384,
-        })
-    }
-}
-
-/// Metadata of one DeepInfra model: prices and limits from their pages, for an unknown one
-/// a safe text model without reasoning.
-fn deepinfra_model(id: &str) -> Value {
-    let (name, reasoning, input, context, max, cost) = match id {
-        "deepseek-ai/DeepSeek-V4.1-Flash" => (
-            "DeepSeek V4.1 Flash",
-            true,
-            vec!["text", "image"],
-            1_048_576,
-            65_536,
-            Some((0.2, 0.6, 0.006, 0.2)),
-        ),
-        "deepseek-ai/DeepSeek-V4-Flash-0731" => (
-            "DeepSeek V4 Flash 0731",
-            true,
-            vec!["text"],
-            1_048_576,
-            65_536,
-            Some((0.09, 0.18, 0.018, 0.09)),
-        ),
-        "deepseek-ai/DeepSeek-V4-Pro-0813" => (
-            "DeepSeek V4 Pro 0813",
-            true,
-            vec!["text"],
-            1_048_576,
-            65_536,
-            Some((1.3, 2.6, 0.1, 1.3)),
-        ),
-        "zai-org/GLM-5.2" => (
-            "GLM-5.2",
-            true,
-            vec!["text"],
-            1_048_576,
-            65_536,
-            Some((0.75, 2.4, 0.14, 0.75)),
-        ),
-        "zai-org/GLM-5.3-Flash" => (
-            "GLM 5.3 Flash",
-            true,
-            vec!["text", "image"],
-            1_048_576,
-            65_536,
-            Some((0.15, 0.5, 0.03, 0.15)),
-        ),
-        _ => (id, false, vec!["text"], 131_072, 16_384, None),
+        json!(["text"])
     };
-
-    let mut model = json!({
-        "id": id,
-        "name": name,
-        "reasoning": reasoning,
+    let mut entry = json!({
+        "id": &model.model_id,
+        "name": &model.model_id,
+        "reasoning": model.reasoning,
         "input": input,
-        "contextWindow": context,
-        "maxTokens": max,
+        "contextWindow": model.context_window,
+        "maxTokens": model.max_tokens,
     });
-    if reasoning {
-        model["thinkingLevelMap"] = json!({
+    if model.reasoning {
+        entry["thinkingLevelMap"] = json!({
             "off": "none",
             "minimal": "minimal",
             "low": "low",
@@ -1001,15 +956,15 @@ fn deepinfra_model(id: &str) -> Value {
             "max": "max"
         });
     }
-    if let Some((input, output, cache_read, cache_write)) = cost {
-        model["cost"] = json!({
+    if let Some(input) = model.cost_input {
+        entry["cost"] = json!({
             "input": input,
-            "output": output,
-            "cacheRead": cache_read,
-            "cacheWrite": cache_write
+            "output": model.cost_output.unwrap_or(input),
+            "cacheRead": model.cost_cache_read.unwrap_or(input),
+            "cacheWrite": model.cost_cache_write.unwrap_or(input),
         });
     }
-    model
+    entry
 }
 
 /// Text of a pi message part: a string or an array of parts. Shared by the feed and by
@@ -1095,4 +1050,46 @@ pub(crate) fn shorten(text: &str, limit: usize) -> String {
     let mut short: String = text.chars().take(limit).collect();
     short.push('…');
     short
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(id: &str) -> ai_provider_model::Model {
+        ai_provider_model::Model {
+            provider_slug: "test".to_owned(),
+            model_id: id.to_owned(),
+            position: 0,
+            model_type: "chat".to_owned(),
+            reasoning: false,
+            vision: false,
+            context_window: 131_072,
+            max_tokens: 16_384,
+            cost_input: None,
+            cost_output: None,
+            cost_cache_read: None,
+            cost_cache_write: None,
+        }
+    }
+
+    #[test]
+    fn a_reasoning_model_carries_its_thinking_levels() {
+        let entry = model_json(&ai_provider_model::Model {
+            reasoning: true,
+            ..model("thinker")
+        });
+        assert_eq!(entry["reasoning"], true);
+        assert_eq!(entry["thinkingLevelMap"]["off"], "none");
+        assert_eq!(entry["name"], "thinker");
+    }
+
+    #[test]
+    fn a_text_model_has_no_thinking_levels() {
+        let entry = model_json(&model("plain"));
+        assert_eq!(entry["reasoning"], false);
+        assert_eq!(entry["input"], json!(["text"]));
+        assert!(entry.get("thinkingLevelMap").is_none());
+        assert!(entry.get("cost").is_none());
+    }
 }

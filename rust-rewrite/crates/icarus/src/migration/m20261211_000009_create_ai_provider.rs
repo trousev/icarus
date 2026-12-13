@@ -22,9 +22,7 @@ impl MigrationTrait for Migration {
                     .col(text(ai_provider::Column::Name))
                     .col(text(ai_provider::Column::Kind))
                     .col(text(ai_provider::Column::BaseUrl))
-                    .col(
-                        json_binary(ai_provider::Column::Models).default(Expr::cust("'[]'::jsonb")),
-                    )
+                    .col(json_binary(Alias::new("models")).default(Expr::cust("'[]'::jsonb")))
                     .col(timestamp_with_time_zone_default_now(
                         ai_provider::Column::CreatedAt,
                     ))

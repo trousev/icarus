@@ -176,18 +176,23 @@ key. Every model the provider lists is offered, whatever it does: a chat model, 
 an image one. The service reads the list from the provider (`/models` for the OpenAI-compatible
 kinds, `/v1/models` for Anthropic, `/v1beta/models` for Google). A host that refuses the key or does
 not list its models says so in the editor, and the models can still be typed by hand for a `custom`
-provider. The editor labels each model with what it does (`text`, `text2image`, `embedding`,
-`speech`, `video`, `rerank`), read from the model id because that is the one thing every provider's
-list has in common. When the provider also lists a price — OpenRouter does, per token under
-`pricing` — the editor shows input and output per million tokens (`$0.2 / $2.5`); a provider that
-says nothing gets its models listed without a price.
+provider. The editor labels each model with what the provider's catalog says it does (`text`,
+`text2image`, `embedding`, `speech`, `transcription`, `video`, `rerank`) and reads it from the id
+when the catalog lists only ids. When the provider also lists a price — OpenRouter does, per token
+under `pricing` — the editor shows input and output per million tokens (`$0.2 / $2.5`); a provider
+that says nothing gets its models listed without a price. Saving a provider also saves what its
+catalog says about the chosen models — reasoning, vision, context window, output limit, price and
+type — and `models.json` is assembled from those rows, never from a catalog baked into the service.
+A role takes only what it can do: the chat roles take chat models, the embedding role embedding
+ones, the transcription role voice models; the rest are shown with their label and disabled in the
+role pickers.
 
 `kind` is either a provider pi knows itself — `openai`, `anthropic`, `google`, `mistral`,
 `openrouter`, `deepseek` — or `deepinfra` / `custom`, which the service describes for pi in
-`<data>/chats/<chat_id>/agent/models.json` (baseUrl, `openai-completions`, the models) and sets
-`PI_CODING_AGENT_DIR=/agent`. The key reaches the container through the variable of its kind
-(`OPENAI_API_KEY` and so on); a described provider gets `ICARUS_PROVIDER_<SLUG>_KEY`, so several of
-them can be connected at once.
+`<data>/chats/<chat_id>/agent/models.json` (baseUrl, `openai-completions`, the models with the
+capabilities its catalog gave them) and sets `PI_CODING_AGENT_DIR=/agent`. The key reaches the
+container through the variable of its kind (`OPENAI_API_KEY` and so on); a described provider gets
+`ICARUS_PROVIDER_<SLUG>_KEY`, so several of them can be connected at once.
 
 The provider's `slug` comes from its API URL once, at creation (`https://api.openai.com/v1` →
 `apiopenaicomv1`), and never changes: the key is stored under `ai_provider`/`<slug>`, and pi

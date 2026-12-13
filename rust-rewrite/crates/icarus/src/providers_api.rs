@@ -14,10 +14,11 @@ use serde::Deserialize;
 use crate::{
     access,
     api_error::ApiError,
-    entity::ai_provider,
+    entity::{ai_provider, ai_provider_model},
     http::AppState,
     keys::{Actor, Feature, Module, Owner},
-    providers, repo,
+    providers::{self, CatalogModel, ModelKind},
+    repo,
 };
 
 /// How long the service waits for a model list before it gives up on the provider.
@@ -105,6 +106,7 @@ pub async fn create(
         ));
     }
 
+    let models = describe(kind, url, &models, key).await?;
     let provider = repo::create_provider(&state.db, &slug, &name, kind, url, &models)
         .await
         .map_err(ApiError::db)?;
@@ -125,7 +127,11 @@ pub async fn create(
     }
 
     let hints = state.keys.hints(Feature::AiProvider, Owner::System).await?;
-    Ok((StatusCode::CREATED, Json(summary(&provider, &hints))))
+    let models = described(&models);
+    Ok((
+        StatusCode::CREATED,
+        Json(summary(&provider, &hints, &models)),
+    ))
 }
 
 pub async fn update(
@@ -169,13 +175,19 @@ pub async fn update(
     };
     let models = match request.models {
         Some(models) => {
-            let models = providers::clean_models(&models);
-            if models.is_empty() {
+            let ids = providers::clean_models(&models);
+            if ids.is_empty() {
                 return Err(ApiError::bad_request("choose at least one model"));
             }
-            models
+            let key = catalog_key(&state, &slug, request.key.as_deref()).await?;
+            describe(&kind, &url, &ids, &key).await?
         }
-        None => provider.models(),
+        None => repo::provider_models(&state.db, &slug)
+            .await
+            .map_err(ApiError::db)?
+            .iter()
+            .map(CatalogModel::from)
+            .collect(),
     };
 
     let provider = repo::save_provider(&state.db, provider, &name, &kind, &url, &models)
@@ -202,7 +214,8 @@ pub async fn update(
     }
 
     let hints = state.keys.hints(Feature::AiProvider, Owner::System).await?;
-    Ok(Json(summary(&provider, &hints)))
+    let models = described(&models);
+    Ok(Json(summary(&provider, &hints, &models)))
 }
 
 pub async fn delete(
@@ -228,6 +241,16 @@ pub struct RoleChoice {
     provider_slug: String,
     model: String,
     effort: String,
+}
+
+/// What a model has to be to serve a role: a chat role cannot take an embedding model and an
+/// embedding role cannot take a chat one.
+fn role_kind(role: &str) -> ModelKind {
+    match role {
+        repo::EMBEDDING_ROLE => ModelKind::Embedding,
+        repo::TRANSCRIPTION_ROLE => ModelKind::Transcription,
+        _ => ModelKind::Chat,
+    }
 }
 
 /// The roles the installation configures, in the order the panel shows them.
@@ -276,10 +299,21 @@ pub async fn set_role(
         )));
     }
     let provider = provider_or_404(&state, &provider_slug).await?;
-    if !provider.models().contains(&model) {
+    let offered = repo::provider_models(&state.db, &provider.slug)
+        .await
+        .map_err(ApiError::db)?;
+    let Some(chosen) = offered.iter().find(|offered| offered.model_id == model) else {
         return Err(ApiError::bad_request(
             "the provider does not offer this model",
         ));
+    };
+    let required = role_kind(&role);
+    if ModelKind::from(chosen.model_type.as_str()) != required {
+        return Err(ApiError::bad_request(format!(
+            "`{model}` is a {} model: the {role} role needs a {} model",
+            chosen.model_type,
+            required.as_str()
+        )));
     }
     repo::set_model_role(&state.db, &role, &provider.slug, &model, &effort)
         .await
@@ -315,32 +349,166 @@ pub async fn models(
                 .as_deref()
                 .ok_or_else(|| ApiError::bad_request("paste the key to load the models"))?;
             let reason = format!("list the models of {slug}");
-            state
-                .keys
-                .read(
-                    Actor::Service,
-                    Feature::AiProvider,
-                    slug,
-                    Owner::System,
-                    Module::Pi,
-                    &reason,
-                )
-                .await?
-                .expose()
-                .to_owned()
+            stored_key(&state, slug, &reason).await?
         }
         key => key.to_owned(),
     };
 
-    let models = fetch_models(kind, url, &key)
-        .await
-        .map_err(|message| ApiError::new(StatusCode::BAD_GATEWAY, message))?;
-    Ok(Json(models))
+    let models = fetch_catalog(kind, url, &key).await?;
+    Ok(Json(described(&models)))
 }
 
-/// Ask the provider for its model list with this key. Every failure is a message for the panel:
-/// a refused key, a host that does not list its models, or no answer at all.
-async fn fetch_models(kind: &str, url: &str, key: &str) -> Result<Vec<ProviderModel>, String> {
+/// The models of a provider as the row stores them. A provider pi knows itself needs no
+/// description, only ids; the rest gets what its own catalog says about each model.
+async fn describe(
+    kind: &str,
+    url: &str,
+    ids: &[String],
+    key: &str,
+) -> Result<Vec<CatalogModel>, ApiError> {
+    Ok(chosen(ids, &fetch_catalog(kind, url, key).await?))
+}
+
+/// The key a save sends to the provider's catalog. An empty key means "keep the stored one",
+/// as everywhere in the panel.
+async fn catalog_key(
+    state: &AppState,
+    slug: &str,
+    typed: Option<&str>,
+) -> Result<String, ApiError> {
+    match typed.map(str::trim) {
+        Some("") => Err(ApiError::bad_request(
+            "the key is empty: omit it to keep the current one",
+        )),
+        Some(key) => Ok(key.to_owned()),
+        None => {
+            let reason = format!("save the models of {slug}");
+            stored_key(state, slug, &reason).await
+        }
+    }
+}
+
+/// What the provider says about the chosen models: its own catalog entry, or the cautious
+/// default for a model the catalog no longer lists.
+fn chosen(ids: &[String], catalog: &[CatalogModel]) -> Vec<CatalogModel> {
+    ids.iter()
+        .map(|id| {
+            catalog
+                .iter()
+                .find(|model| &model.id == id)
+                .cloned()
+                .unwrap_or_else(|| CatalogModel::text(id))
+        })
+        .collect()
+}
+
+/// The API view of freshly described models.
+fn described(models: &[CatalogModel]) -> Vec<ProviderModel> {
+    models
+        .iter()
+        .map(|model| ProviderModel {
+            id: model.id.clone(),
+            kind: model.kind.as_str().to_owned(),
+            input: model.cost.as_ref().map(|cost| cost.input),
+            output: model.cost.as_ref().map(|cost| cost.output),
+        })
+        .collect()
+}
+
+/// The API view of the models a provider row stores.
+fn stored(models: &[ai_provider_model::Model]) -> Vec<ProviderModel> {
+    models
+        .iter()
+        .map(|model| ProviderModel {
+            id: model.model_id.clone(),
+            kind: model.model_type.clone(),
+            input: model.cost_input,
+            output: model.cost_output,
+        })
+        .collect()
+}
+
+/// The capabilities of a provider pi does not know come from its own catalog: at boot every
+/// such provider is asked once, so an upgrade or a new model on the provider's side does not
+/// leave `models.json` describing yesterday's models.
+pub fn spawn_refresh(state: AppState) {
+    tokio::spawn(async move { refresh_catalogs(&state).await });
+}
+
+/// The refresh itself, awaitable: no test reaches the network by accident, boot is the caller.
+pub async fn refresh_catalogs(state: &AppState) {
+    let providers = match repo::list_providers(&state.db).await {
+        Ok(providers) => providers,
+        Err(error) => {
+            tracing::warn!(error = %error, "refreshing the provider catalogs");
+            return;
+        }
+    };
+    for provider in providers {
+        if providers::is_builtin(&provider.kind) {
+            continue;
+        }
+        let current: Vec<CatalogModel> =
+            match repo::provider_models(&state.db, &provider.slug).await {
+                Ok(models) => models.iter().map(CatalogModel::from).collect(),
+                Err(error) => {
+                    tracing::warn!(provider = %provider.slug, error = %error, "reading the models");
+                    continue;
+                }
+            };
+        if current.is_empty() {
+            continue;
+        }
+        let reason = format!("refresh the models of {}", provider.slug);
+        let key = match stored_key(state, &provider.slug, &reason).await {
+            Ok(key) => key,
+            Err(error) => {
+                tracing::warn!(
+                    provider = %provider.slug,
+                    error = error.message(),
+                    "the stored key does not open the catalog"
+                );
+                continue;
+            }
+        };
+        let catalog = match fetch_catalog(&provider.kind, &provider.base_url, &key).await {
+            Ok(catalog) => catalog,
+            Err(error) => {
+                tracing::warn!(
+                    provider = %provider.slug,
+                    error = error.message(),
+                    "the catalog did not answer"
+                );
+                continue;
+            }
+        };
+        // A model the catalog no longer lists keeps what it had: the administrator chose it.
+        let models: Vec<CatalogModel> = current
+            .into_iter()
+            .map(|model| {
+                catalog
+                    .iter()
+                    .find(|entry| entry.id == model.id)
+                    .cloned()
+                    .unwrap_or(model)
+            })
+            .collect();
+        let (name, kind, url) = (
+            provider.name.clone(),
+            provider.kind.clone(),
+            provider.base_url.clone(),
+        );
+        if let Err(error) =
+            repo::save_provider(&state.db, provider, &name, &kind, &url, &models).await
+        {
+            tracing::warn!(error = %error, "saving the refreshed catalog");
+        }
+    }
+}
+
+/// The provider's catalog with this key. Every failure is a message for the panel: a refused
+/// key, a host that does not list its models, or no answer at all.
+async fn fetch_catalog(kind: &str, url: &str, key: &str) -> Result<Vec<CatalogModel>, ApiError> {
     let request = providers::key_headers(kind, key)
         .into_iter()
         .fold(
@@ -355,16 +523,19 @@ async fn fetch_models(kind: &str, url: &str, key: &str) -> Result<Vec<ProviderMo
     if !status.is_success() {
         return Err(provider_error(&body, status));
     }
-    let models = providers::models(&body);
+    let models = providers::catalog(&body);
     if models.is_empty() {
-        return Err("the provider listed no models".to_owned());
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "the provider listed no models",
+        ));
     }
     Ok(models)
 }
 
 /// Why the request never reached the provider, without the URL the panel already shows: the
 /// chain of causes is what tells a refused connection from a timeout.
-fn transport_error(error: reqwest::Error) -> String {
+fn transport_error(error: reqwest::Error) -> ApiError {
     let mut causes = Vec::new();
     let mut cause = std::error::Error::source(&error);
     while let Some(source) = cause {
@@ -375,11 +546,11 @@ fn transport_error(error: reqwest::Error) -> String {
     for cause in causes {
         message.push_str(&format!(": {cause}"));
     }
-    message
+    ApiError::new(StatusCode::BAD_GATEWAY, message)
 }
 
 /// The provider's own words when it explains a refusal; its status otherwise.
-fn provider_error(body: &str, status: StatusCode) -> String {
+fn provider_error(body: &str, status: StatusCode) -> ApiError {
     let message = serde_json::from_str::<serde_json::Value>(body)
         .ok()
         .and_then(|value| {
@@ -390,20 +561,47 @@ fn provider_error(body: &str, status: StatusCode) -> String {
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned)
         });
-    match message {
+    let message = match message {
         Some(message) => format!("the provider answered {status}: {message}"),
         None => format!("the provider answered {status}"),
-    }
+    };
+    ApiError::new(StatusCode::BAD_GATEWAY, message)
+}
+
+/// The key of a saved provider, for a request that has to reach the provider again.
+async fn stored_key(state: &AppState, slug: &str, reason: &str) -> Result<String, ApiError> {
+    let key = state
+        .keys
+        .read(
+            Actor::Service,
+            Feature::AiProvider,
+            slug,
+            Owner::System,
+            Module::Pi,
+            reason,
+        )
+        .await?;
+    Ok(key.expose().to_owned())
 }
 
 async fn view(state: &AppState) -> Result<Vec<ProviderSummary>, ApiError> {
     let providers = repo::list_providers(&state.db)
         .await
         .map_err(ApiError::db)?;
+    let models = repo::all_provider_models(&state.db)
+        .await
+        .map_err(ApiError::db)?;
     let hints = state.keys.hints(Feature::AiProvider, Owner::System).await?;
     Ok(providers
         .iter()
-        .map(|provider| summary(provider, &hints))
+        .map(|provider| {
+            let offered: Vec<ai_provider_model::Model> = models
+                .iter()
+                .filter(|model| model.provider_slug == provider.slug)
+                .cloned()
+                .collect();
+            summary(provider, &hints, &stored(&offered))
+        })
         .collect())
 }
 
@@ -426,13 +624,17 @@ async fn role_view(state: &AppState) -> Result<Vec<ModelRoleSummary>, ApiError> 
     Ok(view)
 }
 
-fn summary(provider: &ai_provider::Model, hints: &HashMap<String, String>) -> ProviderSummary {
+fn summary(
+    provider: &ai_provider::Model,
+    hints: &HashMap<String, String>,
+    models: &[ProviderModel],
+) -> ProviderSummary {
     ProviderSummary {
         slug: provider.slug.clone(),
         name: provider.name.clone(),
         kind: provider.kind.clone(),
         url: provider.base_url.clone(),
-        models: provider.models(),
+        models: models.to_vec(),
         key_hint: hints.get(&provider.slug).cloned(),
     }
 }
