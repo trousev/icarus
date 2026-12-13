@@ -500,7 +500,7 @@ labelled dataset in `evals/<id>/dataset.json` (10–20 conversations) and a gree
 | `crates/plugins/clock` | a pi extension with settings as env (D14), no Rust handler |
 | `crates/plugins/titles` | a tool, an event, `Objects`, the cheap model |
 | `crates/plugins/personas` | a schema, audiences and permissions, the soul and rules, a page and its routes |
-| `crates/plugins/websearch` | the vault: a secret setting read by a tool |
+| `crates/plugins/websearch` | provider routing with priorities, vault keys, a schema, tools and a page |
 | `crates/plugins/memory` | schema + migrations, tools, context, event, job, files, an API |
 | `crates/plugins/recall` | `requires`, another plugin's API |
 

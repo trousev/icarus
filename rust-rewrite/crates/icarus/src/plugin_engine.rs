@@ -119,6 +119,16 @@ impl Engine for Service {
         Ok(())
     }
 
+    async fn secret_hints(
+        &self,
+        plugin: &'static str,
+    ) -> anyhow::Result<std::collections::HashMap<String, String>> {
+        Ok(self
+            .keys
+            .hints(Feature::plugin(plugin), Owner::System)
+            .await?)
+    }
+
     async fn complete(
         &self,
         plugin: &'static str,

@@ -1529,9 +1529,13 @@ dependencies = [
 name = "icarus-plugin-websearch"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
  "icarus-plugin-api",
  "reqwest 0.12.28",
  "schemars",
+ "sea-orm",
  "serde",
  "serde_json",
 ]

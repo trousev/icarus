@@ -69,4 +69,10 @@ pub trait Secrets: Send + Sync {
     async fn get(&self, name: &str) -> Result<Option<String>>;
 
     async fn put(&self, name: &str, value: &str) -> Result<()>;
+
+    /// The last four characters of every stored name, without decrypting anything: enough for a
+    /// page to show which keys are set and which are not.
+    async fn hints(&self) -> Result<std::collections::HashMap<String, String>> {
+        Ok(std::collections::HashMap::new())
+    }
 }

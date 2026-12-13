@@ -1,30 +1,114 @@
-//! Web search: the `Secrets` capability in its natural habitat.
+//! WebSearch: one pair of tools over many providers, with the administrator's order as policy.
 //!
-//! The endpoint is a setting, the key is a named door in the vault, and the tool reads both
-//! through its `Call`. The service owns the audit: the read is journaled with this plugin as
-//! the module, exactly like a provider key read.
+//! The provider catalog is code (`providers.rs`); what the installation actually uses, in which
+//! order and with which priority, is a row in the plugin's own schema. The keys are named doors in
+//! the vault, read through `Call::secrets` and audited like any provider key. A refusal puts the
+//! provider into quarantine, so the next search — and a parallel one — skips it.
+
+mod entity;
+mod fetch;
+mod http;
+mod page;
+mod providers;
+mod router;
+mod search;
+mod state;
+mod store;
+mod you_mcp;
 
 use icarus_plugin_api::{
-    ABI, Access, Call, Capability, JsonSchema, Manifest, Plugin, SettingDef, Tool, ToolOut,
-    schema_of,
+    ABI, Access, Call, Capability, JsonSchema, Manifest, Migration, PageDef, Plugin, PromptPart,
+    RouteHost, Section, Tool, ToolOut, schema_of,
 };
 
 pub struct WebSearch;
 
 static MANIFEST: Manifest = Manifest {
     id: "websearch",
-    name: "Web search",
-    version: "0.1.0",
-    description: "Searches the web and returns the top results.",
+    name: "WebSearch",
+    version: "0.2.0",
+    description: "Searches the web and reads pages through the cheapest live provider.",
     abi: ABI,
     requires: &[],
-    capabilities: &[Capability::Tools, Capability::Secrets, Capability::Settings],
+    capabilities: &[
+        Capability::Schema,
+        Capability::Secrets,
+        Capability::Tools,
+        Capability::Prompt(PromptPart::Rules),
+        Capability::Ui,
+    ],
 };
+
+const CREATE_PROVIDER: &str = "create table provider (
+    task text not null,
+    provider text not null,
+    position integer not null default 0,
+    priority text not null default 'default',
+    fails integer not null default 0,
+    banned_until timestamptz,
+    ban_reason text,
+    last_error text,
+    last_error_at timestamptz,
+    broken boolean not null default false,
+    broken_at timestamptz,
+    primary key (task, provider)
+)";
+
+const CREATE_ROUTER: &str = "create table router (
+    task text primary key,
+    provider text not null
+)";
+
+const CREATE_USAGE: &str = "create table usage (
+    day date not null,
+    task text not null,
+    provider text not null,
+    ok integer not null default 0,
+    fail integer not null default 0,
+    primary key (day, task, provider)
+)";
+
+const INDEX_USAGE_DAY: &str = "create index usage_day on usage (day)";
 
 #[derive(JsonSchema, serde::Deserialize)]
 struct SearchArgs {
     /// What to search for.
     query: String,
+    /// How many results to return, from 1 to 10. Default 5.
+    limit: Option<u8>,
+}
+
+#[derive(JsonSchema, serde::Deserialize)]
+struct FetchArgs {
+    /// The page address, starting with http:// or https://.
+    url: String,
+}
+
+fn format_results(results: &[search::SearchResult]) -> String {
+    if results.is_empty() {
+        return "No results found.".to_owned();
+    }
+    results
+        .iter()
+        .enumerate()
+        .map(|(index, result)| match &result.snippet {
+            Some(snippet) => format!(
+                "{}. {}\n   {}\n   {snippet}",
+                index + 1,
+                result.title,
+                result.url
+            ),
+            None => format!("{}. {}\n   {}", index + 1, result.title, result.url),
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn format_page(result: &fetch::FetchResult) -> String {
+    match &result.title {
+        Some(title) => format!("{title}\n\n{}", result.text),
+        None => result.text.clone(),
+    }
 }
 
 #[icarus_plugin_api::async_trait]
@@ -33,79 +117,67 @@ impl Plugin for WebSearch {
         &MANIFEST
     }
 
-    fn settings(&self) -> Vec<SettingDef> {
+    fn migrations(&self) -> Vec<Migration> {
         vec![
-            SettingDef::text("endpoint", "Search API"),
-            SettingDef::secret("api_key", "Search API key"),
+            Migration::new("0001_create_provider", CREATE_PROVIDER),
+            Migration::new("0002_create_router", CREATE_ROUTER),
+            Migration::new("0003_create_usage", CREATE_USAGE),
+            Migration::new("0004_usage_day_index", INDEX_USAGE_DAY),
         ]
+    }
+
+    async fn prompt(&self, _call: &Call) -> Vec<Section> {
+        vec![Section::rules(
+            "Web tools",
+            "When the answer depends on current information — a version, a price, news, the weather — use web_search instead of answering from memory. When web_search or web_fetch fails, say that you could not check the web and offer to retry; never replace a failed search with remembered facts, links, prices or dates.",
+        )]
+    }
+
+    fn pages(&self) -> Vec<PageDef> {
+        vec![PageDef::admin("websearch")]
+    }
+
+    fn router(&self) -> Option<axum::Router<RouteHost>> {
+        Some(page::router())
     }
 
     fn tools(&self) -> Vec<Tool> {
         vec![
-            Tool::new("web_search", "Search the web and return the top results")
-                .min_access(Access::User)
-                .schema(schema_of::<SearchArgs>())
-                .handle(|args: SearchArgs, call: Call| async move {
-                    let endpoint = call
-                        .text("endpoint")
-                        .map(|endpoint| endpoint.trim().to_owned())
-                        .filter(|endpoint| !endpoint.is_empty());
-                    let Some(endpoint) = endpoint else {
-                        return Ok(ToolOut::error(
-                            "web search has no endpoint: an administrator sets one on the plugin's page",
-                        ));
-                    };
-                    let key = call.secrets()?.get("api_key").await?;
-                    let mut request = call_http(&endpoint)
-                        .get(&endpoint)
-                        .query(&[("q", args.query.as_str())]);
-                    if let Some(key) = key {
-                        request = request.bearer_auth(key);
-                    }
-                    let response = match request.send().await {
-                        Ok(response) => response,
-                        Err(error) => {
-                            return Ok(ToolOut::error(format!(
-                                "the search endpoint did not answer: {error}"
-                            )));
-                        }
-                    };
-                    let status = response.status();
-                    let raw = response.text().await.unwrap_or_default();
-                    if !status.is_success() {
-                        return Ok(ToolOut::error(format!(
-                            "the search endpoint answered {status}: {}",
-                            raw.chars().take(300).collect::<String>()
-                        )));
-                    }
-                    let answer: serde_json::Value = serde_json::from_str(&raw)?;
-                    let Some(results) = answer["results"].as_array() else {
-                        return Ok(ToolOut::text("No results."));
-                    };
-                    if results.is_empty() {
-                        return Ok(ToolOut::text("No results."));
-                    }
-                    let lines: Vec<String> = results
-                        .iter()
-                        .take(5)
-                        .map(|result| {
-                            format!(
-                                "- {} — {}",
-                                result["title"].as_str().unwrap_or("result"),
-                                result["url"].as_str().unwrap_or("")
-                            )
-                        })
-                        .collect();
-                    Ok(ToolOut::text(lines.join("\n")))
-                }),
+            Tool::new(
+                "web_search",
+                "Find current information on the web — versions, prices, news, weather. Returns several results with links and short excerpts. Use it instead of answering current facts from memory.",
+            )
+            .min_access(Access::User)
+            .schema(schema_of::<SearchArgs>())
+            .handle(|args: SearchArgs, call: Call| async move {
+                let query = args.query.trim();
+                if query.is_empty() {
+                    return Ok(ToolOut::error("the search query is empty"));
+                }
+                let limit = args.limit.unwrap_or(5).clamp(1, 10);
+                match router::search(&call, query, limit).await? {
+                    Ok(results) => Ok(ToolOut::text(format_results(&results))),
+                    Err(failure) => Ok(ToolOut::error(failure.message)),
+                }
+            }),
+            Tool::new(
+                "web_fetch",
+                "Download a page by its address and return its text without markup. Use it instead of guessing what a page says.",
+            )
+            .min_access(Access::User)
+            .schema(schema_of::<FetchArgs>())
+            .handle(|args: FetchArgs, call: Call| async move {
+                let url = args.url.trim();
+                if !url.starts_with("http://") && !url.starts_with("https://") {
+                    return Ok(ToolOut::error(
+                        "a page address starts with http:// or https://",
+                    ));
+                }
+                match router::fetch(&call, url).await? {
+                    Ok(result) => Ok(ToolOut::text(format_page(&result))),
+                    Err(failure) => Ok(ToolOut::error(failure.message)),
+                }
+            }),
         ]
     }
-}
-
-/// A client per call: search is rare, a shared pool would outlive its purpose.
-fn call_http(_endpoint: &str) -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .unwrap_or_default()
 }

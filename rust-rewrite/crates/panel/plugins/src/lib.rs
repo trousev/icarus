@@ -16,13 +16,22 @@ pub struct Page {
 }
 
 pub fn pages() -> Vec<Page> {
-    vec![Page {
-        plugin: "personas",
-        id: "personas",
-        title: "Personality",
-        min_access: Access::User,
-        view: || icarus_panel_plugin_personas::page().into_any(),
-    }]
+    vec![
+        Page {
+            plugin: "personas",
+            id: "personas",
+            title: "Personality",
+            min_access: Access::User,
+            view: || icarus_panel_plugin_personas::page().into_any(),
+        },
+        Page {
+            plugin: "websearch",
+            id: "websearch",
+            title: "WebSearch",
+            min_access: Access::Admin,
+            view: || icarus_panel_plugin_websearch::page().into_any(),
+        },
+    ]
 }
 
 /// The page a route asks for, if this build has it.
