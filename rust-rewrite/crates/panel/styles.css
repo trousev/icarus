@@ -2949,13 +2949,24 @@ body.lightbox-open { overflow: hidden; }
 }
 
 /* ---------- memory manager ---------- */
-.memory-body {
+.memory-page {
   display: flex;
-  align-items: flex-start;
-  gap: 0;
+  height: 100%;
   min-height: 0;
 }
-.memory-main { flex: 1; min-width: 0; }
+.memory-main-wrap {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: clamp(24px, 5vw, 56px) clamp(20px, 5vw, 48px) 64px;
+}
+.memory-main {
+  width: 100%;
+  max-width: var(--content-w);
+  margin: 0 auto;
+  min-width: 0;
+}
 .memory-crumbs {
   display: flex;
   align-items: center;
@@ -2965,12 +2976,23 @@ body.lightbox-open { overflow: hidden; }
   max-width: 100%;
   white-space: nowrap;
 }
-.memory-crumbs .select-wrap { max-width: none; flex: 0 1 auto; min-width: 0; }
-.memory-crumbs select {
-  appearance: none;
-  -webkit-appearance: none;
+.memory-crumbs > .head-combo {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.head-combo {
+  position: relative;
+  min-width: 0;
   max-width: 100%;
-  padding: 2px 18px 2px 6px;
+}
+.head-combo-trigger {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  margin: 0;
+  padding: 2px 6px;
   border: 0;
   border-radius: 12px;
   background: transparent;
@@ -2981,10 +3003,96 @@ body.lightbox-open { overflow: hidden; }
   line-height: 1.05;
   letter-spacing: -.02em;
   cursor: pointer;
-  text-overflow: ellipsis;
+  transition: background .15s var(--ease);
 }
-.memory-crumbs select:hover { background: var(--hover); }
-.memory-crumbs select:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.head-combo-trigger:hover,
+.head-combo.is-open .head-combo-trigger { background: var(--hover); }
+.head-combo-value {
+  position: relative;
+  z-index: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-bottom: 1px;
+  background-image: repeating-linear-gradient(to right, rgba(22, 19, 15, .82) 0 2px, transparent 2px 6px);
+  background-repeat: repeat-x;
+  background-size: 100% 1px;
+  background-position: 0 calc(100% - 4px);
+}
+.head-combo-caret {
+  position: absolute;
+  top: 50%;
+  right: 2px;
+  transform: translateY(-50%);
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .15s var(--ease);
+}
+.head-combo-caret .od-icon { --od-icon-size: 18px; }
+.head-combo-trigger:hover .head-combo-caret,
+.head-combo.is-open .head-combo-caret { opacity: 0; }
+.head-combo.is-open .head-combo-caret .od-icon { transform: rotate(180deg); }
+.head-combo-menu {
+  left: 0;
+  right: auto;
+  width: max-content;
+  min-width: 248px;
+  max-width: min(360px, 82vw);
+  padding: 0;
+}
+.head-combo-search {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+.head-combo-search .combo-search-icon .od-icon { --od-icon-size: 15px; }
+.head-combo-input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  border: 0;
+  background: transparent;
+  outline: none;
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 13.5px;
+}
+.head-combo-input::placeholder { color: var(--muted); }
+.head-combo-list { padding: 6px; }
+.combo-option.is-active { background: var(--hover); }
+.combo-option-text {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+.combo-option-name {
+  font-weight: 600;
+  font-size: 13.5px;
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.combo-option-sub {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: .01em;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .memory-crumbs-sep {
   flex: none;
   font-family: var(--font-display);
@@ -3198,14 +3306,13 @@ body.lightbox-open { overflow: hidden; }
 }
 .memory-history {
   flex: none;
-  width: clamp(290px, 30vw, 420px);
+  width: clamp(290px, 30vw, 440px);
   align-self: stretch;
   border-left: 1px solid var(--border);
   background: var(--surface);
   display: flex;
   flex-direction: column;
   min-height: 0;
-  max-height: 70vh;
 }
 .memory-history[hidden] { display: none; }
 .memory-history-head {
@@ -3302,21 +3409,31 @@ body.lightbox-open { overflow: hidden; }
   font-size: 10.5px;
   color: var(--muted);
 }
-@media (max-width: 900px) {
-  .memory-body { flex-direction: column; }
+@media (max-width: 860px) {
+  .memory-crumbs { flex-wrap: wrap; }
+  .head-combo-trigger { font-size: clamp(20px, 6vw, 28px); }
   .memory-history {
-    width: 100%;
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    width: 100% !important;
+    height: 100dvh;
     max-height: none;
     border-left: 0;
-    border-top: 1px solid var(--border);
+    box-shadow: var(--shadow-soft);
   }
-  .memory-crumbs { flex-wrap: wrap; }
-  .memory-crumbs select { font-size: clamp(20px, 6vw, 28px); }
 }
 
-/* The manager needs the width the design gives it: the history is a sibling column, not a
-   settings row. Only this page drops the admin-inner cap. */
-#pluginPageView .admin-inner:has(.memory-page) { max-width: none; }
+/* The manager is the design's two-column screen: the fixed content column and a history
+   sibling at the right edge. The page owns the admin padding so the aside can be flush. */
+#pluginPageView:has(.memory-page) {
+  padding: 0;
+  overflow: hidden;
+}
+#pluginPageView .admin-inner:has(.memory-page) {
+  max-width: none;
+  height: 100%;
+}
 
 /* ---------- maintenance ---------- */
 .maintenance-list {

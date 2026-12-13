@@ -6,12 +6,14 @@
 
 use icarus_panel_kit::{
     http::{get, post_json},
-    i18n::{tr, trp},
-    icons::{HistoryIcon, InfoIcon, TrashIcon, XIcon},
+    i18n::{tr, trn, trp},
+    icons::{CheckIcon, ChevronDownIcon, HistoryIcon, InfoIcon, SearchIcon, TrashIcon, XIcon},
 };
 use leptos::prelude::*;
+use leptos::{ev, html};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use wasm_bindgen::JsCast;
 
 const OVERVIEW: &str = "/api/plugins/memory/data/overview";
 const DELETE: &str = "/api/plugins/memory/data/delete";
@@ -107,18 +109,18 @@ const RECOMMENDATIONS: &[Recommendation] = &[
 
 fn section_label(key: &str) -> String {
     match key {
-        "identity" => tr("Identity"),
-        "preferences" => tr("Preferences"),
-        "people" => tr("People"),
-        "projects" => tr("Projects"),
-        "general" => tr("General facts"),
+        "identity" => "Identity".to_owned(),
+        "preferences" => "Preferences".to_owned(),
+        "people" => "People".to_owned(),
+        "projects" => "Projects".to_owned(),
+        "general" => "General".to_owned(),
         _ => key.to_owned(),
     }
 }
 
 fn scope_label(scope: &Scope) -> String {
     if scope.kind == "personal" {
-        tr("Personal memory")
+        tr("Personal")
     } else {
         scope.name.clone()
     }
@@ -137,10 +139,277 @@ fn version_label(kind: &str) -> String {
 
 fn format_date(value: &str) -> String {
     let parts: Vec<&str> = value.split('-').collect();
-    if parts.len() == 3 {
-        format!("{}.{}.{}", parts[2], parts[1], parts[0])
-    } else {
-        value.to_owned()
+    if parts.len() != 3 {
+        return value.to_owned();
+    }
+    let month = parts[1]
+        .parse::<usize>()
+        .ok()
+        .and_then(|month| month.checked_sub(1))
+        .and_then(month_name);
+    match month {
+        Some(month) => format!("{} {} {}", parts[2], month, parts[0]),
+        None => value.to_owned(),
+    }
+}
+
+fn month_name(index: usize) -> Option<String> {
+    Some(match index {
+        0 => tr("Jan"),
+        1 => tr("Feb"),
+        2 => tr("Mar"),
+        3 => tr("Apr"),
+        4 => tr("May"),
+        5 => tr("Jun"),
+        6 => tr("Jul"),
+        7 => tr("Aug"),
+        8 => tr("Sep"),
+        9 => tr("Oct"),
+        10 => tr("Nov"),
+        11 => tr("Dec"),
+        _ => return None,
+    })
+}
+
+#[derive(Clone, PartialEq)]
+struct ComboOption {
+    id: String,
+    label: String,
+    sub: String,
+}
+
+/// The design's heading combo: plain display text, a searchable menu with a second line per
+/// option and a check on the selected one. The native `<select>` cannot show any of that.
+#[component]
+fn HeadCombo(
+    options: Signal<Vec<ComboOption>>,
+    selected: Signal<String>,
+    aria_label: Signal<String>,
+    placeholder: Signal<String>,
+    empty_text: Signal<String>,
+    on_select: Callback<String>,
+) -> impl IntoView {
+    let open = RwSignal::new(false);
+    let filter = RwSignal::new(String::new());
+    let active = RwSignal::new(None::<usize>);
+    let root = NodeRef::<html::Div>::new();
+    let trigger = NodeRef::<html::Button>::new();
+    let input = NodeRef::<html::Input>::new();
+
+    let selected_label = Memo::new(move |_| {
+        let id = selected.get();
+        options
+            .get()
+            .into_iter()
+            .find(|option| option.id == id)
+            .map(|option| option.label)
+            .unwrap_or_else(|| "—".to_owned())
+    });
+    let filtered = Memo::new(move |_| {
+        let query = filter.get().trim().to_lowercase();
+        options
+            .get()
+            .into_iter()
+            .filter(|option| {
+                query.is_empty()
+                    || option.label.to_lowercase().contains(&query)
+                    || option.sub.to_lowercase().contains(&query)
+            })
+            .collect::<Vec<_>>()
+    });
+
+    let close = Callback::new(move |focus: bool| {
+        open.set(false);
+        if focus {
+            if let Some(trigger) = trigger.get_untracked() {
+                let _ = trigger.focus();
+            }
+        }
+    });
+    let show = Callback::new(move |_: ()| {
+        filter.set(String::new());
+        active.set(None);
+        open.set(true);
+    });
+    let choose = Callback::new(move |index: usize| {
+        if let Some(option) = filtered.get_untracked().get(index) {
+            on_select.run(option.id.clone());
+        }
+        open.set(false);
+        filter.set(String::new());
+        active.set(None);
+        if let Some(trigger) = trigger.get_untracked() {
+            let _ = trigger.focus();
+        }
+    });
+
+    Effect::new(move |_| {
+        if open.get() {
+            if let Some(input) = input.get() {
+                let _ = input.focus();
+            }
+        }
+    });
+    let outside = window_event_listener(ev::mousedown, move |event| {
+        if !open.get_untracked() {
+            return;
+        }
+        let inside = event
+            .target()
+            .and_then(|target| target.dyn_into::<web_sys::Node>().ok())
+            .zip(root.get_untracked())
+            .map(|(target, root)| root.contains(Some(&target)))
+            .unwrap_or(false);
+        if !inside {
+            open.set(false);
+        }
+    });
+    on_cleanup(move || outside.remove());
+
+    view! {
+        <div
+            node_ref=root
+            class=move || {
+                if open.get() { "head-combo combo is-open" } else { "head-combo combo" }
+            }
+        >
+            <button
+                node_ref=trigger
+                class="head-combo-trigger"
+                type="button"
+                role="combobox"
+                aria-haspopup="listbox"
+                aria-expanded=move || open.get().to_string()
+                aria-label=move || aria_label.get()
+                on:click=move |_| {
+                    if open.get_untracked() { close.run(false) } else { show.run(()) }
+                }
+                on:keydown=move |event: web_sys::KeyboardEvent| {
+                    if matches!(event.key().as_str(), "ArrowDown" | "Enter" | " ") {
+                        event.prevent_default();
+                        show.run(());
+                    }
+                }
+            >
+                <span class="head-combo-value">{move || selected_label.get()}</span>
+                <span class="head-combo-caret" aria-hidden="true">
+                    <ChevronDownIcon />
+                </span>
+            </button>
+            {move || {
+                open.get()
+                    .then(|| {
+                        let items = filtered.get();
+                        let empty = items.is_empty();
+                        view! {
+                            <div class="combo-menu head-combo-menu" role="listbox">
+                                <div class="head-combo-search">
+                                    <span class="combo-search-icon" aria-hidden="true">
+                                        <SearchIcon />
+                                    </span>
+                                    <input
+                                        node_ref=input
+                                        class="head-combo-input"
+                                        type="text"
+                                        role="searchbox"
+                                        placeholder=move || placeholder.get()
+                                        prop:value=move || filter.get()
+                                        on:input=move |event| {
+                                            filter.set(event_target_value(&event));
+                                            active.set(None);
+                                        }
+                                        on:keydown=move |event: web_sys::KeyboardEvent| {
+                                            match event.key().as_str() {
+                                                "ArrowDown" => {
+                                                    event.prevent_default();
+                                                    active
+                                                        .update(|index| {
+                                                            *index = Some(
+                                                                index
+                                                                    .map(|i| {
+                                                                        (i + 1)
+                                                                            .min(filtered.get_untracked().len().saturating_sub(1))
+                                                                    })
+                                                                    .unwrap_or(0),
+                                                            );
+                                                        });
+                                                }
+                                                "ArrowUp" => {
+                                                    event.prevent_default();
+                                                    active
+                                                        .update(|index| {
+                                                            *index = Some(
+                                                                index.map(|i| i.saturating_sub(1)).unwrap_or(0),
+                                                            );
+                                                        });
+                                                }
+                                                "Enter" => {
+                                                    event.prevent_default();
+                                                    if !filtered.get_untracked().is_empty() {
+                                                        choose.run(active.get_untracked().unwrap_or(0));
+                                                    }
+                                                }
+                                                "Escape" => {
+                                                    event.prevent_default();
+                                                    event.stop_propagation();
+                                                    close.run(true);
+                                                }
+                                                "Tab" => close.run(false),
+                                                _ => {}
+                                            }
+                                        }
+                                    />
+                                </div>
+                                <div class="head-combo-list">
+                                    {empty
+                                        .then(|| view! { <div class="combo-empty">{move || empty_text.get()}</div> })}
+                                    {(!empty)
+                                        .then(|| {
+                                            items
+                                                .iter()
+                                                .enumerate()
+                                                .map(|(index, option)| {
+                                                    let id = option.id.clone();
+                                                    let label = option.label.clone();
+                                                    let sub = option.sub.clone();
+                                                    let is_selected = selected.get() == id;
+                                                    let is_active = active.get() == Some(index);
+                                                    view! {
+                                                        <button
+                                                            class=format!(
+                                                                "combo-option{}",
+                                                                if is_selected {
+                                                                    " is-selected"
+                                                                } else if is_active {
+                                                                    " is-active"
+                                                                } else {
+                                                                    ""
+                                                                },
+                                                            )
+                                                            type="button"
+                                                            role="option"
+                                                            aria-selected=is_selected.to_string()
+                                                            on:mousedown=move |event| event.prevent_default()
+                                                            on:click=move |_| choose.run(index)
+                                                        >
+                                                            <span class="combo-option-text">
+                                                                <span class="combo-option-name">{label}</span>
+                                                                <span class="combo-option-sub">{sub}</span>
+                                                            </span>
+                                                            <span class="combo-check" aria-hidden="true">
+                                                                <CheckIcon />
+                                                            </span>
+                                                        </button>
+                                                    }
+                                                })
+                                                .collect_view()
+                                        })}
+                                </div>
+                            </div>
+                        }
+                    })
+            }}
+        </div>
     }
 }
 
@@ -247,8 +516,7 @@ pub fn page() -> impl IntoView {
         history_open.set(true);
         history_reload.update(|value| *value += 1);
     };
-    let change_scope = move |event| {
-        let key = event_target_value(&event);
+    let on_scope = Callback::new(move |key: String| {
         selected.set(Vec::new());
         close_history();
         let next = data
@@ -263,12 +531,40 @@ pub fn page() -> impl IntoView {
             );
             scope.set(next.key);
         }
-    };
-    let change_section = move |event| {
+    });
+    let on_section = Callback::new(move |key: String| {
         selected.set(Vec::new());
         close_history();
-        section.set(event_target_value(&event));
-    };
+        section.set(key);
+    });
+    let scope_options = Memo::new(move |_| {
+        data.get()
+            .unwrap_or(Overview { scopes: Vec::new() })
+            .scopes
+            .into_iter()
+            .map(|item| ComboOption {
+                id: item.key.clone(),
+                label: scope_label(&item),
+                sub: trn("{count} file", "{count} files", item.sections.len()),
+            })
+            .collect::<Vec<_>>()
+    });
+    let file_options = Memo::new(move |_| {
+        current_scope
+            .get()
+            .map(|scope| {
+                scope
+                    .sections
+                    .into_iter()
+                    .map(|file| ComboOption {
+                        id: file.key.clone(),
+                        label: section_label(&file.key),
+                        sub: trn("{count} entry", "{count} entries", file.entries.len()),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    });
     let delete = move |_| {
         let ids = selected.get();
         if ids.is_empty() {
@@ -304,78 +600,38 @@ pub fn page() -> impl IntoView {
     };
 
     view! {
-        <div class="memory-page">
-        <div class="cap-head">
-            <h2 class="cap-title">{move || tr("Memory")}</h2>
-            <p class="cap-desc">
-                {move || {
-                    tr(
-                        "Files and entries of what the assistant remembers. Select entries to delete them; History keeps a snapshot of every change.",
-                    )
-                }}
-            </p>
-        </div>
-
+        <div
+            class="memory-page"
+            role="region"
+            aria-label=move || tr("Memory")
+        >
+            <div class="memory-main-wrap">
+                <div class="memory-main">
         {move || {
             error
                 .get()
                 .map(|message| view! { <p class="admin-error" role="alert">{message}</p> })
         }}
 
-        <div class="memory-body">
-            <div class="memory-main">
-                <header class="admin-head">
+                    <header class="admin-head">
                     <div class="memory-crumbs">
-                        <div class="select-wrap memory-scope">
-                            <select
-                                aria-label=move || tr("Memory scope")
-                                prop:value=move || scope.get()
-                                on:change=change_scope
-                            >
-                                {move || {
-                                    data.get()
-                                        .unwrap_or(Overview { scopes: Vec::new() })
-                                        .scopes
-                                        .iter()
-                                        .map(|item| {
-                                            view! {
-                                                <option value=item.key.clone()>
-                                                    {scope_label(item)}
-                                                </option>
-                                            }
-                                        })
-                                        .collect_view()
-                                }}
-                            </select>
-                        </div>
+                        <HeadCombo
+                            options=Signal::derive(move || scope_options.get())
+                            selected=Signal::derive(move || scope.get())
+                            aria_label=Signal::derive(move || tr("Memory scope"))
+                            placeholder=Signal::derive(move || tr("Find a scope…"))
+                            empty_text=Signal::derive(move || tr("No scopes"))
+                            on_select=on_scope
+                        />
                         <span class="memory-crumbs-sep" aria-hidden="true">"/"</span>
-                        <div class="select-wrap memory-file">
-                            <select
-                                aria-label=move || tr("Memory file")
-                                prop:value=move || section.get()
-                                on:change=change_section
-                            >
-                                {move || {
-                                    current_scope
-                                        .get()
-                                        .map(|scope| {
-                                            scope
-                                                .sections
-                                                .iter()
-                                                .map(|file| {
-                                                    view! {
-                                                        <option value=file.key.clone()>
-                                                            {section_label(&file.key)}
-                                                        </option>
-                                                    }
-                                                })
-                                                .collect_view()
-                                                .into_any()
-                                        })
-                                        .unwrap_or_else(|| view! { <option value="">"—"</option> }.into_any())
-                                }}
-                            </select>
-                        </div>
+                        <HeadCombo
+                            options=Signal::derive(move || file_options.get())
+                            selected=Signal::derive(move || section.get())
+                            aria_label=Signal::derive(move || tr("Memory file"))
+                            placeholder=Signal::derive(move || tr("Find a file…"))
+                            empty_text=Signal::derive(move || tr("No files"))
+                            on_select=on_section
+                        />
                     </div>
                     <div class="memory-head-actions">
                         <button
@@ -385,12 +641,7 @@ pub fn page() -> impl IntoView {
                             on:click=delete
                         >
                             <TrashIcon />
-                            <span>
-                                {move || {
-                                    let count = selected.get().len();
-                                    trp("Delete · {count}", &[("count", &count.to_string())])
-                                }}
-                            </span>
+                            <span>{move || tr("Delete")}</span>
                         </button>
                         <button
                             class="memory-restore"
@@ -427,7 +678,7 @@ pub fn page() -> impl IntoView {
                                 <p class="memory-info-note">
                                     {move || {
                                         tr(
-                                            "Changing the model hides older memories from search until they are edited again: a vector only matches a vector from the same model.",
+                                            "Changing the model hides older memories from search until the Reindex Knowledge job finishes; it starts automatically from Maintenance.",
                                         )
                                     }}
                                 </p>
@@ -466,6 +717,7 @@ pub fn page() -> impl IntoView {
                         }
                     }}
                 </section>
+                </div>
             </div>
 
             <aside class="memory-history" hidden=move || !history_open.get()>
@@ -561,7 +813,6 @@ pub fn page() -> impl IntoView {
                     }}
                 </div>
             </aside>
-        </div>
         </div>
     }
 }

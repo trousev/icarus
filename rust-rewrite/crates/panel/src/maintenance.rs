@@ -3,6 +3,11 @@
 //! A job's schedule is the plugin's declaration and read-only here. The screen can start an
 //! on-demand job, watches a running one and shows the logs the host recorded.
 
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+
 use gloo_timers::future::TimeoutFuture;
 use icarus_panel_kit::i18n::{tr, trp};
 use leptos::prelude::*;
@@ -16,37 +21,67 @@ pub fn Maintenance() -> impl IntoView {
     let error = RwSignal::new(None::<String>);
     let version = RwSignal::new(0u32);
     let busy = RwSignal::new(false);
+    // The poll sleeps between requests: a page left behind must not touch its disposed signals.
+    let alive = Arc::new(AtomicBool::new(true));
+    on_cleanup({
+        let alive = alive.clone();
+        move || alive.store(false, Ordering::Relaxed)
+    });
 
+    let effect_alive = alive.clone();
     Effect::new(move |_| {
         let _ = version.get();
+        let alive = effect_alive.clone();
         leptos::task::spawn_local(async move {
             match api::list_maintenance().await {
                 Ok(list) => {
+                    if !alive.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let running = list.iter().any(is_running);
                     jobs.set(list);
                     error.set(None);
                     if running {
                         TimeoutFuture::new(1_500).await;
-                        version.update(|value| *value += 1);
+                        if alive.load(Ordering::Relaxed) {
+                            version.update(|value| *value += 1);
+                        }
                     }
                 }
-                Err(cause) => error.set(Some(cause)),
+                Err(cause) => {
+                    if alive.load(Ordering::Relaxed) {
+                        error.set(Some(cause));
+                    }
+                }
             }
         });
     });
 
-    let trigger = move |plugin: String, job: String| {
-        busy.set(true);
-        leptos::task::spawn_local(async move {
-            match api::trigger_maintenance(&plugin, &job).await {
-                Ok(()) => {
-                    error.set(None);
-                    version.update(|value| *value += 1);
+    let trigger = {
+        let alive = alive.clone();
+        Callback::new(move |(plugin, job): (String, String)| {
+            busy.set(true);
+            let alive = alive.clone();
+            leptos::task::spawn_local(async move {
+                match api::trigger_maintenance(&plugin, &job).await {
+                    Ok(()) => {
+                        if !alive.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        error.set(None);
+                        version.update(|value| *value += 1);
+                    }
+                    Err(cause) => {
+                        if alive.load(Ordering::Relaxed) {
+                            error.set(Some(cause));
+                        }
+                    }
                 }
-                Err(cause) => error.set(Some(cause)),
-            }
-            busy.set(false);
-        });
+                if alive.load(Ordering::Relaxed) {
+                    busy.set(false);
+                }
+            });
+        })
     };
 
     view! {
@@ -105,7 +140,7 @@ pub fn Maintenance() -> impl IntoView {
                                             on:click={
                                                 let plugin = plugin.clone();
                                                 let id = id.clone();
-                                                move |_| trigger(plugin.clone(), id.clone())
+                                                move |_| trigger.run((plugin.clone(), id.clone()))
                                             }
                                         >
                                             {move || if running { tr("Running") } else { tr("Run now") }}
