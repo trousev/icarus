@@ -182,6 +182,13 @@ impl World {
         }
     }
 
+    /// Attach the model door to a world without an embedded database (a case that declares no
+    /// world still gets completions if its plugin declares `Model`).
+    pub fn with_model(mut self, model: Arc<dyn Model>) -> Self {
+        self.model = Some(model);
+        self
+    }
+
     pub fn user(&self) -> Option<&UserRef> {
         self.user.as_ref()
     }

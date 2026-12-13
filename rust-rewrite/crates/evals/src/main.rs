@@ -153,7 +153,7 @@ async fn run() -> anyhow::Result<ExitCode> {
                     .world(surface.plugin.as_ref(), spec, Some(Arc::clone(&model)))
                     .await?
             }
-            _ => world::World::empty(),
+            _ => world::World::empty().with_model(Arc::clone(&model)),
         };
         let (system, settings) = surface
             .system_prompt(
