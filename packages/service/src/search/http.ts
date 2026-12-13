@@ -30,8 +30,10 @@ function json(res: ServerResponse, status: number, payload: unknown): void {
 function bearer(req: IncomingMessage): string {
   const header = req.headers.authorization;
   if (typeof header !== 'string') return '';
-  const match = /^Bearer\s+(.+)$/i.exec(header.trim());
-  return match?.[1]?.trim() ?? '';
+  // No ambiguity between the two repetitions: a header of many spaces cannot make the
+  // matcher backtrack (the old (.+) could match them as well as \s+ did).
+  const match = /^Bearer\s+(\S+)$/i.exec(header.trim());
+  return match?.[1] ?? '';
 }
 
 /**
