@@ -587,12 +587,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "icarus-panel-plugin-websearch"
+version = "0.1.0"
+dependencies = [
+ "icarus-panel-kit",
+ "js-sys",
+ "leptos",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
 name = "icarus-panel-plugins"
 version = "0.1.0"
 dependencies = [
  "icarus-core",
  "icarus-panel-kit",
  "icarus-panel-plugin-personas",
+ "icarus-panel-plugin-websearch",
  "leptos",
 ]
 

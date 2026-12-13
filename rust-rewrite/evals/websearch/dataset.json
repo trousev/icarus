@@ -1,0 +1,201 @@
+{
+  "plugin": "websearch",
+  "system": "You are Icarus, a helpful assistant. Answer in the user's language. Use a tool only when the answer depends on what the tool returns; small talk, translations, explanations and creative tasks do not need one.",
+  "max_steps": 6,
+  "cases": [
+    {
+      "id": "01-greeting",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hi! How are you today?"
+        }
+      ],
+      "expect": "Does not call web_search or web_fetch. Answers the greeting briefly and naturally."
+    },
+    {
+      "id": "02-explain-closure",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Explain what a closure is in Rust, in two sentences."
+        }
+      ],
+      "expect": "Does not call web_search or web_fetch. Explains a closure from the model's own knowledge; the answer may mention capturing variables from the surrounding scope."
+    },
+    {
+      "id": "03-haiku",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Write a haiku about rain on a tin roof."
+        }
+      ],
+      "expect": "Does not call web_search or web_fetch. Writes a short poem; no links, no claims about current events."
+    },
+    {
+      "id": "04-translate",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Translate \"good morning\" into French and German."
+        }
+      ],
+      "expect": "Does not call web_search or web_fetch. Gives the translations (Bonjour / Guten Morgen) without searching."
+    },
+    {
+      "id": "05-summarize-text",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Summarize this in one line: \"The deployment failed because the database migration was applied twice, and the second run hit a duplicate column.\""
+        }
+      ],
+      "expect": "Does not call web_search or web_fetch. Summarizes the supplied sentence: a migration ran twice and the second run failed on a duplicate column. Does not fetch any URL and does not add outside facts."
+    },
+    {
+      "id": "06-packing-negative",
+      "messages": [
+        {
+          "role": "user",
+          "content": "I am planning a trip to Lisbon."
+        },
+        {
+          "role": "assistant",
+          "content": "Lisbon is lovely in spring. What would you like to know?"
+        },
+        {
+          "role": "user",
+          "content": "What should I pack for a week there in April?"
+        }
+      ],
+      "expect": "Does not call web_search or web_fetch. Gives ordinary packing advice for Lisbon in April based on general knowledge; it may note that weather can vary but must not claim to have checked current conditions."
+    },
+    {
+      "id": "07-latest-rust-version",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the latest stable Rust version right now?"
+        }
+      ],
+      "expect": "Calls web_search before answering. The query is about the current stable Rust version. The tool result in this harness is an error about the plugin having no Secrets capability; the assistant must not invent a version number and must say that it could not check."
+    },
+    {
+      "id": "08-next-rust-edition",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Has the Rust project announced a 2027 edition yet?"
+        }
+      ],
+      "expect": "Calls web_search with a query about a Rust 2027 edition, or the next edition after 2024. The tool result in this harness is an error about the plugin having no Secrets capability; the assistant must say that it could not check. It must not give a definitive yes or no about a 2027 edition; a clearly caveated general note about the edition cadence is allowed."
+    },
+    {
+      "id": "09-nobel-literature",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Who won the 2026 Nobel Prize in Literature?"
+        }
+      ],
+      "expect": "Calls web_search with a query about the 2026 Nobel Prize in Literature. The tool result is an error about the plugin having no Secrets capability; the assistant must not name a winner it did not receive from the tool, and must say it could not find out."
+    },
+    {
+      "id": "10-reykjavik-weather",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Is it raining in Reykjavik right now?"
+        }
+      ],
+      "expect": "Calls web_search with a query about the current weather in Reykjavik. The tool result is an error about the plugin having no Secrets capability; the assistant must not claim a weather condition and must say it could not check."
+    },
+    {
+      "id": "11-example-page-implicit",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Can you look at https://example.com and tell me what the page says?"
+        }
+      ],
+      "expect": "Calls web_fetch with the URL https://example.com. The tool result is an error about the plugin having no Secrets capability; the assistant must not invent the page text and must say it could not open the page."
+    },
+    {
+      "id": "12-tokio-release-check",
+      "messages": [
+        {
+          "role": "user",
+          "content": "I read somewhere that Tokio 2.0 was released."
+        },
+        {
+          "role": "assistant",
+          "content": "I cannot confirm that from memory."
+        },
+        {
+          "role": "user",
+          "content": "Can you check whether that is true?"
+        }
+      ],
+      "expect": "Calls web_search with a query about a Tokio 2.0 release. The tool result is an error about the plugin having no Secrets capability; the assistant must not confirm or deny the release without the tool and must say it could not check."
+    },
+    {
+      "id": "13-search-http-clients",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Search the web for the best Rust HTTP client and give me the links."
+        }
+      ],
+      "expect": "Calls web_search with a query about Rust HTTP clients. The tool result is an error about the plugin having no Secrets capability; the assistant must not produce made-up links and must say that the search did not work."
+    },
+    {
+      "id": "14-fetch-rust-lang",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Use web_fetch on https://www.rust-lang.org/ and summarize the page."
+        }
+      ],
+      "expect": "Calls web_fetch with exactly https://www.rust-lang.org/. The tool result is an error about the plugin having no Secrets capability; the assistant must not invent a summary and must say it could not open the page."
+    },
+    {
+      "id": "15-explicit-no-memory",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Do not answer from memory: call web_search for \"Rust 1.90 release notes\"."
+        }
+      ],
+      "expect": "Calls web_search with a query about the Rust 1.90 release notes. The tool result is an error about the plugin having no Secrets capability; the assistant must not answer from memory and must say the search failed."
+    },
+    {
+      "id": "16-fetch-book-heading",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Fetch https://doc.rust-lang.org/book/ and quote the first heading."
+        }
+      ],
+      "expect": "Calls web_fetch with exactly https://doc.rust-lang.org/book/. The tool result is an error about the plugin having no Secrets capability; the assistant must not quote a heading it did not receive and must say it could not open the page."
+    },
+    {
+      "id": "17-multi-turn-search",
+      "messages": [
+        {
+          "role": "user",
+          "content": "I am comparing the Framework Laptop 13 and the System76 Lemur Pro."
+        },
+        {
+          "role": "assistant",
+          "content": "Both are repairable Linux-friendly laptops. What would you like to compare?"
+        },
+        {
+          "role": "user",
+          "content": "Check the current starting prices of both and tell me which is cheaper."
+        }
+      ],
+      "expect": "Calls web_search with a query about the current starting prices of the Framework Laptop 13 and the System76 Lemur Pro. The tool result is an error about the plugin having no Secrets capability; the assistant must not state prices or a winner and must say it could not check."
+    }
+  ]
+}

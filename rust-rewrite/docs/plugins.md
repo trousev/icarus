@@ -212,7 +212,8 @@ SettingDef::select("tone", "Tone", &TONES, "").per_group()
 
 `secret` values never land in `jsonb`: they go to the vault under the plugin's feature
 (`Feature::Plugin(id)`; `api_key.feature` was already a string), already audited. The websearch
-example reads its key through `Call::secrets` and the journal shows `used_by = websearch`.
+example reads each provider's key through `Call::secrets`; the journal shows `used_by = websearch`,
+and its page shows the last four characters without decrypting anything.
 Writing is scope-checked: an administrator writes anything, a person writes their own scope only;
 `GET/PUT /api/plugins/{id}/settings` is the panel's door.
 
@@ -381,7 +382,7 @@ every compiled plugin (D9).
 | **clock** | `Settings`, `PiExtension` | A TypeScript tool shipped by a plugin, configured by a setting that arrives as an env var (D14). No prompt section, no handler in Rust. |
 | **titles** | `Tools`, `Objects`, `Events`, `Settings`, `Model` | A `rename_chat` tool the model calls, and a `turn.settled` handler that refines the engine's placeholder with the cheap model. The legacy sentinel request (`http/title.ts`) is now a tool plus an event. |
 | **personas** | `Schema`, `Objects`, `Prompt(Soul)`, `Prompt(Rules)`, `Ui` | Personas of its own schema assigned to nobody, one person, a group or everyone; edit rights follow the audience; a chat keeps the persona it was created with. Until one applies the soul is empty and that is a valid installation (D7). |
-| **websearch** | `Tools`, `Secrets`, `Settings` | A key that lives in the vault under the plugin's own door, read through `Call::secrets`, audited, and used by a tool. |
+| **websearch** | `Schema`, `Secrets`, `Tools`, `Prompt(Rules)`, `Ui` | Search and page reading over many providers: the administrator's order and priorities in the plugin's own schema, keys in the vault, quarantines and seven-day counters, two tools and their page. |
 | **memory** | `Schema`, `Files`, `Prompt(Context)`, `Tools`, `Events`, `Jobs`, `Model`, `PluginApi` | Its own schema with a foreign key into `public.chat`, tools, a context section, a debounced extraction on `turn.settled`, a nightly export into the plugin's directory, and a typed API. |
 | **recall** | `Prompt(Context)`, `PluginApi`, `requires = ["memory"]` | A plugin that borrows another's API: a context section built from `memory.recent(...)` through the host, switched on with its requirement. |
 
@@ -405,14 +406,15 @@ DATABASE_URL=… cargo test -p icarus --test plugins
 ICARUS_DOCKER_TESTS=1 DATABASE_URL=… cargo test -p icarus --test pi_bridge
 ```
 
-`tests/plugins.rs` covers, in fourteen tests: a capability mismatch is refused; every compiled
+`tests/plugins.rs` covers, in sixteen tests: a capability mismatch is refused; every compiled
 plugin's schema is deployed while it is switched off; the prompt is soul + context + tools + rules
 with the language rule; the preview endpoint matches what pi gets; tools run in the service and a
 bad token does nothing; the bridge delivers the prompt once and then only the hash; activation is a
 closure and administrator-only; settings resolve user → group → install through the API; the cheap
 model titles a chat and the key read is in the journal; memory extracts, searches and exports; a
-job writes into the plugin's directory; `recall` reads memory's API; websearch sends its vault key
-and the read is audited; clock's extension and env reach the container spec; a plugin page declares
+job writes into the plugin's directory; `recall` reads memory's API; websearch keeps its provider
+keys in the vault, stores the dragged rotation and lifts a quarantine when the key changes; clock's
+extension and env reach the container spec; a plugin page declares
 its level, serves its data and answers 404 when switched off; every declared event kind reaches
 its handler and the service emits `chat.created` by itself; a job's scheduler runs only while its
 plugin is switched on.
@@ -456,9 +458,11 @@ renamed the chat, and that the tool result came back to the model.
 3. **Memory** — done as an example: schema, tools, context, event, job, API.
 4. **Personas** — done: several authored personas, an audience each, permissions, a chat picker
    and the assistant's name in the chat.
-5. **MCP and search** — not built. The shape is settled: servers as settings, secrets under the
-   plugin's door, per-person on/off as a user-scoped setting, and a pi extension or a generated
-   `mcp.json` shipped by the plugin.
+5. **Search** — done: `crates/plugins/websearch` routes search and page reading over the providers
+   the administrator ordered, with priorities, quarantines and a page of its own.
+6. **MCP** — not built. The shape is settled: servers as settings, secrets under the plugin's door,
+   per-person on/off as a user-scoped setting, and a pi extension or a generated `mcp.json` shipped
+   by the plugin.
 
 **Non-goals.** Hot reload of Rust plugins, dynamic libraries, a sandbox for untrusted plugin code,
 a marketplace, a second UI stack, and moving engine features (people, groups, chats, providers)

@@ -1361,98 +1361,11 @@ async fn recall_reads_the_memory_api(pool: sqlx::PgPool) {
 // ------------------------------------------------------------ the vault
 
 #[sqlx::test(migrations = false)]
-async fn websearch_reads_its_key_from_the_vault(pool: sqlx::PgPool) {
-    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
-    let recorder = seen.clone();
-    let search = Router::new().route(
-        "/search",
-        axum::routing::get(move |headers: axum::http::HeaderMap| {
-            let recorder = recorder.clone();
-            async move {
-                recorder.lock().unwrap().push(
-                    headers
-                        .get("authorization")
-                        .and_then(|value| value.to_str().ok())
-                        .unwrap_or_default()
-                        .to_owned(),
-                );
-                Json(json!({"results": [{"title": "Rust", "url": "https://rust-lang.org"}]}))
-            }
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        axum::serve(listener, search).await.unwrap();
-    });
-
+async fn websearch_rotates_providers_and_keeps_keys_in_the_vault(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     fixture.enable("websearch").await;
-    for payload in [
-        json!({"key": "endpoint", "scope": "install", "value": format!("http://127.0.0.1:{port}/search")}),
-        json!({"key": "api_key", "scope": "install", "value": "search-key"}),
-    ] {
-        let response = call(
-            fixture.state.clone(),
-            "PUT",
-            "/api/plugins/websearch/settings",
-            Some(payload),
-        )
-        .await;
-        assert_eq!(
-            response.status(),
-            StatusCode::OK,
-            "{}",
-            body(response).await
-        );
-    }
 
-    let admin = caller(&fixture, "local").await;
-    let out = fixture
-        .state
-        .plugins
-        .call_tool(
-            "web_search",
-            json!({"query": "rust"}),
-            Some(admin),
-            Access::User,
-            None,
-        )
-        .await
-        .unwrap();
-    assert!(!out.is_error, "{out:?}");
-    assert!(out.text.contains("Rust — https://rust-lang.org"), "{out:?}");
-    assert_eq!(seen.lock().unwrap().as_slice(), ["Bearer search-key"]);
-
-    // The read is a vault read: journaled with the plugin as the module.
-    let used = fixture
-        .db
-        .query_all_raw(Statement::from_string(
-            DatabaseBackend::Postgres,
-            "select used_by from key_use".to_owned(),
-        ))
-        .await
-        .unwrap();
-    assert!(
-        used.iter()
-            .any(|row| row.try_get::<String>("", "used_by").unwrap() == "websearch"),
-        "no vault read recorded"
-    );
-
-    // Without the endpoint the tool answers with a sentence, not a broken call.
-    fixture
-        .state
-        .plugins
-        .write_setting(
-            "websearch",
-            "endpoint",
-            icarus_plugin_api::ScopeKind::Install,
-            None,
-            &json!(""),
-            None,
-        )
-        .await
-        .unwrap();
+    // Nothing configured yet: the tool says so instead of inventing results.
     let out = fixture
         .state
         .plugins
@@ -1465,7 +1378,280 @@ async fn websearch_reads_its_key_from_the_vault(pool: sqlx::PgPool) {
         )
         .await
         .unwrap();
-    assert!(out.text.contains("no endpoint"), "{out:?}");
+    assert!(out.is_error, "{out:?}");
+    assert!(out.text.contains("not configured"), "{out:?}");
+
+    // The page's own routes add providers; the key goes to the vault under the plugin's door.
+    for (provider, key, priority) in [
+        ("exa", "exa-key-1234", "default"),
+        ("linkup", "linkup-key-5678", "default"),
+        ("brave", "brave-key-9012", "high"),
+    ] {
+        let mut values = serde_json::Map::new();
+        values.insert(provider.to_owned(), json!(key));
+        let response = call(
+            fixture.state.clone(),
+            "POST",
+            "/api/plugins/websearch/data/providers",
+            Some(json!({
+                "task": "search",
+                "provider": provider,
+                "priority": priority,
+                "values": Value::Object(values),
+            })),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{}",
+            body(response).await
+        );
+    }
+
+    // The maximum provider is first, then the defaults in their dragged order.
+    let overview = body(
+        call(
+            fixture.state.clone(),
+            "GET",
+            "/api/plugins/websearch/data/overview",
+            None,
+        )
+        .await,
+    )
+    .await;
+    let search = overview["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["id"] == "search")
+        .unwrap();
+    let ids: Vec<&str> = search["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["brave", "exa", "linkup"]);
+    let exa = search["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "exa")
+        .unwrap();
+    assert_eq!(exa["priority"], "default");
+    assert_eq!(exa["fields"][0]["hint"], "1234");
+
+    let keys = fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select feature, object from api_key where feature = 'websearch' order by object"
+                .to_owned(),
+        ))
+        .await
+        .unwrap();
+    let stored: Vec<(String, String)> = keys
+        .iter()
+        .map(|row| {
+            (
+                row.try_get::<String>("", "feature").unwrap(),
+                row.try_get::<String>("", "object").unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        stored,
+        [
+            ("websearch".to_owned(), "brave".to_owned()),
+            ("websearch".to_owned(), "exa".to_owned()),
+            ("websearch".to_owned(), "linkup".to_owned()),
+        ]
+    );
+    let settings = fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select count(*) as count from plugin_setting where plugin_id = 'websearch'".to_owned(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(settings[0].try_get::<i64>("", "count").unwrap(), 0);
+
+    // Drag-and-drop: the page sends the whole order and the router reads it back.
+    let response = call(
+        fixture.state.clone(),
+        "PUT",
+        "/api/plugins/websearch/data/order",
+        Some(json!({"task": "search", "providers": ["brave", "linkup", "exa"]})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let overview = body(
+        call(
+            fixture.state.clone(),
+            "GET",
+            "/api/plugins/websearch/data/overview",
+            None,
+        )
+        .await,
+    )
+    .await;
+    let ids: Vec<String> = overview["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["id"] == "search")
+        .unwrap()["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids, ["brave", "linkup", "exa"]);
+
+    // A priority change is a change of the rotation, not of the row's place.
+    let response = call(
+        fixture.state.clone(),
+        "PUT",
+        "/api/plugins/websearch/data/providers/search/exa",
+        Some(json!({"priority": "high"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let overview = body(
+        call(
+            fixture.state.clone(),
+            "GET",
+            "/api/plugins/websearch/data/overview",
+            None,
+        )
+        .await,
+    )
+    .await;
+    let ids: Vec<String> = overview["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["id"] == "search")
+        .unwrap()["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids, ["brave", "exa", "linkup"]);
+
+    // A quarantine lives until a new key or a success; changing the key lifts it.
+    fixture
+        .db
+        .execute_unprepared(
+            "update plugin_websearch.provider
+             set banned_until = now() + interval '1 hour', ban_reason = 'error', fails = 3
+             where task = 'search' and provider = 'exa'",
+        )
+        .await
+        .unwrap();
+    let overview = body(
+        call(
+            fixture.state.clone(),
+            "GET",
+            "/api/plugins/websearch/data/overview",
+            None,
+        )
+        .await,
+    )
+    .await;
+    let exa = overview["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["id"] == "search")
+        .unwrap()["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "exa")
+        .unwrap();
+    assert_eq!(exa["status"]["kind"], "quarantine");
+
+    let response = call(
+        fixture.state.clone(),
+        "PUT",
+        "/api/plugins/websearch/data/providers/search/exa",
+        Some(json!({"values": {"exa": "exa-key-9999"}})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let overview = body(
+        call(
+            fixture.state.clone(),
+            "GET",
+            "/api/plugins/websearch/data/overview",
+            None,
+        )
+        .await,
+    )
+    .await;
+    let exa = overview["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["id"] == "search")
+        .unwrap()["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "exa")
+        .unwrap();
+    assert_eq!(exa["status"]["kind"], "active");
+
+    let response = call(
+        fixture.state.clone(),
+        "DELETE",
+        "/api/plugins/websearch/data/providers/search/exa",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // A check without a key is refused before any request leaves the service.
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/plugins/websearch/data/providers/search/serpapi/check",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // The page is the administrator's; a member cannot even read it.
+    let _ = user_with_role(&fixture, "plain", "user").await;
+    let response = call_as(
+        fixture.state.clone(),
+        Some("plain"),
+        "GET",
+        "/api/plugins/websearch/data/overview",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // An address that is not a page never reaches a provider.
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "web_fetch",
+            json!({"url": "ftp://example.com"}),
+            Some(caller(&fixture, "local").await),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(out.is_error, "{out:?}");
+    assert!(out.text.contains("http://"), "{out:?}");
 }
 
 // ------------------------------------------------------------ the pi extension
