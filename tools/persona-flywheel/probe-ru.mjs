@@ -10,9 +10,19 @@ import { writeFileSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { chat, ROOT } from "./lib/api.mjs";
 
-const PERSONA = readFileSync(join(ROOT, "../../icarus.md"), "utf8")
-  .replace(/<!--[\s\S]*?-->/g, "")
-  .trim();
+function stripHtmlCommentsFully(input) {
+  let prev;
+  let curr = input;
+  do {
+    prev = curr;
+    curr = curr.replace(/<!--[\s\S]*?-->/g, "");
+  } while (curr !== prev);
+  return curr;
+}
+
+const PERSONA = stripHtmlCommentsFully(
+  readFileSync(join(ROOT, "../../icarus.md"), "utf8"),
+).trim();
 
 // Hypothesis patch: the persona lacks a direct requirement about Russian.
 const RU_CLAUSE = `
