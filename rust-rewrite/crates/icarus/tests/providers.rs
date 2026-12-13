@@ -84,7 +84,7 @@ async fn the_fixture_provider_and_its_default_role_are_visible(pool: sqlx::PgPoo
     assert_eq!(list[0]["url"], "https://api.deepseek.com");
     assert_eq!(
         list[0]["models"],
-        json!([{"id": "deepseek-flash", "kind": "chat"}])
+        json!([{"id": "deepseek-flash", "kind": "chat", "input": null, "output": null}])
     );
     assert_eq!(list[0]["keyHint"], "test");
 
@@ -100,6 +100,18 @@ async fn the_fixture_provider_and_its_default_role_are_visible(pool: sqlx::PgPoo
             },
             {
                 "role": "cheap",
+                "providerSlug": null,
+                "model": null,
+                "effort": "off",
+            },
+            {
+                "role": "embedding",
+                "providerSlug": null,
+                "model": null,
+                "effort": "off",
+            },
+            {
+                "role": "transcription",
                 "providerSlug": null,
                 "model": null,
                 "effort": "off",
@@ -213,7 +225,10 @@ async fn editing_keeps_the_slug_and_rotates_the_key(pool: sqlx::PgPool) {
     let edited = body(response).await;
     assert_eq!(edited["slug"], slug, "the address never changes");
     assert_eq!(edited["url"], second);
-    assert_eq!(edited["models"], json!([{"id": "local-a", "kind": "chat"}]));
+    assert_eq!(
+        edited["models"],
+        json!([{"id": "local-a", "kind": "chat", "input": 0.2, "output": 0.6}])
+    );
     assert_eq!(edited["keyHint"], "5678");
 
     let secret = fixture
@@ -473,7 +488,8 @@ async fn fake_provider(key: &str) -> String {
                         }
                     },
                     {"id": "local-b", "metadata": {"context_length": 32_000, "tags": ["chat"]}},
-                    {"id": "local-embed", "metadata": {"tags": ["embed"]}}
+                    {"id": "local-embed", "metadata": {"tags": ["embed"]}},
+                    {"id": "whisper-1"}
                 ]})),
             )
         } else {
@@ -508,9 +524,10 @@ async fn the_models_come_from_the_provider(pool: sqlx::PgPool) {
     assert_eq!(
         body(response).await,
         json!([
-            {"id": "local-a", "kind": "chat"},
-            {"id": "local-b", "kind": "chat"},
-            {"id": "local-embed", "kind": "embedding"},
+            {"id": "local-a", "kind": "chat", "input": 0.2, "output": 0.6},
+            {"id": "local-b", "kind": "chat", "input": null, "output": null},
+            {"id": "local-embed", "kind": "embedding", "input": null, "output": null},
+            {"id": "whisper-1", "kind": "transcription", "input": null, "output": null},
         ])
     );
 }
@@ -546,9 +563,10 @@ async fn a_saved_provider_lists_its_models_with_the_stored_key(pool: sqlx::PgPoo
     assert_eq!(
         body(response).await,
         json!([
-            {"id": "local-a", "kind": "chat"},
-            {"id": "local-b", "kind": "chat"},
-            {"id": "local-embed", "kind": "embedding"},
+            {"id": "local-a", "kind": "chat", "input": 0.2, "output": 0.6},
+            {"id": "local-b", "kind": "chat", "input": null, "output": null},
+            {"id": "local-embed", "kind": "embedding", "input": null, "output": null},
+            {"id": "whisper-1", "kind": "transcription", "input": null, "output": null},
         ])
     );
 }
@@ -627,7 +645,93 @@ async fn an_embedding_model_cannot_serve_a_role(pool: sqlx::PgPool) {
         .as_str()
         .unwrap()
         .to_owned();
-    assert!(message.contains("cannot answer in a chat"), "{message}");
+    assert!(message.contains("needs a chat model"), "{message}");
+}
+
+#[sqlx::test(migrations = false)]
+async fn an_embedding_model_serves_the_embedding_role(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let url = fake_provider("sk-local-1234").await;
+    let created = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/providers",
+        Some(json!({
+            "kind": "custom",
+            "name": "Local",
+            "url": url,
+            "key": "sk-local-1234",
+            "models": ["local-embed"],
+        })),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let slug = body(created).await["slug"].as_str().unwrap().to_owned();
+
+    let response = call(
+        fixture.state.clone(),
+        "PUT",
+        "/api/providers/roles/embedding",
+        Some(json!({
+            "providerSlug": slug,
+            "model": "local-embed",
+            "effort": "off",
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let roles = body(response).await;
+    assert_eq!(roles[2]["role"], "embedding");
+    assert_eq!(roles[2]["model"], "local-embed");
+    assert!(
+        repo::model_role(&fixture.db, repo::EMBEDDING_ROLE)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_voice_model_serves_the_transcription_role(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let url = fake_provider("sk-local-1234").await;
+    let created = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/providers",
+        Some(json!({
+            "kind": "custom",
+            "name": "Local",
+            "url": url,
+            "key": "sk-local-1234",
+            "models": ["whisper-1"],
+        })),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let slug = body(created).await["slug"].as_str().unwrap().to_owned();
+
+    let response = call(
+        fixture.state.clone(),
+        "PUT",
+        "/api/providers/roles/transcription",
+        Some(json!({
+            "providerSlug": slug,
+            "model": "whisper-1",
+            "effort": "off",
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let roles = body(response).await;
+    assert_eq!(roles[3]["role"], "transcription");
+    assert_eq!(roles[3]["model"], "whisper-1");
+    assert!(
+        repo::model_role(&fixture.db, repo::TRANSCRIPTION_ROLE)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[sqlx::test(migrations = false)]

@@ -67,19 +67,23 @@ const TEMPLATES: [Template; 8] = [
     CUSTOM,
 ];
 
-/// A role of the installation: what pi talks to, or the model behind one-shot calls.
+/// A role of the installation: what pi talks to, the model behind one-shot calls, the one that
+/// turns text into vectors or the one that turns voice into text.
 #[derive(Clone, Copy)]
 struct RoleDef {
     key: &'static str,
     title: fn() -> String,
     description: fn() -> String,
+    /// A vector or voice model does not think, so its row has no effort to choose.
+    thinking: bool,
 }
 
-const ROLES: [RoleDef; 2] = [
+const ROLES: [RoleDef; 4] = [
     RoleDef {
         key: "main",
         title: || tr("Default model"),
         description: || tr("The main model that answers in a chat."),
+        thinking: true,
     },
     RoleDef {
         key: "cheap",
@@ -87,6 +91,19 @@ const ROLES: [RoleDef; 2] = [
         description: || {
             tr("A fast model for one-shot service tasks like titles, extraction and classification.")
         },
+        thinking: true,
+    },
+    RoleDef {
+        key: "embedding",
+        title: || tr("Embedding model"),
+        description: || tr("The model that turns text into vectors for memory and search."),
+        thinking: false,
+    },
+    RoleDef {
+        key: "transcription",
+        title: || tr("Transcription model"),
+        description: || tr("The model that turns voice messages into text."),
+        thinking: false,
     },
 ];
 
@@ -132,21 +149,16 @@ struct RoleChange {
 struct ModelChoice {
     provider_slug: String,
     provider_name: String,
-    model: String,
-    /// What the model is for; only chat models can serve a role.
-    kind: String,
+    model: ProviderModel,
 }
 
-/// The short label of a model type; `None` for chat, a chat model needs no badge.
-fn kind_label(kind: &str) -> Option<String> {
-    match kind {
-        "embedding" => Some(tr("embedding")),
-        "image" => Some(tr("image")),
-        "video" => Some(tr("video")),
-        "speech" => Some(tr("speech")),
-        "transcription" => Some(tr("transcription")),
-        "other" => Some(tr("other")),
-        _ => None,
+/// What the role needs a model to be; a chat role takes chat models, an embedding role takes
+/// embedding ones.
+fn role_kind(role: &str) -> &'static str {
+    match role {
+        "embedding" => "embedding",
+        "transcription" => "transcription",
+        _ => "chat",
     }
 }
 
@@ -157,8 +169,7 @@ fn model_choices(providers: &[ProviderSummary]) -> Vec<ModelChoice> {
             choices.push(ModelChoice {
                 provider_slug: provider.slug.clone(),
                 provider_name: provider.name.clone(),
-                model: model.id.clone(),
-                kind: model.kind.clone(),
+                model: model.clone(),
             });
         }
     }
@@ -167,6 +178,40 @@ fn model_choices(providers: &[ProviderSummary]) -> Vec<ModelChoice> {
 
 fn model_value(provider: &str, model: &str) -> String {
     format!("{provider}::{model}")
+}
+
+/// What a model does, as the provider's catalog told the service. The token is technical, not
+/// translated: it is what the provider calls the model.
+fn model_type(model: &ProviderModel) -> &'static str {
+    match model.kind.as_str() {
+        "embedding" => "embedding",
+        "image" => "text2image",
+        "video" => "video",
+        "speech" => "speech",
+        "transcription" => "transcription",
+        "other" => "rerank",
+        _ => "text",
+    }
+}
+
+/// `$0.2 / $2.5`: input and output per million tokens. A provider that lists no price has none to
+/// show.
+fn price_text(model: &ProviderModel) -> Option<String> {
+    Some(format!(
+        "${} / ${}",
+        money(model.input?),
+        money(model.output?)
+    ))
+}
+
+/// A price without the zeros a human does not need: `0.2`, `2.5`, `0.005`, `15`.
+fn money(value: f64) -> String {
+    let text = if value < 0.1 {
+        format!("{value:.3}")
+    } else {
+        format!("{value:.2}")
+    };
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
 #[derive(Clone)]
@@ -350,6 +395,8 @@ fn load_models(draft: RwSignal<Option<Draft>>) {
                             available.push(ProviderModel {
                                 id: chosen,
                                 kind: "chat".to_owned(),
+                                input: None,
+                                output: None,
                             });
                         }
                     }
@@ -1031,18 +1078,22 @@ fn RoleRow(
                                             {items
                                                 .into_iter()
                                                 .map(|choice| {
-                                                    let label = match kind_label(&choice.kind) {
-                                                        Some(kind) => {
-                                                            format!("{} — {kind}", choice.model)
-                                                        }
-                                                        None => choice.model.clone(),
+                                                    let required = role_kind(def.key);
+                                                    let disabled = choice.model.kind != required;
+                                                    let label = if disabled {
+                                                        format!(
+                                                            "{} · {}",
+                                                            choice.model.id,
+                                                            model_type(&choice.model),
+                                                        )
+                                                    } else {
+                                                        choice.model.id.clone()
                                                     };
-                                                    let disabled = choice.kind != "chat";
                                                     view! {
                                                         <option
                                                             value=model_value(
                                                                 &choice.provider_slug,
-                                                                &choice.model,
+                                                                &choice.model.id,
                                                             )
                                                             disabled=disabled
                                                         >{label}</option>
@@ -1059,28 +1110,33 @@ fn RoleRow(
                         <ChevronDownIcon />
                     </span>
                 </div>
-                <div class="select-wrap role-select role-effort">
-                    <select
-                        node_ref=effort_ref
-                        class="select"
-                        aria-label=move || {
-                            trp("{role}: thinking effort", &[("role", &(def.title)())])
+                {def.thinking
+                    .then(|| {
+                        view! {
+                            <div class="select-wrap role-select role-effort">
+                                <select
+                                    node_ref=effort_ref
+                                    class="select"
+                                    aria-label=move || {
+                                        trp("{role}: thinking effort", &[("role", &(def.title)())])
+                                    }
+                                    on:change=on_effort
+                                >
+                                    {EFFORTS
+                                        .iter()
+                                        .map(|effort| {
+                                            view! {
+                                                <option value=effort.key>{move || (effort.label)()}</option>
+                                            }
+                                        })
+                                        .collect_view()}
+                                </select>
+                                <span class="select-chevron" aria-hidden="true">
+                                    <ChevronDownIcon />
+                                </span>
+                            </div>
                         }
-                        on:change=on_effort
-                    >
-                        {EFFORTS
-                            .iter()
-                            .map(|effort| {
-                                view! {
-                                    <option value=effort.key>{move || (effort.label)()}</option>
-                                }
-                            })
-                            .collect_view()}
-                    </select>
-                    <span class="select-chevron" aria-hidden="true">
-                        <ChevronDownIcon />
-                    </span>
-                </div>
+                    })}
             </div>
         </div>
     }
@@ -1155,6 +1211,8 @@ fn ModelPicker(draft: RwSignal<Option<Draft>>) -> impl IntoView {
                 current.available.push(ProviderModel {
                     id: model,
                     kind: "chat".to_owned(),
+                    input: None,
+                    output: None,
                 });
             }
             current.custom_model.clear();
@@ -1254,7 +1312,8 @@ fn ModelPicker(draft: RwSignal<Option<Draft>>) -> impl IntoView {
                                 key=|model| model.id.clone()
                                 children=move |model| {
                                     let id = model.id.clone();
-                                    let kind = kind_label(&model.kind);
+                                    let kind = model_type(&model);
+                                    let price = price_text(&model);
                                     let selected = {
                                         let id = id.clone();
                                         move || {
@@ -1291,10 +1350,13 @@ fn ModelPicker(draft: RwSignal<Option<Draft>>) -> impl IntoView {
                                                 }}
                                             </span>
                                             <span class="model-name">{id}</span>
-                                            {kind
-                                                .map(|kind| {
-                                                    view! { <span class="model-kind">{kind}</span> }
-                                                })}
+                                            <span class="model-meta">
+                                                {price
+                                                    .map(|text| {
+                                                        view! { <span class="model-price">{text}</span> }
+                                                    })}
+                                                <span class="model-type">{kind}</span>
+                                            </span>
                                         </button>
                                     }
                                 }
@@ -1351,5 +1413,57 @@ fn ModelPicker(draft: RwSignal<Option<Draft>>) -> impl IntoView {
                     })
             }}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{model_type, price_text};
+    use icarus_core::ProviderModel;
+
+    fn model(kind: &str, input: Option<f64>, output: Option<f64>) -> ProviderModel {
+        ProviderModel {
+            id: "a-model".to_owned(),
+            kind: kind.to_owned(),
+            input,
+            output,
+        }
+    }
+
+    fn priced(input: Option<f64>, output: Option<f64>) -> ProviderModel {
+        model("chat", input, output)
+    }
+
+    #[test]
+    fn a_model_type_comes_from_the_catalog() {
+        assert_eq!(model_type(&model("chat", None, None)), "text");
+        assert_eq!(model_type(&model("embedding", None, None)), "embedding");
+        assert_eq!(model_type(&model("image", None, None)), "text2image");
+        assert_eq!(model_type(&model("video", None, None)), "video");
+        assert_eq!(model_type(&model("speech", None, None)), "speech");
+        assert_eq!(model_type(&model("transcription", None, None)), "transcription");
+        assert_eq!(model_type(&model("other", None, None)), "rerank");
+    }
+
+    #[test]
+    fn a_price_is_input_then_output_per_million() {
+        assert_eq!(
+            price_text(&priced(Some(0.2), Some(2.5))),
+            Some("$0.2 / $2.5".to_owned())
+        );
+        assert_eq!(
+            price_text(&priced(Some(0.005), Some(0.06))),
+            Some("$0.005 / $0.06".to_owned())
+        );
+        assert_eq!(
+            price_text(&priced(Some(0.0), Some(0.0))),
+            Some("$0 / $0".to_owned())
+        );
+        assert_eq!(
+            price_text(&priced(Some(15.0), Some(75.0))),
+            Some("$15 / $75".to_owned())
+        );
+        assert_eq!(price_text(&priced(None, Some(1.0))), None);
+        assert_eq!(price_text(&priced(None, None)), None);
     }
 }

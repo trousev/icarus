@@ -211,22 +211,26 @@ pub struct ProviderSummary {
     pub key_hint: Option<String>,
 }
 
-/// One model of a provider and what the catalog said it is for. Only `chat` models can serve
-/// a role or answer in a chat.
+/// One model a provider lists: what the catalog said it is for and, when it prices the model,
+/// what a million input and output tokens cost.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderModel {
     pub id: String,
-    /// `chat`, `embedding`, `image`, `video`, `speech`, `transcription` or `other`.
+    /// `chat`, `embedding`, `image`, `video`, `speech`, `transcription` or `other`. A role takes
+    /// only what it can do: chat, embeddings or transcription.
     pub kind: String,
+    pub input: Option<f64>,
+    pub output: Option<f64>,
 }
 
 /// One model role of the installation: the provider, the model and the thinking effort.
-/// `main` is what pi talks to; `cheap` is what one-shot calls use.
+/// `main` is what pi talks to; `cheap` is what one-shot calls use; `embedding` turns text into
+/// vectors; `transcription` turns voice into text.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelRoleSummary {
-    /// `main` or `cheap`.
+    /// `main`, `cheap`, `embedding` or `transcription`.
     pub role: String,
     /// `None` while the role is not configured.
     pub provider_slug: Option<String>,

@@ -1,12 +1,13 @@
 //! A role is a provider + model pair with a thinking effort: `main` is what pi talks to,
-//! `cheap` is what one-shot calls use. Roles belong to the installation, not to a provider.
+//! `cheap` is what one-shot calls use, `embedding` turns text into vectors and `transcription`
+//! turns voice into text. Roles belong to the installation, not to a provider.
 
 use sea_orm::entity::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
 #[sea_orm(table_name = "model_role")]
 pub struct Model {
-    /// `main` or `cheap`; more roles later.
+    /// `main`, `cheap`, `embedding` or `transcription`; more roles later.
     #[sea_orm(primary_key, auto_increment = false)]
     pub role: String,
     pub provider_slug: String,

@@ -428,7 +428,8 @@ pub async fn set_model_role(
     .await
 }
 
-/// The models the provider itself lists for this key, with what each one is for.
+/// The models the provider itself lists for this key: what each one is for and, when the
+/// provider prices it, the price.
 pub async fn list_provider_models(query: &ProviderModels) -> Result<Vec<ProviderModel>, String> {
     post_json("/api/providers/models", query).await
 }

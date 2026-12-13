@@ -160,24 +160,32 @@ managed in the panel under *AI capabilities → Providers*. Every connected prov
 chosen for it reaches pi; the provider list has no "in use" flag.
 
 **Model roles** are chosen separately, below the providers: `main` (the default model that answers
-in a chat) and `cheap` (the model behind one-shot calls: titles, extraction, classification). A role
-is a provider, one of its models and a thinking effort (`off`, `low`, `medium`, `high`, `max`). pi
-starts a container with `--provider`, `--model` and `--thinking` from the `main` role; plugins ask
-for the `cheap` role through the `Model` capability and the service sends its effort as
-`reasoning_effort`. A missing `cheap` role falls back to `main`. A fresh installation has no
-providers, and a chat answers `503` until an administrator adds one and chooses a default model.
+in a chat), `cheap` (the model behind one-shot calls: titles, extraction, classification),
+`embedding` (the model that turns text into vectors for memory and search) and `transcription` (the
+model that turns voice messages into text). Nothing calls the last two yet. A role is a provider,
+one of its models and a thinking effort (`off`, `low`, `medium`, `high`, `max`). pi starts a
+container with `--provider`, `--model` and `--thinking` from the `main` role; plugins ask for the
+`cheap` role through the `Model` capability and the service sends its effort as `reasoning_effort`.
+A missing `cheap` role falls back to `main`. A fresh installation has no providers, and a chat
+answers `503` until an administrator adds one and chooses a default model.
 
 The models are the provider's own, not a catalog in the panel. The list is asked for as soon as
 there is a key: pasting one, pressing Enter in the field or leaving it sends
 `POST /api/providers/models`, and opening a saved provider sends the same request with its stored
-key. The service reads the list from the provider (`/models` for the OpenAI-compatible kinds,
-`/v1/models` for Anthropic, `/v1beta/models` for Google). A host that refuses the key or does not
-list its models says so in the editor, and the models can still be typed by hand for a `custom`
-provider. Saving a provider also saves what its catalog says about the chosen models — reasoning,
-vision, context window, output limit and prices — and `models.json` is assembled from those rows,
-never from a catalog baked into the service. The catalog says what a model is for as well: chat,
-embeddings, image, video, speech or transcription. Only chat models can serve a role; the rest are
-labelled in the panel and stay out of the role pickers.
+key. Every model the provider lists is offered, whatever it does: a chat model, an embedding one or
+an image one. The service reads the list from the provider (`/models` for the OpenAI-compatible
+kinds, `/v1/models` for Anthropic, `/v1beta/models` for Google). A host that refuses the key or does
+not list its models says so in the editor, and the models can still be typed by hand for a `custom`
+provider. The editor labels each model with what the provider's catalog says it does (`text`,
+`text2image`, `embedding`, `speech`, `transcription`, `video`, `rerank`) and reads it from the id
+when the catalog lists only ids. When the provider also lists a price — OpenRouter does, per token
+under `pricing` — the editor shows input and output per million tokens (`$0.2 / $2.5`); a provider
+that says nothing gets its models listed without a price. Saving a provider also saves what its
+catalog says about the chosen models — reasoning, vision, context window, output limit, price and
+type — and `models.json` is assembled from those rows, never from a catalog baked into the service.
+A role takes only what it can do: the chat roles take chat models, the embedding role embedding
+ones, the transcription role voice models; the rest are shown with their label and disabled in the
+role pickers.
 
 `kind` is either a provider pi knows itself — `openai`, `anthropic`, `google`, `mistral`,
 `openrouter`, `deepseek` — or `deepinfra` / `custom`, which the service describes for pi in

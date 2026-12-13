@@ -243,6 +243,24 @@ pub struct RoleChoice {
     effort: String,
 }
 
+/// What a model has to be to serve a role: a chat role cannot take an embedding model and an
+/// embedding role cannot take a chat one.
+fn role_kind(role: &str) -> ModelKind {
+    match role {
+        repo::EMBEDDING_ROLE => ModelKind::Embedding,
+        repo::TRANSCRIPTION_ROLE => ModelKind::Transcription,
+        _ => ModelKind::Chat,
+    }
+}
+
+/// The roles the installation configures, in the order the panel shows them.
+const ROLES: [&str; 4] = [
+    repo::MAIN_ROLE,
+    repo::CHEAP_ROLE,
+    repo::EMBEDDING_ROLE,
+    repo::TRANSCRIPTION_ROLE,
+];
+
 /// `GET /api/providers/roles`: the installation's model roles, configured or not.
 pub async fn roles(
     State(state): State<AppState>,
@@ -261,9 +279,9 @@ pub async fn set_role(
     Json(choice): Json<RoleChoice>,
 ) -> Result<Json<Vec<ModelRoleSummary>>, ApiError> {
     access::admin(&state, &headers).await?;
-    if role != repo::MAIN_ROLE && role != repo::CHEAP_ROLE {
+    if !ROLES.contains(&role.as_str()) {
         return Err(ApiError::bad_request(format!(
-            "unknown role `{role}`: main or cheap"
+            "unknown role `{role}`: main, cheap, embedding or transcription"
         )));
     }
     let provider_slug = choice.provider_slug.trim().to_owned();
@@ -289,10 +307,12 @@ pub async fn set_role(
             "the provider does not offer this model",
         ));
     };
-    if ModelKind::from(chosen.model_type.as_str()) != ModelKind::Chat {
+    let required = role_kind(&role);
+    if ModelKind::from(chosen.model_type.as_str()) != required {
         return Err(ApiError::bad_request(format!(
-            "`{model}` is a {} model and cannot answer in a chat",
-            chosen.model_type
+            "`{model}` is a {} model: the {role} role needs a {} model",
+            chosen.model_type,
+            required.as_str()
         )));
     }
     repo::set_model_role(&state.db, &role, &provider.slug, &model, &effort)
@@ -389,6 +409,8 @@ fn described(models: &[CatalogModel]) -> Vec<ProviderModel> {
         .map(|model| ProviderModel {
             id: model.id.clone(),
             kind: model.kind.as_str().to_owned(),
+            input: model.cost.as_ref().map(|cost| cost.input),
+            output: model.cost.as_ref().map(|cost| cost.output),
         })
         .collect()
 }
@@ -400,6 +422,8 @@ fn stored(models: &[ai_provider_model::Model]) -> Vec<ProviderModel> {
         .map(|model| ProviderModel {
             id: model.model_id.clone(),
             kind: model.model_type.clone(),
+            input: model.cost_input,
+            output: model.cost_output,
         })
         .collect()
 }
@@ -581,10 +605,10 @@ async fn view(state: &AppState) -> Result<Vec<ProviderSummary>, ApiError> {
         .collect())
 }
 
-/// The two roles the installation knows, configured or not.
+/// The roles the installation knows, configured or not.
 async fn role_view(state: &AppState) -> Result<Vec<ModelRoleSummary>, ApiError> {
-    let mut view = Vec::with_capacity(2);
-    for role in [repo::MAIN_ROLE, repo::CHEAP_ROLE] {
+    let mut view = Vec::with_capacity(ROLES.len());
+    for role in ROLES {
         let chosen = repo::model_role(&state.db, role)
             .await
             .map_err(ApiError::db)?;

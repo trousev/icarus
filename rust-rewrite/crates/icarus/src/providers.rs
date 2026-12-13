@@ -279,6 +279,7 @@ pub fn catalog(body: &str) -> Vec<CatalogModel> {
         .collect();
     let mut seen = std::collections::HashSet::new();
     models.retain(|model| seen.insert(model.id.clone()));
+    models.truncate(MODEL_LIMIT);
     models
 }
 
@@ -448,19 +449,45 @@ fn number(details: &serde_json::Value, field: &str) -> Option<u32> {
 /// Prices in USD per million tokens, the unit pi counts in. DeepInfra has no cache-write
 /// price: a write is billed as plain input.
 fn cost(pricing: &serde_json::Value) -> Option<ModelCost> {
-    let input = pricing.get("input_tokens")?.as_f64()?;
+    // DeepInfra prices a million tokens by operation.
+    if let Some(input) = pricing
+        .get("input_tokens")
+        .and_then(serde_json::Value::as_f64)
+    {
+        return Some(ModelCost {
+            input,
+            output: pricing
+                .get("output_tokens")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(input),
+            cache_read: pricing
+                .get("cache_read_tokens")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(input),
+            cache_write: input,
+        });
+    }
+    // OpenRouter prices a single token under `prompt` and `completion`.
+    let input = per_million(pricing.get("prompt")?)?;
+    let output = pricing
+        .get("completion")
+        .and_then(per_million)
+        .unwrap_or(input);
     Some(ModelCost {
         input,
-        output: pricing
-            .get("output_tokens")
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(input),
-        cache_read: pricing
-            .get("cache_read_tokens")
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(input),
+        output,
+        cache_read: input,
         cache_write: input,
     })
+}
+
+/// A per-token price as USD per million tokens, the unit pi counts in.
+fn per_million(value: &serde_json::Value) -> Option<f64> {
+    let per_token = match value {
+        serde_json::Value::String(text) => text.parse().ok()?,
+        value => value.as_f64()?,
+    };
+    (per_token >= 0.0).then_some(per_token * 1_000_000.0)
 }
 
 #[cfg(test)]
@@ -639,6 +666,23 @@ mod tests {
                 "embedding"
             ]
         );
+    }
+
+    #[test]
+    fn a_price_is_in_usd_per_million_tokens() {
+        let body = r#"{"data":[
+            {"id":"priced","pricing":{"prompt":"0.0000002","completion":"0.0000025"}},
+            {"id":"free","pricing":{"prompt":"0","completion":"0"}},
+            {"id":"unpriced"}
+        ]}"#;
+        let parsed = catalog(body);
+        let priced = parsed[0].cost.as_ref().unwrap();
+        assert!((priced.input - 0.2).abs() < 1e-9);
+        assert!((priced.output - 2.5).abs() < 1e-9);
+        let free = parsed[1].cost.as_ref().unwrap();
+        assert_eq!(free.input, 0.0);
+        assert_eq!(free.output, 0.0);
+        assert!(parsed[2].cost.is_none());
     }
 
     #[test]
