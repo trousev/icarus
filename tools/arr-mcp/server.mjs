@@ -1003,7 +1003,8 @@ async function serveHttp(port, host) {
       try {
         raw = await readRequestBody(req);
       } catch (caught) {
-        sendJson(413, { error: String(caught?.message ?? caught) });
+        log(`HTTP body read error: ${String(caught?.stack ?? caught)}`);
+        sendJson(413, { error: 'слишком большой или некорректный запрос' });
         return;
       }
       let message;
