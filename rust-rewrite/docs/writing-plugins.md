@@ -472,6 +472,13 @@ The full example suite (`crates/icarus/tests/plugins.rs`) shows a plugin being v
 prompted, called, switched, configured and paged. `tests/pi_bridge.rs` is the one that needs Docker:
 a real `icarus-pi:<version>` container, the stock bridge, and a mock model calling a tool.
 
+### Evals
+
+Tests prove the wiring; they do not prove the AI does the right thing. Every plugin also gets a
+labelled dataset in `evals/<id>/dataset.json` (10–20 conversations) and a green
+`./script/evals --plugin <id>`. The protocol, the dataset format and the judge are in
+[`evals.md`](evals.md); the clock's dataset is the reference.
+
 ## Checklist
 
 - [ ] `Manifest` with a lowercase `id`, a one-sentence `description`, `abi: ABI`, every capability you use.
@@ -484,6 +491,7 @@ a real `icarus-pi:<version>` container, the stock bridge, and a mock model calli
 - [ ] `min_access` on tools and pages, and `require_page` in the route.
 - [ ] New English strings translated in `locales/ru.json`; `./script/lint` is clean.
 - [ ] A test that switches the plugin on, calls it, and checks the effect.
+- [ ] A labelled dataset in `evals/<id>/` and a green `./script/evals --plugin <id>`.
 
 ## Where to look
 

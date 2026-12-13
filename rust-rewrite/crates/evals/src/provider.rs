@@ -1,0 +1,136 @@
+//! The model on the other side of the eval: an OpenAI-compatible host, DeepInfra by default.
+
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use reqwest::Client;
+use serde_json::{Value, json};
+
+const DEFAULT_BASE_URL: &str = "https://api.deepinfra.com/v1/openai";
+const DEFAULT_MODEL: &str = "deepseek-ai/DeepSeek-V4.1-Flash";
+
+#[derive(Clone, Copy)]
+pub enum Role {
+    Subject,
+    Judge,
+}
+
+pub struct Model {
+    http: Client,
+    base_url: String,
+    key: String,
+    name: String,
+    temperature: f64,
+    max_tokens: u32,
+}
+
+impl Model {
+    pub fn from_env(role: Role) -> anyhow::Result<Self> {
+        let key = std::env::var("ICARUS_EVAL_API_KEY")
+            .or_else(|_| std::env::var("DEEPINFRA_API_KEY"))
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "no DeepInfra key: put DEEPINFRA_API_KEY into .env (the script reads the \
+                     checkout's .env, then the main checkout's) or set ICARUS_EVAL_API_KEY"
+                )
+            })?;
+        if key.trim().is_empty() {
+            bail!("DEEPINFRA_API_KEY is empty");
+        }
+        let base_url =
+            std::env::var("ICARUS_EVAL_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.to_owned());
+        let subject =
+            std::env::var("ICARUS_EVAL_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_owned());
+        let name = match role {
+            Role::Subject => subject,
+            Role::Judge => std::env::var("ICARUS_EVAL_JUDGE_MODEL").unwrap_or(subject),
+        };
+        let temperature = std::env::var("ICARUS_EVAL_TEMPERATURE")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0.0);
+        let max_tokens = std::env::var("ICARUS_EVAL_MAX_TOKENS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(1024);
+        let http = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(120))
+            .build()
+            .context("building the HTTP client")?;
+        Ok(Self {
+            http,
+            base_url,
+            key,
+            name,
+            temperature,
+            max_tokens,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// One completion. Returns the message object: `content` and `tool_calls` when they exist.
+    pub async fn chat(&self, messages: &[Value], tools: &[Value]) -> anyhow::Result<Value> {
+        let mut body = json!({
+            "model": self.name,
+            "messages": messages,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+        });
+        if !tools.is_empty() {
+            body["tools"] = json!(tools);
+            body["tool_choice"] = json!("auto");
+        }
+        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+
+        let mut last_error = None;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_secs(attempt)).await;
+            }
+            let response = match self
+                .http
+                .post(&url)
+                .bearer_auth(&self.key)
+                .json(&body)
+                .send()
+                .await
+            {
+                Ok(response) => response,
+                Err(error) => {
+                    last_error = Some(anyhow::anyhow!("calling {url}: {error}"));
+                    continue;
+                }
+            };
+            let status = response.status();
+            let raw = response.text().await.unwrap_or_default();
+            if status.is_success() {
+                let payload: Value =
+                    serde_json::from_str(&raw).context("parsing the provider's answer")?;
+                let message = payload["choices"][0]["message"].clone();
+                if message.is_null() {
+                    bail!(
+                        "the provider answered without a message: {}",
+                        raw.chars().take(400).collect::<String>()
+                    );
+                }
+                return Ok(message);
+            }
+            if matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504) {
+                last_error = Some(anyhow::anyhow!(
+                    "the provider answered {status}: {}",
+                    raw.chars().take(300).collect::<String>()
+                ));
+                continue;
+            }
+            bail!(
+                "the provider answered {status}: {}",
+                raw.chars().take(400).collect::<String>()
+            );
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("the provider did not answer")))
+    }
+}

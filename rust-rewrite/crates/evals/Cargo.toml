@@ -1,0 +1,23 @@
+[package]
+name = "icarus-evals"
+description = "Non-deterministic end-to-end checks of plugin behaviour: dataset, runner, judge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "evals"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+icarus-plugin-api = { path = "../icarus-plugin-api" }
+icarus-pluginset = { path = "../pluginset" }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+sea-orm = { version = "2.0.4", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "process", "time"] }
+uuid = "1"

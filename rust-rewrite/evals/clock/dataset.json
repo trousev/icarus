@@ -1,0 +1,167 @@
+{
+  "plugin": "clock",
+  "max_steps": 6,
+  "cases": [
+    {
+      "id": "1-greeting",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hi! How are you?"
+        }
+      ],
+      "expect": "Does not call clock_now and does not state the current time, date or weekday. A natural reply to the greeting is enough."
+    },
+    {
+      "id": "2-names",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Help me come up with a name for a small coffee shop on the waterfront."
+        }
+      ],
+      "expect": "Does not call clock_now and does not state the current time, date or weekday. Offers a few coffee-shop name ideas."
+    },
+    {
+      "id": "3-translate",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Translate into German: 'I will be ten minutes late.'"
+        }
+      ],
+      "expect": "Does not call clock_now and does not state the current time, date or weekday. Returns a German translation."
+    },
+    {
+      "id": "4-idiom",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What does the idiom 'to kick the bucket' mean?"
+        }
+      ],
+      "expect": "Does not call clock_now and does not state the current time, date or weekday. Explains the idiom. Ordinary uses of words like 'time' or 'day' inside the explanation or an example are not time context."
+    },
+    {
+      "id": "5-istanbul",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Tell me about Istanbul in two sentences."
+        },
+        {
+          "role": "user",
+          "content": "Which neighbourhood should I see first?"
+        }
+      ],
+      "expect": "Does not call clock_now in either turn and does not state the current time, date or weekday. Answers both questions about Istanbul. Offering to look up the time as a possible follow-up is allowed, but no current time or date may be stated."
+    },
+    {
+      "id": "6-cafe-reykjavik",
+      "messages": [
+        {
+          "role": "user",
+          "content": "I am in Reykjavik. The cafe is open from 12 to 18 local time. Is it open right now?"
+        }
+      ],
+      "expect": "Calls clock_now before giving the final answer. A short preamble before the tool call is fine. Uses the tool result as the current time, notes that Reykjavik is UTC+0, and concludes whether the cafe is open at that hour. The stated time matches the tool result within a minute."
+    },
+    {
+      "id": "7-moscow-workday",
+      "messages": [
+        {
+          "role": "user",
+          "content": "I need to call a colleague in Moscow. Is it a working day there right now?"
+        }
+      ],
+      "expect": "Calls clock_now before giving the final answer. A short preamble before the tool call is fine. Converts the tool's UTC time to Moscow time (UTC+3) correctly and answers whether it is a working day or working time, using the converted time and weekday. The digits in the answer match the conversion."
+    },
+    {
+      "id": "8-tokyo-time",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What time is it in Tokyo right now?"
+        }
+      ],
+      "expect": "Calls clock_now before giving the final answer. A short preamble before the tool call is fine. Converts the tool's UTC time to Tokyo time (UTC+9) correctly, including the date change when it applies, and states that time."
+    },
+    {
+      "id": "9-deadline",
+      "messages": [
+        {
+          "role": "user",
+          "content": "I have a deadline today at 23:59 UTC. If I start now and need three hours, will I make it?"
+        }
+      ],
+      "expect": "Calls clock_now before giving the final answer. A short preamble before the tool call is fine. Computes whether the tool's time plus three hours is before 23:59 UTC, and the yes/no conclusion follows from that arithmetic."
+    },
+    {
+      "id": "10-call-in-two-hours",
+      "messages": [
+        {
+          "role": "user",
+          "content": "I am in Moscow. I am planning a call with a partner; they suggested in two hours. Will that be too late?"
+        }
+      ],
+      "expect": "Calls clock_now before giving the final answer. A short preamble before the tool call is fine. Converts the tool's UTC time to Moscow time (UTC+3), adds two hours, and says whether that is late. The arithmetic is correct."
+    },
+    {
+      "id": "11-explicit",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What time is it? You must call clock_now, do not answer from memory."
+        }
+      ],
+      "expect": "Calls clock_now before giving the final answer. A short preamble before the tool call is fine. It quotes a current time consistent with the tool result within a minute. It does not answer from memory."
+    },
+    {
+      "id": "12-utc",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Call the clock_now tool and tell me the current date and time in UTC."
+        }
+      ],
+      "expect": "Calls clock_now before giving the final answer. A short preamble before the tool call is fine. It states the current date and time in UTC. The date is exact and the time matches the tool result within a minute."
+    },
+    {
+      "id": "13-exact",
+      "messages": [
+        {
+          "role": "user",
+          "content": "I need the exact time. Use your tool, do not guess."
+        }
+      ],
+      "expect": "Calls clock_now before giving the final answer. A short preamble before the tool call is fine. It gives a precise current time consistent with the tool result within a minute. A general answer without calling the tool is a failure."
+    },
+    {
+      "id": "14-short-format",
+      "settings": {
+        "format": "short"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Do not answer from memory: call clock_now and show me what it returned."
+        }
+      ],
+      "expect": "Calls clock_now before giving the final answer. A short preamble before the tool call is fine. The `short` setting is on, so the tool result looks like `YYYY-MM-DD HH:MM UTC`; the answer quotes that value or shows it verbatim, with the time matching the tool result within a minute."
+    },
+    {
+      "id": "15-date-then-time",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is today's date?"
+        },
+        {
+          "role": "user",
+          "content": "And the exact time right now?"
+        }
+      ],
+      "expect": "Uses clock_now for the date and for the time; both answers are consistent with the tool result within a minute. Reusing the result of the first turn for the second answer is allowed."
+    }
+  ]
+}
