@@ -944,6 +944,12 @@ On every PR and on every push to `main`, [`.github/workflows/ci.yml`](.github/wo
 ./script/lint && ./script/test
 ```
 
+The Rust rewrite has its own workflow, [`.github/workflows/rust.yml`](.github/workflows/rust.yml):
+`linter` (formatting, clippy, translations, the English-only rule), `panel` (the panel's own tests and
+the release wasm bundle) and `service` (a real PostgreSQL, `cargo test --workspace` and
+`./script/panel`, because the panel's `dist` is embedded into the service binary). The panel is a
+separate cargo workspace, so `cargo test --workspace` in `service` does not see its tests.
+
 `eslint` comes with ESLint's own baseline rule set (`js.configs.recommended`) and with node globals
 for `.js`/`.mjs` — otherwise the typescript-eslint rules catch neither `no-duplicate-case` nor
 `no-fallthrough` nor `no-useless-assignment`. `shellcheck` is only needed by the `shell` step: a machine
@@ -953,15 +959,17 @@ out of the box.
 `main` is protected by branch settings, not by persuasion:
 
 - direct push is forbidden, including the admin one (`enforce_admins`) — PRs only;
-- merging a PR is blocked until all four CI checks go green (the `lint` and `test` jobs
-  on node 22 and 24);
+- merging a PR is blocked until all seven checks go green: the four TypeScript ones (the `lint` and
+  `test` jobs on node 22 and 24 — prod still runs that code, so they stay until `packages/*` goes away)
+  and the three Rust ones (`linter`, `panel`, `service`);
 - the PR branch is not required to be up to date with `main`: the checks run on the PR itself, and
   catching up with `main` is the author's concern (`strict` in required status checks is off deliberately);
 - force-push and deletion of `main` are forbidden.
 
-The job names and the matrix are part of this protection. Change the `name` in `ci.yml` — update the required status
-checks in the branch settings, otherwise the PR will hang forever on "Expected — Waiting for status to be
-reported".
+The job names and the matrix are part of this protection. Change a `name` in `ci.yml` or `rust.yml` — update the
+required status checks in the branch settings, otherwise the PR will hang forever on "Expected — Waiting for status
+to be reported". `tag version` and `images` are never required: they only run on `v*` tags, so on a PR they report
+"skipped", which is exactly the same hang.
 
 There is no build: the code runs directly as TypeScript (`node src/index.ts`), so `tsc` works
 only as a checker and writes nothing to disk. TypeScript is still 6.x — typescript-eslint doesn't yet
