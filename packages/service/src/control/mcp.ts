@@ -85,7 +85,7 @@ function fail(res: ServerResponse, error: unknown): void {
     return;
   }
   log.warn('MCP: запрос панели не вышел', { error: redact(String(error)) });
-  json(res, 500, errorBody(error instanceof Error ? error.message : String(error), 'server_error'));
+  json(res, 500, errorBody('внутренняя ошибка сервера', 'server_error'));
 }
 
 async function bodyOf(req: IncomingMessage): Promise<Record<string, unknown>> {
