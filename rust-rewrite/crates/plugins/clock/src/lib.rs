@@ -33,7 +33,7 @@ impl Plugin for Clock {
     fn extensions(&self) -> Vec<Extension> {
         vec![Extension::new("clock.ts", CLOCK_TS).tools(&[(
             "clock_now",
-            "The current date and time in the person's preferred format",
+            "The exact current date and time; call it when the current time or date matters for the answer",
         )])]
     }
 }

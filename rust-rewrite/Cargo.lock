@@ -1419,6 +1419,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "icarus-evals"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "icarus-plugin-api",
+ "icarus-pluginset",
+ "reqwest 0.13.5",
+ "sea-orm",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "icarus-plugin-api"
 version = "0.1.0"
 dependencies = [

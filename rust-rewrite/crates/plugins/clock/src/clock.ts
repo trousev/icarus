@@ -16,7 +16,7 @@ export default function (pi: any) {
   pi.registerTool({
     name: "clock_now",
     label: "Clock",
-    description: "The current date and time in the user's preferred format",
+    description: "The exact current date and time; call it when the current time or date matters for the answer",
     parameters: { type: "object", properties: {}, additionalProperties: false },
     async execute() {
       const now = new Date();

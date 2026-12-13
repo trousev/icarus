@@ -1,0 +1,240 @@
+//! One case: the conversation, the model loop and the tool calls, recorded step by step.
+
+use icarus_plugin_api::Settings;
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::{dataset::Case, provider::Model, surface::Surface};
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CallView {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Step {
+    pub role: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<CallView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_error: bool,
+}
+
+impl Step {
+    fn user(content: &str) -> Self {
+        Self {
+            role: "user".to_owned(),
+            content: content.to_owned(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+            is_error: false,
+        }
+    }
+
+    fn assistant(content: &str, tool_calls: Vec<CallView>) -> Self {
+        Self {
+            role: "assistant".to_owned(),
+            content: content.to_owned(),
+            tool_calls,
+            tool_call_id: None,
+            tool_name: None,
+            is_error: false,
+        }
+    }
+
+    fn tool(name: &str, call_id: &str, content: String, is_error: bool) -> Self {
+        Self {
+            role: "tool".to_owned(),
+            content,
+            tool_calls: Vec::new(),
+            tool_call_id: Some(call_id.to_owned()),
+            tool_name: Some(name.to_owned()),
+            is_error,
+        }
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Debug, Serialize)]
+pub struct CaseRun {
+    pub system: String,
+    pub steps: Vec<Step>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+pub async fn run(
+    surface: &Surface,
+    model: &Model,
+    case: &Case,
+    system: &str,
+    settings: &Settings,
+    max_steps: usize,
+) -> CaseRun {
+    let tools = surface.openai_tools();
+    let mut steps = Vec::new();
+    let mut messages = vec![json!({"role": "system", "content": system})];
+    let mut error = None;
+
+    'conversation: for message in &case.messages {
+        if message.role == "assistant" {
+            steps.push(Step::assistant(&message.content, Vec::new()));
+            messages.push(json!({"role": "assistant", "content": message.content}));
+            continue;
+        }
+
+        steps.push(Step::user(&message.content));
+        messages.push(json!({"role": "user", "content": message.content}));
+
+        let mut finished = false;
+        for _ in 0..max_steps {
+            let answer = match model.chat(&messages, &tools).await {
+                Ok(answer) => answer,
+                Err(error) => {
+                    return CaseRun {
+                        system: system.to_owned(),
+                        steps,
+                        error: Some(format!("{error:#}")),
+                    };
+                }
+            };
+            let content = answer["content"].as_str().unwrap_or_default().to_owned();
+            let calls = calls_of(&answer);
+            if calls.is_empty() {
+                steps.push(Step::assistant(&content, Vec::new()));
+                messages.push(json!({"role": "assistant", "content": content}));
+                finished = true;
+                break;
+            }
+
+            steps.push(Step::assistant(&content, calls.clone()));
+            messages.push(assistant_message(&content, &calls));
+            for call in &calls {
+                let (text, is_error) = match surface
+                    .call_tool(&call.name, &call.arguments, settings)
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(error) => (format!("{error:#}"), true),
+                };
+                steps.push(Step::tool(&call.name, &call.id, text.clone(), is_error));
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": text,
+                }));
+            }
+        }
+        if !finished {
+            error = Some(format!(
+                "the model did not finish the case after {max_steps} turns"
+            ));
+            break 'conversation;
+        }
+    }
+
+    CaseRun {
+        system: system.to_owned(),
+        steps,
+        error,
+    }
+}
+
+fn calls_of(message: &Value) -> Vec<CallView> {
+    message["tool_calls"]
+        .as_array()
+        .map(|calls| {
+            calls
+                .iter()
+                .enumerate()
+                .filter_map(|(index, call)| {
+                    let name = call["function"]["name"].as_str()?.to_owned();
+                    let id = call["id"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("call_{index}"));
+                    let arguments = match &call["function"]["arguments"] {
+                        Value::String(text) => text.clone(),
+                        Value::Null => "{}".to_owned(),
+                        other => other.to_string(),
+                    };
+                    Some(CallView {
+                        id,
+                        name,
+                        arguments,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn assistant_message(content: &str, calls: &[CallView]) -> Value {
+    json!({
+        "role": "assistant",
+        "content": content,
+        "tool_calls": calls
+            .iter()
+            .map(|call| json!({
+                "id": call.id,
+                "type": "function",
+                "function": {"name": call.name, "arguments": call.arguments},
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// The transcript as the judge reads it: the prompt, then every message and tool call.
+pub fn render(run: &CaseRun) -> String {
+    let mut lines = vec![
+        "[system prompt]".to_owned(),
+        run.system.trim().to_owned(),
+        String::new(),
+    ];
+    for step in &run.steps {
+        match step.role.as_str() {
+            "user" => {
+                lines.push("[user]".to_owned());
+                lines.push(step.content.clone());
+            }
+            "assistant" => {
+                lines.push("[assistant]".to_owned());
+                lines.push(step.content.clone());
+                for call in &step.tool_calls {
+                    lines.push(format!("[tool call] {}({})", call.name, call.arguments));
+                }
+            }
+            "tool" => {
+                lines.push(format!(
+                    "[tool result{}{}]",
+                    step.tool_name
+                        .as_deref()
+                        .map(|name| format!(" {name}"))
+                        .unwrap_or_default(),
+                    if step.is_error { ", error" } else { "" },
+                ));
+                lines.push(step.content.clone());
+            }
+            other => {
+                lines.push(format!("[{other}]"));
+                lines.push(step.content.clone());
+            }
+        }
+        lines.push(String::new());
+    }
+    if let Some(error) = &run.error {
+        lines.push(format!("[harness error] {error}"));
+    }
+    lines.join("\n").trim_end().to_owned()
+}

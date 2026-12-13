@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/icarus-core", "crates/icarus-plugin-api", "crates/icarus-plugin-host", "crates/plugins/clock", "crates/plugins/titles", "crates/plugins/memory", "crates/plugins/recall", "crates/plugins/personas", "crates/plugins/websearch", "crates/pluginset", "crates/icarus"]
+members = ["crates/icarus-core", "crates/icarus-plugin-api", "crates/icarus-plugin-host", "crates/evals", "crates/plugins/clock", "crates/plugins/titles", "crates/plugins/memory", "crates/plugins/recall", "crates/plugins/personas", "crates/plugins/websearch", "crates/pluginset", "crates/icarus"]
 
 [workspace.package]
 version = "0.1.0"

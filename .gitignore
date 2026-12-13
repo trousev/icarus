@@ -34,3 +34,6 @@ config.yaml
 /rust-rewrite/target/
 /rust-rewrite/crates/panel/dist/
 /rust-rewrite/crates/panel/target/
+
+# eval transcripts: generated, contain model answers, not committed
+/rust-rewrite/evals/*/results/

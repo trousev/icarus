@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Evals: non-deterministic end-to-end checks of a plugin's AI behaviour.
+#
+#   ./script/evals --plugin clock
+#   ./script/evals --plugin clock --case 6-cafe-reykjavik --verbose
+#
+# Not CI: a real model answers, a judge scores it, and every run costs money. The local agent
+# runs this while developing a plugin; docs/evals.md is the protocol.
+#
+# Keys come from .env. The order is: rust-rewrite/.env, the checkout root .env, then the main
+# checkout's .env (a git worktree shares nothing but its parent's file) — and an already exported
+# variable always wins. ICARUS_ENV_FILE names one file explicitly, first in line.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
+die() { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
+
+load_env() {
+  local file="$1" line key value
+  [ -f "$file" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    case "$line" in '' | \#*) continue ;; esac
+    case "$line" in export\ *) line="${line#export }" ;; esac
+    case "$line" in *=*) ;; *) continue ;; esac
+    key="${line%%=*}"
+    value="${line#*=}"
+    case "$key" in '' | *[!A-Za-z0-9_]*) continue ;; esac
+    [ -z "${!key+x}" ] || continue
+    case "$value" in
+    \"*\") value="${value#\"}"; value="${value%\"}" ;;
+    \'*\') value="${value#\'}"; value="${value%\'}" ;;
+    esac
+    export "$key=$value"
+  done <"$file"
+}
+
+[ -n "${ICARUS_ENV_FILE:-}" ] && load_env "$ICARUS_ENV_FILE"
+load_env "$ROOT/.env"
+load_env "$ROOT/../.env"
+COMMON="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+if [ -n "$COMMON" ]; then
+  MAIN="$(dirname "$COMMON")"
+  [ "$MAIN" = "$(cd "$ROOT/.." && pwd)" ] || load_env "$MAIN/.env"
+fi
+
+# Listing labels and --help need neither a key nor node; a run needs both.
+LIST_ONLY=0
+for arg in "$@"; do
+  case "$arg" in --list | --help | -h) LIST_ONLY=1 ;; esac
+done
+if [ "$LIST_ONLY" = 0 ]; then
+  if [ -z "${DEEPINFRA_API_KEY:-}" ] && [ -z "${ICARUS_EVAL_API_KEY:-}" ]; then
+    die "no DEEPINFRA_API_KEY: put it into rust-rewrite/.env, the checkout root .env, or the main checkout's .env"
+  fi
+  command -v node >/dev/null 2>&1 || die 'node not found: pi extensions need node >= 22.19'
+fi
+
+say "evals"
+exec "$ROOT/script/limit" cargo run --quiet -p icarus-evals --bin evals -- "$@"

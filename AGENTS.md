@@ -41,6 +41,9 @@ providers and the panel shell.
 
 - Writing one: `rust-rewrite/docs/writing-plugins.md` — crate skeleton, capabilities, each API,
   pages, pi extensions, testing, checklist.
+- **No plugin without evals**: `rust-rewrite/docs/evals.md` — a labelled dataset in
+  `rust-rewrite/evals/<id>/` (10–20 conversations) and a green
+  `./script/evals --plugin <id>`. Evals are local, not CI; a plugin is not ready until they pass.
 - The design and its decisions (D1–D17): `rust-rewrite/docs/plugins.md`.
 - The examples: `rust-rewrite/crates/plugins/*` (clock, titles, personas, websearch, memory, recall).
 
