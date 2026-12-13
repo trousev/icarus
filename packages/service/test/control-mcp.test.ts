@@ -439,7 +439,7 @@ test('the MCP page opens and renders the add button', async () => {
     assert.match(html, /mcp-list/);
     // The client script is ordinary JS, but a broken quote in it silently takes down the whole
     // page: the browser will show an empty list, and the test would not see it.
-    const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((match) => match[1]);
+    const scripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\b[^>]*>/gi)].map((match) => match[1]);
     assert.ok(scripts.length >= 2);
     assert.doesNotThrow(() => new Function(scripts[scripts.length - 1] ?? ''), 'скрипт MCP компилируется');
   });
