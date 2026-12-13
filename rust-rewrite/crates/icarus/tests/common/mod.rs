@@ -176,7 +176,6 @@ impl Fixture {
             uid: 1000,
             gid: 1000,
             pi_image: "icarus-pi:test".to_owned(),
-            pi_thinking: "off".to_owned(),
             pi_orphans_own: false,
             api_key: None,
             panel_user_header: "Remote-User".to_owned(),
@@ -233,7 +232,7 @@ impl Fixture {
         }
     }
 
-    /// Add a provider with a test key and make it the one pi uses.
+    /// Add a provider with a test key and make its first model the default one.
     pub async fn add_provider(
         &self,
         kind: &str,
@@ -282,8 +281,8 @@ impl Drop for Fixture {
     }
 }
 
-/// A provider with a key in the vault, active after the call. The actor is the local
-/// administrator the test config signs in as.
+/// A provider with a key in the vault, its first model as the default role. The actor is
+/// the local administrator the test config signs in as.
 async fn add_provider(
     db: &DatabaseConnection,
     keys: &Vault,
@@ -313,6 +312,8 @@ async fn add_provider(
     )
     .await
     .unwrap();
-    repo::activate_provider(db, &provider).await.unwrap();
+    repo::set_model_role(db, repo::MAIN_ROLE, &provider.slug, &models[0], "off")
+        .await
+        .unwrap();
     provider
 }

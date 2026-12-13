@@ -151,7 +151,7 @@ was never declared is a bug the plugin author sees immediately.
 | `Prompt(Context)` | stable context: memory core, channel notes | memory, recall |
 | `Prompt(Rules)` | trailing rules: output format, character | personas |
 | `Tools` | tools and their handlers | titles, memory, websearch |
-| `Model` | one-shot completions by role (`main`, `cheap`) | titles, memory |
+| `Model` | one-shot completions by role (`main`, `cheap`) with the role's thinking effort | titles, memory |
 | `Events` | `turn.settled`, `chat.created`, `chat.titled`, `person.created` | titles, memory |
 | `Jobs` | periodic work, single-flight | memory |
 | `Ui` | pages in "AI capabilities", and their routes | personas |
@@ -259,20 +259,21 @@ anything was written: `before_agent_start` returning `{systemPrompt}`, `context`
 ## Model roles (D6)
 
 Plugins that need a short model call (AI titles, memory extraction) do not talk to a provider
-themselves. Providers gain *roles*: `main` is what pi talks to, `cheap` is the model for one-shot
-calls; more roles (a vision one, say) can come later. `model_role(role, provider_slug → ai_provider,
-model)` is the table; `pi.rs` starts containers from the `main` role, falling back to the old
-`ai_provider`/`ai_model` settings for an installation that has not set one. `PUT
-/api/providers/{slug}/roles/{role}` sets a role on the provider+model pair, because a role is a
-property of the pair, not of the provider.
+themselves. The installation has *roles*: `main` is what pi talks to, `cheap` is the model for
+one-shot calls; more roles (a vision one, say) can come later. A role is a provider, one of its
+models and a thinking effort, chosen independently of the provider list, in
+`model_role(role, provider_slug → ai_provider, model, effort)`. `pi.rs` starts containers from the
+`main` role with its provider, model and effort; `GET /api/providers/roles` reads the roles and `PUT
+/api/providers/roles/{role}` sets one (`providerSlug`, `model`, `effort`).
 
 `Model` in the `Call` is then `complete(role, request) -> String` — the plugin asks the engine for a
 one-shot and never sees a provider, a URL or a key (D11), audited like a key read with the plugin as
 the module. Transport: a direct OpenAI-compatible HTTP client for the OpenAI-shaped kinds (openai,
-deepseek, mistral, openrouter, deepinfra, custom). For a dialect the service does not speak
-(anthropic, google) the answer is a clear "the service does not speak the `anthropic` dialect yet"
-error instead of a half-implemented translation. A missing `cheap` role falls back to `main`, so an
-installation that never chose a cheap model still gets titles.
+deepseek, mistral, openrouter, deepinfra, custom); the role's effort is sent as `reasoning_effort`
+unless it is `off`. For a dialect the service does not speak (anthropic, google) the answer is a
+clear "the service does not speak the `anthropic` dialect yet" error instead of a half-implemented
+translation. A missing `cheap` role falls back to `main`, so an installation that never chose a
+cheap model still gets titles.
 
 ## Tools and the bridge (D2)
 
@@ -429,8 +430,8 @@ renamed the chat, and that the tool result came back to the model.
 - `http.rs`: `AppState` gains `plugins: Arc<Host>`; the panel's plugin API, the `/internal` bridge
   router (socket only) and a nested service per plugin page.
 - `migration/m20261212_000010_create_model_role.rs`: the `model_role` table.
-- `repo.rs`: roles (`main`, `cheap`), `model_role`, `user_groups`; `active_provider` starts from
-  the `main` role.
+- `repo.rs`: roles (`main`, `cheap`, with their effort), `model_role`, `user_groups`; the `main`
+  role is what pi starts from.
 - `model_client.rs`: the one-shot client and its audit.
 - `plugin_engine.rs`: the service's implementation of the host's `Engine` and `Objects`.
 - `plugins_api.rs`: `GET/PATCH /api/plugins`, `GET/PUT /api/plugins/{id}/settings`,
@@ -439,7 +440,8 @@ renamed the chat, and that the tool result came back to the model.
   bridge socket mount and token, and `main`-role provider selection.
 - `chat_api.rs`: `turn.settled` after a finished turn.
 - `keys.rs`: `Feature::Plugin(id)` and `Module::Plugin(id)` — a plugin's vault door is its id.
-- `providers_api.rs`: `PUT /api/providers/{slug}/roles/{role}` and roles in the provider summary.
+- `providers_api.rs`: `GET /api/providers/roles` and `PUT /api/providers/roles/{role}`, separate
+  from the provider list.
 - `access.rs`: the signed-in person lookup moved here, so the host's engine can use it too.
 - `icarus-core`: `Access` and `ProviderRole` for both sides.
 - `panel`: the kit crate, the page crates and the `panel-plugins` set, `Route::Plugins` and
@@ -479,7 +481,7 @@ clear error until the translation is worth writing.
 | D3 | A plugin page is a Leptos crate in the panel workspace, rendered through a shared panel kit. |
 | D4 | One PostgreSQL schema per plugin, `plugin_<id>`, with foreign keys into the engine allowed. |
 | D5 | The prompt is snapshotted into `session.json` at start and refreshed per run only when its hash changed. |
-| D6 | Providers gain model roles (`main`, `cheap`); `pi.rs` starts from `main`. |
+| D6 | The installation gains model roles (`main`, `cheap`) with a provider, model and thinking effort; `pi.rs` starts from `main`, plugins ask for `cheap`. |
 | D7 | The soul is empty until a persona-generating plugin exists; the prompt is still tool catalog + context + rules. |
 | D8 | Plugin activation is global; group- and person-level choices are scoped *settings*, not activations. |
 | D9 | Migrations run for every compiled plugin, so toggling never leaves a plugin without its schema. |

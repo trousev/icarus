@@ -175,7 +175,6 @@ async fn a_real_pi_container_gets_the_prompt_and_calls_a_plugin_tool(pool: sqlx:
         uid: std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&data_dir).unwrap()),
         gid: std::os::unix::fs::MetadataExt::gid(&std::fs::metadata(&data_dir).unwrap()),
         pi_image: image(),
-        pi_thinking: "off".to_owned(),
         // The cleanup removes every icarus-pi-* container: this test's own, and no other.
         pi_orphans_own: false,
         api_key: None,
@@ -272,12 +271,9 @@ async fn a_real_pi_container_gets_the_prompt_and_calls_a_plugin_tool(pool: sqlx:
     )
     .await
     .unwrap();
-    repo::activate_provider(
-        &db,
-        &repo::find_provider(&db, &slug).await.unwrap().unwrap(),
-    )
-    .await
-    .unwrap();
+    repo::set_model_role(&db, repo::MAIN_ROLE, &slug, "mock-model", "off")
+        .await
+        .unwrap();
 
     // A chat and one message — the whole path: router → pi container → bridge → service → pi.
     let (status, created) = call(state.clone(), "POST", "/api/chats", Some(json!({}))).await;

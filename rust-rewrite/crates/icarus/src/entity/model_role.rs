@@ -1,5 +1,5 @@
-//! A role is a provider + model pair: `main` is what pi talks to, `cheap` is what one-shot
-//! calls use. A role is a property of the pair, not of the provider, so it gets its own table.
+//! A role is a provider + model pair with a thinking effort: `main` is what pi talks to,
+//! `cheap` is what one-shot calls use. Roles belong to the installation, not to a provider.
 
 use sea_orm::entity::prelude::*;
 
@@ -11,6 +11,8 @@ pub struct Model {
     pub role: String,
     pub provider_slug: String,
     pub model: String,
+    /// `off`, `low`, `medium`, `high` or `max`: what pi is asked to think with.
+    pub effort: String,
     pub created_at: DateTimeUtc,
 }
 

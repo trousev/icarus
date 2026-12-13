@@ -8,7 +8,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
 };
-use icarus_core::{ProviderRole, ProviderSummary};
+use icarus_core::{ModelRoleSummary, ProviderSummary};
 use serde::Deserialize;
 
 use crate::{
@@ -124,15 +124,8 @@ pub async fn create(
         return Err(error.into());
     }
 
-    let active = repo::active_provider(&state.db)
-        .await
-        .map_err(ApiError::db)?;
-    let roles = repo::model_roles(&state.db).await.map_err(ApiError::db)?;
     let hints = state.keys.hints(Feature::AiProvider, Owner::System).await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(summary(&provider, &hints, active.as_ref(), &roles)),
-    ))
+    Ok((StatusCode::CREATED, Json(summary(&provider, &hints))))
 }
 
 pub async fn update(
@@ -208,12 +201,8 @@ pub async fn update(
             .await?;
     }
 
-    let active = repo::active_provider(&state.db)
-        .await
-        .map_err(ApiError::db)?;
-    let roles = repo::model_roles(&state.db).await.map_err(ApiError::db)?;
     let hints = state.keys.hints(Feature::AiProvider, Owner::System).await?;
-    Ok(Json(summary(&provider, &hints, active.as_ref(), &roles)))
+    Ok(Json(summary(&provider, &hints)))
 }
 
 pub async fn delete(
@@ -222,78 +211,72 @@ pub async fn delete(
     Path(slug): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     access::admin(&state, &headers).await?;
-    let provider = provider_or_404(&state, &slug).await?;
+    provider_or_404(&state, &slug).await?;
 
     state.keys.forget(Feature::AiProvider, &slug).await?;
+    // The roles of a deleted provider go with it: the foreign key cascades.
     repo::delete_provider(&state.db, &slug)
         .await
         .map_err(ApiError::db)?;
-    // A setting that names a deleted provider must not survive.
-    let chosen = repo::setting_text(&state.db, repo::AI_PROVIDER_KEY)
-        .await
-        .map_err(ApiError::db)?;
-    if chosen.as_deref() == Some(provider.slug.as_str()) {
-        repo::clear_active_provider(&state.db)
-            .await
-            .map_err(ApiError::db)?;
-    }
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Make pi use this provider.
-/// The body of "this model is this role".
+/// The body of "this provider and model serve this role".
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RoleChoice {
+    provider_slug: String,
     model: String,
+    effort: String,
 }
 
-/// `PUT /api/providers/{slug}/roles/{role}`: a role is a provider+model pair, so it is set on
-/// the pair, not on the provider. Answers with the whole screen: the roles of every provider.
+/// `GET /api/providers/roles`: the installation's model roles, configured or not.
+pub async fn roles(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ModelRoleSummary>>, ApiError> {
+    access::admin(&state, &headers).await?;
+    Ok(Json(role_view(&state).await?))
+}
+
+/// `PUT /api/providers/roles/{role}`: a role names a provider, one of its models and the
+/// thinking effort. An empty provider and model clear the role.
 pub async fn set_role(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path((slug, role)): Path<(String, String)>,
+    Path(role): Path<String>,
     Json(choice): Json<RoleChoice>,
-) -> Result<Json<Vec<ProviderSummary>>, ApiError> {
+) -> Result<Json<Vec<ModelRoleSummary>>, ApiError> {
     access::admin(&state, &headers).await?;
-    let provider = provider_or_404(&state, &slug).await?;
     if role != repo::MAIN_ROLE && role != repo::CHEAP_ROLE {
         return Err(ApiError::bad_request(format!(
             "unknown role `{role}`: main or cheap"
         )));
     }
+    let provider_slug = choice.provider_slug.trim().to_owned();
     let model = choice.model.trim().to_owned();
+    let effort = choice.effort.trim().to_owned();
+    if provider_slug.is_empty() || model.is_empty() {
+        repo::clear_model_role(&state.db, &role)
+            .await
+            .map_err(ApiError::db)?;
+        return Ok(Json(role_view(&state).await?));
+    }
+    if !providers::is_effort(&effort) {
+        return Err(ApiError::bad_request(format!(
+            "unknown thinking effort `{effort}`"
+        )));
+    }
+    let provider = provider_or_404(&state, &provider_slug).await?;
     if !provider.models().contains(&model) {
         return Err(ApiError::bad_request(
             "the provider does not offer this model",
         ));
     }
-    repo::set_model_role(&state.db, &role, &provider.slug, &model)
+    repo::set_model_role(&state.db, &role, &provider.slug, &model, &effort)
         .await
         .map_err(ApiError::db)?;
-    Ok(Json(view(&state).await?))
-}
-
-pub async fn activate(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(slug): Path<String>,
-) -> Result<Json<ProviderSummary>, ApiError> {
-    access::admin(&state, &headers).await?;
-    let provider = provider_or_404(&state, &slug).await?;
-    if provider.models().is_empty() {
-        return Err(ApiError::bad_request("the provider has no models to use"));
-    }
-    repo::activate_provider(&state.db, &provider)
-        .await
-        .map_err(ApiError::db)?;
-
-    let active = repo::active_provider(&state.db)
-        .await
-        .map_err(ApiError::db)?;
-    let roles = repo::model_roles(&state.db).await.map_err(ApiError::db)?;
-    let hints = state.keys.hints(Feature::AiProvider, Owner::System).await?;
-    Ok(Json(summary(&provider, &hints, active.as_ref(), &roles)))
+    Ok(Json(role_view(&state).await?))
 }
 
 /// The models a provider offers: the panel asks before a provider is saved, so that the list it
@@ -409,26 +392,33 @@ async fn view(state: &AppState) -> Result<Vec<ProviderSummary>, ApiError> {
     let providers = repo::list_providers(&state.db)
         .await
         .map_err(ApiError::db)?;
-    let active = repo::active_provider(&state.db)
-        .await
-        .map_err(ApiError::db)?;
-    let roles = repo::model_roles(&state.db).await.map_err(ApiError::db)?;
     let hints = state.keys.hints(Feature::AiProvider, Owner::System).await?;
     Ok(providers
         .iter()
-        .map(|provider| summary(provider, &hints, active.as_ref(), &roles))
+        .map(|provider| summary(provider, &hints))
         .collect())
 }
 
-fn summary(
-    provider: &ai_provider::Model,
-    hints: &HashMap<String, String>,
-    active: Option<&repo::ActiveProvider>,
-    roles: &[crate::entity::model_role::Model],
-) -> ProviderSummary {
-    let model = active
-        .filter(|active| active.provider.slug == provider.slug)
-        .map(|active| active.model.clone());
+/// The two roles the installation knows, configured or not.
+async fn role_view(state: &AppState) -> Result<Vec<ModelRoleSummary>, ApiError> {
+    let mut view = Vec::with_capacity(2);
+    for role in [repo::MAIN_ROLE, repo::CHEAP_ROLE] {
+        let chosen = repo::model_role(&state.db, role)
+            .await
+            .map_err(ApiError::db)?;
+        view.push(ModelRoleSummary {
+            role: role.to_owned(),
+            provider_slug: chosen.as_ref().map(|chosen| chosen.provider.slug.clone()),
+            model: chosen.as_ref().map(|chosen| chosen.model.clone()),
+            effort: chosen
+                .map(|chosen| chosen.effort)
+                .unwrap_or_else(|| "off".to_owned()),
+        });
+    }
+    Ok(view)
+}
+
+fn summary(provider: &ai_provider::Model, hints: &HashMap<String, String>) -> ProviderSummary {
     ProviderSummary {
         slug: provider.slug.clone(),
         name: provider.name.clone(),
@@ -436,16 +426,6 @@ fn summary(
         url: provider.base_url.clone(),
         models: provider.models(),
         key_hint: hints.get(&provider.slug).cloned(),
-        active: model.is_some(),
-        roles: roles
-            .iter()
-            .filter(|role| role.provider_slug == provider.slug)
-            .map(|role| ProviderRole {
-                role: role.role.clone(),
-                model: role.model.clone(),
-            })
-            .collect(),
-        model,
     }
 }
 

@@ -59,10 +59,10 @@ pub async fn chat_completions(
         .map_err(ApiError::pi_unavailable)?;
     let model = match request.model.clone() {
         Some(model) => model,
-        None => repo::active_provider(&state.db)
+        None => repo::model_role(&state.db, repo::MAIN_ROLE)
             .await
             .map_err(ApiError::db)?
-            .map(|active| active.model)
+            .map(|role| role.model)
             .unwrap_or_default(),
     };
 
@@ -88,21 +88,19 @@ pub async fn models(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     authorize(&state, &headers)?;
-    let active = repo::active_provider(&state.db)
+    let providers = repo::list_providers(&state.db)
         .await
         .map_err(ApiError::db)?;
-    let (models, owner) = match &active {
-        Some(active) => (active.provider.models(), active.provider.slug.clone()),
-        None => (Vec::new(), String::new()),
-    };
-    let data: Vec<Value> = models
+    let data: Vec<Value> = providers
         .iter()
-        .map(|model| {
-            json!({
-                "id": model,
-                "object": "model",
-                "created": created(),
-                "owned_by": owner,
+        .flat_map(|provider| {
+            provider.models().into_iter().map(move |model| {
+                json!({
+                    "id": model,
+                    "object": "model",
+                    "created": created(),
+                    "owned_by": provider.slug,
+                })
             })
         })
         .collect();

@@ -44,8 +44,8 @@ use crate::{
         BRIDGE_PATH, BRIDGE_SOCKET_PATH, CONTAINER_PREFIX, ContainerRuntime, ContainerSpec,
         EXTENSION_PATH, volume_mountpoint,
     },
-    entity::{chat, pi_instance},
-    keys::{Actor, Feature, Module, Owner, Secret, Vault},
+    entity::{ai_provider, chat, pi_instance},
+    keys::{Actor, Feature, Module, Owner, Vault},
     plugin_engine, providers, repo,
 };
 
@@ -63,7 +63,6 @@ pub struct Pi {
     host_data_dir: PathBuf,
     uid: u32,
     gid: u32,
-    thinking: String,
     /// The plugin host, once the service has built it: sessions, extensions and the bridge.
     host: Mutex<Option<Arc<Host>>>,
     /// The unix socket the bridge calls. `None` when the service does not serve one.
@@ -175,7 +174,6 @@ impl Pi {
             host_data_dir,
             uid: config.uid,
             gid: config.gid,
-            thinking: config.pi_thinking.clone(),
             host: Mutex::new(None),
             bridge_socket: config.bridge_socket.clone(),
             keys,
@@ -376,22 +374,35 @@ impl Pi {
         db: &DatabaseConnection,
         chat: &chat::Model,
     ) -> anyhow::Result<Arc<PiSession>> {
-        let active = repo::active_provider(db).await?.ok_or_else(|| {
-            anyhow::anyhow!("no AI provider is configured: add one on the Providers screen")
-        })?;
+        let default = repo::model_role(db, repo::MAIN_ROLE)
+            .await?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no default model is configured: choose one on the Providers screen"
+                )
+            })?;
+        let connected = repo::list_providers(db).await?;
         let reason = format!("start pi for chat {}", chat.id);
-        let key = self
-            .keys
-            .read(
-                Actor::Service,
-                Feature::AiProvider,
-                &active.provider.slug,
-                Owner::System,
-                Module::Pi,
-                &reason,
-            )
-            .await
-            .with_context(|| format!("provider {}", active.provider.slug))?;
+        // Every connected provider reaches pi with its key: a role may name any of them.
+        let mut provider_env = Vec::with_capacity(connected.len());
+        for provider in &connected {
+            let key = self
+                .keys
+                .read(
+                    Actor::Service,
+                    Feature::AiProvider,
+                    &provider.slug,
+                    Owner::System,
+                    Module::Pi,
+                    &reason,
+                )
+                .await
+                .with_context(|| format!("provider {}", provider.slug))?;
+            provider_env.push((
+                providers::key_env(&provider.kind, &provider.slug),
+                key.expose().to_owned(),
+            ));
+        }
 
         let dir = self.data_dir.join("chats").join(chat.id.to_string());
         let sessions = dir.join("sessions");
@@ -417,7 +428,7 @@ impl Pi {
         tokio::fs::create_dir_all(&agent)
             .await
             .with_context(|| format!("pi configuration directory {}", agent.display()))?;
-        write_models_json(&agent, &active).await?;
+        write_models_json(&agent, &connected).await?;
 
         // The plugin host assembles the prompt into the agent directory before `docker run`:
         // the first turn needs no call, and a dead service still gets a working prompt.
@@ -464,8 +475,8 @@ impl Pi {
             chat,
             name,
             &dirs,
-            &active,
-            &key,
+            &default,
+            provider_env,
             session.as_ref(),
             token.as_deref(),
         );
@@ -491,8 +502,8 @@ impl Pi {
         chat: &chat::Model,
         name: String,
         dirs: &ChatDirs,
-        active: &repo::ActiveProvider,
-        key: &Secret,
+        default: &repo::ModelRole,
+        provider_env: Vec<(String, String)>,
         session: Option<&icarus_plugin_host::Session>,
         token: Option<&str>,
     ) -> ContainerSpec {
@@ -502,11 +513,8 @@ impl Pi {
                 "/sessions/history.json".to_owned(),
             ),
             ("PI_CODING_AGENT_DIR".to_owned(), "/agent".to_owned()),
-            (
-                providers::key_env(&active.provider.kind).to_owned(),
-                key.expose().to_owned(),
-            ),
         ];
+        env.extend(provider_env);
         let bridge = self.bridge_socket.is_some();
         if let (true, Some(token)) = (bridge, token) {
             env.push((
@@ -528,10 +536,10 @@ impl Pi {
         for (flag, value) in [
             (
                 "--provider",
-                providers::pi_id(&active.provider.kind, &active.provider.slug),
+                providers::pi_id(&default.provider.kind, &default.provider.slug),
             ),
-            ("--model", active.model.as_str()),
-            ("--thinking", self.thinking.as_str()),
+            ("--model", default.model.as_str()),
+            ("--thinking", default.effort.as_str()),
         ] {
             args.push(flag.to_owned());
             args.push(value.to_owned());
@@ -857,48 +865,55 @@ fn container_tag(data_dir: &Path, data_volume: Option<&str>) -> String {
     format!("{hash:016x}")
 }
 
-/// A provider pi's catalog does not have: the service describes it itself. A built-in
+/// Providers pi's catalog does not have: the service describes them itself. A built-in
 /// provider gets no such file, otherwise it outlives a change of the provider.
-async fn write_models_json(agent: &Path, active: &repo::ActiveProvider) -> anyhow::Result<()> {
+async fn write_models_json(agent: &Path, connected: &[ai_provider::Model]) -> anyhow::Result<()> {
     let path = agent.join("models.json");
-    if providers::is_builtin(&active.provider.kind) {
+    if connected
+        .iter()
+        .all(|provider| providers::is_builtin(&provider.kind))
+    {
         let _ = tokio::fs::remove_file(&path).await;
         return Ok(());
     }
-    tokio::fs::write(&path, provider_models_json(active))
+    tokio::fs::write(&path, provider_models_json(connected))
         .await
         .with_context(|| format!("models.json for {}", path.display()))
 }
 
-/// The `models.json` description of an OpenAI-compatible host pi does not know.
-fn provider_models_json(active: &repo::ActiveProvider) -> String {
-    let provider = &active.provider;
-    let models: Vec<Value> = provider
-        .models()
-        .iter()
-        .map(|model| model_entry(&provider.kind, model))
-        .collect();
-    let mut entry = json!({
-        "name": provider.name,
-        "baseUrl": provider.base_url,
-        "api": "openai-completions",
-        "apiKey": format!("${}", providers::key_env(&provider.kind)),
-        "models": models,
-    });
-    if provider.kind == "deepinfra" {
-        entry["compat"] = json!({
-            // DeepSeek on DeepInfra does not accept the developer role.
-            "supportsDeveloperRole": false,
-            // DeepInfra knows reasoning_effort, but not thinking:{type} from the DeepSeek API.
-            "thinkingFormat": "openai",
-            "supportsReasoningEffort": true
-        });
-    }
+/// The `models.json` description of the OpenAI-compatible hosts pi does not know.
+fn provider_models_json(connected: &[ai_provider::Model]) -> String {
     let mut providers_map = serde_json::Map::new();
-    providers_map.insert(
-        providers::pi_id(&provider.kind, &provider.slug).to_owned(),
-        entry,
-    );
+    for provider in connected
+        .iter()
+        .filter(|provider| !providers::is_builtin(&provider.kind))
+    {
+        let models: Vec<Value> = provider
+            .models()
+            .iter()
+            .map(|model| model_entry(&provider.kind, model))
+            .collect();
+        let mut entry = json!({
+            "name": provider.name,
+            "baseUrl": provider.base_url,
+            "api": "openai-completions",
+            "apiKey": format!("${}", providers::key_env(&provider.kind, &provider.slug)),
+            "models": models,
+        });
+        if provider.kind == "deepinfra" {
+            entry["compat"] = json!({
+                // DeepSeek on DeepInfra does not accept the developer role.
+                "supportsDeveloperRole": false,
+                // DeepInfra knows reasoning_effort, but not thinking:{type} from the DeepSeek API.
+                "thinkingFormat": "openai",
+                "supportsReasoningEffort": true
+            });
+        }
+        providers_map.insert(
+            providers::pi_id(&provider.kind, &provider.slug).to_owned(),
+            entry,
+        );
+    }
     let file = json!({ "providers": providers_map });
     serde_json::to_string_pretty(&file).unwrap_or_default() + "\n"
 }

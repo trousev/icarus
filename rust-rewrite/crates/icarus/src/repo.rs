@@ -587,23 +587,12 @@ pub async fn set_setting(db: &DatabaseConnection, key: &str, value: Value) -> Re
     Ok(())
 }
 
-/// The active AI provider and the model pi uses.
-pub const AI_PROVIDER_KEY: &str = "ai.provider";
-pub const AI_MODEL_KEY: &str = "ai.model";
-
-/// What pi must talk to: the provider row and one of its models.
+/// A configured role: the provider row, one of its models and the thinking effort.
 #[derive(Debug, Clone)]
-pub struct ActiveProvider {
+pub struct ModelRole {
     pub provider: ai_provider::Model,
     pub model: String,
-}
-
-/// A service setting that holds a string. `None` means unset or not a string.
-pub async fn setting_text(db: &DatabaseConnection, key: &str) -> Result<Option<String>, DbErr> {
-    Ok(service_setting::Entity::find_by_id(key.to_owned())
-        .one(db)
-        .await?
-        .and_then(|row| row.value.as_str().map(str::to_owned)))
+    pub effort: String,
 }
 
 pub async fn list_providers(db: &DatabaseConnection) -> Result<Vec<ai_provider::Model>, DbErr> {
@@ -627,12 +616,10 @@ pub const MAIN_ROLE: &str = "main";
 /// The role one-shot calls use (titles, extractions): short and inexpensive.
 pub const CHEAP_ROLE: &str = "cheap";
 
-/// A role: the provider and the model it names. A model that is no longer on the provider's
-/// list falls back to its first one, so removing a model does not break the role silently.
-pub async fn model_role(
-    db: &DatabaseConnection,
-    role: &str,
-) -> Result<Option<ActiveProvider>, DbErr> {
+/// A role: the provider, the model and the effort it names. A model that is no longer on the
+/// provider's list falls back to its first one, so removing a model does not break the role
+/// silently.
+pub async fn model_role(db: &DatabaseConnection, role: &str) -> Result<Option<ModelRole>, DbErr> {
     let Some(row) = model_role::Entity::find_by_id(role.to_owned())
         .one(db)
         .await?
@@ -646,7 +633,11 @@ pub async fn model_role(
     let model = Some(row.model)
         .filter(|model| models.contains(model))
         .or_else(|| models.first().cloned());
-    Ok(model.map(|model| ActiveProvider { provider, model }))
+    Ok(model.map(|model| ModelRole {
+        provider,
+        model,
+        effort: row.effort,
+    }))
 }
 
 pub async fn set_model_role(
@@ -654,16 +645,22 @@ pub async fn set_model_role(
     role: &str,
     provider_slug: &str,
     model: &str,
+    effort: &str,
 ) -> Result<(), DbErr> {
     model_role::Entity::insert(model_role::ActiveModel {
         role: Set(role.to_owned()),
         provider_slug: Set(provider_slug.to_owned()),
         model: Set(model.to_owned()),
+        effort: Set(effort.to_owned()),
         ..Default::default()
     })
     .on_conflict(
         OnConflict::column(model_role::Column::Role)
-            .update_columns([model_role::Column::ProviderSlug, model_role::Column::Model])
+            .update_columns([
+                model_role::Column::ProviderSlug,
+                model_role::Column::Model,
+                model_role::Column::Effort,
+            ])
             .to_owned(),
     )
     .exec_without_returning(db)
@@ -681,32 +678,6 @@ pub async fn clear_model_role(db: &DatabaseConnection, role: &str) -> Result<(),
         .exec(db)
         .await?;
     Ok(())
-}
-
-/// The provider pi must use: the `main` role, or — for an installation that has not set one —
-/// the first provider created. A model that is not on the provider's list falls back to its
-/// first one.
-pub async fn active_provider(db: &DatabaseConnection) -> Result<Option<ActiveProvider>, DbErr> {
-    if let Some(active) = model_role(db, MAIN_ROLE).await? {
-        return Ok(Some(active));
-    }
-    let chosen = match setting_text(db, AI_PROVIDER_KEY).await? {
-        Some(slug) => find_provider(db, &slug).await?,
-        None => None,
-    };
-    let provider = match chosen {
-        Some(provider) => Some(provider),
-        None => list_providers(db).await?.into_iter().next(),
-    };
-    let Some(provider) = provider else {
-        return Ok(None);
-    };
-    let models = provider.models();
-    let model = setting_text(db, AI_MODEL_KEY)
-        .await?
-        .filter(|model| models.contains(model))
-        .or_else(|| models.first().cloned());
-    Ok(model.map(|model| ActiveProvider { provider, model }))
 }
 
 pub async fn create_provider(
@@ -747,35 +718,6 @@ pub async fn save_provider(
 
 pub async fn delete_provider(db: &DatabaseConnection, slug: &str) -> Result<(), DbErr> {
     ai_provider::Entity::delete_by_id(slug.to_owned())
-        .exec(db)
-        .await?;
-    Ok(())
-}
-
-/// Make the provider the one pi uses; its first model becomes the `main` role.
-pub async fn activate_provider(
-    db: &DatabaseConnection,
-    provider: &ai_provider::Model,
-) -> Result<(), DbErr> {
-    set_setting(db, AI_PROVIDER_KEY, serde_json::json!(provider.slug)).await?;
-    if let Some(model) = provider.models().first() {
-        set_setting(db, AI_MODEL_KEY, serde_json::json!(model)).await?;
-        set_model_role(db, MAIN_ROLE, &provider.slug, model).await?;
-    }
-    Ok(())
-}
-
-pub async fn set_active_model(db: &DatabaseConnection, model: &str) -> Result<(), DbErr> {
-    set_setting(db, AI_MODEL_KEY, serde_json::json!(model)).await?;
-    if let Some(active) = model_role(db, MAIN_ROLE).await? {
-        set_model_role(db, MAIN_ROLE, &active.provider.slug, model).await?;
-    }
-    Ok(())
-}
-
-pub async fn clear_active_provider(db: &DatabaseConnection) -> Result<(), DbErr> {
-    service_setting::Entity::delete_many()
-        .filter(service_setting::Column::Key.is_in([AI_PROVIDER_KEY, AI_MODEL_KEY]))
         .exec(db)
         .await?;
     Ok(())
