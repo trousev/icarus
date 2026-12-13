@@ -22,6 +22,12 @@ import { userPaths, type IcarusConfig, type UserConfig } from '../config.ts';
 import { log, redact } from '../log.ts';
 import { nextRunAt, parseRepeat, taskTimeZone, type TaskRepeat } from './schedule.ts';
 
+/**
+ * A refusal of what the person asked for. Its message is written for them and goes back to the
+ * panel as it is, unlike the text of an unexpected failure, which stays in the log.
+ */
+export class TaskInputError extends Error {}
+
 export type ScheduledTask = {
   id: string;
   /**
@@ -134,18 +140,18 @@ export function parseTaskInput(value: unknown, timeZone: string, now = new Date(
   const prompt = String(raw.prompt ?? '')
     .trim()
     .slice(0, PROMPT_LIMIT);
-  if (!prompt) throw new Error('напиши, что должен сделать агент: задача без промпта — это не задача');
+  if (!prompt) throw new TaskInputError('напиши, что должен сделать агент: задача без промпта — это не задача');
   // The name is optional: an empty field means "name it from the prompt", not an error.
   const name = String(raw.name ?? '')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, NAME_LIMIT);
   const repeat = parseRepeat(raw.repeat);
-  if (!repeat) throw new Error('расписание не разобрал: нужен день, время или правило повтора');
+  if (!repeat) throw new TaskInputError('расписание не разобрал: нужен день, время или правило повтора');
   // A one-off "run it yesterday" is not a task but a misunderstanding: the next run
   // would never come, and the person would be waiting in silence.
   if (nextRunAt(repeat, now, timeZone) === null) {
-    throw new Error(
+    throw new TaskInputError(
       repeat.kind === 'once'
         ? 'это время уже прошло — выбери будущее'
         : 'не удалось посчитать следующий запуск: проверь время и дни недели',
@@ -161,7 +167,8 @@ export function createTask(
   now = new Date(),
 ): ScheduledTask {
   const tasks = readTasks(config, user);
-  if (tasks.length >= TASK_LIMIT) throw new Error(`больше ${TASK_LIMIT} задач на человека не держим`);
+  if (tasks.length >= TASK_LIMIT)
+    throw new TaskInputError(`больше ${TASK_LIMIT} задач на человека не держим`);
   const timeZone = taskTimeZone(config);
   const next = nextRunAt(input.repeat, now, timeZone);
   const task: ScheduledTask = {
