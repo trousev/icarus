@@ -1917,7 +1917,7 @@ export async function handleChatApi(
       try {
         attachments = parseUploadAttachments(body.attachments, userPaths(ctx.config, user).incoming);
       } catch (error) {
-        log('chat send: invalid attachments', error);
+        log.warn('чат: неверные вложения', { error: String(error) });
         json(res, 400, errorBody('неверные вложения'));
         return true;
       }
