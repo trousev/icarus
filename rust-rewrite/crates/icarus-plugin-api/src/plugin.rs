@@ -73,8 +73,8 @@ pub struct Extension {
     pub file: &'static str,
     pub source: &'static str,
     /// The tools this extension registers itself, with the description the model reads. The host
-    /// adds their names to the active set, so a TypeScript tool is not switched off by the
-    /// bridge's `setActiveTools`, and puts the descriptions into the prompt's tool catalog.
+    /// adds their names to the active set, next to pi's own tools, and puts the descriptions into
+    /// the prompt's tool catalog.
     pub tools: &'static [(&'static str, &'static str)],
 }
 

@@ -311,6 +311,14 @@ async fn a_real_pi_container_gets_the_prompt_and_calls_a_plugin_tool(pool: sqlx:
         names.contains(&"clock_now"),
         "the plugin extension's tool: {names:?}"
     );
+    // The host's set joins pi's own: a coding harness brings extras, it does not take the
+    // builtin tools away.
+    for builtin in ["bash", "read", "write", "edit"] {
+        assert!(
+            names.contains(&builtin),
+            "pi's own `{builtin}` is still declared: {names:?}"
+        );
+    }
     let description = tools
         .iter()
         .find(|tool| tool["function"]["name"] == "rename_chat")

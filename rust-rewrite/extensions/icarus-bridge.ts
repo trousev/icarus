@@ -3,7 +3,9 @@
 // At load it seeds itself from /agent/session.json (written by the service before `docker run`),
 // so the first turn needs no call and a dead service still gets a working prompt. From
 // `before_agent_start`, once per run, it asks the service for the current turn: the prompt only
-// when the hash changed, the tool set, the volatile context and the tool declarations.
+// when the hash changed, the tool set, the volatile context and the tool declarations. The tool
+// set is added to pi's own active tools, never put in their place: pi keeps bash, read, write,
+// edit and the rest.
 //
 // Tool handlers run in the service (D2): `execute` posts to /internal/tools/<name> over the
 // unix socket only the containers have mounted, with the per-chat token.
@@ -63,6 +65,9 @@ export default function (pi: any) {
   let state = seed();
   let context: string = state?.context ?? "";
   const registered = new Set<string>();
+  // What the host declared on the last run: a plugin switched off takes its tool back, and pi's
+  // own tools are never the host's to take back.
+  let owned: string[] = [];
 
   function declare(tools: any[] | undefined) {
     for (const tool of tools ?? []) {
@@ -110,7 +115,13 @@ export default function (pi: any) {
 
   pi.on("before_agent_start", async () => {
     const turn = await refresh();
-    pi.setActiveTools(turn?.tools ?? []);
+    // The host adds its tools to pi's own set instead of replacing it: the harness brings extras,
+    // it does not take the builtin coding tools away.
+    const active = new Set(pi.getActiveTools());
+    for (const name of owned) active.delete(name);
+    owned = turn?.tools ?? [];
+    for (const name of owned) active.add(name);
+    pi.setActiveTools([...active]);
     // Returned every run: without an override pi falls back to its own coding-assistant prompt.
     return { systemPrompt: turn?.prompt ?? "" };
   });
