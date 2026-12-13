@@ -3,13 +3,17 @@
 mod common;
 
 use axum::body::Body;
+use axum::extract::State;
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use axum::response::Response;
 use axum::{Json, Router, routing::get};
 use http_body_util::BodyExt;
+use icarus::entity::ai_provider_model;
 use icarus::http::{AppState, router};
 use icarus::keys::{Actor, Feature, Module, Owner};
-use icarus::repo;
+use icarus::providers;
+use icarus::{providers_api, repo};
+use sea_orm::{ActiveModelTrait, Set};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -78,7 +82,10 @@ async fn the_fixture_provider_and_its_default_role_are_visible(pool: sqlx::PgPoo
     assert_eq!(list[0]["slug"], "apideepseekcom");
     assert_eq!(list[0]["kind"], "deepseek");
     assert_eq!(list[0]["url"], "https://api.deepseek.com");
-    assert_eq!(list[0]["models"], json!(["deepseek-flash"]));
+    assert_eq!(
+        list[0]["models"],
+        json!([{"id": "deepseek-flash", "kind": "chat"}])
+    );
     assert_eq!(list[0]["keyHint"], "test");
 
     let roles = roles(fixture.state.clone()).await;
@@ -104,16 +111,18 @@ async fn the_fixture_provider_and_its_default_role_are_visible(pool: sqlx::PgPoo
 #[sqlx::test(migrations = false)]
 async fn an_admin_adds_a_provider_with_its_key(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
+    let url = fake_provider("sk-openai-1234").await;
+    let slug = providers::slug(&url).unwrap();
     let response = call(
         fixture.state.clone(),
         "POST",
         "/api/providers",
-        Some(new_provider("https://api.openai.com/v1", "sk-openai-1234")),
+        Some(new_provider(&url, "sk-openai-1234")),
     )
     .await;
     assert_eq!(response.status(), StatusCode::CREATED);
     let created = body(response).await;
-    assert_eq!(created["slug"], "apiopenaicomv1");
+    assert_eq!(created["slug"], slug);
     assert_eq!(created["keyHint"], "1234");
 
     let list = providers(fixture.state.clone()).await;
@@ -125,7 +134,7 @@ async fn an_admin_adds_a_provider_with_its_key(pool: sqlx::PgPool) {
         .read(
             Actor::Service,
             Feature::AiProvider,
-            "apiopenaicomv1",
+            &slug,
             Owner::System,
             Module::Pi,
             "a test reads the key",
@@ -138,12 +147,13 @@ async fn an_admin_adds_a_provider_with_its_key(pool: sqlx::PgPool) {
 #[sqlx::test(migrations = false)]
 async fn the_same_url_is_the_same_provider(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
+    let url = fake_provider("sk-openai-1234").await;
     let add = || {
         call(
             fixture.state.clone(),
             "POST",
             "/api/providers",
-            Some(new_provider("https://api.openai.com/v1", "sk-openai-1234")),
+            Some(new_provider(&url, "sk-openai-1234")),
         )
     };
     assert_eq!(add().await.status(), StatusCode::CREATED);
@@ -177,33 +187,33 @@ async fn only_an_admin_manages_providers(pool: sqlx::PgPool) {
 #[sqlx::test(migrations = false)]
 async fn editing_keeps_the_slug_and_rotates_the_key(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
+    let first = fake_provider("sk-openai-1234").await;
+    let slug = providers::slug(&first).unwrap();
     call(
         fixture.state.clone(),
         "POST",
         "/api/providers",
-        Some(new_provider("https://api.openai.com/v1", "sk-openai-1234")),
+        Some(new_provider(&first, "sk-openai-1234")),
     )
     .await;
 
+    let second = fake_provider("sk-proxy-5678").await;
     let response = call(
         fixture.state.clone(),
         "PATCH",
-        "/api/providers/apiopenaicomv1",
+        &format!("/api/providers/{slug}"),
         Some(json!({
-            "url": "https://proxy.example.com/v1",
+            "url": second,
             "key": "sk-proxy-5678",
-            "models": ["gpt-4o-mini"],
+            "models": ["local-a"],
         })),
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let edited = body(response).await;
-    assert_eq!(
-        edited["slug"], "apiopenaicomv1",
-        "the address never changes"
-    );
-    assert_eq!(edited["url"], "https://proxy.example.com/v1");
-    assert_eq!(edited["models"], json!(["gpt-4o-mini"]));
+    assert_eq!(edited["slug"], slug, "the address never changes");
+    assert_eq!(edited["url"], second);
+    assert_eq!(edited["models"], json!([{"id": "local-a", "kind": "chat"}]));
     assert_eq!(edited["keyHint"], "5678");
 
     let secret = fixture
@@ -212,7 +222,7 @@ async fn editing_keeps_the_slug_and_rotates_the_key(pool: sqlx::PgPool) {
         .read(
             Actor::Service,
             Feature::AiProvider,
-            "apiopenaicomv1",
+            &slug,
             Owner::System,
             Module::Pi,
             "a test reads the key",
@@ -225,13 +235,14 @@ async fn editing_keeps_the_slug_and_rotates_the_key(pool: sqlx::PgPool) {
 #[sqlx::test(migrations = false)]
 async fn a_role_is_chosen_independently_of_the_provider(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
-    call(
-        fixture.state.clone(),
-        "POST",
-        "/api/providers",
-        Some(new_provider("https://api.openai.com/v1", "sk-openai-1234")),
-    )
-    .await;
+    fixture
+        .add_provider(
+            "openai",
+            "OpenAI",
+            "https://api.openai.com/v1",
+            &["gpt-4o", "o3"],
+        )
+        .await;
 
     let response = call(
         fixture.state.clone(),
@@ -272,13 +283,14 @@ async fn a_role_is_chosen_independently_of_the_provider(pool: sqlx::PgPool) {
 #[sqlx::test(migrations = false)]
 async fn a_role_can_be_changed_and_cleared(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
-    call(
-        fixture.state.clone(),
-        "POST",
-        "/api/providers",
-        Some(new_provider("https://api.openai.com/v1", "sk-openai-1234")),
-    )
-    .await;
+    fixture
+        .add_provider(
+            "openai",
+            "OpenAI",
+            "https://api.openai.com/v1",
+            &["gpt-4o", "o3"],
+        )
+        .await;
 
     let cheap = || {
         call(
@@ -348,13 +360,14 @@ async fn a_role_choice_is_validated(pool: sqlx::PgPool) {
 #[sqlx::test(migrations = false)]
 async fn deleting_forgets_the_key_and_the_role(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
-    call(
-        fixture.state.clone(),
-        "POST",
-        "/api/providers",
-        Some(new_provider("https://api.openai.com/v1", "sk-openai-1234")),
-    )
-    .await;
+    fixture
+        .add_provider(
+            "openai",
+            "OpenAI",
+            "https://api.openai.com/v1",
+            &["gpt-4o", "o3"],
+        )
+        .await;
     call(
         fixture.state.clone(),
         "PUT",
@@ -433,16 +446,35 @@ async fn the_request_is_validated(pool: sqlx::PgPool) {
 }
 
 /// A provider that lists two models and takes one key, so a test can see which key was used.
-async fn fake_provider() -> String {
-    async fn models(headers: HeaderMap) -> (StatusCode, Json<Value>) {
+async fn fake_provider(key: &str) -> String {
+    async fn models(
+        State(expected): State<String>,
+        headers: HeaderMap,
+    ) -> (StatusCode, Json<Value>) {
         let authorized = headers
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
-            == Some("Bearer sk-local-1234");
+            == Some(expected.as_str());
         if authorized {
             (
                 StatusCode::OK,
-                Json(json!({"data": [{"id": "local-a"}, {"id": "local-b"}]})),
+                Json(json!({"data": [
+                    {
+                        "id": "local-a",
+                        "metadata": {
+                            "context_length": 1_048_576,
+                            "max_tokens": 1_048_576,
+                            "pricing": {
+                                "input_tokens": 0.2,
+                                "output_tokens": 0.6,
+                                "cache_read_tokens": 0.006
+                            },
+                            "tags": ["chat", "reasoning"]
+                        }
+                    },
+                    {"id": "local-b", "metadata": {"context_length": 32_000, "tags": ["chat"]}},
+                    {"id": "local-embed", "metadata": {"tags": ["embed"]}}
+                ]})),
             )
         } else {
             (
@@ -452,7 +484,9 @@ async fn fake_provider() -> String {
         }
     }
 
-    let app = Router::new().route("/v1/models", get(models));
+    let app = Router::new()
+        .route("/v1/models", get(models))
+        .with_state(format!("Bearer {key}"));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -462,7 +496,7 @@ async fn fake_provider() -> String {
 #[sqlx::test(migrations = false)]
 async fn the_models_come_from_the_provider(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
-    let url = fake_provider().await;
+    let url = fake_provider("sk-local-1234").await;
     let response = call(
         fixture.state.clone(),
         "POST",
@@ -471,13 +505,20 @@ async fn the_models_come_from_the_provider(pool: sqlx::PgPool) {
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(body(response).await, json!(["local-a", "local-b"]));
+    assert_eq!(
+        body(response).await,
+        json!([
+            {"id": "local-a", "kind": "chat"},
+            {"id": "local-b", "kind": "chat"},
+            {"id": "local-embed", "kind": "embedding"},
+        ])
+    );
 }
 
 #[sqlx::test(migrations = false)]
 async fn a_saved_provider_lists_its_models_with_the_stored_key(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
-    let url = fake_provider().await;
+    let url = fake_provider("sk-local-1234").await;
     let created = call(
         fixture.state.clone(),
         "POST",
@@ -502,13 +543,138 @@ async fn a_saved_provider_lists_its_models_with_the_stored_key(pool: sqlx::PgPoo
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(body(response).await, json!(["local-a", "local-b"]));
+    assert_eq!(
+        body(response).await,
+        json!([
+            {"id": "local-a", "kind": "chat"},
+            {"id": "local-b", "kind": "chat"},
+            {"id": "local-embed", "kind": "embedding"},
+        ])
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_saved_provider_keeps_what_the_catalog_said(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let url = fake_provider("sk-local-1234").await;
+    let created = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/providers",
+        Some(json!({
+            "kind": "custom",
+            "name": "Local",
+            "url": url,
+            "key": "sk-local-1234",
+            "models": ["local-a"],
+        })),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let slug = body(created).await["slug"].as_str().unwrap().to_owned();
+
+    let models = repo::provider_models(&fixture.db, &slug).await.unwrap();
+    let model = &models[0];
+    assert_eq!(model.model_type, "chat");
+    assert!(model.reasoning, "the catalog said the model can think");
+    assert_eq!(model.context_window, 1_048_576);
+    assert_eq!(model.max_tokens, 65_536);
+    assert_eq!(model.cost_output, Some(0.6));
+
+    // Every save asks the catalog again: the description never freezes.
+    let edited = call(
+        fixture.state.clone(),
+        "PATCH",
+        &format!("/api/providers/{slug}"),
+        Some(json!({"models": ["local-b"]})),
+    )
+    .await;
+    assert_eq!(edited.status(), StatusCode::OK);
+    let models = repo::provider_models(&fixture.db, &slug).await.unwrap();
+    assert!(!models[0].reasoning, "local-b does not think");
+    assert_eq!(models[0].context_window, 32_000);
+}
+
+#[sqlx::test(migrations = false)]
+async fn an_embedding_model_cannot_serve_a_role(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let url = fake_provider("sk-local-1234").await;
+    let created = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/providers",
+        Some(json!({
+            "kind": "custom",
+            "name": "Local",
+            "url": url,
+            "key": "sk-local-1234",
+            "models": ["local-a", "local-embed"],
+        })),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let slug = body(created).await["slug"].as_str().unwrap().to_owned();
+
+    let response = call(
+        fixture.state.clone(),
+        "PUT",
+        "/api/providers/roles/main",
+        Some(json!({"providerSlug": slug, "model": "local-embed", "effort": "off"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let message = body(response).await["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(message.contains("cannot answer in a chat"), "{message}");
+}
+
+#[sqlx::test(migrations = false)]
+async fn an_old_row_gets_its_capabilities_at_boot(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let url = fake_provider("sk-local-1234").await;
+    let created = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/providers",
+        Some(json!({
+            "kind": "custom",
+            "name": "Local",
+            "url": url,
+            "key": "sk-local-1234",
+            "models": ["local-a"],
+        })),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let slug = body(created).await["slug"].as_str().unwrap().to_owned();
+
+    // A row migrated from the old JSON array carries only the cautious defaults.
+    let model = repo::provider_models(&fixture.db, &slug)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut row: ai_provider_model::ActiveModel = model.into();
+    row.reasoning = Set(false);
+    row.context_window = Set(131_072);
+    row.update(&fixture.db).await.unwrap();
+
+    providers_api::refresh_catalogs(&fixture.state).await;
+
+    let models = repo::provider_models(&fixture.db, &slug).await.unwrap();
+    assert!(
+        models[0].reasoning,
+        "the boot refresh asks the catalog for what the old row lacks"
+    );
+    assert_eq!(models[0].context_window, 1_048_576);
 }
 
 #[sqlx::test(migrations = false)]
 async fn a_refused_key_comes_back_with_the_providers_words(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
-    let url = fake_provider().await;
+    let url = fake_provider("sk-local-1234").await;
     let response = call(
         fixture.state.clone(),
         "POST",

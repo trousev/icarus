@@ -211,5 +211,11 @@
   },
   "{count}s": "{count} с",
   "{role}: model": "{role}: модель",
-  "{role}: thinking effort": "{role}: уровень размышлений"
+  "{role}: thinking effort": "{role}: уровень размышлений",
+  "embedding": "эмбеддинги",
+  "image": "изображения",
+  "video": "видео",
+  "speech": "озвучка",
+  "transcription": "расшифровка",
+  "other": "другое"
 }

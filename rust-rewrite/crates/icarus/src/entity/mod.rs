@@ -1,6 +1,7 @@
 //! SeaORM entities. Tables and columns are described here, migrations use the same names.
 
 pub mod ai_provider;
+pub mod ai_provider_model;
 pub mod api_key;
 pub mod app_group;
 pub mod app_user;

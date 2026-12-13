@@ -2,7 +2,7 @@
 // pi may talk to; its key is stored sealed and never comes back to the panel — only the last
 // four characters do.
 
-use icarus_core::{ModelRoleSummary, ProviderSummary};
+use icarus_core::{ModelRoleSummary, ProviderModel, ProviderSummary};
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
@@ -133,6 +133,21 @@ struct ModelChoice {
     provider_slug: String,
     provider_name: String,
     model: String,
+    /// What the model is for; only chat models can serve a role.
+    kind: String,
+}
+
+/// The short label of a model type; `None` for chat, a chat model needs no badge.
+fn kind_label(kind: &str) -> Option<String> {
+    match kind {
+        "embedding" => Some(tr("embedding")),
+        "image" => Some(tr("image")),
+        "video" => Some(tr("video")),
+        "speech" => Some(tr("speech")),
+        "transcription" => Some(tr("transcription")),
+        "other" => Some(tr("other")),
+        _ => None,
+    }
 }
 
 fn model_choices(providers: &[ProviderSummary]) -> Vec<ModelChoice> {
@@ -142,7 +157,8 @@ fn model_choices(providers: &[ProviderSummary]) -> Vec<ModelChoice> {
             choices.push(ModelChoice {
                 provider_slug: provider.slug.clone(),
                 provider_name: provider.name.clone(),
-                model: model.clone(),
+                model: model.id.clone(),
+                kind: model.kind.clone(),
             });
         }
     }
@@ -163,7 +179,7 @@ struct Draft {
     /// Chosen model ids.
     models: Vec<String>,
     /// Everything the picker offers: the models the provider listed plus the chosen ones.
-    available: Vec<String>,
+    available: Vec<ProviderModel>,
     custom_model: String,
     query: String,
     /// A model list is on its way from the provider.
@@ -241,7 +257,11 @@ fn draft_for(provider: &ProviderSummary) -> Draft {
         kind: provider.kind.clone(),
         url: provider.url.clone(),
         key: String::new(),
-        models: provider.models.clone(),
+        models: provider
+            .models
+            .iter()
+            .map(|model| model.id.clone())
+            .collect(),
         available: provider.models.clone(),
         custom_model: String::new(),
         query: String::new(),
@@ -272,12 +292,12 @@ fn status_of(draft: &Draft) -> String {
     tr("Ready to save.")
 }
 
-fn visible_models(draft: &Draft) -> Vec<String> {
+fn visible_models(draft: &Draft) -> Vec<ProviderModel> {
     let query = draft.query.trim().to_lowercase();
     draft
         .available
         .iter()
-        .filter(|model| query.is_empty() || model.to_lowercase().contains(&query))
+        .filter(|model| query.is_empty() || model.id.to_lowercase().contains(&query))
         .cloned()
         .collect()
 }
@@ -326,8 +346,11 @@ fn load_models(draft: RwSignal<Option<Draft>>) {
                     // it: the choice belongs to the human, not to the catalog.
                     let mut available = models;
                     for chosen in current.models.clone() {
-                        if !available.contains(&chosen) {
-                            available.push(chosen);
+                        if !available.iter().any(|model| model.id == chosen) {
+                            available.push(ProviderModel {
+                                id: chosen,
+                                kind: "chat".to_owned(),
+                            });
                         }
                     }
                     current.available = available;
@@ -374,7 +397,12 @@ fn row_key(provider: &ProviderSummary) -> (String, String, String, Option<String
     (
         provider.slug.clone(),
         provider.name.clone(),
-        provider.models.join("\u{1f}"),
+        provider
+            .models
+            .iter()
+            .map(|model| model.id.clone())
+            .collect::<Vec<_>>()
+            .join("\u{1f}"),
         provider.key_hint.clone(),
     )
 }
@@ -753,7 +781,11 @@ pub fn Providers() -> impl IntoView {
                                         let name_text = provider.name.clone();
                                         let name_edit = provider.name.clone();
                                         let name_delete = provider.name.clone();
-                                        let models = provider.models.clone();
+                                        let models: Vec<String> = provider
+                                            .models
+                                            .iter()
+                                            .map(|model| model.id.clone())
+                                            .collect();
                                         let key_hint = provider.key_hint.clone();
                                         let slug = provider.slug.clone();
                                         let edit = {
@@ -999,11 +1031,21 @@ fn RoleRow(
                                             {items
                                                 .into_iter()
                                                 .map(|choice| {
+                                                    let label = match kind_label(&choice.kind) {
+                                                        Some(kind) => {
+                                                            format!("{} — {kind}", choice.model)
+                                                        }
+                                                        None => choice.model.clone(),
+                                                    };
+                                                    let disabled = choice.kind != "chat";
                                                     view! {
-                                                        <option value=model_value(
-                                                            &choice.provider_slug,
-                                                            &choice.model,
-                                                        )>{choice.model.clone()}</option>
+                                                        <option
+                                                            value=model_value(
+                                                                &choice.provider_slug,
+                                                                &choice.model,
+                                                            )
+                                                            disabled=disabled
+                                                        >{label}</option>
                                                     }
                                                 })
                                                 .collect_view()}
@@ -1082,8 +1124,8 @@ fn ModelPicker(draft: RwSignal<Option<Draft>>) -> impl IntoView {
                 return;
             };
             for model in chosen {
-                if !current.models.contains(&model) {
-                    current.models.push(model);
+                if !current.models.contains(&model.id) {
+                    current.models.push(model.id);
                 }
             }
         });
@@ -1109,8 +1151,11 @@ fn ModelPicker(draft: RwSignal<Option<Draft>>) -> impl IntoView {
             if !current.models.contains(&model) {
                 current.models.push(model.clone());
             }
-            if !current.available.contains(&model) {
-                current.available.push(model);
+            if !current.available.iter().any(|offered| offered.id == model) {
+                current.available.push(ProviderModel {
+                    id: model,
+                    kind: "chat".to_owned(),
+                });
             }
             current.custom_model.clear();
         });
@@ -1206,14 +1251,16 @@ fn ModelPicker(draft: RwSignal<Option<Draft>>) -> impl IntoView {
                         view! {
                             <For
                                 each=visible
-                                key=|model| model.clone()
+                                key=|model| model.id.clone()
                                 children=move |model| {
+                                    let id = model.id.clone();
+                                    let kind = kind_label(&model.kind);
                                     let selected = {
-                                        let model = model.clone();
+                                        let id = id.clone();
                                         move || {
                                             draft
                                                 .get()
-                                                .map(|current| current.models.contains(&model))
+                                                .map(|current| current.models.contains(&id))
                                                 .unwrap_or(false)
                                         }
                                     };
@@ -1221,8 +1268,8 @@ fn ModelPicker(draft: RwSignal<Option<Draft>>) -> impl IntoView {
                                     let selected_aria = selected.clone();
                                     let selected_check = selected;
                                     let toggle_model = {
-                                        let model = model.clone();
-                                        move |_| toggle(model.clone())
+                                        let id = id.clone();
+                                        move |_| toggle(id.clone())
                                     };
                                     view! {
                                         <button
@@ -1243,7 +1290,11 @@ fn ModelPicker(draft: RwSignal<Option<Draft>>) -> impl IntoView {
                                                     selected_check().then(|| view! { <CheckIcon /> })
                                                 }}
                                             </span>
-                                            <span class="model-name">{model.clone()}</span>
+                                            <span class="model-name">{id}</span>
+                                            {kind
+                                                .map(|kind| {
+                                                    view! { <span class="model-kind">{kind}</span> }
+                                                })}
                                         </button>
                                     }
                                 }

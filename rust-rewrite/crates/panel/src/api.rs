@@ -2,7 +2,7 @@
 
 use icarus_core::{
     ChatAttachment, ChatDetail, ChatFolder, ChatMessage, ChatSummary, GroupSummary,
-    ModelRoleSummary, Profile, ProviderSummary, UserSummary,
+    ModelRoleSummary, Profile, ProviderModel, ProviderSummary, UserSummary,
 };
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsValue;
@@ -428,8 +428,8 @@ pub async fn set_model_role(
     .await
 }
 
-/// The models the provider itself lists for this key.
-pub async fn list_provider_models(query: &ProviderModels) -> Result<Vec<String>, String> {
+/// The models the provider itself lists for this key, with what each one is for.
+pub async fn list_provider_models(query: &ProviderModels) -> Result<Vec<ProviderModel>, String> {
     post_json("/api/providers/models", query).await
 }
 

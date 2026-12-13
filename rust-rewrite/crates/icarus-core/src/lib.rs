@@ -206,9 +206,19 @@ pub struct ProviderSummary {
     /// pi's provider id or `custom`.
     pub kind: String,
     pub url: String,
-    pub models: Vec<String>,
+    pub models: Vec<ProviderModel>,
     /// The last four characters of the stored key; `None` when the provider has no key.
     pub key_hint: Option<String>,
+}
+
+/// One model of a provider and what the catalog said it is for. Only `chat` models can serve
+/// a role or answer in a chat.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderModel {
+    pub id: String,
+    /// `chat`, `embedding`, `image`, `video`, `speech`, `transcription` or `other`.
+    pub kind: String,
 }
 
 /// One model role of the installation: the provider, the model and the thinking effort.

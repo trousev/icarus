@@ -4,16 +4,18 @@ use std::time::Duration;
 
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait, sea_query::OnConflict,
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    sea_query::OnConflict,
 };
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::entity::{
-    ai_provider, app_group, app_user, chat, chat_attachment, chat_folder, chat_message,
-    group_member, model_role, pi_instance, service_setting,
+    ai_provider, ai_provider_model, app_group, app_user, chat, chat_attachment, chat_folder,
+    chat_message, group_member, model_role, pi_instance, service_setting,
 };
+use crate::providers::CatalogModel;
 
 /// Setting keys. The same defaults were seeded by migration `000003`.
 pub const MAX_INSTANCES_KEY: &str = "pi.max_instances";
@@ -629,10 +631,10 @@ pub async fn model_role(db: &DatabaseConnection, role: &str) -> Result<Option<Mo
     let Some(provider) = find_provider(db, &row.provider_slug).await? else {
         return Ok(None);
     };
-    let models = provider.models();
+    let models = provider_models(db, &row.provider_slug).await?;
     let model = Some(row.model)
-        .filter(|model| models.contains(model))
-        .or_else(|| models.first().cloned());
+        .filter(|model| models.iter().any(|offered| &offered.model_id == model))
+        .or_else(|| models.first().map(|offered| offered.model_id.clone()));
     Ok(model.map(|model| ModelRole {
         provider,
         model,
@@ -680,24 +682,50 @@ pub async fn clear_model_role(db: &DatabaseConnection, role: &str) -> Result<(),
     Ok(())
 }
 
+/// The models of one provider in the order the administrator chose them.
+pub async fn provider_models(
+    db: &DatabaseConnection,
+    slug: &str,
+) -> Result<Vec<ai_provider_model::Model>, DbErr> {
+    ai_provider_model::Entity::find()
+        .filter(ai_provider_model::Column::ProviderSlug.eq(slug))
+        .order_by_asc(ai_provider_model::Column::Position)
+        .all(db)
+        .await
+}
+
+/// Every model of every provider: `models.json` and the OpenAI-compatible `/v1` list.
+pub async fn all_provider_models(
+    db: &DatabaseConnection,
+) -> Result<Vec<ai_provider_model::Model>, DbErr> {
+    ai_provider_model::Entity::find()
+        .order_by_asc(ai_provider_model::Column::ProviderSlug)
+        .order_by_asc(ai_provider_model::Column::Position)
+        .all(db)
+        .await
+}
+
 pub async fn create_provider(
     db: &DatabaseConnection,
     slug: &str,
     name: &str,
     kind: &str,
     base_url: &str,
-    models: &[String],
+    models: &[CatalogModel],
 ) -> Result<ai_provider::Model, DbErr> {
-    ai_provider::Entity::insert(ai_provider::ActiveModel {
+    let txn = db.begin().await?;
+    let provider = ai_provider::Entity::insert(ai_provider::ActiveModel {
         slug: Set(slug.to_owned()),
         name: Set(name.to_owned()),
         kind: Set(kind.to_owned()),
         base_url: Set(base_url.to_owned()),
-        models: Set(serde_json::json!(models)),
         ..Default::default()
     })
-    .exec_with_returning(db)
-    .await
+    .exec_with_returning(&txn)
+    .await?;
+    insert_models(&txn, slug, models).await?;
+    txn.commit().await?;
+    Ok(provider)
 }
 
 pub async fn save_provider(
@@ -706,14 +734,57 @@ pub async fn save_provider(
     name: &str,
     kind: &str,
     base_url: &str,
-    models: &[String],
+    models: &[CatalogModel],
 ) -> Result<ai_provider::Model, DbErr> {
+    let txn = db.begin().await?;
+    let slug = provider.slug.clone();
     let mut row: ai_provider::ActiveModel = provider.into();
     row.name = Set(name.to_owned());
     row.kind = Set(kind.to_owned());
     row.base_url = Set(base_url.to_owned());
-    row.models = Set(serde_json::json!(models));
-    row.update(db).await
+    let provider = row.update(&txn).await?;
+    ai_provider_model::Entity::delete_many()
+        .filter(ai_provider_model::Column::ProviderSlug.eq(&slug))
+        .exec(&txn)
+        .await?;
+    insert_models(&txn, &slug, models).await?;
+    txn.commit().await?;
+    Ok(provider)
+}
+
+async fn insert_models(
+    txn: &DatabaseTransaction,
+    slug: &str,
+    models: &[CatalogModel],
+) -> Result<(), DbErr> {
+    for (position, model) in models.iter().enumerate() {
+        let (input, output, cache_read, cache_write) = match &model.cost {
+            Some(cost) => (
+                Some(cost.input),
+                Some(cost.output),
+                Some(cost.cache_read),
+                Some(cost.cache_write),
+            ),
+            None => (None, None, None, None),
+        };
+        ai_provider_model::Entity::insert(ai_provider_model::ActiveModel {
+            provider_slug: Set(slug.to_owned()),
+            model_id: Set(model.id.clone()),
+            position: Set(position as i32),
+            model_type: Set(model.kind.as_str().to_owned()),
+            reasoning: Set(model.reasoning),
+            vision: Set(model.vision),
+            context_window: Set(model.context_window as i32),
+            max_tokens: Set(model.max_tokens as i32),
+            cost_input: Set(input),
+            cost_output: Set(output),
+            cost_cache_read: Set(cache_read),
+            cost_cache_write: Set(cache_write),
+        })
+        .exec_without_returning(txn)
+        .await?;
+    }
+    Ok(())
 }
 
 pub async fn delete_provider(db: &DatabaseConnection, slug: &str) -> Result<(), DbErr> {

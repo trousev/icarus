@@ -173,14 +173,18 @@ there is a key: pasting one, pressing Enter in the field or leaving it sends
 key. The service reads the list from the provider (`/models` for the OpenAI-compatible kinds,
 `/v1/models` for Anthropic, `/v1beta/models` for Google). A host that refuses the key or does not
 list its models says so in the editor, and the models can still be typed by hand for a `custom`
-provider.
+provider. Saving a provider also saves what its catalog says about the chosen models — reasoning,
+vision, context window, output limit and prices — and `models.json` is assembled from those rows,
+never from a catalog baked into the service. The catalog says what a model is for as well: chat,
+embeddings, image, video, speech or transcription. Only chat models can serve a role; the rest are
+labelled in the panel and stay out of the role pickers.
 
 `kind` is either a provider pi knows itself — `openai`, `anthropic`, `google`, `mistral`,
 `openrouter`, `deepseek` — or `deepinfra` / `custom`, which the service describes for pi in
-`<data>/chats/<chat_id>/agent/models.json` (baseUrl, `openai-completions`, the models) and sets
-`PI_CODING_AGENT_DIR=/agent`. The key reaches the container through the variable of its kind
-(`OPENAI_API_KEY` and so on); a described provider gets `ICARUS_PROVIDER_<SLUG>_KEY`, so several of
-them can be connected at once.
+`<data>/chats/<chat_id>/agent/models.json` (baseUrl, `openai-completions`, the models with the
+capabilities its catalog gave them) and sets `PI_CODING_AGENT_DIR=/agent`. The key reaches the
+container through the variable of its kind (`OPENAI_API_KEY` and so on); a described provider gets
+`ICARUS_PROVIDER_<SLUG>_KEY`, so several of them can be connected at once.
 
 The provider's `slug` comes from its API URL once, at creation (`https://api.openai.com/v1` →
 `apiopenaicomv1`), and never changes: the key is stored under `ai_provider`/`<slug>`, and pi

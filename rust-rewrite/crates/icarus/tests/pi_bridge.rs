@@ -29,7 +29,9 @@ use icarus::{
     keys::{Actor, Feature, Owner, Vault},
     migration::Migrator,
     pi::Pi,
-    plugin_engine, providers, repo,
+    plugin_engine,
+    providers::{self, CatalogModel},
+    repo,
     secrets::Secrets,
 };
 use icarus_plugin_host::Host;
@@ -258,7 +260,7 @@ async fn a_real_pi_container_gets_the_prompt_and_calls_a_plugin_tool(pool: sqlx:
         "Mock",
         "custom",
         &url,
-        &["mock-model".to_owned()],
+        &[CatalogModel::text("mock-model")],
     )
     .await
     .unwrap();

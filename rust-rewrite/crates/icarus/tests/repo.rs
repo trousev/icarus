@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use icarus::entity::{app_user, chat, chat_folder};
 use icarus::repo;
-use sea_orm::{ActiveModelTrait, EntityTrait, Set};
-use sea_orm_migration::SchemaManager;
+use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, Set};
+use sea_orm_migration::{MigratorTrait, SchemaManager};
 use uuid::Uuid;
 
 async fn user(db: &sea_orm::DatabaseConnection, external_id: &str) -> app_user::Model {
@@ -28,6 +28,43 @@ async fn migration_creates_tables(pool: sqlx::PgPool) {
     assert!(manager.has_table("group_member").await.unwrap());
     assert!(manager.has_table("api_key").await.unwrap());
     assert!(manager.has_table("key_use").await.unwrap());
+    assert!(manager.has_table("ai_provider").await.unwrap());
+    assert!(manager.has_table("ai_provider_model").await.unwrap());
+}
+
+#[sqlx::test(migrations = false)]
+async fn an_old_models_array_becomes_rows(pool: sqlx::PgPool) {
+    let db = sea_orm::DatabaseConnection::from(pool);
+    // Up to the migration before the table existed (the 11th): a provider of that era.
+    icarus::migration::Migrator::up(&db, Some(11))
+        .await
+        .unwrap();
+    db.execute_unprepared(
+        r#"INSERT INTO ai_provider (slug, name, kind, base_url, models) VALUES
+           ('old', 'Old', 'deepinfra', 'https://api.deepinfra.com/v1/openai', '[
+               "plain",
+               {"id": "described", "reasoning": true, "input": ["text", "image"],
+                "contextWindow": 1048576, "maxTokens": 1048576,
+                "cost": {"input": 0.2, "output": 0.6, "cacheRead": 0.006, "cacheWrite": 0.2}}
+           ]'::jsonb)"#,
+    )
+    .await
+    .unwrap();
+
+    icarus::migration::Migrator::up(&db, None).await.unwrap();
+
+    let models = repo::provider_models(&db, "old").await.unwrap();
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0].model_id, "plain");
+    assert_eq!(models[0].position, 0);
+    assert!(!models[0].reasoning);
+    assert_eq!(models[1].model_id, "described");
+    assert_eq!(models[1].position, 1);
+    assert!(models[1].reasoning);
+    assert!(models[1].vision);
+    assert_eq!(models[1].context_window, 1_048_576);
+    assert_eq!(models[1].max_tokens, 1_048_576);
+    assert_eq!(models[1].cost_output, Some(0.6));
 }
 
 #[sqlx::test(migrations = false)]
