@@ -64,7 +64,7 @@ test('page: global list, search, rights and public link', () => {
 
 test('the page client script compiles and knows the rights', () => {
   const html = artifactsPage(SESSION, OPTIONS);
-  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((match) => match[1]);
+  const scripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi)].map((match) => match[1]);
   assert.ok(scripts.length >= 3, 'конфиг, markdown и клиент едут отдельными скриптами');
   assert.doesNotThrow(() => new Function(scripts.join('\n')), 'скрипт страницы не компилируется');
   const client = scripts.find((script) => script.includes('artLoadList')) ?? '';
