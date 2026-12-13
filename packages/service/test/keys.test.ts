@@ -278,7 +278,7 @@ test('a bad key name and an unsuitable value — rejection rather than a write',
 test('the "Keys" page and its script compile', async () => {
   await withServer(async (box) => {
     const html = await (await page(box, ADMIN)).text();
-    const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((match) => match[1]);
+    const scripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi)].map((match) => match[1]);
     assert.ok(scripts.length >= 2, 'в странице есть конфиг и клиент');
     for (const script of scripts) {
       assert.doesNotThrow(() => new Function(script), 'скрипт раздела не компилируется');
