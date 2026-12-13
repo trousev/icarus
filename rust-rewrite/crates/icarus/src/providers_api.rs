@@ -8,7 +8,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
 };
-use icarus_core::{ModelRoleSummary, ProviderSummary};
+use icarus_core::{ModelRoleSummary, ProviderModel, ProviderSummary};
 use serde::Deserialize;
 
 use crate::{
@@ -230,6 +230,9 @@ pub struct RoleChoice {
     effort: String,
 }
 
+/// The roles the installation configures, in the order the panel shows them.
+const ROLES: [&str; 3] = [repo::MAIN_ROLE, repo::CHEAP_ROLE, repo::EMBEDDING_ROLE];
+
 /// `GET /api/providers/roles`: the installation's model roles, configured or not.
 pub async fn roles(
     State(state): State<AppState>,
@@ -248,9 +251,9 @@ pub async fn set_role(
     Json(choice): Json<RoleChoice>,
 ) -> Result<Json<Vec<ModelRoleSummary>>, ApiError> {
     access::admin(&state, &headers).await?;
-    if role != repo::MAIN_ROLE && role != repo::CHEAP_ROLE {
+    if !ROLES.contains(&role.as_str()) {
         return Err(ApiError::bad_request(format!(
-            "unknown role `{role}`: main or cheap"
+            "unknown role `{role}`: main, cheap or embedding"
         )));
     }
     let provider_slug = choice.provider_slug.trim().to_owned();
@@ -285,7 +288,7 @@ pub async fn models(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(request): Json<ModelQuery>,
-) -> Result<Json<Vec<String>>, ApiError> {
+) -> Result<Json<Vec<ProviderModel>>, ApiError> {
     access::admin(&state, &headers).await?;
     let kind = request.kind.trim();
     if !providers::is_known(kind) {
@@ -332,7 +335,7 @@ pub async fn models(
 
 /// Ask the provider for its model list with this key. Every failure is a message for the panel:
 /// a refused key, a host that does not list its models, or no answer at all.
-async fn fetch_models(kind: &str, url: &str, key: &str) -> Result<Vec<String>, String> {
+async fn fetch_models(kind: &str, url: &str, key: &str) -> Result<Vec<ProviderModel>, String> {
     let request = providers::key_headers(kind, key)
         .into_iter()
         .fold(
@@ -347,7 +350,7 @@ async fn fetch_models(kind: &str, url: &str, key: &str) -> Result<Vec<String>, S
     if !status.is_success() {
         return Err(provider_error(&body, status));
     }
-    let models = providers::model_ids(&body);
+    let models = providers::models(&body);
     if models.is_empty() {
         return Err("the provider listed no models".to_owned());
     }
@@ -399,10 +402,10 @@ async fn view(state: &AppState) -> Result<Vec<ProviderSummary>, ApiError> {
         .collect())
 }
 
-/// The two roles the installation knows, configured or not.
+/// The roles the installation knows, configured or not.
 async fn role_view(state: &AppState) -> Result<Vec<ModelRoleSummary>, ApiError> {
-    let mut view = Vec::with_capacity(2);
-    for role in [repo::MAIN_ROLE, repo::CHEAP_ROLE] {
+    let mut view = Vec::with_capacity(ROLES.len());
+    for role in ROLES {
         let chosen = repo::model_role(&state.db, role)
             .await
             .map_err(ApiError::db)?;

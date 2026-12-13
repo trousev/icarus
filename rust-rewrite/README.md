@@ -160,9 +160,10 @@ managed in the panel under *AI capabilities → Providers*. Every connected prov
 chosen for it reaches pi; the provider list has no "in use" flag.
 
 **Model roles** are chosen separately, below the providers: `main` (the default model that answers
-in a chat) and `cheap` (the model behind one-shot calls: titles, extraction, classification). A role
-is a provider, one of its models and a thinking effort (`off`, `low`, `medium`, `high`, `max`). pi
-starts a container with `--provider`, `--model` and `--thinking` from the `main` role; plugins ask
+in a chat), `cheap` (the model behind one-shot calls: titles, extraction, classification) and
+`embedding` (the model that turns text into vectors for memory and search; nothing calls it yet). A
+role is a provider, one of its models and a thinking effort (`off`, `low`, `medium`, `high`, `max`).
+pi starts a container with `--provider`, `--model` and `--thinking` from the `main` role; plugins ask
 for the `cheap` role through the `Model` capability and the service sends its effort as
 `reasoning_effort`. A missing `cheap` role falls back to `main`. A fresh installation has no
 providers, and a chat answers `503` until an administrator adds one and chooses a default model.
@@ -170,10 +171,15 @@ providers, and a chat answers `503` until an administrator adds one and chooses 
 The models are the provider's own, not a catalog in the panel. The list is asked for as soon as
 there is a key: pasting one, pressing Enter in the field or leaving it sends
 `POST /api/providers/models`, and opening a saved provider sends the same request with its stored
-key. The service reads the list from the provider (`/models` for the OpenAI-compatible kinds,
-`/v1/models` for Anthropic, `/v1beta/models` for Google). A host that refuses the key or does not
-list its models says so in the editor, and the models can still be typed by hand for a `custom`
-provider.
+key. Every model the provider lists is offered, whatever it does: a chat model, an embedding one or
+an image one. The service reads the list from the provider (`/models` for the OpenAI-compatible
+kinds, `/v1/models` for Anthropic, `/v1beta/models` for Google). A host that refuses the key or does
+not list its models says so in the editor, and the models can still be typed by hand for a `custom`
+provider. The editor labels each model with what it does (`text`, `text2image`, `embedding`,
+`speech`, `video`, `rerank`), read from the model id because that is the one thing every provider's
+list has in common. When the provider also lists a price — OpenRouter does, per token under
+`pricing` — the editor shows input and output per million tokens (`$0.2 / $2.5`); a provider that
+says nothing gets its models listed without a price.
 
 `kind` is either a provider pi knows itself — `openai`, `anthropic`, `google`, `mistral`,
 `openrouter`, `deepseek` — or `deepinfra` / `custom`, which the service describes for pi in

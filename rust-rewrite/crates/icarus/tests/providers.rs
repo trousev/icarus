@@ -97,6 +97,12 @@ async fn the_fixture_provider_and_its_default_role_are_visible(pool: sqlx::PgPoo
                 "model": null,
                 "effort": "off",
             },
+            {
+                "role": "embedding",
+                "providerSlug": null,
+                "model": null,
+                "effort": "off",
+            },
         ])
     );
 }
@@ -315,6 +321,47 @@ async fn a_role_can_be_changed_and_cleared(pool: sqlx::PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn an_embedding_model_serves_the_embedding_role(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    call(
+        fixture.state.clone(),
+        "POST",
+        "/api/providers",
+        Some(json!({
+            "kind": "custom",
+            "name": "Vectors",
+            "url": "https://vectors.example/v1",
+            "key": "sk-vectors",
+            "models": ["text-embedding-3-small"],
+        })),
+    )
+    .await;
+
+    let response = call(
+        fixture.state.clone(),
+        "PUT",
+        "/api/providers/roles/embedding",
+        Some(json!({
+            "providerSlug": "vectorsexamplev1",
+            "model": "text-embedding-3-small",
+            "effort": "off",
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let roles = body(response).await;
+    assert_eq!(roles[2]["role"], "embedding");
+    assert_eq!(roles[2]["providerSlug"], "vectorsexamplev1");
+    assert_eq!(roles[2]["model"], "text-embedding-3-small");
+    assert!(
+        repo::model_role(&fixture.db, repo::EMBEDDING_ROLE)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[sqlx::test(migrations = false)]
 async fn a_role_choice_is_validated(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     for (body, status, why) in [
@@ -432,7 +479,8 @@ async fn the_request_is_validated(pool: sqlx::PgPool) {
     }
 }
 
-/// A provider that lists two models and takes one key, so a test can see which key was used.
+/// A provider that lists two chat models and an embedding one and takes one key, so a test can
+/// see which key was used and that a model is not filtered by what it does.
 async fn fake_provider() -> String {
     async fn models(headers: HeaderMap) -> (StatusCode, Json<Value>) {
         let authorized = headers
@@ -442,7 +490,11 @@ async fn fake_provider() -> String {
         if authorized {
             (
                 StatusCode::OK,
-                Json(json!({"data": [{"id": "local-a"}, {"id": "local-b"}]})),
+                Json(json!({"data": [
+                    {"id": "local-a"},
+                    {"id": "local-b"},
+                    {"id": "local-embed"},
+                ]})),
             )
         } else {
             (
@@ -471,7 +523,14 @@ async fn the_models_come_from_the_provider(pool: sqlx::PgPool) {
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(body(response).await, json!(["local-a", "local-b"]));
+    assert_eq!(
+        body(response).await,
+        json!([
+            {"id": "local-a", "input": null, "output": null},
+            {"id": "local-b", "input": null, "output": null},
+            {"id": "local-embed", "input": null, "output": null},
+        ])
+    );
 }
 
 #[sqlx::test(migrations = false)]
@@ -502,7 +561,14 @@ async fn a_saved_provider_lists_its_models_with_the_stored_key(pool: sqlx::PgPoo
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(body(response).await, json!(["local-a", "local-b"]));
+    assert_eq!(
+        body(response).await,
+        json!([
+            {"id": "local-a", "input": null, "output": null},
+            {"id": "local-b", "input": null, "output": null},
+            {"id": "local-embed", "input": null, "output": null},
+        ])
+    );
 }
 
 #[sqlx::test(migrations = false)]

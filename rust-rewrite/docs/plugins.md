@@ -260,8 +260,9 @@ anything was written: `before_agent_start` returning `{systemPrompt}`, `context`
 
 Plugins that need a short model call (AI titles, memory extraction) do not talk to a provider
 themselves. The installation has *roles*: `main` is what pi talks to, `cheap` is the model for
-one-shot calls; more roles (a vision one, say) can come later. A role is a provider, one of its
-models and a thinking effort, chosen independently of the provider list, in
+one-shot calls, and `embedding` names the model that turns text into vectors (`Model` does not offer
+it to plugins yet). A role is a provider, one of its models and a thinking effort, chosen
+independently of the provider list, in
 `model_role(role, provider_slug → ai_provider, model, effort)`. `pi.rs` starts containers from the
 `main` role with its provider, model and effort; `GET /api/providers/roles` reads the roles and `PUT
 /api/providers/roles/{role}` sets one (`providerSlug`, `model`, `effort`).
