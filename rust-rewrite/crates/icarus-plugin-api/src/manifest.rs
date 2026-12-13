@@ -59,8 +59,6 @@ pub struct Manifest {
     /// Plugins whose API this one calls. Turning this one on turns them on first.
     pub requires: &'static [&'static str],
     pub capabilities: &'static [Capability],
-    /// Whether a fresh installation starts with it on. `config.yaml` may override.
-    pub default_on: bool,
 }
 
 impl Manifest {

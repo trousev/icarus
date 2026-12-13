@@ -38,7 +38,6 @@ static MANIFEST: Manifest = Manifest {
         Capability::Model,
         Capability::PluginApi,
     ],
-    default_on: false,
 };
 
 /// Enough for the prompt section; the whole memory is in the table.

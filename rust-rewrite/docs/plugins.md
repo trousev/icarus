@@ -12,7 +12,7 @@
 - A plugin is a Rust crate with a manifest (`id`, version, `requires`, `capabilities`) and a
   small trait; the host owns everything cross-cutting.
 - The installation picks its plugins in `pluginset`; the administrator switches them globally in
-  the panel, with `config.yaml` as the default.
+  the panel. That page is the only switch: the config file knows nothing about plugins.
 - By declared capability a plugin gets its own PostgreSQL schema, a typed API to engine objects,
   prompt sections, tools whose handlers run in the service, one-shot model calls by role, events,
   jobs, settings, panel pages and pi extensions. The host refuses anything a plugin did not declare.
@@ -91,7 +91,6 @@ pub struct Manifest {
     pub abi: u32,                    // icarus_plugin_api::ABI
     pub requires: &'static [&'static str],
     pub capabilities: &'static [Capability],
-    pub default_on: bool,            // what a fresh installation starts with
 }
 
 #[async_trait]
@@ -357,11 +356,12 @@ shows". The providers screen stays native: it is engine-shaped and is where plug
 ## Activation (D8)
 
 Enablement is **global**: the administrator switches a plugin for the whole installation (D8), and
-`config.yaml` `plugins.enabled`/`disabled` gives the build-time default while `plugin_state`
-(`plugin_id`, `enabled`, `changed_at`, `changed_by`) is the live answer; the Plugins page is the
-interface (D13) and `default_on` lives in the manifest. There is no per-group or per-person plugin
-switch — that is what *settings* are for: a personality assigned to a group and a search endpoint
-set for the installation are scoped settings of an enabled plugin, not activations (D8).
+`plugin_state` (`plugin_id`, `enabled`, `changed_at`, `changed_by`) is the live and only answer.
+Every plugin starts off; switching it on in the panel (D13) is a deliberate administrative step,
+and there is no `config.yaml` key or environment variable that can do it instead. There is no
+per-group or per-person plugin switch — that is what *settings* are for: a personality assigned to
+a group and a search endpoint set for the installation are scoped settings of an enabled plugin,
+not activations (D8).
 
 Dependencies are a closure: turning a plugin on turns its requirements on (`recall` turns on
 `memory`), and a plugin switched on after startup is started right then, so `start` is where it
@@ -389,7 +389,7 @@ small manifests) is allowed when one crate is all they share; nothing forces one
 ## Running it
 
 ```bash
-./script/server                 # service + panel on :8080, plugins from config.development.yaml
+./script/server                 # service + panel on :8080; plugins are switched in the panel
 ./script/test                   # the service's integration tests and the panel's unit tests
 ./script/lint                   # formatting, clippy, translations, English-only
 

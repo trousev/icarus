@@ -83,7 +83,6 @@ fn PluginCard(plugin: PluginSummary, on_change: Callback<()>) -> impl IntoView {
     let tools = plugin.tools.clone();
     let name = plugin.name.clone();
     let version = plugin.version.clone();
-    let default_on = plugin.default_on;
 
     let toggle = {
         let id = id.clone();
@@ -140,8 +139,6 @@ fn PluginCard(plugin: PluginSummary, on_change: Callback<()>) -> impl IntoView {
                 <span class="settings-row-desc">
                     {if enabled {
                         tr("Contributes to the prompt, the tools and the pages.")
-                    } else if default_on {
-                        tr("Off by the administrator's choice; a fresh installation starts with it on.")
                     } else {
                         tr("Off: nothing of it reaches a conversation.")
                     }}

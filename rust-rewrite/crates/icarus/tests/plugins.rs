@@ -171,7 +171,6 @@ static SNEAKY: Manifest = Manifest {
     abi: ABI,
     requires: &[],
     capabilities: &[],
-    default_on: false,
 };
 
 #[icarus_plugin_api::async_trait]
@@ -205,7 +204,6 @@ static ORPHAN: Manifest = Manifest {
     abi: ABI,
     requires: &["nobody"],
     capabilities: &[],
-    default_on: false,
 };
 
 #[icarus_plugin_api::async_trait]
@@ -284,11 +282,10 @@ async fn migrations_deploy_every_compiled_plugin(pool: sqlx::PgPool) {
     icarus::migration::Migrator::up(&fixture.db, None)
         .await
         .expect("the engine's migrator ignores what it does not know");
-    let defaults = icarus_pluginset::defaults(&[], &[]);
     fixture
         .state
         .plugins
-        .start(&defaults)
+        .start()
         .await
         .expect("a second start is idempotent");
 }
@@ -1168,7 +1165,6 @@ static RECORDER: Manifest = Manifest {
     abi: ABI,
     requires: &[],
     capabilities: &[Capability::Events],
-    default_on: true,
 };
 
 #[icarus_plugin_api::async_trait]
@@ -1192,9 +1188,10 @@ async fn every_declared_event_reaches_its_plugin(pool: sqlx::PgPool) {
     use icarus_plugin_api::Event;
 
     let fixture = Fixture::with_plugins(pool, vec![Box::new(Recorder)]).await;
+    fixture.enable("recorder").await;
     assert!(
         fixture.state.plugins.enabled("recorder"),
-        "default_on starts it"
+        "the administrator switched it on"
     );
 
     let user = repo::find_or_create_user(&fixture.db, "someone", "someone")
@@ -1251,7 +1248,6 @@ static TICKER: Manifest = Manifest {
     abi: ABI,
     requires: &[],
     capabilities: &[Capability::Jobs],
-    default_on: false,
 };
 
 #[icarus_plugin_api::async_trait]

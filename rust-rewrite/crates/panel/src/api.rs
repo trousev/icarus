@@ -375,7 +375,6 @@ pub struct PluginSummary {
     pub name: String,
     pub version: String,
     pub enabled: bool,
-    pub default_on: bool,
     pub requires: Vec<String>,
     pub capabilities: Vec<String>,
     pub pages: Vec<PluginPage>,

@@ -18,7 +18,6 @@ static MANIFEST: Manifest = Manifest {
     abi: ABI,
     requires: &[],
     capabilities: &[Capability::Tools, Capability::Secrets, Capability::Settings],
-    default_on: false,
 };
 
 #[derive(JsonSchema, serde::Deserialize)]

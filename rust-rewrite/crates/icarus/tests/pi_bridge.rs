@@ -183,8 +183,6 @@ async fn a_real_pi_container_gets_the_prompt_and_calls_a_plugin_tool(pool: sqlx:
         panel_dev_user: Some("local".to_owned()),
         panel_dev_role: Some("admin".to_owned()),
         bridge_socket: Some(socket.clone()),
-        plugins_enabled: vec!["titles".to_owned(), "clock".to_owned()],
-        plugins_disabled: Vec::new(),
     };
     let secrets = Secrets::load_or_create(&data_dir).unwrap();
     let keys = Arc::new(Vault::new(db.clone(), secrets));
@@ -199,12 +197,10 @@ async fn a_real_pi_container_gets_the_prompt_and_calls_a_plugin_tool(pool: sqlx:
         keys.clone(),
     ));
     let host = Host::new(db.clone(), engine, icarus_pluginset::install()).unwrap();
-    host.start(&icarus_pluginset::defaults(
-        &config.plugins_enabled,
-        &config.plugins_disabled,
-    ))
-    .await
-    .unwrap();
+    host.start().await.unwrap();
+    // The model must see the plugin tools, so the two extensions are switched on as the panel does.
+    host.set_enabled("titles", true, None).await.unwrap();
+    host.set_enabled("clock", true, None).await.unwrap();
     pi.attach(host.clone()).await;
 
     let state = AppState {
