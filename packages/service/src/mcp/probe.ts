@@ -339,6 +339,6 @@ export async function probeMcp(options: {
       : await probeStreamable(options.server.url, headers, fetchImpl);
   } catch (error) {
     if (error instanceof Error && error.name === 'AbortError') return { ok: false, error: 'сервер не ответил вовремя' };
-    return { ok: false, error: 'ошибка проверки сервера' };
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
 }
