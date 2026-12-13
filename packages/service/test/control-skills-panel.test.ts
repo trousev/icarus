@@ -217,7 +217,7 @@ test('the section page is a skill editor, not a list of memory files', async () 
 
     // The script is assembled from a template literal: a typo in the backslashes breaks the page
     // entirely, and that is invisible to the eye. Compilation catches it immediately.
-    const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1];
+    const script = html.match(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/i)?.[1];
     assert.ok(script, 'в странице нет скрипта');
     assert.doesNotThrow(() => new Function(script), 'скрипт раздела скиллов не компилируется');
   });
