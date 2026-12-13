@@ -35,7 +35,6 @@ pub struct Config {
     pub gid: u32,
     /// The pi image. Built by `./script/pi-image`, tagged `icarus-pi:<product version>`.
     pub pi_image: String,
-    pub pi_thinking: String,
     /// Whether a start removes only the pi containers of this installation instead of every
     /// `icarus-pi-*` (an update on a shared daemon leaves no garbage; a second instance keeps its
     /// chats alive).
@@ -114,7 +113,6 @@ impl Config {
             gid: number("ICARUS_GID", 1000)?,
             pi_image: env::var("ICARUS_PI_IMAGE")
                 .unwrap_or_else(|_| format!("icarus-pi:{}", env!("ICARUS_VERSION"))),
-            pi_thinking: env::var("ICARUS_PI_THINKING").unwrap_or_else(|_| "off".to_owned()),
             pi_orphans_own: env::var("ICARUS_PI_ORPHANS").is_ok_and(|mode| mode.trim() == "own"),
             api_key: env::var("ICARUS_API_KEY")
                 .ok()

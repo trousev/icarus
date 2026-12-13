@@ -19,12 +19,6 @@ use crate::{
 
 use icarus_plugin_api::{ModelRequest, Role};
 
-/// The provider and model of one role, already resolved.
-pub struct RoleModel {
-    pub provider: crate::entity::ai_provider::Model,
-    pub model: String,
-}
-
 pub struct ModelClient {
     db: DatabaseConnection,
     keys: Arc<Vault>,
@@ -46,7 +40,7 @@ impl ModelClient {
 
     /// What a role resolves to. A missing `cheap` role uses `main`: an installation that never
     /// chose a cheap model still gets titles.
-    async fn role(&self, role: Role) -> anyhow::Result<RoleModel> {
+    async fn role(&self, role: Role) -> anyhow::Result<repo::ModelRole> {
         let chosen = match repo::model_role(&self.db, role.slug()).await? {
             Some(active) => Some(active),
             None if role == Role::Cheap => repo::model_role(&self.db, repo::MAIN_ROLE).await?,
@@ -58,10 +52,7 @@ impl ModelClient {
                 role.slug()
             );
         };
-        Ok(RoleModel {
-            provider: active.provider,
-            model: active.model,
-        })
+        Ok(active)
     }
 
     pub async fn complete(
@@ -103,6 +94,9 @@ impl ModelClient {
         });
         if let Some(max_tokens) = request.max_tokens {
             body["max_tokens"] = json!(max_tokens);
+        }
+        if role_model.effort != "off" {
+            body["reasoning_effort"] = json!(role_model.effort);
         }
 
         let url = format!(

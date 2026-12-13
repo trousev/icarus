@@ -1,8 +1,8 @@
 //! The panel API client: "Recent", the history and the stream of one turn.
 
 use icarus_core::{
-    ChatAttachment, ChatDetail, ChatFolder, ChatMessage, ChatSummary, GroupSummary, Profile,
-    ProviderSummary, UserSummary,
+    ChatAttachment, ChatDetail, ChatFolder, ChatMessage, ChatSummary, GroupSummary,
+    ModelRoleSummary, Profile, ProviderSummary, UserSummary,
 };
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsValue;
@@ -443,22 +443,28 @@ pub async fn write_plugin_setting(
     .map(|_| ())
 }
 
-/// A model role is a provider+model pair: `main` for chats, `cheap` for one-shot calls.
-pub async fn set_provider_role(
-    slug: &str,
-    role: &str,
-    model: &str,
-) -> Result<Vec<ProviderSummary>, String> {
-    request_json(
-        "PUT",
-        &format!("/api/providers/{slug}/roles/{role}"),
-        &serde_json::json!({"model": model}),
-    )
-    .await
+/// The installation's model roles, configured or not.
+pub async fn list_model_roles() -> Result<Vec<ModelRoleSummary>, String> {
+    get("/api/providers/roles").await
 }
 
-pub async fn activate_provider(slug: &str) -> Result<ProviderSummary, String> {
-    post_json(&format!("/api/providers/{slug}/activate"), &()).await
+/// Choose what a role is: a provider, one of its models and the thinking effort.
+pub async fn set_model_role(
+    role: &str,
+    provider_slug: &str,
+    model: &str,
+    effort: &str,
+) -> Result<Vec<ModelRoleSummary>, String> {
+    request_json(
+        "PUT",
+        &format!("/api/providers/roles/{role}"),
+        &serde_json::json!({
+            "providerSlug": provider_slug,
+            "model": model,
+            "effort": effort,
+        }),
+    )
+    .await
 }
 
 /// The models the provider itself lists for this key.

@@ -114,7 +114,7 @@ service. When Docker is unavailable or the image is missing, `POST /v1/chat/comp
 API (`crates/icarus/src/openai.rs`):
 
 - `POST /v1/chat/completions` — stream (`data: {...}` + `data: [DONE]`) and non-stream;
-- `GET /v1/models` — the models of the provider in use.
+- `GET /v1/models` — the models of every connected provider.
 
 A conversation is identified only by the `x-icarus-conversation-id` header; without it (or with an
 empty one) — 400 in the OpenAI format, without fallbacks to the history or the body. Of `messages`
@@ -143,7 +143,6 @@ Config besides `DATABASE_URL` and `ICARUS_ADDR`:
 | `ICARUS_DATA_VOLUME` | not set | the named volume `ICARUS_DATA_DIR` is a mount of; pi is started on the host daemon and needs the volume's host path |
 | `ICARUS_UID`, `ICARUS_GID` | `1000` | who the service and pi run as, and who owns the data |
 | `ICARUS_PI_IMAGE` | `icarus-pi:<product version>` | the pi image |
-| `ICARUS_PI_THINKING` | `off` | thinking level |
 | `ICARUS_PI_ORPHANS` | `all` | `own` removes at start only this installation's pi containers, not every `icarus-pi-*` (`./script/server` sets it) |
 | `ICARUS_API_KEY` | not set | when set, `/v1` requires `Authorization: Bearer` |
 | `ICARUS_CONFIG` | `config.yaml` | the YAML config of the service; `./script/server` substitutes `config.development.yaml` |
@@ -154,12 +153,19 @@ override for it: a broken file stops the service instead of silently making ever
 unreadable. **Back up `.secrets` together with the database** — without it the keys are lost, and
 replacing it means re-entering every key.
 
-### Providers
+### Providers and model roles
 
-pi talks to an **AI provider**: an API address, a key and a list of models. Providers live in the
-database and are managed in the panel under *AI capabilities → Providers*. The provider marked as
-in use is the one a container starts with; there is no provider in the environment, so a fresh
-installation has none and a chat answers `503` until an administrator adds one.
+A **provider** is an API address, a key and a list of models. Providers live in the database and are
+managed in the panel under *AI capabilities → Providers*. Every connected provider and every model
+chosen for it reaches pi; the provider list has no "in use" flag.
+
+**Model roles** are chosen separately, below the providers: `main` (the default model that answers
+in a chat) and `cheap` (the model behind one-shot calls: titles, extraction, classification). A role
+is a provider, one of its models and a thinking effort (`off`, `low`, `medium`, `high`, `max`). pi
+starts a container with `--provider`, `--model` and `--thinking` from the `main` role; plugins ask
+for the `cheap` role through the `Model` capability and the service sends its effort as
+`reasoning_effort`. A missing `cheap` role falls back to `main`. A fresh installation has no
+providers, and a chat answers `503` until an administrator adds one and chooses a default model.
 
 The models are the provider's own, not a catalog in the panel. The list is asked for as soon as
 there is a key: pasting one, pressing Enter in the field or leaving it sends
@@ -173,11 +179,13 @@ provider.
 `openrouter`, `deepseek` — or `deepinfra` / `custom`, which the service describes for pi in
 `<data>/chats/<chat_id>/agent/models.json` (baseUrl, `openai-completions`, the models) and sets
 `PI_CODING_AGENT_DIR=/agent`. The key reaches the container through the variable of its kind
-(`OPENAI_API_KEY` and so on); a described provider gets `ICARUS_PROVIDER_KEY`.
+(`OPENAI_API_KEY` and so on); a described provider gets `ICARUS_PROVIDER_<SLUG>_KEY`, so several of
+them can be connected at once.
 
 The provider's `slug` comes from its API URL once, at creation (`https://api.openai.com/v1` →
 `apiopenaicomv1`), and never changes: the key is stored under `ai_provider`/`<slug>`, and pi
-addresses a described provider by it.
+addresses a described provider by it. `GET /api/providers/roles` reads the roles and `PUT
+/api/providers/roles/{role}` sets one; deleting a provider cascades to the roles that named it.
 
 Production no longer reads `ICARUS_PI` and `ICARUS_PI_EXTENSION`: there is no host run. `./script/pi`
 remains a release-delivery step (the pi tree in the bundle), and the extension path is fixed in the

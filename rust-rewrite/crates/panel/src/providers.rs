@@ -2,7 +2,7 @@
 // pi may talk to; its key is stored sealed and never comes back to the panel — only the last
 // four characters do.
 
-use icarus_core::ProviderSummary;
+use icarus_core::{ModelRoleSummary, ProviderSummary};
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
@@ -66,6 +66,92 @@ const TEMPLATES: [Template; 8] = [
     },
     CUSTOM,
 ];
+
+/// A role of the installation: what pi talks to, or the model behind one-shot calls.
+#[derive(Clone, Copy)]
+struct RoleDef {
+    key: &'static str,
+    title: fn() -> String,
+    description: fn() -> String,
+}
+
+const ROLES: [RoleDef; 2] = [
+    RoleDef {
+        key: "main",
+        title: || tr("Default model"),
+        description: || tr("The main model that answers in a chat."),
+    },
+    RoleDef {
+        key: "cheap",
+        title: || tr("One-shot classifier"),
+        description: || {
+            tr("A fast model for one-shot service tasks like titles, extraction and classification.")
+        },
+    },
+];
+
+/// The thinking effort of a role; the key is what the service stores and hands to pi.
+#[derive(Clone, Copy)]
+struct Effort {
+    key: &'static str,
+    label: fn() -> String,
+}
+
+const EFFORTS: [Effort; 5] = [
+    Effort {
+        key: "off",
+        label: || tr("Off"),
+    },
+    Effort {
+        key: "low",
+        label: || tr("Low"),
+    },
+    Effort {
+        key: "medium",
+        label: || tr("Medium"),
+    },
+    Effort {
+        key: "high",
+        label: || tr("High"),
+    },
+    Effort {
+        key: "max",
+        label: || tr("Max"),
+    },
+];
+
+#[derive(Clone, Debug)]
+struct RoleChange {
+    role: String,
+    provider_slug: String,
+    model: String,
+    effort: String,
+}
+
+#[derive(Clone, PartialEq)]
+struct ModelChoice {
+    provider_slug: String,
+    provider_name: String,
+    model: String,
+}
+
+fn model_choices(providers: &[ProviderSummary]) -> Vec<ModelChoice> {
+    let mut choices = Vec::new();
+    for provider in providers {
+        for model in &provider.models {
+            choices.push(ModelChoice {
+                provider_slug: provider.slug.clone(),
+                provider_name: provider.name.clone(),
+                model: model.clone(),
+            });
+        }
+    }
+    choices
+}
+
+fn model_value(provider: &str, model: &str) -> String {
+    format!("{provider}::{model}")
+}
 
 #[derive(Clone)]
 struct Draft {
@@ -283,42 +369,42 @@ fn model_count_text(draft: RwSignal<Option<Draft>>) -> String {
 }
 
 /// The rows are keyed by their whole content: a reload can change a provider's name, models
-/// or "in use" state, and the row is drawn again with the new values.
-fn row_key(provider: &ProviderSummary) -> (String, bool, String, String, Option<String>) {
+/// or key, and the row is drawn again with the new values.
+fn row_key(provider: &ProviderSummary) -> (String, String, String, Option<String>) {
     (
         provider.slug.clone(),
-        provider.active,
         provider.name.clone(),
         provider.models.join("\u{1f}"),
-        provider
-            .roles
-            .iter()
-            .find(|role| role.role == "cheap")
-            .map(|role| role.model.clone()),
+        provider.key_hint.clone(),
     )
 }
 
 async fn reload(
     providers: RwSignal<Option<Vec<ProviderSummary>>>,
+    roles: RwSignal<Option<Vec<ModelRoleSummary>>>,
     error: RwSignal<Option<String>>,
 ) {
+    let mut failure = None;
     match api::list_providers().await {
-        Ok(list) => {
-            providers.set(Some(list));
-            error.set(None);
-        }
-        Err(cause) => error.set(Some(cause)),
+        Ok(list) => providers.set(Some(list)),
+        Err(cause) => failure = Some(cause),
     }
+    match api::list_model_roles().await {
+        Ok(list) => roles.set(Some(list)),
+        Err(cause) => failure = Some(cause),
+    }
+    error.set(failure);
 }
 
 #[component]
 pub fn Providers() -> impl IntoView {
     let providers = RwSignal::new(None::<Vec<ProviderSummary>>);
+    let roles = RwSignal::new(None::<Vec<ModelRoleSummary>>);
     let error = RwSignal::new(None::<String>);
     let draft = RwSignal::new(None::<Draft>);
     let busy = RwSignal::new(false);
 
-    leptos::task::spawn_local(reload(providers, error));
+    leptos::task::spawn_local(reload(providers, roles, error));
 
     // The editor is rebuilt only when it opens or closes; typing inside it updates the
     // individual bindings instead of replacing the whole form.
@@ -382,35 +468,11 @@ pub fn Providers() -> impl IntoView {
                 Ok(()) => {
                     draft.set(None);
                     error.set(None);
-                    reload(providers, error).await;
+                    reload(providers, roles, error).await;
                 }
                 Err(cause) => error.set(Some(cause)),
             }
             busy.set(false);
-        });
-    };
-
-    let activate = move |slug: String| {
-        leptos::task::spawn_local(async move {
-            match api::activate_provider(&slug).await {
-                Ok(_) => {
-                    error.set(None);
-                    reload(providers, error).await;
-                }
-                Err(cause) => error.set(Some(cause)),
-            }
-        });
-    };
-
-    let set_cheap = move |slug: String, model: String| {
-        leptos::task::spawn_local(async move {
-            match api::set_provider_role(&slug, "cheap", &model).await {
-                Ok(list) => {
-                    providers.set(Some(list));
-                    error.set(None);
-                }
-                Err(cause) => error.set(Some(cause)),
-            }
         });
     };
 
@@ -424,12 +486,31 @@ pub fn Providers() -> impl IntoView {
                         draft.set(None);
                     }
                     error.set(None);
-                    reload(providers, error).await;
+                    reload(providers, roles, error).await;
                 }
                 Err(cause) => error.set(Some(cause)),
             }
         });
     };
+
+    let save_role = Callback::new(move |change: RoleChange| {
+        leptos::task::spawn_local(async move {
+            match api::set_model_role(
+                &change.role,
+                &change.provider_slug,
+                &change.model,
+                &change.effort,
+            )
+            .await
+            {
+                Ok(list) => {
+                    roles.set(Some(list));
+                    error.set(None);
+                }
+                Err(cause) => error.set(Some(cause)),
+            }
+        });
+    });
 
     let change_kind = move |kind: String| {
         let template = template_for(&kind);
@@ -457,7 +538,7 @@ pub fn Providers() -> impl IntoView {
             <p class="cap-desc">
                 {move || {
                     tr(
-                        "Connect one or more providers: the API address, the key and the models. pi talks to the provider in use.",
+                        "Connect one or more providers: the API address, the key and the models. Their models become available to pi and to the agent's roles.",
                     )
                 }}
             </p>
@@ -671,20 +752,9 @@ pub fn Providers() -> impl IntoView {
                                     children=move |provider| {
                                         let name_text = provider.name.clone();
                                         let name_edit = provider.name.clone();
-                                        let name_use = provider.name.clone();
                                         let name_delete = provider.name.clone();
                                         let models = provider.models.clone();
                                         let key_hint = provider.key_hint.clone();
-                                        let active = provider.active;
-                                        let cheap = provider
-                                            .roles
-                                            .iter()
-                                            .find(|role| role.role == "cheap")
-                                            .map(|role| role.model.clone())
-                                            .unwrap_or_default();
-                                        let cheap_slug = provider.slug.clone();
-                                        let cheap_setter = set_cheap;
-                                        let cheap_models = provider.models.clone();
                                         let slug = provider.slug.clone();
                                         let edit = {
                                             let provider = provider.clone();
@@ -692,10 +762,6 @@ pub fn Providers() -> impl IntoView {
                                                 draft.set(Some(draft_for(&provider)));
                                                 load_models(draft);
                                             }
-                                        };
-                                        let use_now = {
-                                            let slug = slug.clone();
-                                            move |_| activate(slug.clone())
                                         };
                                         let delete = {
                                             let slug = slug.clone();
@@ -712,68 +778,12 @@ pub fn Providers() -> impl IntoView {
                                                     on:click=edit
                                                 >
                                                     <span class="provider-info">
-                                                        <span class="provider-name">
-                                                            {name_text}
-                                                            {active
-                                                                .then(|| {
-                                                                    view! {
-                                                                        <span class="provider-badge">
-                                                                            {move || tr("in use")}
-                                                                        </span>
-                                                                    }
-                                                                })}
-                                                        </span>
+                                                        <span class="provider-name">{name_text}</span>
                                                         <span class="provider-meta">
                                                             {move || meta_text(&models, &key_hint)}
                                                         </span>
                                                     </span>
                                                 </button>
-                                                {(!active)
-                                                    .then(|| {
-                                                        view! {
-                                                            <button
-                                                                class="member-remove"
-                                                                type="button"
-                                                                aria-label=move || {
-                                                                    trp("Use {name} for chats", &[("name", &name_use)])
-                                                                }
-                                                                on:click=use_now
-                                                            >
-                                                                <CheckIcon />
-                                                            </button>
-                                                        }
-                                                    })}
-                                                <span class="provider-meta">
-                                                    {move || tr("One-shots:")}
-                                                </span>
-                                                <div class="select-wrap provider-cheap">
-                                                    <select
-                                                        class="select"
-                                                        on:change=move |event| {
-                                                            cheap_setter(
-                                                                cheap_slug.clone(),
-                                                                event_target_value(&event),
-                                                            )
-                                                        }
-                                                    >
-                                                        <option value="" selected=cheap.is_empty()>
-                                                            {move || tr("Same as chats")}
-                                                        </option>
-                                                        {cheap_models
-                                                            .iter()
-                                                            .map(|model| {
-                                                                let model_id = model.clone();
-                                                                let model_text = model.clone();
-                                                                let selected = model == &cheap;
-                                                                view! {
-                                                                    <option value=model_id.clone() selected=selected>
-                                                                        {model_text}
-                                                                    </option>
-                                                                }
-                                                            })
-                                                            .collect_view()}
-                                                    </select>
-                                                </div>
                                                 <button
                                                     class="member-remove"
                                                     type="button"
@@ -809,6 +819,227 @@ pub fn Providers() -> impl IntoView {
                         }
                     })
             }}
+        </div>
+
+        <div class="roles-block">
+            <div class="settings-row-head">
+                <div class="settings-row-title">{move || tr("Roles")}</div>
+                <div class="settings-row-desc">
+                    {move || {
+                        tr(
+                            "Assign models from the connected providers to the agent's system roles.",
+                        )
+                    }}
+                </div>
+            </div>
+            {ROLES
+                .iter()
+                .copied()
+                .map(|def| {
+                    view! {
+                        <RoleRow
+                            def=def
+                            providers=providers
+                            roles=roles
+                            on_change=save_role
+                        />
+                    }
+                })
+                .collect_view()}
+            {move || {
+                let has_models = providers
+                    .get()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|provider| !provider.models.is_empty());
+                (!has_models)
+                    .then(|| {
+                        view! {
+                            <div class="role-note">
+                                {move || tr("Add a provider and choose its models first.")}
+                            </div>
+                        }
+                    })
+            }}
+        </div>
+    }
+}
+
+/// One system role: a model from the connected providers and the effort to think with.
+#[component]
+fn RoleRow(
+    def: RoleDef,
+    providers: RwSignal<Option<Vec<ProviderSummary>>>,
+    roles: RwSignal<Option<Vec<ModelRoleSummary>>>,
+    on_change: Callback<RoleChange>,
+) -> impl IntoView {
+    let current = Memo::new(move |_| {
+        roles
+            .get()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|role| role.role == def.key)
+            .unwrap_or(ModelRoleSummary {
+                role: def.key.to_owned(),
+                provider_slug: None,
+                model: None,
+                effort: "off".to_owned(),
+            })
+    });
+    let choices = Memo::new(move |_| model_choices(&providers.get().unwrap_or_default()));
+    let selected = Memo::new(move |_| {
+        let role = current.get();
+        match (role.provider_slug, role.model) {
+            (Some(provider), Some(model)) => model_value(&provider, &model),
+            _ => String::new(),
+        }
+    });
+    let groups = move || {
+        let mut groups: Vec<(String, String, Vec<ModelChoice>)> = Vec::new();
+        for choice in choices.get() {
+            match groups
+                .iter_mut()
+                .find(|(slug, _, _)| slug == &choice.provider_slug)
+            {
+                Some((_, _, items)) => items.push(choice),
+                None => groups.push((
+                    choice.provider_slug.clone(),
+                    choice.provider_name.clone(),
+                    vec![choice],
+                )),
+            }
+        }
+        groups
+    };
+
+    let model_ref = NodeRef::<leptos::html::Select>::new();
+    let effort_ref = NodeRef::<leptos::html::Select>::new();
+    // The options have to exist before the value is applied: a select ignores a value that is
+    // set while it is still empty.
+    Effect::new(move |_| {
+        if let Some(select) = model_ref.get() {
+            select.set_value(&selected.get());
+        }
+    });
+    Effect::new(move |_| {
+        if let Some(select) = effort_ref.get() {
+            select.set_value(&current.get().effort);
+        }
+    });
+
+    let on_model = {
+        move |event| {
+            let value = event_target_value(&event);
+            let (provider_slug, model): (String, String) = value
+                .split_once("::")
+                .map(|(provider, model)| (provider.to_owned(), model.to_owned()))
+                .unwrap_or_default();
+            on_change.run(RoleChange {
+                role: def.key.to_owned(),
+                provider_slug,
+                model,
+                effort: current.get().effort,
+            });
+        }
+    };
+    let on_effort = move |event| {
+        let effort = event_target_value(&event);
+        let role = current.get();
+        match (role.provider_slug, role.model) {
+            (Some(provider_slug), Some(model)) => on_change.run(RoleChange {
+                role: def.key.to_owned(),
+                provider_slug,
+                model,
+                effort,
+            }),
+            // Without a model there is nothing to save yet: keep the effort on screen.
+            _ => roles.update(|list| {
+                if let Some(row) = list
+                    .as_mut()
+                    .and_then(|list| list.iter_mut().find(|row| row.role == def.key))
+                {
+                    row.effort = effort;
+                }
+            }),
+        }
+    };
+
+    view! {
+        <div class="role-row">
+            <div class="role-info">
+                <div class="role-title">{move || (def.title)()}</div>
+                <div class="role-desc">{move || (def.description)()}</div>
+            </div>
+            <div class="role-controls">
+                <div class="select-wrap role-select role-model">
+                    <select
+                        node_ref=model_ref
+                        class="select"
+                        disabled=move || choices.get().is_empty()
+                        aria-label=move || {
+                            trp("{role}: model", &[("role", &(def.title)())])
+                        }
+                        on:change=on_model
+                    >
+                        <option value="">
+                            {move || {
+                                if choices.get().is_empty() {
+                                    tr("No models available")
+                                } else {
+                                    tr("Choose a model")
+                                }
+                            }}
+                        </option>
+                        {move || {
+                            groups()
+                                .into_iter()
+                                .map(|(_slug, name, items)| {
+                                    view! {
+                                        <optgroup label=name>
+                                            {items
+                                                .into_iter()
+                                                .map(|choice| {
+                                                    view! {
+                                                        <option value=model_value(
+                                                            &choice.provider_slug,
+                                                            &choice.model,
+                                                        )>{choice.model.clone()}</option>
+                                                    }
+                                                })
+                                                .collect_view()}
+                                        </optgroup>
+                                    }
+                                })
+                                .collect_view()
+                        }}
+                    </select>
+                    <span class="select-chevron" aria-hidden="true">
+                        <ChevronDownIcon />
+                    </span>
+                </div>
+                <div class="select-wrap role-select role-effort">
+                    <select
+                        node_ref=effort_ref
+                        class="select"
+                        aria-label=move || {
+                            trp("{role}: thinking effort", &[("role", &(def.title)())])
+                        }
+                        on:change=on_effort
+                    >
+                        {EFFORTS
+                            .iter()
+                            .map(|effort| {
+                                view! {
+                                    <option value=effort.key>{move || (effort.label)()}</option>
+                                }
+                            })
+                            .collect_view()}
+                    </select>
+                    <span class="select-chevron" aria-hidden="true">
+                        <ChevronDownIcon />
+                    </span>
+                </div>
+            </div>
         </div>
     }
 }

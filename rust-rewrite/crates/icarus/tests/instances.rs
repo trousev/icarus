@@ -188,7 +188,7 @@ async fn container_spec_is_hardened_and_mounts_chat_dirs(pool: sqlx::PgPool) {
 async fn deepinfra_models_json_describes_custom_provider(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     // DeepInfra is not in pi's catalog: the service describes it in models.json.
-    fixture
+    let deepinfra = fixture
         .add_provider(
             "deepinfra",
             "DeepInfra",
@@ -196,6 +196,15 @@ async fn deepinfra_models_json_describes_custom_provider(pool: sqlx::PgPool) {
             &["deepseek-ai/DeepSeek-V4.1-Flash"],
         )
         .await;
+    repo::set_model_role(
+        &fixture.db,
+        repo::MAIN_ROLE,
+        &deepinfra.slug,
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        "high",
+    )
+    .await
+    .unwrap();
 
     let response = ask(&fixture, "conv-1", Some("alice"), "hello").await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -204,14 +213,24 @@ async fn deepinfra_models_json_describes_custom_provider(pool: sqlx::PgPool) {
     let dir = fixture.chat_dir(chat.id);
     let spec = &fixture.runtime.specs()[0];
     assert_eq!(spec.agent, dir.join("agent"));
+    assert!(spec.env.contains(&(
+        "ICARUS_PROVIDER_APIDEEPINFRACOMV1OPENAI_KEY".to_owned(),
+        "sk-test".to_owned(),
+    )));
     assert!(
         spec.env
-            .contains(&("ICARUS_PROVIDER_KEY".to_owned(), "sk-test".to_owned()))
+            .contains(&("DEEPSEEK_API_KEY".to_owned(), "sk-test".to_owned())),
+        "every connected provider reaches pi: {:?}",
+        spec.env
     );
     let args = spec.docker_args().join(" ");
     assert!(
         args.contains("--provider apideepinfracomv1openai"),
         "a provider pi does not know is addressed by its slug: {args}"
+    );
+    assert!(
+        args.contains("--thinking high"),
+        "the default role's effort reaches pi: {args}"
     );
 
     let raw = std::fs::read_to_string(dir.join("agent/models.json")).unwrap();
@@ -219,7 +238,10 @@ async fn deepinfra_models_json_describes_custom_provider(pool: sqlx::PgPool) {
     let provider = &file["providers"]["apideepinfracomv1openai"];
     assert_eq!(provider["baseUrl"], "https://api.deepinfra.com/v1/openai");
     assert_eq!(provider["api"], "openai-completions");
-    assert_eq!(provider["apiKey"], "$ICARUS_PROVIDER_KEY");
+    assert_eq!(
+        provider["apiKey"],
+        "$ICARUS_PROVIDER_APIDEEPINFRACOMV1OPENAI_KEY"
+    );
     assert_eq!(provider["compat"]["supportsDeveloperRole"], false);
     assert_eq!(provider["compat"]["thinkingFormat"], "openai");
 
@@ -547,10 +569,10 @@ async fn a_custom_provider_is_described_with_its_own_url(pool: sqlx::PgPool) {
     let chat = chat(&fixture, "conv-1").await;
     let dir = fixture.chat_dir(chat.id);
     let spec = &fixture.runtime.specs()[0];
-    assert!(
-        spec.env
-            .contains(&("ICARUS_PROVIDER_KEY".to_owned(), "sk-test".to_owned()))
-    );
+    assert!(spec.env.contains(&(
+        "ICARUS_PROVIDER_1270019999V1_KEY".to_owned(),
+        "sk-test".to_owned(),
+    )));
     let args = spec.docker_args().join(" ");
     assert!(args.contains("--provider 1270019999v1"), "{args}");
     assert!(args.contains("--model llama-3.1-70b"), "{args}");
@@ -559,7 +581,7 @@ async fn a_custom_provider_is_described_with_its_own_url(pool: sqlx::PgPool) {
     let file: serde_json::Value = serde_json::from_str(&raw).unwrap();
     let provider = &file["providers"]["1270019999v1"];
     assert_eq!(provider["baseUrl"], "http://127.0.0.1:9999/v1");
-    assert_eq!(provider["apiKey"], "$ICARUS_PROVIDER_KEY");
+    assert_eq!(provider["apiKey"], "$ICARUS_PROVIDER_1270019999V1_KEY");
     assert!(provider["compat"].is_null(), "compat is DeepInfra's");
     assert_eq!(provider["models"][0]["id"], "llama-3.1-70b");
     assert_eq!(provider["models"][0]["reasoning"], false);

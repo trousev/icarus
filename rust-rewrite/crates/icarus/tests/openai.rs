@@ -312,6 +312,40 @@ async fn models_lists_configured_model(pool: sqlx::PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn models_lists_every_connected_provider(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture
+        .add_provider(
+            "custom",
+            "Local",
+            "http://127.0.0.1:9999/v1",
+            &["llama-3.1-70b"],
+        )
+        .await;
+
+    let response = send(fixture.state.clone(), get("/v1/models")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    let models = body["data"].as_array().unwrap();
+    let seen: Vec<(&str, &str)> = models
+        .iter()
+        .map(|model| {
+            (
+                model["id"].as_str().unwrap(),
+                model["owned_by"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            ("deepseek-flash", "apideepseekcom"),
+            ("llama-3.1-70b", "1270019999v1")
+        ]
+    );
+}
+
+#[sqlx::test(migrations = false)]
 async fn api_key_is_required_only_when_configured(pool: sqlx::PgPool) {
     let mut fixture = Fixture::new(pool).await;
     fixture.state.config.api_key = Some("secret".to_owned());
