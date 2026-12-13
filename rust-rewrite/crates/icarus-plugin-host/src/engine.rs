@@ -32,6 +32,12 @@ pub trait Engine: Send + Sync {
         value: &str,
     ) -> anyhow::Result<()>;
 
+    /// The stored names of a plugin's door and their last four characters. Nothing is decrypted.
+    async fn secret_hints(
+        &self,
+        plugin: &'static str,
+    ) -> anyhow::Result<std::collections::HashMap<String, String>>;
+
     /// One-shot completion by role: the engine owns the provider, the URL and the key.
     async fn complete(
         &self,
@@ -70,6 +76,10 @@ impl icarus_plugin_api::Secrets for SecretsDoor {
         self.engine
             .put_secret(self.plugin, name, self.user, value)
             .await
+    }
+
+    async fn hints(&self) -> anyhow::Result<std::collections::HashMap<String, String>> {
+        self.engine.secret_hints(self.plugin).await
     }
 }
 
