@@ -238,9 +238,11 @@ that at load, so the first turn needs no call and a dead service still gets a wo
 `before_agent_start`, once per run, the bridge calls `POST /internal/turn` with the hash it has and
 gets `{promptHash, prompt?, tools, context, toolDefs}`: the prompt is present only when the hash
 changed. The bridge returns `{systemPrompt}` every run regardless, because otherwise pi falls back
-to its own default prompt (`types.d.ts:1125-1129`); it calls `pi.setActiveTools(tools)`
-(`types.d.ts:1291`), registers newly declared tools, and its `context` hook appends the volatile
-block to the last user message (`types.d.ts:679-691`).
+to its own default prompt (`types.d.ts:1125-1129`); it adds `tools` to pi's active set with
+`pi.setActiveTools` (`types.d.ts:1291`) — the host's tools join pi's builtin ones (`bash`, `read`,
+`write`, `edit`, `grep`…), and only a name the host itself declared on an earlier run can leave
+the set, so switching a plugin off still withdraws its tool. It registers newly declared tools, and
+its `context` hook appends the volatile block to the last user message (`types.d.ts:679-691`).
 
 **Why this keeps the cache.** Only deterministic, stable text goes into the system prompt;
 volatile things (the moment, attachments) go into the tail of the last user message, which changes
@@ -294,7 +296,7 @@ Tool::new("rename_chat", "Name the current chat from what it is about")
 The bridge registers the tools declared in `session.json` at load, and any newly declared one on
 each turn — so switching a plugin on takes effect on the next turn without a container restart. A
 pi extension's own tools (registered in TypeScript) are declared in the plugin's `Extension::tools`
-and join the same active set, so `setActiveTools` does not switch them off.
+and join the same active set, next to pi's builtin tools.
 
 **Reachability, and why a unix socket.** The bridge talks to the service over its own unix socket,
 `data/bridge.sock`, mounted at `/tmp/icarus-bridge.sock` in the container. Every call carries a

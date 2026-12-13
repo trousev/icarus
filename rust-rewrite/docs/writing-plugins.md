@@ -377,9 +377,9 @@ fn extensions(&self) -> Vec<Extension> {
 
 - The service writes the source into `/agent/extensions/` and passes `-e` explicitly, in dependency
   order; file names are global and unique.
-- `Extension::tools` names the tools the extension registers itself. The host puts their names into
-  the active set (so `setActiveTools` does not switch them off) and their descriptions into the
-  prompt catalog. Do **not** also declare them as Rust tools.
+- `Extension::tools` names the tools the extension registers itself. The host adds their names to
+  the active set, next to pi's own tools, and their descriptions go into the prompt catalog. Do
+  **not** also declare them as Rust tools.
 - Settings arrive as environment variables fixed at session start (D14):
   `ICARUS_PLUGIN_CLOCK_FORMAT` per declared key (secrets excluded) and
   `ICARUS_PLUGIN_CLOCK_SETTINGS` as one JSON object. A change applies to the next session; there is
