@@ -34,9 +34,9 @@ export type SearchResult = { title: string; url: string; snippet?: string };
 /** Crude but predictable conversion of HTML into readable text. */
 export function htmlToText(html: string): string {
   return html
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<noscript[\s\S]*?<\/noscript>/gi, " ")
+    .replace(/<script\b[\s\S]*?<\/script(?:\s+[^>]*)?>/gi, " ")
+    .replace(/<style\b[\s\S]*?<\/style(?:\s+[^>]*)?>/gi, " ")
+    .replace(/<noscript\b[\s\S]*?<\/noscript(?:\s+[^>]*)?>/gi, " ")
     .replace(/<!--[\s\S]*?-->/g, " ")
     .replace(/<\/(p|div|section|article|li|h[1-6]|tr|br)>/gi, "\n")
     .replace(/<br\s*\/?>/gi, "\n")
