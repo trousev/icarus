@@ -9,6 +9,7 @@ use std::{collections::BTreeMap, fs, path::Path};
 use anyhow::{Context, bail};
 use serde::Deserialize;
 use serde_json::Value;
+use uuid::Uuid;
 
 #[derive(Debug, Deserialize)]
 pub struct Dataset {
@@ -32,6 +33,33 @@ pub struct Case {
     /// Plugin setting overrides for this case; the declared defaults fill the rest.
     #[serde(default)]
     pub settings: BTreeMap<String, Value>,
+    /// The world the conversation happens in; without one the plugin gets an empty engine.
+    #[serde(default)]
+    pub world: Option<WorldSpec>,
+}
+
+/// The engine state a case needs: who is talking, in which chat, in which groups — and the rows
+/// the case puts into the plugin's own schema.
+#[derive(Debug, Default, Deserialize)]
+pub struct WorldSpec {
+    /// The person the conversation belongs to.
+    #[serde(default)]
+    pub user: Option<Uuid>,
+    /// The chat the conversation happens in, bound to its persona when the plugin has one.
+    #[serde(default)]
+    pub chat: Option<Uuid>,
+    /// The groups the person is a member of.
+    #[serde(default)]
+    pub groups: Vec<GroupSpec>,
+    /// Statements run in the plugin's schema after its migrations, in this order.
+    #[serde(default)]
+    pub sql: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GroupSpec {
+    pub id: Uuid,
+    pub name: String,
 }
 
 #[derive(Debug, Deserialize)]

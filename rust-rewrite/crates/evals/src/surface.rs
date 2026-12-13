@@ -10,14 +10,15 @@ use std::{
 
 use anyhow::{Context, bail};
 use icarus_plugin_api::{
-    Access, Call, ChatRef, Db, Extension, FolderRef, GroupRef, MessageRef, Objects, Plugin, Prompt,
-    PromptPart, Section, SettingKind, Settings, Tool, ToolInfo, UserRef, async_trait,
+    Access, Call, Extension, Plugin, Prompt, PromptPart, Section, SettingKind, Settings, Tool,
+    ToolInfo,
 };
 use serde_json::{Map, Value, json};
 
 use crate::{
     dataset::Case,
     extension::{ExtensionRunner, RegisteredTool},
+    world::World,
 };
 
 /// One conversation as the model sees it: a base prompt, the plugin's sections and the catalog.
@@ -137,11 +138,12 @@ impl Surface {
     /// The system prompt for one case: the dataset's base, then the plugin's own sections.
     pub async fn system_prompt(
         &self,
+        world: &World,
         case: &Case,
         base: &str,
     ) -> anyhow::Result<(String, Settings)> {
         let settings = self.settings_for(case)?;
-        let call = self.call(&settings);
+        let call = self.call(&settings, world);
         let mut sections: Vec<Section> = self
             .plugin
             .prompt(&call)
@@ -200,6 +202,7 @@ impl Surface {
         name: &str,
         arguments: &str,
         settings: &Settings,
+        world: &World,
     ) -> anyhow::Result<(String, bool)> {
         let definition = self
             .definitions
@@ -219,7 +222,7 @@ impl Surface {
                     .iter()
                     .find(|tool| tool.name == name)
                     .with_context(|| format!("the tool `{name}` has no handler"))?;
-                let call = self.call(settings);
+                let call = self.call(settings, world);
                 match tool.call(args, call).await {
                     Ok(out) => Ok((out.text, out.is_error)),
                     Err(error) => Ok((format!("the tool `{name}` failed: {error}"), true)),
@@ -236,20 +239,16 @@ impl Surface {
         }
     }
 
-    /// One `Call` with this case's settings and an empty world. A plugin that needs chats,
-    /// people, storage or the vault needs the harness extended, not a fake in the dataset.
-    fn call(&self, settings: &Settings) -> Call {
-        let manifest = self.plugin.manifest();
+    /// One `Call` with this case's settings and world. The world is what the dataset declares:
+    /// a person, a chat, groups and the plugin's own rows; nothing else is faked.
+    fn call(&self, settings: &Settings, world: &World) -> Call {
         Call {
-            plugin: manifest.id,
-            user: None,
-            access: Access::User,
-            chat: None,
-            db: Db::new(
-                sea_orm::DatabaseConnectionType::Disconnected.into(),
-                manifest.schema(),
-            ),
-            objects: Arc::new(NoObjects),
+            plugin: self.plugin.manifest().id,
+            user: world.user().cloned(),
+            access: world.user().map(|user| user.access).unwrap_or(Access::User),
+            chat: world.chat().cloned(),
+            db: world.db().clone(),
+            objects: world.objects(),
             settings: Arc::new(settings.clone()),
             files: None,
             secrets: None,
@@ -342,55 +341,5 @@ fn parameters(schema: Value) -> Value {
         schema
     } else {
         json!({ "type": "object", "properties": {} })
-    }
-}
-
-/// An empty engine: enough for a tool or prompt section that does not need a real chat.
-struct NoObjects;
-
-#[async_trait]
-impl Objects for NoObjects {
-    async fn chat(&self, _id: uuid::Uuid) -> icarus_plugin_api::Result<Option<ChatRef>> {
-        Ok(None)
-    }
-
-    async fn chats(&self, _limit: u32) -> icarus_plugin_api::Result<Vec<ChatRef>> {
-        Ok(Vec::new())
-    }
-
-    async fn history(&self, _chat: uuid::Uuid) -> icarus_plugin_api::Result<Vec<MessageRef>> {
-        Ok(Vec::new())
-    }
-
-    async fn rename_chat(&self, _chat: uuid::Uuid, _title: &str) -> icarus_plugin_api::Result<()> {
-        bail!("the eval harness has no chats")
-    }
-
-    async fn set_folder(
-        &self,
-        _chat: uuid::Uuid,
-        _folder: Option<uuid::Uuid>,
-    ) -> icarus_plugin_api::Result<()> {
-        bail!("the eval harness has no chats")
-    }
-
-    async fn set_pinned(&self, _chat: uuid::Uuid, _pinned: bool) -> icarus_plugin_api::Result<()> {
-        bail!("the eval harness has no chats")
-    }
-
-    async fn folders(&self) -> icarus_plugin_api::Result<Vec<FolderRef>> {
-        Ok(Vec::new())
-    }
-
-    async fn users(&self) -> icarus_plugin_api::Result<Vec<UserRef>> {
-        Ok(Vec::new())
-    }
-
-    async fn groups(&self) -> icarus_plugin_api::Result<Vec<GroupRef>> {
-        Ok(Vec::new())
-    }
-
-    async fn members(&self, _group: uuid::Uuid) -> icarus_plugin_api::Result<Vec<UserRef>> {
-        Ok(Vec::new())
     }
 }

@@ -9,6 +9,7 @@ mod judge;
 mod provider;
 mod runner;
 mod surface;
+mod world;
 
 use std::{
     path::{Path, PathBuf},
@@ -117,6 +118,12 @@ async fn run() -> anyhow::Result<ExitCode> {
 
     let work_dir = target_root().join("evals");
     let surface = surface::Surface::build(plugin, &work_dir).await?;
+    // PostgreSQL boots only for a dataset that declares a world: the clock has no database.
+    let embedded = if cases.iter().any(|case| case.world.is_some()) {
+        Some(world::Embedded::open().await?)
+    } else {
+        None
+    };
     let subject = Model::from_env(Role::Subject)?;
     let judge = if use_judge {
         Some(Model::from_env(Role::Judge)?)
@@ -138,13 +145,22 @@ async fn run() -> anyhow::Result<ExitCode> {
     let ran_at = Utc::now();
     let mut results = Vec::new();
     for case in cases {
+        let world = match (&embedded, &case.world) {
+            (Some(embedded), Some(spec)) => embedded.world(surface.plugin.as_ref(), spec).await?,
+            _ => world::World::empty(),
+        };
         let (system, settings) = surface
-            .system_prompt(case, dataset.system.as_deref().unwrap_or(DEFAULT_SYSTEM))
+            .system_prompt(
+                &world,
+                case,
+                dataset.system.as_deref().unwrap_or(DEFAULT_SYSTEM),
+            )
             .await?;
         let transcript = runner::run(
             &surface,
             &subject,
             case,
+            &world,
             &system,
             &settings,
             dataset.max_steps,

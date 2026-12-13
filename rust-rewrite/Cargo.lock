@@ -1426,6 +1426,7 @@ dependencies = [
  "chrono",
  "icarus-plugin-api",
  "icarus-pluginset",
+ "pglite-rs",
  "reqwest 0.13.5",
  "sea-orm",
  "serde",
