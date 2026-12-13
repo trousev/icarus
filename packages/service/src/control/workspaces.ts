@@ -101,6 +101,7 @@ export async function handleWorkspacesApi(
       json(res, error.status, errorBody(error.message));
       return;
     }
-    json(res, 400, errorBody(error instanceof Error ? error.message : String(error)));
+    console.error('Unexpected workspace API error:', error);
+    json(res, 500, errorBody('внутренняя ошибка сервера'));
   }
 }
