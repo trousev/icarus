@@ -1441,7 +1441,10 @@ mod tests {
         assert_eq!(model_type(&model("image", None, None)), "text2image");
         assert_eq!(model_type(&model("video", None, None)), "video");
         assert_eq!(model_type(&model("speech", None, None)), "speech");
-        assert_eq!(model_type(&model("transcription", None, None)), "transcription");
+        assert_eq!(
+            model_type(&model("transcription", None, None)),
+            "transcription"
+        );
         assert_eq!(model_type(&model("other", None, None)), "rerank");
     }
 
