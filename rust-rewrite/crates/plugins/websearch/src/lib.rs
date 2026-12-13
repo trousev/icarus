@@ -15,6 +15,7 @@ static MANIFEST: Manifest = Manifest {
     id: "websearch",
     name: "Web search",
     version: "0.1.0",
+    description: "Searches the web and returns the top results.",
     abi: ABI,
     requires: &[],
     capabilities: &[Capability::Tools, Capability::Secrets, Capability::Settings],

@@ -32,6 +32,7 @@ pub struct WordCount;
 static MANIFEST: Manifest = Manifest {
     id: "wordcount",                  // schema, routes, settings and vault door are named by it
     name: "Word count",
+    description: "Counts the words in a piece of text.",  // one sentence for the panel's list
     version: "0.1.0",
     abi: ABI,
     requires: &[],                    // plugins whose API this one calls
@@ -472,7 +473,7 @@ a real `icarus-pi:<version>` container, the stock bridge, and a mock model calli
 
 ## Checklist
 
-- [ ] `Manifest` with a lowercase `id`, `abi: ABI`, every capability you use.
+- [ ] `Manifest` with a lowercase `id`, a one-sentence `description`, `abi: ABI`, every capability you use.
 - [ ] New crate in `Cargo.toml` members, in `pluginset`, and in the panel set if you have a page.
 - [ ] `#[icarus_plugin_api::async_trait]` on the `impl` when you implement `async` methods.
 - [ ] Migrations are ordered, namespaced by the host, and run for on *and* off.

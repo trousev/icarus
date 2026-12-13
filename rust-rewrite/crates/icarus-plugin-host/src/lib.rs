@@ -833,6 +833,7 @@ fn volatile_context() -> String {
 pub struct PluginView {
     pub id: &'static str,
     pub name: &'static str,
+    pub description: &'static str,
     pub version: &'static str,
     pub enabled: bool,
     pub requires: Vec<&'static str>,
@@ -872,6 +873,7 @@ impl Host {
                 PluginView {
                     id: manifest.id,
                     name: manifest.name,
+                    description: manifest.description,
                     version: manifest.version,
                     enabled: self.enabled(manifest.id),
                     requires: manifest.requires.to_vec(),

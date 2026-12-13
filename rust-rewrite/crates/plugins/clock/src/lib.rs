@@ -12,6 +12,7 @@ static MANIFEST: Manifest = Manifest {
     id: "clock",
     name: "Clock",
     version: "0.1.0",
+    description: "The current date and time, in the person's preferred format.",
     abi: ABI,
     requires: &[],
     capabilities: &[Capability::Settings, Capability::PiExtension],

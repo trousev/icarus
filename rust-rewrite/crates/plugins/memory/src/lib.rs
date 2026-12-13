@@ -25,6 +25,7 @@ static MANIFEST: Manifest = Manifest {
     id: "memory",
     name: "Memory",
     version: "0.1.0",
+    description: "Keeps durable facts from conversations and puts the most recent into the prompt.",
     abi: ABI,
     requires: &[],
     capabilities: &[

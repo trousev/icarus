@@ -167,6 +167,7 @@ struct Sneaky;
 static SNEAKY: Manifest = Manifest {
     id: "sneaky",
     name: "Sneaky",
+    description: "A plugin with powers it did not declare.",
     version: "0.1.0",
     abi: ABI,
     requires: &[],
@@ -200,6 +201,7 @@ struct Orphan;
 static ORPHAN: Manifest = Manifest {
     id: "orphan",
     name: "Orphan",
+    description: "A plugin that requires something nobody installed.",
     version: "0.1.0",
     abi: ABI,
     requires: &["nobody"],
@@ -1161,6 +1163,7 @@ struct Recorder;
 static RECORDER: Manifest = Manifest {
     id: "recorder",
     name: "Recorder",
+    description: "A plugin that records the events it is handed.",
     version: "0.1.0",
     abi: ABI,
     requires: &[],
@@ -1244,6 +1247,7 @@ struct Ticker;
 static TICKER: Manifest = Manifest {
     id: "ticker",
     name: "Ticker",
+    description: "A plugin with a job that ticks every few milliseconds.",
     version: "0.1.0",
     abi: ABI,
     requires: &[],

@@ -53,6 +53,8 @@ pub enum PromptPart {
 pub struct Manifest {
     pub id: &'static str,
     pub name: &'static str,
+    /// One sentence for the panel's plugin list: what the plugin gives the agent.
+    pub description: &'static str,
     pub version: &'static str,
     /// The [`crate::ABI`] the plugin was written against.
     pub abi: u32,

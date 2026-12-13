@@ -373,7 +373,7 @@ pub async fn update_provider(
 pub struct PluginSummary {
     pub id: String,
     pub name: String,
-    pub version: String,
+    pub description: String,
     pub enabled: bool,
     pub requires: Vec<String>,
     pub capabilities: Vec<String>,
@@ -390,24 +390,6 @@ pub struct PluginPage {
     pub min_access: String,
 }
 
-/// One declared setting of a plugin.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PluginSetting {
-    pub key: String,
-    pub name: String,
-    /// `text`, `bool`, `select` or `secret`.
-    pub kind: String,
-    pub scopes: Vec<String>,
-    pub options: Vec<String>,
-    pub value: serde_json::Value,
-}
-
-#[derive(Deserialize)]
-struct PluginSettings {
-    settings: Vec<PluginSetting>,
-}
-
 pub async fn list_plugins() -> Result<Vec<PluginSummary>, String> {
     get("/api/plugins").await
 }
@@ -417,27 +399,6 @@ pub async fn toggle_plugin(id: &str, enabled: bool) -> Result<(), String> {
         "PATCH",
         &format!("/api/plugins/{id}"),
         &serde_json::json!({"enabled": enabled}),
-    )
-    .await
-    .map(|_| ())
-}
-
-pub async fn plugin_settings(id: &str) -> Result<Vec<PluginSetting>, String> {
-    get::<PluginSettings>(&format!("/api/plugins/{id}/settings"))
-        .await
-        .map(|view| view.settings)
-}
-
-pub async fn write_plugin_setting(
-    id: &str,
-    key: &str,
-    scope: &str,
-    value: serde_json::Value,
-) -> Result<(), String> {
-    request_json::<serde_json::Value, _>(
-        "PUT",
-        &format!("/api/plugins/{id}/settings"),
-        &serde_json::json!({"key": key, "scope": scope, "value": value}),
     )
     .await
     .map(|_| ())
