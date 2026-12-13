@@ -9,8 +9,8 @@
 
 ## In one page
 
-- A plugin is a Rust crate with a manifest (`id`, version, `requires`, `capabilities`) and a
-  small trait; the host owns everything cross-cutting.
+- A plugin is a Rust crate with a manifest (`id`, `name`, `description`, version, `requires`,
+  `capabilities`) and a small trait; the host owns everything cross-cutting.
 - The installation picks its plugins in `pluginset`; the administrator switches them globally in
   the panel. That page is the only switch: the config file knows nothing about plugins.
 - By declared capability a plugin gets its own PostgreSQL schema, a typed API to engine objects,
@@ -87,6 +87,7 @@ behaviour, not code. Toggling stays a database write.
 pub struct Manifest {
     pub id: &'static str,            // "memory": schema, routes, settings, vault door
     pub name: &'static str,
+    pub description: &'static str,   // one sentence for the panel's plugin list
     pub version: &'static str,
     pub abi: u32,                    // icarus_plugin_api::ABI
     pub requires: &'static [&'static str],
@@ -349,10 +350,11 @@ page needs none of that. The service side stays generic only in what it *knows* 
 enabled, who may open which page), never in markup.
 
 The Plugins admin page (D13) is the one screen the engine adds: a row per compiled plugin with its
-version, capabilities, dependencies, the on/off switch, the reason it cannot be switched, the
-tools it contributes, its settings form and — through the nav — a link to the plugin's own page. It
-lives in "AI capabilities", because "which of these exist" belongs next to "what each of them
-shows". The providers screen stays native: it is engine-shaped and is where plugin pages sit beside.
+description, the capabilities it grants, its on/off switch and, behind "Details", the tools it
+contributes and its dependencies. Settings are not in the list: the switch is the only control.
+Through the nav the row reaches the plugin's own page. It lives in "AI capabilities", because
+"which of these exist" belongs next to "what each of them shows". The providers screen stays
+native: it is engine-shaped and is where plugin pages sit beside.
 
 ## Activation (D8)
 

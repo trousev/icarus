@@ -18,6 +18,7 @@ static MANIFEST: Manifest = Manifest {
     id: "personas",
     name: "Personalities",
     version: "0.1.0",
+    description: "Chooses the assistant's voice, for a conversation, a group or everyone.",
     abi: ABI,
     requires: &[],
     capabilities: &[

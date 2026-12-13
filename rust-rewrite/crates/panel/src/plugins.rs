@@ -1,16 +1,13 @@
-//! The Plugins screen: every compiled plugin, its switch, its capabilities and its settings.
+//! The Plugins screen: one row per compiled plugin and its switch.
 //!
-//! This is the one screen the engine adds to "AI capabilities" (D13). It reads the same
-//! `GET /api/plugins` the navigation reads, so "what exists" has one answer.
+//! The list is the whole screen: what a plugin contributes is read in its details, and its
+//! settings are not here. It reads the same `GET /api/plugins` the navigation reads, so "what
+//! exists" has one answer.
 
-use icarus_panel_kit::{
-    i18n::{tr, trp},
-    parts::{tr_signal, BlockTitle},
-};
+use icarus_panel_kit::i18n::{tr, trp};
 use leptos::prelude::*;
-use serde_json::Value;
 
-use crate::api::{self, PluginSetting, PluginSummary};
+use crate::api::{self, PluginSummary};
 
 /// `on_change` tells the app that the plugin list changed, so the sidebar shows the new pages.
 #[component]
@@ -38,249 +35,267 @@ pub fn Plugins(on_change: Callback<()>) -> impl IntoView {
     });
 
     view! {
-        <div class="admin-head">
-            <BlockTitle title=tr_signal("Plugins") />
-            <p class="settings-row-desc">
+        <p class="admin-kicker">{move || tr("AI capabilities")}</p>
+        <div class="cap-head">
+            <h2 class="cap-title">{move || tr("Plugins")}</h2>
+            <p class="cap-desc">
                 {move || {
                     tr(
-                        "Every AI mechanic here is a plugin: switching one on adds its prompt sections, tools and pages. Group and personal choices are settings, not switches.",
+                        "Plugins give the agent new tools, objects, settings and model calls. Switching one on switches its dependencies on first; a plugin another enabled plugin needs cannot be switched off.",
                     )
                 }}
             </p>
         </div>
         {move || error.get().map(|message| view! { <p class="admin-error" role="alert">{message}</p> })}
-        <div class="settings-rows">
-            {move || {
-                list.get()
-                    .into_iter()
-                    .map(|plugin| {
-                        view! { <PluginCard plugin=plugin on_change=refresh /> }
-                    })
-                    .collect_view()
-            }}
-        </div>
-        <div class="settings-row">
-            <div class="settings-row-head">
-                <div class="settings-row-title">{tr("Adding a plugin")}</div>
-                <div class="settings-row-desc">
-                    {tr(
-                        "A plugin is a crate in the installation's pluginset: compiled into the service, switched on here, and deployed by the same migration run.",
-                    )}
-                </div>
-            </div>
-        </div>
+        {move || {
+            let plugins = list.get();
+            (!plugins.is_empty())
+                .then(|| {
+                    let enabled = plugins.iter().filter(|plugin| plugin.enabled).count();
+                    let on = enabled.to_string();
+                    let total = plugins.len().to_string();
+                    view! {
+                        <div class="ext-toolbar">
+                            <div class="ext-counter">
+                                {trp(
+                                    "Enabled {on} of {total}",
+                                    &[("on", &on), ("total", &total)],
+                                )}
+                            </div>
+                            <div class="ext-hint">{tr("The checkbox turns a plugin on or off.")}</div>
+                        </div>
+                        <div class="ext-list">
+                            {plugins
+                                .iter()
+                                .map(|plugin| {
+                                    let requires = plugin
+                                        .requires
+                                        .iter()
+                                        .filter_map(|id| {
+                                            plugins
+                                                .iter()
+                                                .find(|other| &other.id == id)
+                                                .map(|other| (other.name.clone(), other.enabled))
+                                        })
+                                        .collect::<Vec<_>>();
+                                    let dependents = plugins
+                                        .iter()
+                                        .filter(|other| other.requires.contains(&plugin.id))
+                                        .map(|other| (other.name.clone(), other.enabled))
+                                        .collect::<Vec<_>>();
+                                    view! {
+                                        <PluginRow
+                                            plugin=plugin.clone()
+                                            requires=requires
+                                            dependents=dependents
+                                            error=error
+                                            on_change=refresh
+                                        />
+                                    }
+                                })
+                                .collect_view()}
+                        </div>
+                    }
+                })
+        }}
     }
 }
 
 #[component]
-fn PluginCard(plugin: PluginSummary, on_change: Callback<()>) -> impl IntoView {
+fn PluginRow(
+    plugin: PluginSummary,
+    requires: Vec<(String, bool)>,
+    dependents: Vec<(String, bool)>,
+    error: RwSignal<Option<String>>,
+    on_change: Callback<()>,
+) -> impl IntoView {
     let id = plugin.id.clone();
+    let name = plugin.name.clone();
+    let description = plugin.description.clone();
     let enabled = plugin.enabled;
     let can_switch = plugin.blocked.is_none();
-    let blocked = plugin.blocked.clone().unwrap_or_default();
-    let capabilities = plugin.capabilities.clone();
-    let requires = plugin.requires.clone();
     let tools = plugin.tools.clone();
-    let name = plugin.name.clone();
-    let version = plugin.version.clone();
+    let mut tags = Vec::new();
+    for capability in &plugin.capabilities {
+        if let Some(tag) = capability_tag(capability) {
+            if !tags.iter().any(|(label, _)| label == &tag.0) {
+                tags.push(tag);
+            }
+        }
+    }
+    let tools_tag = tr("Tools");
+    if !tools.is_empty() && !tags.iter().any(|(label, _)| label == &tools_tag) {
+        tags.push((tools_tag, "tools"));
+    }
+    let needed_by = dependents
+        .iter()
+        .filter(|(_, on)| *on)
+        .map(|(name, _)| name.clone())
+        .collect::<Vec<_>>();
+
+    let label = trp("Turn {name} on or off", &[("name", &name)]);
+    let open = RwSignal::new(false);
+    let pending = RwSignal::new(false);
 
     let toggle = {
         let id = id.clone();
-        move |_| {
+        move |event| {
             let id = id.clone();
+            let enabled = event_target_checked(&event);
+            pending.set(true);
             leptos::task::spawn_local(async move {
-                if api::toggle_plugin(&id, !enabled).await.is_ok() {
-                    on_change.run(());
+                match api::toggle_plugin(&id, enabled).await {
+                    Ok(()) => error.set(None),
+                    Err(cause) => error.set(Some(cause)),
                 }
+                pending.set(false);
+                on_change.run(());
             });
         }
     };
 
     view! {
-        <div class="settings-row">
-            <div class="settings-row-head">
-                <div class="settings-row-title">
-                    {name.clone()}
-                    <span class="provider-badge">{format!("v{version}")}</span>
+        <div class=if enabled { "ext-row" } else { "ext-row is-disabled" }>
+            <div class="ext-head">
+                <input
+                    class="memory-check ext-check"
+                    type="checkbox"
+                    prop:checked=enabled
+                    disabled=move || !can_switch || pending.get()
+                    aria-label=label
+                    on:change=toggle
+                />
+                <div class="ext-title-line">
+                    <div class="ext-name">{name.clone()}</div>
+                    {(!tags.is_empty())
+                        .then(|| {
+                            view! {
+                                <div class="ext-tags">
+                                    {tags
+                                        .iter()
+                                        .map(|(label, class)| {
+                                            view! {
+                                                <span class=format!("ext-tag ext-tag--{class}")>
+                                                    {label.clone()}
+                                                </span>
+                                            }
+                                        })
+                                        .collect_view()}
+                                </div>
+                            }
+                        })}
+                    {(!needed_by.is_empty())
+                        .then(|| {
+                            view! {
+                                <span class="ext-note">
+                                    {trp(
+                                        "Still needed by {list}.",
+                                        &[("list", &needed_by.join(", "))],
+                                    )}
+                                </span>
+                            }
+                        })}
                 </div>
-                <div class="settings-row-desc">
-                    {if requires.is_empty() {
-                        tr("Standalone.")
-                    } else {
-                        trp("Needs {list}.", &[("list", &requires.join(", "))])
-                    }}
+                <div class="ext-desc-line">
+                    <span class="ext-desc">{description}</span>
+                    <button
+                        class="ext-more"
+                        type="button"
+                        aria-expanded=move || open.get().to_string()
+                        on:click=move |_| open.update(|open| *open = !*open)
+                    >
+                        {move || if open.get() { tr("Collapse") } else { tr("Details") }}
+                    </button>
                 </div>
             </div>
-            <div class="plugin-caps">
-                {capabilities
-                    .iter()
-                    .map(|capability| view! { <span class="provider-badge">{capability.clone()}</span> })
-                    .collect_view()}
-            </div>
-            {(!tools.is_empty())
-                .then(|| {
-                    view! {
-                        <div class="settings-row-desc">
-                            {trp("Tools: {list}", &[("list", &tools.join(", "))])}
-                        </div>
-                    }
-                })}
-            {(!blocked.is_empty())
-                .then(|| view! { <div class="settings-row-desc">{blocked.clone()}</div> })}
-            <div class="plugin-controls">
-                <button
-                    class=if enabled { "btn-primary" } else { "btn-ghost" }
-                    type="button"
-                    disabled=!can_switch
-                    on:click=toggle
-                >
-                    {if enabled { tr("On") } else { tr("Off") }}
-                </button>
-                <span class="settings-row-desc">
-                    {if enabled {
-                        tr("Contributes to the prompt, the tools and the pages.")
-                    } else {
-                        tr("Off: nothing of it reaches a conversation.")
-                    }}
-                </span>
-            </div>
-            {enabled
-                .then(|| view! { <SettingsForm plugin=id.clone() on_change=on_change /> })}
+            {move || {
+                open.get()
+                    .then(|| {
+                        view! {
+                            <div class="ext-details">
+                                <div class="ext-section">
+                                    <div class="ext-section-label">{tr("Tools")}</div>
+                                    <div class="ext-tool-list">
+                                        {if tools.is_empty() {
+                                            view! {
+                                                <span class="ext-note">
+                                                    {tr("The agent gets no new tools.")}
+                                                </span>
+                                            }
+                                                .into_any()
+                                        } else {
+                                            tools
+                                                .iter()
+                                                .map(|tool| view! { <span class="ext-tool">{tool.clone()}</span> })
+                                                .collect_view()
+                                                .into_any()
+                                        }}
+                                    </div>
+                                </div>
+                                <div class="ext-section">
+                                    <div class="ext-section-label">{tr("Depends on")}</div>
+                                    <div class="ext-dep-list">
+                                        {if requires.is_empty() {
+                                            view! { <span class="ext-note">{tr("No dependencies.")}</span> }
+                                                .into_any()
+                                        } else {
+                                            requires
+                                                .iter()
+                                                .map(|(name, on)| {
+                                                    view! {
+                                                        <span class=if *on { "ext-dep" } else { "ext-dep is-off" }>
+                                                            <span class="ext-dep-dot"></span>
+                                                            <span>{name.clone()}</span>
+                                                        </span>
+                                                    }
+                                                })
+                                                .collect_view()
+                                                .into_any()
+                                        }}
+                                    </div>
+                                </div>
+                                <div class="ext-section">
+                                    <div class="ext-section-label">{tr("Needed for")}</div>
+                                    <div class="ext-dep-list">
+                                        {if dependents.is_empty() {
+                                            view! {
+                                                <span class="ext-note">
+                                                    {tr("No other plugin depends on it.")}
+                                                </span>
+                                            }
+                                                .into_any()
+                                        } else {
+                                            dependents
+                                                .iter()
+                                                .map(|(name, on)| {
+                                                    view! {
+                                                        <span class=if *on { "ext-dep" } else { "ext-dep is-off" }>
+                                                            <span class="ext-dep-dot"></span>
+                                                            <span>{name.clone()}</span>
+                                                        </span>
+                                                    }
+                                                })
+                                                .collect_view()
+                                                .into_any()
+                                        }}
+                                    </div>
+                                </div>
+                            </div>
+                        }
+                    })
+            }}
         </div>
     }
 }
 
-/// The declared settings of one plugin, edited at the scope the declaration allows: a person's
-/// own scope when it is declared, otherwise the installation's.
-#[component]
-fn SettingsForm(plugin: String, on_change: Callback<()>) -> impl IntoView {
-    let settings = RwSignal::new(Vec::<PluginSetting>::new());
-    let error = RwSignal::new(None::<String>);
-    let version = RwSignal::new(0u32);
-    let id = plugin.clone();
-
-    Effect::new(move |_| {
-        let _ = version.get();
-        let id = id.clone();
-        leptos::task::spawn_local(async move {
-            match api::plugin_settings(&id).await {
-                Ok(list) => {
-                    settings.set(list);
-                    error.set(None);
-                }
-                Err(cause) => error.set(Some(cause)),
-            }
-        });
-    });
-
-    let save = {
-        let id = plugin.clone();
-        Callback::new(move |(key, scope, value): (String, String, Value)| {
-            let id = id.clone();
-            leptos::task::spawn_local(async move {
-                if api::write_plugin_setting(&id, &key, &scope, value)
-                    .await
-                    .is_ok()
-                {
-                    on_change.run(());
-                }
-            });
-        })
-    };
-
-    view! {
-        {move || error.get().map(|message| view! { <p class="admin-error" role="alert">{message}</p> })}
-        {move || {
-            settings
-                .get()
-                .into_iter()
-                .map(|setting| {
-                    let scope = if setting.scopes.iter().any(|scope| scope == "user") {
-                        "user"
-                    } else {
-                        "install"
-                    };
-                    let key = setting.key.clone();
-                    let scope = scope.to_owned();
-                    let kind = setting.kind.clone();
-                    let options = setting.options.clone();
-                    let current = setting.value.clone();
-                    let as_text = match &current {
-                        Value::Null => String::new(),
-                        Value::String(text) => text.clone(),
-                        other => other.to_string(),
-                    };
-                    let checked = current.as_bool().unwrap_or(false);
-                    let label = setting.name.clone();
-                    view! {
-                        <div class="plugin-setting">
-                            <div class="settings-row-desc">{label}</div>
-                            {match kind.as_str() {
-                                "bool" => {
-                                    view! {
-                                        <input
-                                            type="checkbox"
-                                            prop:checked=checked
-                                            on:change=move |event| {
-                                                let value = Value::Bool(event_target_checked(&event));
-                                                save.run((key.clone(), scope.clone(), value));
-                                            }
-                                        />
-                                    }
-                                        .into_any()
-                                }
-                                "select" => {
-                                    view! {
-                                        <div class="select-wrap">
-                                            <select
-                                                class="select"
-                                                on:change=move |event| {
-                                                    let value = Value::String(event_target_value(&event));
-                                                    save.run((key.clone(), scope.clone(), value));
-                                                }
-                                            >
-                                                {options
-                                                    .iter()
-                                                    .map(|option| {
-                                                        view! {
-                                                            <option value=option.clone() selected=option == &as_text>
-                                                                {if option.is_empty() {
-                                                                    tr("No choice").to_owned()
-                                                                } else {
-                                                                    option.clone()
-                                                                }}
-                                                            </option>
-                                                        }
-                                                    })
-                                                    .collect_view()}
-                                            </select>
-                                        </div>
-                                    }
-                                        .into_any()
-                                }
-                                _ => {
-                                    view! {
-                                        <label class="field">
-                                            <span class="field-prefix">
-                                                {if kind == "secret" { "*" } else { "=" }}
-                                            </span>
-                                            <input
-                                                type=if kind == "secret" { "password" } else { "text" }
-                                                prop:value=as_text
-                                                on:change=move |event| {
-                                                    let value = Value::String(event_target_value(&event));
-                                                    save.run((key.clone(), scope.clone(), value));
-                                                }
-                                            />
-                                        </label>
-                                    }
-                                        .into_any()
-                                }
-                            }}
-                        </div>
-                    }
-                })
-                .collect_view()
-        }}
-    }
+/// A capability as the list shows it: what the agent gains, not how the host grants it.
+fn capability_tag(capability: &str) -> Option<(String, &'static str)> {
+    Some(match capability {
+        "tools" => (tr("Tools"), "tools"),
+        "objects" => (tr("Objects"), "objects"),
+        "settings" => (tr("Settings"), "settings"),
+        "model" => (tr("Model"), "model"),
+        _ if capability.starts_with("prompt:") => (tr("Prompt"), "settings"),
+        _ => return None,
+    })
 }

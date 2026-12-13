@@ -15,6 +15,7 @@ static MANIFEST: Manifest = Manifest {
     id: "titles",
     name: "AI titles",
     version: "0.1.0",
+    description: "Names a conversation from its first exchange.",
     abi: ABI,
     requires: &[],
     capabilities: &[

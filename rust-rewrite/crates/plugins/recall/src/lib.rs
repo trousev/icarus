@@ -31,6 +31,7 @@ static MANIFEST: Manifest = Manifest {
     id: "recall",
     name: "Recall",
     version: "0.1.0",
+    description: "Adds relevant memories to the prompt, through the memory plugin's API.",
     abi: ABI,
     requires: &["memory"],
     capabilities: &[Capability::Prompt(icarus_plugin_api::PromptPart::Context)],
