@@ -223,11 +223,11 @@ pub struct ProviderModel {
 
 /// One model role of the installation: the provider, the model and the thinking effort.
 /// `main` is what pi talks to; `cheap` is what one-shot calls use; `embedding` turns text into
-/// vectors.
+/// vectors; `transcription` turns voice into text.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelRoleSummary {
-    /// `main`, `cheap` or `embedding`.
+    /// `main`, `cheap`, `embedding` or `transcription`.
     pub role: String,
     /// `None` while the role is not configured.
     pub provider_slug: Option<String>,

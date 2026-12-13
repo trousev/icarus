@@ -160,13 +160,14 @@ managed in the panel under *AI capabilities → Providers*. Every connected prov
 chosen for it reaches pi; the provider list has no "in use" flag.
 
 **Model roles** are chosen separately, below the providers: `main` (the default model that answers
-in a chat), `cheap` (the model behind one-shot calls: titles, extraction, classification) and
-`embedding` (the model that turns text into vectors for memory and search; nothing calls it yet). A
-role is a provider, one of its models and a thinking effort (`off`, `low`, `medium`, `high`, `max`).
-pi starts a container with `--provider`, `--model` and `--thinking` from the `main` role; plugins ask
-for the `cheap` role through the `Model` capability and the service sends its effort as
-`reasoning_effort`. A missing `cheap` role falls back to `main`. A fresh installation has no
-providers, and a chat answers `503` until an administrator adds one and chooses a default model.
+in a chat), `cheap` (the model behind one-shot calls: titles, extraction, classification),
+`embedding` (the model that turns text into vectors for memory and search) and `transcription` (the
+model that turns voice messages into text). Nothing calls the last two yet. A role is a provider,
+one of its models and a thinking effort (`off`, `low`, `medium`, `high`, `max`). pi starts a
+container with `--provider`, `--model` and `--thinking` from the `main` role; plugins ask for the
+`cheap` role through the `Model` capability and the service sends its effort as `reasoning_effort`.
+A missing `cheap` role falls back to `main`. A fresh installation has no providers, and a chat
+answers `503` until an administrator adds one and chooses a default model.
 
 The models are the provider's own, not a catalog in the panel. The list is asked for as soon as
 there is a key: pasting one, pressing Enter in the field or leaving it sends

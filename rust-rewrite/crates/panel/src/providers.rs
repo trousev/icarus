@@ -67,18 +67,18 @@ const TEMPLATES: [Template; 8] = [
     CUSTOM,
 ];
 
-/// A role of the installation: what pi talks to, the model behind one-shot calls, or the one
-/// that turns text into vectors.
+/// A role of the installation: what pi talks to, the model behind one-shot calls, the one that
+/// turns text into vectors or the one that turns voice into text.
 #[derive(Clone, Copy)]
 struct RoleDef {
     key: &'static str,
     title: fn() -> String,
     description: fn() -> String,
-    /// An embedding model does not think, so its row has no effort to choose.
+    /// A vector or voice model does not think, so its row has no effort to choose.
     thinking: bool,
 }
 
-const ROLES: [RoleDef; 3] = [
+const ROLES: [RoleDef; 4] = [
     RoleDef {
         key: "main",
         title: || tr("Default model"),
@@ -97,6 +97,12 @@ const ROLES: [RoleDef; 3] = [
         key: "embedding",
         title: || tr("Embedding model"),
         description: || tr("The model that turns text into vectors for memory and search."),
+        thinking: false,
+    },
+    RoleDef {
+        key: "transcription",
+        title: || tr("Transcription model"),
+        description: || tr("The model that turns voice messages into text."),
         thinking: false,
     },
 ];

@@ -103,6 +103,12 @@ async fn the_fixture_provider_and_its_default_role_are_visible(pool: sqlx::PgPoo
                 "model": null,
                 "effort": "off",
             },
+            {
+                "role": "transcription",
+                "providerSlug": null,
+                "model": null,
+                "effort": "off",
+            },
         ])
     );
 }
@@ -355,6 +361,47 @@ async fn an_embedding_model_serves_the_embedding_role(pool: sqlx::PgPool) {
     assert_eq!(roles[2]["model"], "text-embedding-3-small");
     assert!(
         repo::model_role(&fixture.db, repo::EMBEDDING_ROLE)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_voice_model_serves_the_transcription_role(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    call(
+        fixture.state.clone(),
+        "POST",
+        "/api/providers",
+        Some(json!({
+            "kind": "custom",
+            "name": "Voice",
+            "url": "https://voice.example/v1",
+            "key": "sk-voice",
+            "models": ["whisper-1"],
+        })),
+    )
+    .await;
+
+    let response = call(
+        fixture.state.clone(),
+        "PUT",
+        "/api/providers/roles/transcription",
+        Some(json!({
+            "providerSlug": "voiceexamplev1",
+            "model": "whisper-1",
+            "effort": "off",
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let roles = body(response).await;
+    assert_eq!(roles[3]["role"], "transcription");
+    assert_eq!(roles[3]["providerSlug"], "voiceexamplev1");
+    assert_eq!(roles[3]["model"], "whisper-1");
+    assert!(
+        repo::model_role(&fixture.db, repo::TRANSCRIPTION_ROLE)
             .await
             .unwrap()
             .is_some()

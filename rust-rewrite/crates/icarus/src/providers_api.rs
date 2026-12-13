@@ -231,7 +231,12 @@ pub struct RoleChoice {
 }
 
 /// The roles the installation configures, in the order the panel shows them.
-const ROLES: [&str; 3] = [repo::MAIN_ROLE, repo::CHEAP_ROLE, repo::EMBEDDING_ROLE];
+const ROLES: [&str; 4] = [
+    repo::MAIN_ROLE,
+    repo::CHEAP_ROLE,
+    repo::EMBEDDING_ROLE,
+    repo::TRANSCRIPTION_ROLE,
+];
 
 /// `GET /api/providers/roles`: the installation's model roles, configured or not.
 pub async fn roles(
@@ -253,7 +258,7 @@ pub async fn set_role(
     access::admin(&state, &headers).await?;
     if !ROLES.contains(&role.as_str()) {
         return Err(ApiError::bad_request(format!(
-            "unknown role `{role}`: main, cheap or embedding"
+            "unknown role `{role}`: main, cheap, embedding or transcription"
         )));
     }
     let provider_slug = choice.provider_slug.trim().to_owned();
