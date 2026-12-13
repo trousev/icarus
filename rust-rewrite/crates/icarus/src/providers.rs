@@ -2,6 +2,8 @@
 //! what pi needs to reach a provider — its id, the variable that carries the key and, for a
 //! provider pi does not know, the `models.json` description.
 
+use icarus_core::ProviderModel;
+
 /// pi knows these providers itself: address, dialect and key variable.
 const BUILTIN: [&str; 6] = [
     "openai",
@@ -146,8 +148,9 @@ pub fn key_headers(kind: &str, key: &str) -> Vec<(&'static str, String)> {
     }
 }
 
-/// The model ids of a `/models` answer: OpenAI's `data[].id` or Google's `models[].name`.
-pub fn model_ids(body: &str) -> Vec<String> {
+/// The models of a `/models` answer: OpenAI's `data[].id` or Google's `models[].name`, each with
+/// the price when the provider lists one.
+pub fn models(body: &str) -> Vec<ProviderModel> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
         return Vec::new();
     };
@@ -155,18 +158,41 @@ pub fn model_ids(body: &str) -> Vec<String> {
         .get("data")
         .or_else(|| value.get("models"))
         .and_then(serde_json::Value::as_array);
-    let ids: Vec<String> = entries
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| {
-            let id = entry
-                .get("id")
-                .or_else(|| entry.get("name"))
-                .and_then(serde_json::Value::as_str)?;
-            Some(id.strip_prefix("models/").unwrap_or(id).to_owned())
-        })
-        .collect();
-    clean_models(&ids)
+    let mut models: Vec<ProviderModel> = Vec::new();
+    for entry in entries.into_iter().flatten() {
+        let Some(id) = entry
+            .get("id")
+            .or_else(|| entry.get("name"))
+            .and_then(serde_json::Value::as_str)
+        else {
+            continue;
+        };
+        let id = id.strip_prefix("models/").unwrap_or(id).trim();
+        if id.is_empty() || models.iter().any(|known| known.id == id) {
+            continue;
+        }
+        models.push(ProviderModel {
+            id: id.to_owned(),
+            input: price(entry, "prompt"),
+            output: price(entry, "completion"),
+        });
+        if models.len() == MODEL_LIMIT {
+            break;
+        }
+    }
+    models
+}
+
+/// The price of one model in USD per million tokens. OpenRouter is the provider that lists it, per
+/// token under `pricing.prompt` and `pricing.completion`; a host that says nothing leaves both
+/// `None`.
+fn price(entry: &serde_json::Value, key: &str) -> Option<f64> {
+    let value = entry.get("pricing")?.get(key)?;
+    let per_token = match value {
+        serde_json::Value::String(text) => text.parse().ok()?,
+        value => value.as_f64()?,
+    };
+    (per_token >= 0.0).then_some(per_token * 1_000_000.0)
 }
 
 #[cfg(test)]
@@ -243,18 +269,37 @@ mod tests {
         assert_eq!(google, vec![("x-goog-api-key", "AIza".to_owned())]);
     }
 
+    fn ids(models: Vec<ProviderModel>) -> Vec<String> {
+        models.into_iter().map(|model| model.id).collect()
+    }
+
     #[test]
-    fn the_model_ids_come_from_either_shape() {
-        let openai = r#"{"object":"list","data":[{"id":"gpt-4o"},{"id":"o3"}]}"#;
-        assert_eq!(model_ids(openai), vec!["gpt-4o", "o3"]);
+    fn the_models_come_from_either_shape() {
+        let openai = r#"{"object":"list","data":[{"id":"gpt-4o"},{"id":"o3"},{"id":"gpt-4o"}]}"#;
+        assert_eq!(ids(models(openai)), vec!["gpt-4o", "o3"]);
         let google =
             r#"{"models":[{"name":"models/gemini-2.5-pro"},{"name":"models/gemini-2.5-flash"}]}"#;
         assert_eq!(
-            model_ids(google),
+            ids(models(google)),
             vec!["gemini-2.5-pro", "gemini-2.5-flash"]
         );
-        assert!(model_ids("not json").is_empty());
-        assert!(model_ids(r#"{"error":{"message":"no"}}"#).is_empty());
+        assert!(models("not json").is_empty());
+        assert!(models(r#"{"error":{"message":"no"}}"#).is_empty());
+    }
+
+    #[test]
+    fn a_price_is_in_usd_per_million_tokens() {
+        let body = r#"{"data":[
+            {"id":"priced","pricing":{"prompt":"0.0000002","completion":"0.0000025"}},
+            {"id":"free","pricing":{"prompt":"0","completion":"0"}},
+            {"id":"unpriced"}
+        ]}"#;
+        let parsed = models(body);
+        assert!((parsed[0].input.unwrap() - 0.2).abs() < 1e-9);
+        assert!((parsed[0].output.unwrap() - 2.5).abs() < 1e-9);
+        assert_eq!(parsed[1].input, Some(0.0));
+        assert_eq!(parsed[2].input, None);
+        assert_eq!(parsed[2].output, None);
     }
 
     #[test]

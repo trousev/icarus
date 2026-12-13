@@ -211,12 +211,23 @@ pub struct ProviderSummary {
     pub key_hint: Option<String>,
 }
 
+/// One model a provider lists. Prices are in USD per million tokens; `None` when the provider
+/// lists no price for it (most of them say nothing).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderModel {
+    pub id: String,
+    pub input: Option<f64>,
+    pub output: Option<f64>,
+}
+
 /// One model role of the installation: the provider, the model and the thinking effort.
-/// `main` is what pi talks to; `cheap` is what one-shot calls use.
+/// `main` is what pi talks to; `cheap` is what one-shot calls use; `embedding` turns text into
+/// vectors.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelRoleSummary {
-    /// `main` or `cheap`.
+    /// `main`, `cheap` or `embedding`.
     pub role: String,
     /// `None` while the role is not configured.
     pub provider_slug: Option<String>,

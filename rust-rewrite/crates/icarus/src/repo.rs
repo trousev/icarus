@@ -615,6 +615,8 @@ pub async fn find_provider(
 pub const MAIN_ROLE: &str = "main";
 /// The role one-shot calls use (titles, extractions): short and inexpensive.
 pub const CHEAP_ROLE: &str = "cheap";
+/// The role that turns text into vectors for memory and search.
+pub const EMBEDDING_ROLE: &str = "embedding";
 
 /// A role: the provider, the model and the effort it names. A model that is no longer on the
 /// provider's list falls back to its first one, so removing a model does not break the role

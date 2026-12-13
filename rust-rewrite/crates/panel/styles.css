@@ -2337,6 +2337,25 @@ body.lightbox-open { overflow: hidden; }
   color: var(--bg);
 }
 .model-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-meta { display: flex; align-items: center; gap: 8px; flex: none; margin-left: auto; }
+.model-price {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.model-type {
+  flex: none;
+  padding: 1px 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 500;
+  letter-spacing: .05em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
 .model-empty {
   padding: 16px;
   font-family: var(--font-body);

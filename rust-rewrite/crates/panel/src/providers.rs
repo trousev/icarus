@@ -2,7 +2,7 @@
 // pi may talk to; its key is stored sealed and never comes back to the panel — only the last
 // four characters do.
 
-use icarus_core::{ModelRoleSummary, ProviderSummary};
+use icarus_core::{ModelRoleSummary, ProviderModel, ProviderSummary};
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
@@ -67,19 +67,23 @@ const TEMPLATES: [Template; 8] = [
     CUSTOM,
 ];
 
-/// A role of the installation: what pi talks to, or the model behind one-shot calls.
+/// A role of the installation: what pi talks to, the model behind one-shot calls, or the one
+/// that turns text into vectors.
 #[derive(Clone, Copy)]
 struct RoleDef {
     key: &'static str,
     title: fn() -> String,
     description: fn() -> String,
+    /// An embedding model does not think, so its row has no effort to choose.
+    thinking: bool,
 }
 
-const ROLES: [RoleDef; 2] = [
+const ROLES: [RoleDef; 3] = [
     RoleDef {
         key: "main",
         title: || tr("Default model"),
         description: || tr("The main model that answers in a chat."),
+        thinking: true,
     },
     RoleDef {
         key: "cheap",
@@ -87,6 +91,13 @@ const ROLES: [RoleDef; 2] = [
         description: || {
             tr("A fast model for one-shot service tasks like titles, extraction and classification.")
         },
+        thinking: true,
+    },
+    RoleDef {
+        key: "embedding",
+        title: || tr("Embedding model"),
+        description: || tr("The model that turns text into vectors for memory and search."),
+        thinking: false,
     },
 ];
 
@@ -153,6 +164,59 @@ fn model_value(provider: &str, model: &str) -> String {
     format!("{provider}::{model}")
 }
 
+/// What a model does, as its id tells it. Providers describe their lists differently and some
+/// say nothing but the id, so the id is what every list has in common. The fallback is `text`:
+/// a chat model is what a provider lists most.
+fn model_type(model: &str) -> &'static str {
+    let id = model.to_ascii_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|needle| id.contains(needle));
+    if has(&["rerank"]) {
+        "rerank"
+    } else if has(&["embed", "bge", "e5-", "gte-", "minilm", "mpnet", "voyage"]) {
+        "embedding"
+    } else if has(&[
+        "dall-e",
+        "gpt-image",
+        "imagen",
+        "flux",
+        "stable-diffusion",
+        "sdxl",
+        "sd3",
+        "image",
+        "banana",
+        "seedream",
+        "recraft",
+    ]) {
+        "text2image"
+    } else if has(&["whisper", "tts", "speech", "audio", "voice", "transcribe"]) {
+        "speech"
+    } else if has(&["veo", "sora", "video"]) {
+        "video"
+    } else {
+        "text"
+    }
+}
+
+/// `$0.2 / $2.5`: input and output per million tokens. A provider that lists no price has none to
+/// show.
+fn price_text(model: &ProviderModel) -> Option<String> {
+    Some(format!(
+        "${} / ${}",
+        money(model.input?),
+        money(model.output?)
+    ))
+}
+
+/// A price without the zeros a human does not need: `0.2`, `2.5`, `0.005`, `15`.
+fn money(value: f64) -> String {
+    let text = if value < 0.1 {
+        format!("{value:.3}")
+    } else {
+        format!("{value:.2}")
+    };
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
 #[derive(Clone)]
 struct Draft {
     /// The provider being edited; `None` while adding one.
@@ -163,7 +227,7 @@ struct Draft {
     /// Chosen model ids.
     models: Vec<String>,
     /// Everything the picker offers: the models the provider listed plus the chosen ones.
-    available: Vec<String>,
+    available: Vec<ProviderModel>,
     custom_model: String,
     query: String,
     /// A model list is on its way from the provider.
@@ -242,7 +306,15 @@ fn draft_for(provider: &ProviderSummary) -> Draft {
         url: provider.url.clone(),
         key: String::new(),
         models: provider.models.clone(),
-        available: provider.models.clone(),
+        available: provider
+            .models
+            .iter()
+            .map(|id| ProviderModel {
+                id: id.clone(),
+                input: None,
+                output: None,
+            })
+            .collect(),
         custom_model: String::new(),
         query: String::new(),
         loading: false,
@@ -272,12 +344,12 @@ fn status_of(draft: &Draft) -> String {
     tr("Ready to save.")
 }
 
-fn visible_models(draft: &Draft) -> Vec<String> {
+fn visible_models(draft: &Draft) -> Vec<ProviderModel> {
     let query = draft.query.trim().to_lowercase();
     draft
         .available
         .iter()
-        .filter(|model| query.is_empty() || model.to_lowercase().contains(&query))
+        .filter(|model| query.is_empty() || model.id.to_lowercase().contains(&query))
         .cloned()
         .collect()
 }
@@ -326,8 +398,12 @@ fn load_models(draft: RwSignal<Option<Draft>>) {
                     // it: the choice belongs to the human, not to the catalog.
                     let mut available = models;
                     for chosen in current.models.clone() {
-                        if !available.contains(&chosen) {
-                            available.push(chosen);
+                        if !available.iter().any(|known| known.id == chosen) {
+                            available.push(ProviderModel {
+                                id: chosen,
+                                input: None,
+                                output: None,
+                            });
                         }
                     }
                     current.available = available;
@@ -999,11 +1075,19 @@ fn RoleRow(
                                             {items
                                                 .into_iter()
                                                 .map(|choice| {
+                                                    let kind = model_type(&choice.model);
+                                                    // A chat model needs no label: the odd ones out
+                                                    // are what a wrong pick usually is.
+                                                    let label = if kind == "text" {
+                                                        choice.model.clone()
+                                                    } else {
+                                                        format!("{} · {kind}", choice.model)
+                                                    };
                                                     view! {
                                                         <option value=model_value(
                                                             &choice.provider_slug,
                                                             &choice.model,
-                                                        )>{choice.model.clone()}</option>
+                                                        )>{label}</option>
                                                     }
                                                 })
                                                 .collect_view()}
@@ -1017,28 +1101,33 @@ fn RoleRow(
                         <ChevronDownIcon />
                     </span>
                 </div>
-                <div class="select-wrap role-select role-effort">
-                    <select
-                        node_ref=effort_ref
-                        class="select"
-                        aria-label=move || {
-                            trp("{role}: thinking effort", &[("role", &(def.title)())])
+                {def.thinking
+                    .then(|| {
+                        view! {
+                            <div class="select-wrap role-select role-effort">
+                                <select
+                                    node_ref=effort_ref
+                                    class="select"
+                                    aria-label=move || {
+                                        trp("{role}: thinking effort", &[("role", &(def.title)())])
+                                    }
+                                    on:change=on_effort
+                                >
+                                    {EFFORTS
+                                        .iter()
+                                        .map(|effort| {
+                                            view! {
+                                                <option value=effort.key>{move || (effort.label)()}</option>
+                                            }
+                                        })
+                                        .collect_view()}
+                                </select>
+                                <span class="select-chevron" aria-hidden="true">
+                                    <ChevronDownIcon />
+                                </span>
+                            </div>
                         }
-                        on:change=on_effort
-                    >
-                        {EFFORTS
-                            .iter()
-                            .map(|effort| {
-                                view! {
-                                    <option value=effort.key>{move || (effort.label)()}</option>
-                                }
-                            })
-                            .collect_view()}
-                    </select>
-                    <span class="select-chevron" aria-hidden="true">
-                        <ChevronDownIcon />
-                    </span>
-                </div>
+                    })}
             </div>
         </div>
     }
@@ -1082,8 +1171,8 @@ fn ModelPicker(draft: RwSignal<Option<Draft>>) -> impl IntoView {
                 return;
             };
             for model in chosen {
-                if !current.models.contains(&model) {
-                    current.models.push(model);
+                if !current.models.contains(&model.id) {
+                    current.models.push(model.id);
                 }
             }
         });
@@ -1109,8 +1198,12 @@ fn ModelPicker(draft: RwSignal<Option<Draft>>) -> impl IntoView {
             if !current.models.contains(&model) {
                 current.models.push(model.clone());
             }
-            if !current.available.contains(&model) {
-                current.available.push(model);
+            if !current.available.iter().any(|known| known.id == model) {
+                current.available.push(ProviderModel {
+                    id: model,
+                    input: None,
+                    output: None,
+                });
             }
             current.custom_model.clear();
         });
@@ -1206,14 +1299,16 @@ fn ModelPicker(draft: RwSignal<Option<Draft>>) -> impl IntoView {
                         view! {
                             <For
                                 each=visible
-                                key=|model| model.clone()
+                                key=|model| model.id.clone()
                                 children=move |model| {
+                                    let kind = model_type(&model.id);
+                                    let price = price_text(&model);
                                     let selected = {
-                                        let model = model.clone();
+                                        let id = model.id.clone();
                                         move || {
                                             draft
                                                 .get()
-                                                .map(|current| current.models.contains(&model))
+                                                .map(|current| current.models.contains(&id))
                                                 .unwrap_or(false)
                                         }
                                     };
@@ -1221,8 +1316,8 @@ fn ModelPicker(draft: RwSignal<Option<Draft>>) -> impl IntoView {
                                     let selected_aria = selected.clone();
                                     let selected_check = selected;
                                     let toggle_model = {
-                                        let model = model.clone();
-                                        move |_| toggle(model.clone())
+                                        let id = model.id.clone();
+                                        move |_| toggle(id.clone())
                                     };
                                     view! {
                                         <button
@@ -1243,7 +1338,14 @@ fn ModelPicker(draft: RwSignal<Option<Draft>>) -> impl IntoView {
                                                     selected_check().then(|| view! { <CheckIcon /> })
                                                 }}
                                             </span>
-                                            <span class="model-name">{model.clone()}</span>
+                                            <span class="model-name">{model.id.clone()}</span>
+                                            <span class="model-meta">
+                                                {price
+                                                    .map(|text| {
+                                                        view! { <span class="model-price">{text}</span> }
+                                                    })}
+                                                <span class="model-type">{kind}</span>
+                                            </span>
                                         </button>
                                     }
                                 }
@@ -1300,5 +1402,58 @@ fn ModelPicker(draft: RwSignal<Option<Draft>>) -> impl IntoView {
                     })
             }}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{model_type, price_text};
+    use icarus_core::ProviderModel;
+
+    fn priced(input: Option<f64>, output: Option<f64>) -> ProviderModel {
+        ProviderModel {
+            id: "a-model".to_owned(),
+            input,
+            output,
+        }
+    }
+
+    #[test]
+    fn a_model_type_is_read_from_the_id() {
+        assert_eq!(model_type("deepseek-v4-pro"), "text");
+        assert_eq!(model_type("gpt-4o"), "text");
+        assert_eq!(model_type("text-embedding-3-small"), "embedding");
+        assert_eq!(model_type("BAAI/bge-m3"), "embedding");
+        assert_eq!(model_type("intfloat/e5-mistral-7b-instruct"), "embedding");
+        assert_eq!(model_type("gpt-image-1"), "text2image");
+        assert_eq!(model_type("dall-e-3"), "text2image");
+        assert_eq!(model_type("gemini-2.5-flash-image"), "text2image");
+        assert_eq!(model_type("whisper-1"), "speech");
+        assert_eq!(model_type("gpt-4o-mini-tts"), "speech");
+        assert_eq!(model_type("colbert-rerank-v1"), "rerank");
+        assert_eq!(model_type("bge-reranker-v2-m3"), "rerank");
+        assert_eq!(model_type("veo-3"), "video");
+    }
+
+    #[test]
+    fn a_price_is_input_then_output_per_million() {
+        assert_eq!(
+            price_text(&priced(Some(0.2), Some(2.5))),
+            Some("$0.2 / $2.5".to_owned())
+        );
+        assert_eq!(
+            price_text(&priced(Some(0.005), Some(0.06))),
+            Some("$0.005 / $0.06".to_owned())
+        );
+        assert_eq!(
+            price_text(&priced(Some(0.0), Some(0.0))),
+            Some("$0 / $0".to_owned())
+        );
+        assert_eq!(
+            price_text(&priced(Some(15.0), Some(75.0))),
+            Some("$15 / $75".to_owned())
+        );
+        assert_eq!(price_text(&priced(None, Some(1.0))), None);
+        assert_eq!(price_text(&priced(None, None)), None);
     }
 }
