@@ -185,8 +185,12 @@ function skillError(res: ServerResponse, error: unknown): void {
     );
     return;
   }
-  logger.warn('скиллы: запрос панели не вышел', { error: String(error) });
-  json(res, 500, errorBody(error instanceof Error ? error.message : String(error), 'server_error'));
+  logger.warn('скиллы: запрос панели не вышел', {
+    error: error instanceof Error ? error.message : String(error),
+    stack: error instanceof Error ? error.stack : undefined,
+    cause: error,
+  });
+  json(res, 500, errorBody('не удалось обработать запрос', 'server_error'));
 }
 
 /**
