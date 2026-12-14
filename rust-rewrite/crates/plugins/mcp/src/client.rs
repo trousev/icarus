@@ -41,6 +41,54 @@ fn message(text: impl Into<String>) -> ClientError {
     ClientError::Message(text.into())
 }
 
+/// The address a request may go to, wherever its text came from: the form, a stored row, an OAuth
+/// document. One server per person is the point of the plugin, so a home server on the LAN — plain
+/// HTTP included — is allowed. Refused: anything but HTTP(S), a host hidden behind a login or a
+/// fragment, and a link-local address, where the cloud metadata service answers.
+pub fn endpoint(url: &str, what: &str) -> ClientResult<url::Url> {
+    let parsed =
+        url::Url::parse(url).map_err(|_| message(format!("{what} is not a URL: `{url}`")))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(message(format!(
+                "{what} must be HTTP or HTTPS, not {other}"
+            )));
+        }
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(message(format!("{what} must not carry a login")));
+    }
+    if parsed.fragment().is_some() {
+        return Err(message(format!("{what} must not carry a fragment")));
+    }
+    if link_local(&parsed) {
+        return Err(message(format!(
+            "{what} points at a link-local address, where the cloud metadata service answers"
+        )));
+    }
+    Ok(parsed)
+}
+
+/// Link-local, where the metadata service of every cloud listens; `fd00:ec2::254` is the one of a
+/// dual-stack EC2 instance, and the two names are the Google Cloud alias of the same service.
+fn link_local(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(address)) => {
+            let [first, second, ..] = address.octets();
+            first == 169 && second == 254
+        }
+        Some(url::Host::Ipv6(address)) => {
+            let [first, second, ..] = address.segments();
+            first & 0xffc0 == 0xfe80 || (first == 0xfd00 && second == 0x0ec2)
+        }
+        Some(url::Host::Domain(name)) => {
+            matches!(name, "metadata.google.internal" | "metadata.goog")
+        }
+        None => false,
+    }
+}
+
 /// The headers a server row and its token produce.
 pub fn headers(row: &server::Model, token: Option<&str>) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -69,7 +117,7 @@ pub fn headers(row: &server::Model, token: Option<&str>) -> Vec<(String, String)
 
 struct Session {
     http: reqwest::Client,
-    url: String,
+    url: url::Url,
     headers: HeaderMap,
     session: Option<String>,
 }
@@ -96,7 +144,7 @@ impl Session {
             .map_err(|error| message(format!("the HTTP client did not build: {error}")))?;
         Ok(Self {
             http,
-            url: row.url.clone(),
+            url: endpoint(&row.url, "the MCP server URL")?,
             headers: map,
             session: None,
         })
@@ -104,7 +152,7 @@ impl Session {
 
     async fn post(&self, body: &Value) -> ClientResult<reqwest::Response> {
         self.http
-            .post(&self.url)
+            .post(self.url.clone())
             .headers(self.headers.clone())
             .body(serde_json::to_string(body).map_err(|error| message(error.to_string()))?)
             .send()
@@ -349,4 +397,37 @@ fn content_text(result: &Value) -> String {
         }
     }
     parts.join("\n\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::endpoint;
+
+    #[test]
+    fn an_address_is_http_without_a_login_or_a_fragment() {
+        assert!(endpoint("http://127.0.0.1:9099/mcp", "the URL").is_ok());
+        assert!(endpoint("https://example.com/mcp?x=1", "the URL").is_ok());
+        // A home server on the LAN is why the plugin exists, and it is rarely HTTPS.
+        assert!(endpoint("http://homeassistant.local:8123/mcp", "the URL").is_ok());
+        assert!(endpoint("ftp://example.com/mcp", "the URL").is_err());
+        assert!(endpoint("not a url", "the URL").is_err());
+        assert!(endpoint("https://user:pass@example.com/mcp", "the URL").is_err());
+        assert!(endpoint("https://example.com/mcp#token", "the URL").is_err());
+    }
+
+    #[test]
+    fn a_link_local_address_is_the_metadata_service() {
+        assert!(endpoint("http://169.254.169.254/latest/meta-data/", "the URL").is_err());
+        assert!(endpoint("http://[fe80::1]/mcp", "the URL").is_err());
+        assert!(endpoint("http://[fd00:ec2::254]/latest/meta-data/", "the URL").is_err());
+        assert!(
+            endpoint(
+                "http://metadata.google.internal/computeMetadata/v1/",
+                "the URL"
+            )
+            .is_err()
+        );
+        assert!(endpoint("http://10.0.0.2:8081/mcp", "the URL").is_ok());
+        assert!(endpoint("http://192.168.1.10:8123/mcp", "the URL").is_ok());
+    }
 }

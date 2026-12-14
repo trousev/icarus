@@ -283,11 +283,11 @@ async fn check(
             needs_auth: false,
         }));
     }
-    if url::Url::parse(write.url.trim()).is_err() {
+    if let Err(error) = client::endpoint(write.url.trim(), "the server URL") {
         return Ok(Json(CheckResult {
             ok: false,
             tools: Vec::new(),
-            error: Some("the server URL is not a valid URL".to_owned()),
+            error: Some(error.to_string()),
             needs_auth: false,
         }));
     }
