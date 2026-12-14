@@ -6,6 +6,7 @@ use icarus_panel_kit::chat::Conversation;
 use icarus_panel_kit::{
     http::{get, post_json},
     i18n::tr,
+    icons::{PencilIcon, XIcon},
     js,
 };
 use leptos::prelude::*;
@@ -176,29 +177,6 @@ pub fn object(item: PanelItem) -> AnyView {
     view! {
         <div class="artifact-workspace" id="artifactView">
             <div class="artifact-pane">
-                <div class="artifact-bar">
-                    <span class="artifact-bar-title">
-                        {move || {
-                            data.get()
-                                .map(|data| data.title)
-                                .unwrap_or_else(|| tr("Artifact"))
-                        }}
-                    </span>
-                    <button
-                        class="artifact-action"
-                        type="button"
-                        aria-expanded=move || discuss.get().to_string()
-                        on:click=move |_| discuss.update(|open| *open = !*open)
-                    >
-                        {move || {
-                            if discuss.get() {
-                                tr("Hide the chat")
-                            } else {
-                                tr("Edit with chat")
-                            }
-                        }}
-                    </button>
-                </div>
                 {move || {
                     error
                         .get()
@@ -218,6 +196,18 @@ pub fn object(item: PanelItem) -> AnyView {
                         src=move || format!("{page}?v={}", version.get())
                     ></iframe>
                 </div>
+                <button
+                    class="edit-fab"
+                    type="button"
+                    aria-label=move || tr("Edit with chat")
+                    title=move || tr("Edit with chat")
+                    hidden=move || discuss.get()
+                    on:click=move |_| discuss.set(true)
+                >
+                    <span class="edit-fab-icon" aria-hidden="true">
+                        <PencilIcon />
+                    </span>
+                </button>
             </div>
             {move || {
                 discuss
@@ -227,16 +217,13 @@ pub fn object(item: PanelItem) -> AnyView {
                         view! {
                             <aside class="discuss" aria-label=move || tr("Artifact chat")>
                                 <div class="discuss-head">
-                                    <span class="discuss-title">
-                                        {move || tr("Editing this artifact")}
-                                    </span>
                                     <button
-                                        class="discuss-close"
+                                        class="icon-btn discuss-close"
                                         type="button"
                                         aria-label=move || tr("Hide the chat")
                                         on:click=move |_| discuss.set(false)
                                     >
-                                        "×"
+                                        <XIcon />
                                     </button>
                                 </div>
                                 <Conversation chat_id=chat on_changed=refresh side=true/>
