@@ -133,6 +133,97 @@ impl ModelClient {
             })?;
         Ok(text.to_owned())
     }
+
+    /// The identity of the model behind `embed`, as `provider/model`.
+    pub async fn embedding_model(&self, _plugin: &'static str) -> anyhow::Result<String> {
+        let role = self.role(Role::Embedding).await?;
+        Ok(format!("{}/{}", role.provider.slug, role.model))
+    }
+
+    /// Turn texts into vectors with the `embedding` role. The vectors are stored by the plugin;
+    /// the engine only owns the provider, the key and the audit record.
+    pub async fn embed(
+        &self,
+        plugin: &'static str,
+        texts: &[String],
+    ) -> anyhow::Result<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let role_model = self.role(Role::Embedding).await?;
+        let kind = role_model.provider.kind.as_str();
+        if !providers::speaks_openai(kind) {
+            bail!(
+                "the service does not speak the `{kind}` dialect yet, so the embedding role cannot answer"
+            );
+        }
+        let key = self
+            .keys
+            .read(
+                Actor::Service,
+                Feature::AiProvider,
+                &role_model.provider.slug,
+                Owner::System,
+                Module::plugin(plugin),
+                &format!("embeddings for plugin {plugin} ({} texts)", texts.len()),
+            )
+            .await
+            .with_context(|| format!("the key of provider {}", role_model.provider.slug))?;
+
+        let body = json!({
+            "model": role_model.model,
+            "input": texts,
+        });
+        let url = format!(
+            "{}/embeddings",
+            role_model.provider.base_url.trim_end_matches('/')
+        );
+        let response = self
+            .http
+            .post(&url)
+            .bearer_auth(key.expose())
+            .json(&body)
+            .send()
+            .await
+            .with_context(|| format!("calling {url}"))?;
+        let status = response.status();
+        let raw = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            bail!(
+                "the provider answered {status}: {}",
+                raw.chars().take(400).collect::<String>()
+            );
+        }
+        let answer: serde_json::Value =
+            serde_json::from_str(&raw).context("parsing the provider answer")?;
+        let data = answer["data"].as_array().ok_or_else(|| {
+            anyhow::anyhow!(
+                "the provider returned no embeddings: {}",
+                raw.chars().take(400).collect::<String>()
+            )
+        })?;
+        let mut vectors = vec![Vec::new(); texts.len()];
+        for item in data {
+            let Some(index) = item["index"].as_u64().map(|index| index as usize) else {
+                bail!("an embedding came without an index: {}", item);
+            };
+            let Some(vector) = item["embedding"].as_array() else {
+                bail!("an embedding came without a vector: {}", item);
+            };
+            let target = vectors
+                .get_mut(index)
+                .ok_or_else(|| anyhow::anyhow!("an embedding index is out of range: {index}"))?;
+            *target = vector
+                .iter()
+                .map(|value| value.as_f64().map(|value| value as f32))
+                .collect::<Option<Vec<f32>>>()
+                .ok_or_else(|| anyhow::anyhow!("an embedding value is not a number"))?;
+        }
+        if let Some(empty) = vectors.iter().position(Vec::is_empty) {
+            bail!("the provider returned no vector for input {empty}");
+        }
+        Ok(vectors)
+    }
 }
 
 impl std::fmt::Debug for ModelClient {

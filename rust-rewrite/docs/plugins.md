@@ -144,23 +144,23 @@ was never declared is a bug the plugin author sees immediately.
 |---|---|---|
 | `Schema` | a schema of its own, with migrations | memory |
 | `Objects` | the engine API: chats, folders, people, groups | titles, personas |
-| `Files` | `data_dir/plugins/<id>` and nothing else | memory (the export) |
+| `Files` | `data_dir/plugins/<id>` and nothing else | — |
 | `Secrets` | named doors in the vault, audited as today | websearch |
-| `Settings` | declared settings, install/group/user scoped | all six |
+| `Settings` | declared settings, install/group/user scoped | titles, websearch, personas |
 | `Prompt(Soul)` | the identity part of the system prompt | personas |
-| `Prompt(Context)` | stable context: memory core, channel notes | memory, recall |
+| `Prompt(Context)` | stable context: memory rules, channel notes | memory, recall |
 | `Prompt(Rules)` | trailing rules: output format, character | personas |
 | `Tools` | tools and their handlers | titles, memory, websearch |
-| `Model` | one-shot completions by role (`main`, `cheap`) with the role's thinking effort | titles, memory |
-| `Events` | `turn.settled`, `chat.created`, `chat.titled`, `person.created` | titles, memory |
-| `Jobs` | periodic work, single-flight | memory |
-| `Ui` | pages in "AI capabilities", and their routes | personas |
+| `Model` | one-shot completions by role (`main`, `cheap`) and embeddings by `embedding` | titles, memory |
+| `Events` | `turn.settled`, `chat.created`, `chat.titled`, `person.created`, `model_role.changed` | titles, memory |
+| `Jobs` | periodic or on-demand work, single-flight, a run log on Maintenance | memory |
+| `Ui` | pages in "AI capabilities", and their routes | personas, memory |
 | `PluginApi` | a typed API other plugins may call | memory (`recall` uses it) |
 | `PiExtension` | a TypeScript extension shipped into the container | clock |
 
 `Prompt(Soul)` and `Tools` are deliberately separate: a tool-only plugin and a voice-only plugin
 are different products and should not ask for each other's privileges. `Model` is separate too:
-titles and memory extraction both need a cheap completion, which is not the same right as
+titles need a cheap completion and memory needs embeddings, which is not the same right as
 speaking to the user's chat.
 
 ### Data (D4)
@@ -171,18 +171,25 @@ engine tables are not, and the engine never reads plugin tables:
 
 ```sql
 -- crates/plugins/memory/src/lib.rs, a Migration
-create table note (
+create extension if not exists vector with schema public;
+create table memory_entry (
     id uuid primary key,
-    user_id uuid not null references app_user(id) on delete cascade,
-    chat_id uuid references chat(id) on delete set null,
+    owner_id uuid not null references app_user(id) on delete cascade,
+    group_id uuid references app_group(id) on delete cascade,
+    scope text not null,
+    section text not null,
     text text not null,
-    created_at timestamptz not null default now()
+    embedding vector,
+    embedding_dim integer,
+    created_at timestamptz not null default now(),
+    updated_at timestamptz not null default now(),
+    last_used_at timestamptz
 )
 ```
 
-Migrations are SQL strings (`Migration::new("0001_create_note", sql)`) applied by the host inside
+Migrations are SQL strings (`Migration::new("0003_create_memory_entry", sql)`) applied by the host inside
 one transaction with `search_path` set to the plugin's schema, so `public.chat` still resolves and
-unqualified names mean the plugin's own tables. Records are namespaced (`memory__0001_create_note`) and live in the host's own
+unqualified names mean the plugin's own tables. Records are namespaced (`memory__0003_create_memory_entry`) and live in the host's own
 `plugin_migrations` table: the engine's `seaql_migrations` stays the engine's, because sea-orm
 refuses to start when it finds a version there that its own list does not know. Removing a plugin
 from `pluginset` leaves its schema and its rows: the data outlives the code. The host's own two
@@ -224,7 +231,7 @@ The prompt is the product and it had no owner. The host assembles it in Rust:
 1. **Soul** — empty until a persona applies (D7): pi's default prompt is a coding-assistant
    prompt and Icarus must not inherit it, so the soul is replaced rather than appended to.
    `personas` contributes through `Prompt(Soul)` and replaces the soul whole.
-2. **Context** — memory core, channel, workspace: sorted by plugin dependency order, then by a
+2. **Context** — memory rules, channel, workspace: sorted by plugin dependency order, then by a
    declared `order`.
 3. **Tools** — generated from the enabled tool set (name + description), so a tool cannot be
    missing from the prompt or described twice. This is what keeps the agent working while the soul
@@ -261,18 +268,19 @@ anything was written: `before_agent_start` returning `{systemPrompt}`, `context`
 
 ## Model roles (D6)
 
-Plugins that need a short model call (AI titles, memory extraction) do not talk to a provider
+Plugins that need a short model call (AI titles, memory search) do not talk to a provider
 themselves. The installation has *roles*: `main` is what pi talks to, `cheap` is the model for
 one-shot calls, `embedding` names the model that turns text into vectors and `transcription` the one
-that turns voice into text (`Model` does not offer either to plugins yet). A role is a provider, one
+that turns voice into text (`Model` offers `embedding` to plugins; `transcription` is not offered
+yet). A role is a provider, one
 of its models and a thinking effort, chosen independently of the provider list, in
 `model_role(role, provider_slug → ai_provider, model, effort)`. `pi.rs` starts containers from the
 `main` role with its provider, model and effort; `GET /api/providers/roles` reads the roles and `PUT
 /api/providers/roles/{role}` sets one (`providerSlug`, `model`, `effort`).
 
-`Model` in the `Call` is then `complete(role, request) -> String` — the plugin asks the engine for a
-one-shot and never sees a provider, a URL or a key (D11), audited like a key read with the plugin as
-the module. Transport: a direct OpenAI-compatible HTTP client for the OpenAI-shaped kinds (openai,
+`Model` in the `Call` is then `complete(role, request) -> String` and
+`embed(texts) -> Vec<Vec<f32>>` — the plugin asks the engine for a one-shot or vectors and never
+sees a provider, a URL or a key (D11), audited like a key read with the plugin as the module. Transport: a direct OpenAI-compatible HTTP client for the OpenAI-shaped kinds (openai,
 deepseek, mistral, openrouter, deepinfra, custom); the role's effort is sent as `reasoning_effort`
 unless it is `off`. For a dialect the service does not speak (anthropic, google) the answer is a
 clear "the service does not speak the `anthropic` dialect yet" error instead of a half-implemented
@@ -321,12 +329,20 @@ effect on the next session and needs no hot path.
 ## Events, jobs, UI (D3)
 
 Events run after the turn, in a spawned task, in dependency order; a failure is logged, never fails
-the turn. This is where auto-titles and memory extraction live. The service emits `turn.settled`
+the turn. This is where auto-titles live. The service emits `turn.settled`
 after a finished turn and `chat.created` when the panel creates a chat; `chat.titled` and
-`person.created` are part of the same contract and are dispatched the same way — the test emits all
-four and checks what each handler received. Jobs declare an interval and run
-single-flight; a switched-off plugin's job ticks and does nothing, so switching it on needs no
-restart.
+`person.created` are part of the same contract and are dispatched the same way. `model_role.changed`
+is emitted by the providers endpoint when the chosen provider or model really changes; memory
+listens for the `embedding` role and starts its reindex job.
+
+Jobs are the long work. A plugin declares either a period (`Job::new`) or an on-demand type
+(`Job::on_demand`); the host runs one instance of each at a time, records every run in `job_run`
+(status, start, finish, log) and exposes them on the universal **Maintenance** screen inside "AI
+capabilities". That screen is engine-owned: one row per job type, the schedule is read-only, and an
+on-demand job has a run button and a live log. A plugin starts a job through
+`HostApi::trigger_job`; memory does that when its embedding model changes, and the job re-embeds
+every row whose vector came from another model. A switched-off plugin's jobs are not listed and
+cannot be started, so switching it on needs no restart.
 
 The UI decision is Leptos components in a plugin's own UI crate. The mechanics:
 
@@ -385,7 +401,7 @@ every compiled plugin (D9).
 | **titles** | `Tools`, `Objects`, `Events`, `Settings`, `Model` | A `rename_chat` tool the model calls, and a `turn.settled` handler that refines the engine's placeholder with the cheap model. The legacy sentinel request (`http/title.ts`) is now a tool plus an event. |
 | **personas** | `Schema`, `Objects`, `Prompt(Soul)`, `Prompt(Rules)`, `Ui` | Personas of its own schema assigned to nobody, one person, a group or everyone; edit rights follow the audience; a chat keeps the persona it was created with. Until one applies the soul is empty and that is a valid installation (D7). |
 | **websearch** | `Schema`, `Secrets`, `Tools`, `Prompt(Rules)`, `Ui` | Search and page reading over many providers: the administrator's order and priorities in the plugin's own schema, keys in the vault, quarantines and seven-day counters, two tools and their page. |
-| **memory** | `Schema`, `Files`, `Prompt(Context)`, `Tools`, `Events`, `Jobs`, `Model`, `PluginApi` | Its own schema with a foreign key into `public.chat`, tools, a context section, a debounced extraction on `turn.settled`, a nightly export into the plugin's directory, and a typed API. |
+| **memory** | `Schema`, `Objects`, `Prompt(Context)`, `Tools`, `Model`, `PluginApi`, `Ui`, `Jobs`, `Events` | Durable facts in five shelves, personal or group; every write is embedded, `search_memory` is a pgvector similarity search over the newest 10,000 entries, reranked by meaning and edit date; `last_used_at` records the last prompt appearance; a manager page shows scopes and files, deletes selected entries, keeps a history snapshot per change and restores a version; the "i" button beside History recommends embedding models. Its on-demand **Reindex Knowledge** job re-embeds rows after the embedding model changes, and the Maintenance screen shows its log. Search defaults are hardcoded. |
 | **recall** | `Prompt(Context)`, `PluginApi`, `requires = ["memory"]` | A plugin that borrows another's API: a context section built from `memory.recent(...)` through the host, switched on with its requirement. |
 
 **Small mechanics (D12).** Ceremony follows the need, not a rule: the clock is a fine separate
@@ -408,18 +424,19 @@ DATABASE_URL=… cargo test -p icarus --test plugins
 ICARUS_DOCKER_TESTS=1 DATABASE_URL=… cargo test -p icarus --test pi_bridge
 ```
 
-`tests/plugins.rs` covers, in sixteen tests: a capability mismatch is refused; every compiled
+`tests/plugins.rs` covers, in twenty-one tests: a capability mismatch is refused; every compiled
 plugin's schema is deployed while it is switched off; the prompt is soul + context + tools + rules
 with the language rule; the preview endpoint matches what pi gets; tools run in the service and a
 bad token does nothing; the bridge delivers the prompt once and then only the hash; activation is a
 closure and administrator-only; settings resolve user → group → install through the API; the cheap
-model titles a chat and the key read is in the journal; memory extracts, searches and exports; a
-job writes into the plugin's directory; `recall` reads memory's API; websearch keeps its provider
+model titles a chat and the key read is in the journal; memory stores, searches, updates and
+removes, keeps personal and group scopes apart, and survives an embedding-model change by
+reindexing through the Maintenance job; `recall` reads memory's API; websearch keeps its provider
 keys in the vault, stores the dragged rotation and lifts a quarantine when the key changes; clock's
-extension and env reach the container spec; a plugin page declares
-its level, serves its data and answers 404 when switched off; every declared event kind reaches
-its handler and the service emits `chat.created` by itself; a job's scheduler runs only while its
-plugin is switched on.
+extension and env reach the container spec; a plugin page declares its level, serves its data and
+answers 404 when switched off; every declared event kind reaches its handler and the service emits
+`chat.created` by itself; the Maintenance API lists a job, runs it and returns its log; a job's
+scheduler runs only while its plugin is switched on.
 
 `tests/pi_bridge.rs` is the one that needs Docker: it starts a real `icarus-pi:1.8.0` container
 against a mock OpenAI-compatible SSE endpoint, and asserts that the model received the assembled
@@ -457,7 +474,7 @@ renamed the chat, and that the tool result came back to the model.
 1. **Host** — registry and validation, migrations, activation, prompt, tools, the bridge, the
    internal routes. Done.
 2. **Settings, roles, one-shots, panel kit** — done, and `titles` is the first real user.
-3. **Memory** — done as an example: schema, tools, context, event, job, API.
+3. **Memory** — done: sections and scopes, pgvector search with a recency reranker, add/update/remove/search tools, prompt rules for contradictions, a settings page and evals.
 4. **Personas** — done: several authored personas, an audience each, permissions, a chat picker
    and the assistant's name in the chat.
 5. **Search** — done: `crates/plugins/websearch` routes search and page reading over the providers
@@ -475,8 +492,7 @@ into plugins.
 ## What is deliberately not designed yet
 
 A model that *writes* a persona is deferred; authoring and assigning one is what `personas` does
-today. Likewise the first real MCP plugin, the memory schema at scale (vectors, consolidation) and
-the title prompt itself: this document settles the host, not the products on top of it. Anthropic and Google remain
+today. Likewise the first real MCP plugin, memory consolidation, and the title prompt itself: this document settles the host, not the products on top of it. Anthropic and Google remain
 unspoken dialects for one-shot calls; pi talks to them, but a plugin's `Model` call refuses with a
 clear error until the translation is worth writing.
 
@@ -501,3 +517,4 @@ clear error until the translation is worth writing.
 | D15 | The bridge talks over a unix socket mounted into the container, with a per-chat token: no published port, no loopback problem. |
 | D16 | Plugin page data lives at `/api/plugins/<id>/data/…`, separate from the engine's own `/api/plugins/<id>` so neither can shadow the other. |
 | D17 | `Call` is owned and cloned per call, so events and jobs can outlive the request that caused them. |
+| D18 | Background jobs are a plugin declaration and an engine screen: plugins register types and trigger them, the host owns runs, status and logs. Maintenance lists one row per type; its schedule is read-only. |

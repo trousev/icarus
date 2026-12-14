@@ -28,6 +28,8 @@ pub enum Route {
     Providers,
     /// The administrator's plugin switches.
     Plugins,
+    /// The administrator's background jobs and their logs.
+    Maintenance,
     /// A plugin's own page: `/plugins/{plugin}/{page}`.
     PluginPage {
         plugin: String,
@@ -41,6 +43,7 @@ pub const NEW_CHAT_PATH: &str = "/chats";
 pub const ADMIN_PATH: &str = "/admin";
 pub const PROVIDERS_PATH: &str = "/providers";
 pub const PLUGINS_PATH: &str = "/plugins";
+pub const MAINTENANCE_PATH: &str = "/maintenance";
 
 pub fn plugin_page_path(plugin: &str, page: &str) -> String {
     format!("/plugins/{plugin}/{page}")
@@ -66,6 +69,9 @@ pub fn parse(pathname: &str) -> Route {
     }
     if pathname == PLUGINS_PATH {
         return Route::Plugins;
+    }
+    if pathname == MAINTENANCE_PATH {
+        return Route::Maintenance;
     }
     if let Some(rest) = pathname.strip_prefix("/plugins/") {
         let parts: Vec<&str> = rest.split('/').collect();
@@ -114,6 +120,7 @@ mod tests {
         );
         assert_eq!(parse("/admin"), Route::Admin);
         assert_eq!(parse("/providers"), Route::Providers);
+        assert_eq!(parse("/maintenance"), Route::Maintenance);
         assert_eq!(
             parse("/settings"),
             Route::Settings {

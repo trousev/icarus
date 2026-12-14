@@ -89,12 +89,15 @@ belongs where a reviewer can read it.
 - `cases[].expect` — the labelled correct behaviour, in English. This is what the judge reads.
 - `cases[].settings` — declared plugin settings for this case; the defaults fill the rest.
 - `cases[].world` — optional engine state for this case (see below). Without it the plugin gets
-  an empty world and no database.
+  an empty world and no database. A memory case adds `memories` (`text`, `section`, `scope`,
+  `group`, `updated_days_ago`); they are written through the plugin's own `add_memory`, so they
+  carry real vectors, and then backdated to the case's dates.
 
 ### What a good dataset looks like
 
 - **10–20 cases.** More is not better: 15 well-chosen cases catch more than 200 generated ones
-  and stay readable. Do not generate a dataset to look thorough.
+  and stay readable. Do not generate a dataset to look thorough. A plugin with a genuinely broad
+  surface — memory has scopes, sections, contradictions and recency — may go to about 30.
 - **Three bands**, roughly five cases each:
   - **negative** — the plugin must stay out of the way: ordinary chats where the tool must not
     be called and the plugin's context must not leak;
@@ -153,6 +156,9 @@ there.
   "groups": [{ "id": "33333333-3333-4333-8333-333333333331", "name": "Writers" }],
   "sql": [
     "insert into persona (id, owner_id, name, instruction, target_kind, target_id) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'Ada', 'You are Ada, a punctilious librarian.', 'user', '11111111-1111-4111-8111-111111111111')"
+  ],
+  "memories": [
+    { "text": "The person lives in Berlin.", "section": "identity", "updated_days_ago": 400 }
   ]
 }
 ```
@@ -165,11 +171,18 @@ there.
 - `sql` — statements run in the plugin's own schema, in order, after its migrations. This is how
   a case puts rows into a plugin's tables: the fixture is explicit, and the plugin reads it with
   its own code instead of through a fake.
+- `memories` — memories to seed through the plugin's own `add_memory`, so their vectors are real;
+  the harness then backdates `created_at` and `updated_at` by `updated_days_ago`. They are not a
+  generic SQL fixture: a memory row without a vector is not a memory the search can find.
 
 The harness starts the same embedded PostgreSQL as `--embedded` (pglite, a temporary data
-directory), creates `public.app_user` and `public.chat` with just an id for the foreign keys a
-plugin migration may point at, and drops and recreates the plugin's schema for every case. It
-boots only when a case declares a world, so a database-free plugin pays nothing at run time.
+directory), creates `public.app_user`, `public.chat` and `public.app_group` with just an id for
+the foreign keys a plugin migration may point at, and drops and recreates the plugin's schema for
+every case. The embedded PostgreSQL carries pgvector (`pglite-rs` with the `pgvector` feature and
+the `export_dynamic` linker flag in `build.rs`), because the memory schema needs a vector column.
+It boots only when a case declares a world, so a database-free plugin pays nothing at run time.
+Keep the output on a terminal or a pipe: the embedded backend adds stdout to its event loop, and a
+regular file there makes it stop at boot. `./script/evals --plugin memory | tee run.log` is fine.
 What the world does not carry, the harness does not fake: a second person, history, folders and
 the vault are not there yet.
 
@@ -255,8 +268,11 @@ and keep the extension visible and testable:
 
 - the world's missing engine: other people, history and folders in `world.rs`, and the engine
   tables a migration points a foreign key at;
-- a `Secrets` door for plugins that read the vault (the `Model` door is there: a plugin that
-  declares `Model` gets real completions, recorded in the transcript);
+- a `Secrets` door for plugins that read the vault (the `Model` door is real: a plugin that
+  declares `Model` gets completions, recorded in the transcript, and embeddings from the same
+  OpenAI-compatible endpoint under `ICARUS_EVAL_EMBEDDING_MODEL`, default `BAAI/bge-m3`);
+- the seeded `memories` in `world.rs` are memory-shaped on purpose: a generic fixture would have
+  to write vectors itself, and a row without a vector cannot be tested against the search;
 - files under `target/evals/` for plugins that declare `Files`.
 
 Events and jobs: `turn.settled` is fired, the other events and the jobs are not. A plugin whose

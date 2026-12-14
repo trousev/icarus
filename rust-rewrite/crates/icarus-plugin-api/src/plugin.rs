@@ -33,34 +33,114 @@ impl PageDef {
     }
 }
 
-type JobRun = dyn Fn(Call) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync;
+/// When a job runs. A schedule is the plugin's declaration and is read-only in the panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobSchedule {
+    /// Started by the panel or by another plugin (`HostApi::trigger_job`).
+    OnDemand,
+    /// Started by the host every interval, one instance at a time.
+    Every(Duration),
+}
 
-/// Periodic work. The host runs one instance of each at a time, like the existing watchdog.
+/// Progress lines a running job writes into its run log. The host persists them while the job
+/// runs, so the maintenance page can show what a long reindex is doing.
+#[derive(Clone)]
+pub struct JobLog {
+    tx: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
+impl JobLog {
+    pub fn new() -> (Self, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (Self { tx }, rx)
+    }
+
+    pub fn line(&self, text: impl Into<String>) {
+        let _ = self.tx.send(text.into());
+    }
+}
+
+type JobRun =
+    dyn Fn(Call, JobLog) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync;
+
+/// Background work. The host runs one instance of each at a time and records every run.
 pub struct Job {
     pub name: &'static str,
-    pub interval: Duration,
+    /// The human name on the maintenance page; the id stays `name`.
+    pub title: &'static str,
+    pub description: &'static str,
+    pub schedule: JobSchedule,
     run: Arc<JobRun>,
 }
 
 impl Job {
+    /// The old periodic form: no progress log, the host records success or failure.
     pub fn new<F, Fut>(name: &'static str, interval: Duration, run: F) -> Self
     where
         F: Fn(Call) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<()>> + Send + 'static,
     {
         let run = Arc::new(run);
-        Self {
+        Self::with(
             name,
-            interval,
-            run: Arc::new(move |call| {
+            name,
+            "",
+            JobSchedule::Every(interval),
+            move |call, _log| {
                 let run = run.clone();
                 Box::pin(async move { run(call).await })
-            }),
+            },
+        )
+    }
+
+    /// A long job the maintenance page starts on demand; `title` is what the page shows.
+    pub fn on_demand<F, Fut>(
+        name: &'static str,
+        title: &'static str,
+        description: &'static str,
+        run: F,
+    ) -> Self
+    where
+        F: Fn(Call, JobLog) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        let run = Arc::new(run);
+        Self::with(
+            name,
+            title,
+            description,
+            JobSchedule::OnDemand,
+            move |call, log| {
+                let run = run.clone();
+                Box::pin(async move { run(call, log).await })
+            },
+        )
+    }
+
+    fn with<F>(
+        name: &'static str,
+        title: &'static str,
+        description: &'static str,
+        schedule: JobSchedule,
+        run: F,
+    ) -> Self
+    where
+        F: Fn(Call, JobLog) -> Pin<Box<dyn Future<Output = Result<()>> + Send>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Self {
+            name,
+            title,
+            description,
+            schedule,
+            run: Arc::new(run),
         }
     }
 
-    pub async fn tick(&self, call: Call) -> Result<()> {
-        (self.run)(call).await
+    pub async fn tick(&self, call: Call, log: JobLog) -> Result<()> {
+        (self.run)(call, log).await
     }
 }
 
@@ -113,6 +193,8 @@ pub trait HostApi: Send + Sync {
     fn api(&self, id: &str) -> Option<&dyn Any>;
     /// An installation-scoped setting of any plugin.
     async fn setting(&self, plugin: &str, key: &str) -> Result<serde_json::Value>;
+    /// Start one of this plugin's jobs on demand. The host refuses a second concurrent run.
+    fn trigger_job(&self, plugin: &'static str, job: &'static str) -> Result<()>;
     fn db(&self) -> &DatabaseConnection;
 }
 

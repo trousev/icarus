@@ -5,6 +5,7 @@ mod chat;
 mod format;
 mod i18n;
 mod logo;
+mod maintenance;
 mod markdown;
 mod mcp_auth;
 mod plugins;

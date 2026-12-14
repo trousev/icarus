@@ -429,6 +429,38 @@ pub struct PluginPage {
     pub min_access: String,
 }
 
+/// The maintenance page: one entry per background job type, with its recent runs.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MaintenanceJob {
+    pub plugin: String,
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    /// `on_demand` or `every`.
+    pub schedule: String,
+    pub interval_seconds: Option<u64>,
+    pub runs: Vec<MaintenanceRun>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MaintenanceRun {
+    pub id: String,
+    pub status: String,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    pub log: String,
+}
+
+pub async fn list_maintenance() -> Result<Vec<MaintenanceJob>, String> {
+    get("/api/maintenance").await
+}
+
+pub async fn trigger_maintenance(plugin: &str, job: &str) -> Result<(), String> {
+    send("POST", &format!("/api/maintenance/{plugin}/{job}")).await
+}
+
 pub async fn list_plugins() -> Result<Vec<PluginSummary>, String> {
     get("/api/plugins").await
 }

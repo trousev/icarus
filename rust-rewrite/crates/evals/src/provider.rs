@@ -3,11 +3,13 @@
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use icarus_plugin_api::{Model as PluginModel, ModelRequest, Role as PluginRole, async_trait};
 use reqwest::Client;
 use serde_json::{Value, json};
 
 const DEFAULT_BASE_URL: &str = "https://api.deepinfra.com/v1/openai";
 const DEFAULT_MODEL: &str = "deepseek-ai/DeepSeek-V4.1-Flash";
+const DEFAULT_EMBEDDING_MODEL: &str = "BAAI/bge-m3";
 
 #[derive(Clone, Copy)]
 pub enum Role {
@@ -21,6 +23,7 @@ pub struct Model {
     base_url: String,
     key: String,
     name: String,
+    embedding_model: String,
     temperature: f64,
     max_tokens: u32,
 }
@@ -54,6 +57,8 @@ impl Model {
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(1024);
+        let embedding_model = std::env::var("ICARUS_EVAL_EMBEDDING_MODEL")
+            .unwrap_or_else(|_| DEFAULT_EMBEDDING_MODEL.to_owned());
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(120))
@@ -64,6 +69,7 @@ impl Model {
             base_url,
             key,
             name,
+            embedding_model,
             temperature,
             max_tokens,
         })
@@ -162,5 +168,73 @@ impl Model {
             );
         }
         Err(last_error.unwrap_or_else(|| anyhow::anyhow!("the provider did not answer")))
+    }
+
+    /// Embed texts through the same OpenAI-compatible endpoint. The eval does not go through the
+    /// service's role table: it is the model the recommendation would set as the `embedding` role.
+    pub async fn embed_texts(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let url = format!("{}/embeddings", self.base_url.trim_end_matches('/'));
+        let body = json!({ "model": self.embedding_model, "input": texts });
+        let response = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.key)
+            .json(&body)
+            .send()
+            .await
+            .with_context(|| format!("calling {url}"))?;
+        let status = response.status();
+        let raw = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            bail!(
+                "the embedding endpoint answered {status}: {}",
+                raw.chars().take(400).collect::<String>()
+            );
+        }
+        let answer: Value = serde_json::from_str(&raw).context("parsing the embedding answer")?;
+        let data = answer["data"].as_array().ok_or_else(|| {
+            anyhow::anyhow!(
+                "the embedding endpoint returned no data: {}",
+                raw.chars().take(400).collect::<String>()
+            )
+        })?;
+        let mut vectors = vec![Vec::new(); texts.len()];
+        for item in data {
+            let index = item["index"].as_u64().unwrap_or(0) as usize;
+            let Some(target) = vectors.get_mut(index) else {
+                bail!("an embedding index is out of range: {index}");
+            };
+            *target = item["embedding"]
+                .as_array()
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(|value| value.as_f64().map(|value| value as f32))
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+        if let Some(empty) = vectors.iter().position(Vec::is_empty) {
+            bail!("the embedding endpoint returned no vector for input {empty}");
+        }
+        Ok(vectors)
+    }
+}
+
+#[async_trait]
+impl PluginModel for Model {
+    async fn complete(&self, _role: PluginRole, request: ModelRequest) -> anyhow::Result<String> {
+        self.complete(&request).await
+    }
+
+    async fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+        self.embed_texts(texts).await
+    }
+
+    async fn embedding_model(&self) -> anyhow::Result<String> {
+        Ok(format!("eval/{}", self.embedding_model))
     }
 }

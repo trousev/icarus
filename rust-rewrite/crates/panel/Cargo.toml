@@ -8,7 +8,14 @@ publish = false
 # The panel is its own workspace: it builds for wasm32 with a release profile tuned for it
 # (fat LTO, panic = abort), which the service workspace cannot override per package.
 [workspace]
-members = ["kit", "plugins", "plugins/personas", "plugins/websearch", "plugins/mcp"]
+members = [
+    "kit",
+    "plugins",
+    "plugins/personas",
+    "plugins/websearch",
+    "plugins/memory",
+    "plugins/mcp",
+]
 
 [lib]
 crate-type = ["cdylib"]
@@ -25,6 +32,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 pulldown-cmark = { version = "0.13", default-features = false }
 linkify = "0.10"
+gloo-timers = { version = "0.3", features = ["futures"] }
 console_error_panic_hook = "0.1"
 
 [dependencies.web-sys]

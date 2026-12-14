@@ -32,6 +32,13 @@ pub fn pages() -> Vec<Page> {
             view: || icarus_panel_plugin_websearch::page().into_any(),
         },
         Page {
+            plugin: "memory",
+            id: "memory",
+            title: "Memory",
+            min_access: Access::User,
+            view: || icarus_panel_plugin_memory::page().into_any(),
+        },
+        Page {
             plugin: "mcp",
             id: "mcp",
             title: "MCP",

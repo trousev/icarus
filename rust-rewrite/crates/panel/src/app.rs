@@ -17,13 +17,14 @@ use crate::i18n::{has_locale_override, is_locale, set_locale, tr};
 use crate::icons::{ArrowLeftIcon, AttachIcon, ChevronLeftIcon, ChevronUpIcon, MenuIcon, PlusIcon};
 use crate::js;
 use crate::logo::{IcarusDefs, IcarusMark};
+use crate::maintenance::Maintenance;
 use crate::mcp_auth::McpAuthCard;
 use crate::parts::{tr_signal, RowText};
 use crate::plugins::Plugins as PluginsScreen;
 use crate::providers::Providers;
 use crate::route::{
-    self, plugin_page_path, Route, SettingsSection, ADMIN_PATH, NEW_CHAT_PATH, PLUGINS_PATH,
-    PROVIDERS_PATH,
+    self, plugin_page_path, Route, SettingsSection, ADMIN_PATH, MAINTENANCE_PATH, NEW_CHAT_PATH,
+    PLUGINS_PATH, PROVIDERS_PATH,
 };
 use crate::section_header::SectionHeader;
 use crate::settings::Settings;
@@ -115,13 +116,18 @@ pub fn App() -> impl IntoView {
     let is_settings = Memo::new(move |_| matches!(route.get(), Route::Settings { .. }));
     let is_providers = Memo::new(move |_| matches!(route.get(), Route::Providers));
     let is_plugins = Memo::new(move |_| matches!(route.get(), Route::Plugins));
+    let is_maintenance = Memo::new(move |_| matches!(route.get(), Route::Maintenance));
     let plugin_page = Memo::new(move |_| match route.get() {
         Route::PluginPage { plugin, page } => Some((plugin, page)),
         _ => None,
     });
-    // "AI capabilities" is one drawer: providers, the switches, and every plugin page.
-    let capabilities_open =
-        Memo::new(move |_| is_providers.get() || is_plugins.get() || plugin_page.get().is_some());
+    // "AI capabilities" is one drawer: providers, the switches, maintenance and every plugin page.
+    let capabilities_open = Memo::new(move |_| {
+        is_providers.get()
+            || is_plugins.get()
+            || is_maintenance.get()
+            || plugin_page.get().is_some()
+    });
 
     let signed_in = Memo::new(move |_| {
         profile
@@ -1361,6 +1367,29 @@ pub fn App() -> impl IntoView {
                                                 }
                                             })
                                     }}
+                                    {move || {
+                                        (profile.get().map(|profile| profile.role == "admin")
+                                            .unwrap_or(false))
+                                            .then(|| {
+                                                view! {
+                                                    <div class="chat-group-label">{move || tr("Maintenance")}</div>
+                                                    <button
+                                                        class=move || {
+                                                            if is_maintenance.get() { "admin-row active" } else { "admin-row" }
+                                                        }
+                                                        type="button"
+                                                        on:click=move |_| {
+                                                            navigate(MAINTENANCE_PATH);
+                                                            if mobile.get() {
+                                                                drawer.set(false);
+                                                            }
+                                                        }
+                                                    >
+                                                        <RowText name=tr_signal("Background jobs")/>
+                                                    </button>
+                                                }
+                                            })
+                                    }}
                                 </nav>
 
                                 <nav
@@ -1677,6 +1706,20 @@ pub fn App() -> impl IntoView {
                                                         <PluginsScreen on_change=Callback::new(move |()| {
                                                             plugins_version.update(|value| *value += 1)
                                                         }) />
+                                                    </div>
+                                                </div>
+                                            }
+                                        })
+                                }}
+
+                                {move || {
+                                    is_maintenance
+                                        .get()
+                                        .then(|| {
+                                            view! {
+                                                <div class="admin" id="maintenanceView">
+                                                    <div class="admin-inner">
+                                                        <Maintenance />
                                                     </div>
                                                 </div>
                                             }

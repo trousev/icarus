@@ -17,8 +17,8 @@ use tower_http::compression::CompressionLayer;
 use icarus_plugin_host::Host;
 
 use crate::{
-    admin_api, chat_api, config::Config, impersonation, keys::Vault, openai, pi::Pi, plugins_api,
-    profile_api, providers_api,
+    admin_api, chat_api, config::Config, impersonation, keys::Vault, maintenance_api, openai,
+    pi::Pi, plugins_api, profile_api, providers_api,
 };
 
 #[derive(Clone)]
@@ -99,6 +99,11 @@ fn api(state: AppState) -> Router {
         .route("/api/providers/models", post(providers_api::models))
         .route("/api/providers/roles", get(providers_api::roles))
         .route("/api/providers/roles/{role}", put(providers_api::set_role))
+        .route("/api/maintenance", get(maintenance_api::jobs))
+        .route(
+            "/api/maintenance/{plugin}/{job}",
+            post(maintenance_api::trigger),
+        )
         .route(
             "/api/profile",
             get(profile_api::get).patch(profile_api::update),

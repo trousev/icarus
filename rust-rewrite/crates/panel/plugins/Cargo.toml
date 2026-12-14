@@ -11,4 +11,5 @@ icarus-core = { path = "../../icarus-core" }
 icarus-panel-kit = { path = "../kit" }
 icarus-panel-plugin-personas = { path = "personas" }
 icarus-panel-plugin-websearch = { path = "websearch" }
+icarus-panel-plugin-memory = { path = "memory" }
 icarus-panel-plugin-mcp = { path = "mcp" }

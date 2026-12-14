@@ -16,7 +16,7 @@ guards, channel rules. Providers, chats, folders, people, groups, keys and the p
 the engine (D10 in [`plugins.md`](plugins.md)).
 
 Ceremony follows the need (D12): a plugin may be one struct with a pi extension (the clock), or
-one with a schema, tools, an event, a job and an API (memory).
+one with a schema, tools, a prompt section, embeddings, a page and an API (memory).
 
 ## The shortest plugin
 
@@ -145,34 +145,36 @@ and a `requires` naming a plugin that is not installed or forming a cycle.
 `schema_name`, and ship SQL migrations:
 
 ```rust
-// crates/plugins/memory/src/entity/note.rs
-#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-#[sea_orm(table_name = "note", schema_name = "plugin_memory")]
-pub struct Model { /* … */ }
-```
-
-```rust
 fn migrations(&self) -> Vec<Migration> {
-    vec![
-        Migration::new("0001_create_note", "create table note (
+    vec![Migration::new("0003_create_memory_entry", "
+        create extension if not exists vector with schema public;
+        create table memory_entry (
             id uuid primary key,
-            user_id uuid not null references app_user(id) on delete cascade,
-            chat_id uuid references chat(id) on delete set null,
+            owner_id uuid not null references app_user(id) on delete cascade,
+            group_id uuid references app_group(id) on delete cascade,
+            scope text not null,
+            section text not null,
             text text not null,
-            created_at timestamptz not null default now()
-        )"),
-        Migration::new("0002_note_user_created_index",
-            "create index note_user_created on note (user_id, created_at desc)"),
-    ]
+            embedding vector,
+            embedding_dim integer,
+            updated_at timestamptz not null default now()
+        );
+        create index memory_entry_owner_updated
+            on memory_entry (owner_id, updated_at desc);
+    ")]
 }
 ```
+
+An extension is installed with an explicit schema (`with schema public`). An unqualified `vector`
+type would be created in the plugin's schema, and then the connection's own `search_path` — which
+does not include it — cannot resolve `vector` when a query binds a vector parameter.
 
 Rules of the road:
 
 - Migrations are SQL strings, applied once each, in order, inside one transaction with
   `search_path` set to your schema: unqualified names are your tables, `public.*` stays reachable
   for foreign keys.
-- Records are namespaced (`memory__0001_create_note`) in the host's `plugin_migrations` table.
+- Records are namespaced (`memory__0003_create_memory_entry`) in the host's `plugin_migrations` table.
   They run for every compiled plugin, **on or off** (D9), so switching a plugin off never takes its
   tables away; removing it from `pluginset` leaves the data behind.
 - Foreign keys **into** the engine are allowed (`public.chat`, `public.app_user`); writing into
@@ -294,24 +296,48 @@ async fn event(&self, event: &Event, call: &Call) -> Result<()> {
 }
 ```
 
-Kinds: `TurnSettled`, `ChatCreated`, `ChatTitled`, `PersonCreated` (`event.kind()` gives the dotted
-name). The service emits `turn.settled` and `chat.created` today.
+Kinds: `TurnSettled`, `ChatCreated`, `ChatTitled`, `PersonCreated`, `ModelRoleChanged`
+(`event.kind()` gives the dotted name). The service emits `turn.settled` and `chat.created`; the
+providers endpoint emits `model_role.changed` when a role really changes.
 
 ## Jobs
+
+Two forms. A periodic job keeps the old shape:
 
 ```rust
 fn jobs(&self) -> Vec<Job> {
     vec![Job::new("export", Duration::from_secs(6 * 60 * 60), |call: Call| async move {
-        let path = call.file("memory.md")?;   // data_dir/plugins/memory/memory.md
+        let path = call.file("export.md")?;   // data_dir/plugins/<id>/export.md
         tokio::fs::write(path, body).await?;  // add `tokio` with the `fs` feature
         Ok(())
     })]
 }
 ```
 
-The host runs one instance of each job at a time, for every compiled plugin; a switched-off plugin's
-job ticks and does nothing, so switching it on needs no restart. Jobs run as the installation
-(`user: None`), so an install-wide job must not assume a person.
+A long job is started on demand and writes progress into its run log:
+
+```rust
+fn jobs(&self) -> Vec<Job> {
+    vec![Job::on_demand(
+        "reindex",
+        "Reindex Knowledge",
+        "Re-embed every memory with the current embedding model.",
+        |call: Call, log: JobLog| async move {
+            log.line("Starting");
+            // ... long work ...
+            log.line("Done");
+            Ok(())
+        },
+    )]
+}
+```
+
+The host runs one instance of each job at a time, records every run in `job_run` and shows it on
+**AI capabilities → Maintenance**: one row per type, read-only schedule, status and logs. The screen
+can start an on-demand job; a plugin can start one through `HostApi::trigger_job` (memory does it
+after `model_role.changed`). A switched-off plugin's jobs are not listed and cannot be started.
+Jobs run as the installation (`user: None`), so an install-wide job must not assume a person and
+usually has to query across all owners.
 
 ## Files and secrets
 
@@ -479,7 +505,7 @@ let out = fixture.state.plugins
 `Fixture` gives you the database, the service state and the host: `enable`, `set_enabled`,
 `settings_for`, `write_setting`, `call_tool`, `prompt`, `session`, `jobs_of`, `emit`. Events run in
 a task of their own, and jobs only after `spawn_jobs()`, so wait for the effect instead of asserting
-immediately.
+immediately. `Host::job_views()` returns the statuses and logs the Maintenance screen reads.
 
 Run:
 
@@ -521,7 +547,7 @@ labelled dataset in `evals/<id>/dataset.json` (10–20 conversations) and a gree
 | `crates/plugins/titles` | a tool, an event, `Objects`, the cheap model |
 | `crates/plugins/personas` | a schema, audiences and permissions, the soul and rules, a page and its routes |
 | `crates/plugins/websearch` | provider routing with priorities, vault keys, a schema, tools and a page |
-| `crates/plugins/memory` | schema + migrations, tools, context, event, job, files, an API |
+| `crates/plugins/memory` | schema + migrations, vector search, tools, a prompt section, a manager page with history, an API |
 | `crates/plugins/recall` | `requires`, another plugin's API |
 
 Read the code next to the design: `crates/icarus-plugin-api` is the whole contract, and
