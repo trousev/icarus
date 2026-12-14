@@ -35,6 +35,10 @@ pub enum Route {
         plugin: String,
         page: String,
     },
+    /// An object in the left panel that is not a chat: `/objects/{id}`.
+    Object {
+        id: String,
+    },
     Unknown,
 }
 
@@ -51,6 +55,10 @@ pub fn plugin_page_path(plugin: &str, page: &str) -> String {
 
 pub fn chat_path(id: &str) -> String {
     format!("/chats/{id}")
+}
+
+pub fn object_path(id: &str) -> String {
+    format!("/objects/{id}")
 }
 
 pub fn settings_path(section: SettingsSection) -> &'static str {
@@ -93,6 +101,11 @@ pub fn parse(pathname: &str) -> Route {
         return Route::Settings {
             section: SettingsSection::Security,
         };
+    }
+    if let Some(id) = pathname.strip_prefix("/objects/") {
+        if !id.is_empty() && !id.contains('/') {
+            return Route::Object { id: id.to_owned() };
+        }
     }
     if let Some(id) = pathname.strip_prefix("/chats/") {
         if !id.is_empty() && !id.contains('/') {
@@ -155,6 +168,17 @@ mod tests {
         assert_eq!(parse("/chats/"), Route::Unknown);
         assert_eq!(parse("/chats/a/b"), Route::Unknown);
         assert_eq!(parse("/settings/other"), Route::Unknown);
+    }
+
+    #[test]
+    fn object_paths_round_trip() {
+        assert_eq!(object_path("42"), "/objects/42");
+        assert_eq!(
+            parse(&object_path("42")),
+            Route::Object {
+                id: "42".to_owned()
+            }
+        );
     }
 
     #[test]

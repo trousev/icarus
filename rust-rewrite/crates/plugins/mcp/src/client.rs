@@ -139,7 +139,9 @@ impl Session {
         map.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         let http = reqwest::Client::builder()
             .timeout(TIMEOUT)
-            .redirect(reqwest::redirect::Policy::limited(5))
+            // A redirect would send the server's token to whatever host the answer names, and
+            // the address the person typed would stop being the address the request goes to.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| message(format!("the HTTP client did not build: {error}")))?;
         Ok(Self {
@@ -178,6 +180,11 @@ impl Session {
         let status = response.status();
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
             return Err(ClientError::Auth);
+        }
+        if status.is_redirection() {
+            return Err(message(
+                "the server redirects: Icarus does not follow redirects to an MCP server, so the address must be the real one",
+            ));
         }
         let content_type = response
             .headers()

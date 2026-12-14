@@ -116,7 +116,10 @@ fn is_loopback(url: &url::Url) -> bool {
 fn http() -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .timeout(TIMEOUT)
-        .redirect(reqwest::redirect::Policy::limited(5))
+        // Discovery names its own endpoints, and a token exchange carries the grant: a redirect
+        // is one more address nobody approved. The metadata URLs are tried one after another
+        // instead, so a server that moves its documents still answers discovery.
+        .redirect(reqwest::redirect::Policy::none())
         .build()?)
 }
 

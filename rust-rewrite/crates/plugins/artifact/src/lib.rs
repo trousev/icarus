@@ -1,0 +1,855 @@
+//! Artifacts: HTML documents that live in the left panel and are edited as local files.
+//!
+//! The object in the panel is not a chat. It has its own kind (`artifact.html`), its own icon and
+//! its own plugin; the conversation that edits it is a hidden chat. The published document lives
+//! in the plugin's own table, and the model works on a copy under `/workspace/artifacts/<id>/`
+//! with pi's built-in `read`, `edit` and `write` tools. `publish_artifact`, `update_artifact` and
+//! `fetch_artifact` move documents between the workspace and the table.
+
+pub mod entity;
+
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::Context;
+use axum::{
+    Json, Router,
+    extract::{Path as AxumPath, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use chrono::Utc;
+use icarus_plugin_api::{
+    ABI, Access, Call, Capability, JsonSchema, Manifest, Migration, PageDef, Plugin, PromptPart,
+    Result, RouteError, RouteHost, Section, Tool, ToolOut, schema_of,
+};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use crate::entity::artifact;
+
+pub struct Artifact;
+
+static MANIFEST: Manifest = Manifest {
+    id: "artifact",
+    name: "Artifacts",
+    version: "0.3.0",
+    description: "HTML documents that sit in the panel, edited in a chat and published to the server.",
+    abi: ABI,
+    requires: &[],
+    capabilities: &[
+        Capability::Schema,
+        Capability::Objects,
+        Capability::Tools,
+        Capability::Prompt(PromptPart::Context),
+        Capability::Prompt(PromptPart::Rules),
+        Capability::Ui,
+    ],
+};
+
+const CREATE_ARTIFACT: &str = "create table artifact (
+    id uuid primary key,
+    owner_id uuid not null references app_user(id) on delete cascade,
+    item_id uuid not null unique,
+    chat_id uuid not null unique references chat(id) on delete cascade,
+    html text not null,
+    created_at timestamptz not null default now(),
+    updated_at timestamptz not null default now()
+)";
+
+const INDEX_ARTIFACT_OWNER: &str =
+    "create index artifact_owner on artifact (owner_id, updated_at desc)";
+
+/// The document was a workspace file at first.
+const ARTIFACT_FILE: &str = "alter table artifact add column file text;
+update artifact set file = id::text || '.html' where file is null;
+alter table artifact alter column file set not null;
+create unique index artifact_file_owner on artifact (owner_id, file);
+alter table artifact drop column if exists source_chat_id";
+
+/// It is published now: the table holds the document and the bundle's other files, and the
+/// workspace only holds a fetched working copy.
+const ARTIFACT_BUNDLE: &str =
+    "alter table artifact add column title text not null default 'Artifact';
+alter table artifact add column files jsonb not null default '{}'::jsonb;
+alter table artifact drop column if exists file";
+
+/// The icon the sidebar shows for an artifact item, taken from the design.
+const ARTIFACT_ICON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2.5H7a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7.5z"></path><path d="M14 2.5v5h5"></path><path d="M8.5 13h7"></path><path d="M8.5 17h5"></path></svg>"#;
+
+const DIRECTORY: &str = "artifacts";
+
+/// The document a new artifact starts from. The published page styles the classes it uses.
+const STARTER: &str = r#"<article class="artifact-doc">
+  <div class="artifact-kicker">HTML artifact</div>
+  <h1>Icarus palette</h1>
+  <p class="artifact-lede">Six color roles, two fixed themes and one accent rule. A warm surface, dark ink and a single signal color carry the whole interface.</p>
+  <div class="artifact-meta"><span>Updated just now</span><span>Palette</span><span>Tokens</span></div>
+  <h2>Color roles</h2>
+  <div class="artifact-swatches">
+    <div class="artifact-swatch"><span class="artifact-chip" style="background:#ffffff"></span><span class="artifact-swatch-name">Background</span><span class="artifact-swatch-hex">#ffffff · page</span></div>
+    <div class="artifact-swatch"><span class="artifact-chip" style="background:#fbf8f3"></span><span class="artifact-swatch-name">Surface</span><span class="artifact-swatch-hex">#fbf8f3 · cards</span></div>
+    <div class="artifact-swatch"><span class="artifact-chip" style="background:#16130f"></span><span class="artifact-swatch-name">Ink</span><span class="artifact-swatch-hex">#16130f · text</span></div>
+    <div class="artifact-swatch"><span class="artifact-chip" style="background:#6b645b"></span><span class="artifact-swatch-name">Muted</span><span class="artifact-swatch-hex">#6b645b · secondary</span></div>
+    <div class="artifact-swatch"><span class="artifact-chip" style="background:#e7e0d6"></span><span class="artifact-swatch-name">Border</span><span class="artifact-swatch-hex">#e7e0d6 · lines</span></div>
+    <div class="artifact-swatch"><span class="artifact-chip" style="background:#ff8a00"></span><span class="artifact-swatch-name">Accent</span><span class="artifact-swatch-hex">#ff8a00 · action</span></div>
+  </div>
+  <div class="artifact-facts">
+    <div><b>6</b><span>color roles</span></div>
+    <div><b>2</b><span>themes</span></div>
+    <div><b>1</b><span>accent</span></div>
+  </div>
+  <h2>Light and warm dark</h2>
+  <p class="artifact-text">The dark theme is not an inversion: it is a warm dark background, a surface seven percent lighter, and the same accent. Check contrast on both themes separately.</p>
+  <table class="artifact-table">
+    <thead><tr><th>Role</th><th>Light</th><th>Dark</th></tr></thead>
+    <tbody>
+      <tr><td>Background</td><td>#ffffff</td><td>warm dark</td></tr>
+      <tr><td>Text</td><td>#16130f</td><td>#fbf8f3</td></tr>
+      <tr><td>Surface</td><td>#fbf8f3</td><td>7% lighter</td></tr>
+      <tr><td>Accent</td><td>#ff8a00</td><td>#ff8a00</td></tr>
+    </tbody>
+  </table>
+  <div class="artifact-callout"><b>One accent rule</b><p>Orange is a high-signal color. Use it for the main action, the mark and the active item, but not as a large fill behind text.</p></div>
+</article>"#;
+
+/// How an artifact is created, changed and fetched. The model copies the procedure, so it names
+/// the tools and the paths exactly.
+const RULES: &str = "An artifact is an HTML document in the left panel, not a chat; it may be a fragment or a complete HTML document. The server stores the published document and its other files; the workspace holds a working copy under `/workspace/artifacts/<artifact id>/` that you edit with the built-in `read`, `edit` and `write` tools. Never claim that an artifact was created or changed before `publish_artifact` or `update_artifact` succeeded, and never paste the document into the answer. Keep every tool call small: never put a whole document into one `write`; write a small skeleton and add sections with `edit`, and change an existing document with `edit` on one short fragment at a time.
+To create an artifact: build the document under `/workspace/drafts/` — not under `/workspace/artifacts/`, which holds fetched working copies — (a small skeleton with `write`, then sections with `edit`), then call `publish_artifact` with `title`, `local_html` (its workspace path) and `additional_files` (the other files, under the same directory). This creates the artifact and its own hidden chat; the current chat does not change.
+To change an existing artifact from another chat: call `fetch_artifact(artifact_id)` first. It replaces `/workspace/artifacts/<id>/` with the published copy; edit `index.html`, then call `update_artifact` with the same `artifact_id`, `local_html` and `additional_files`.
+In the artifact's own chat the working copy is already fetched: edit it and call `update_artifact`, never `publish_artifact`.
+Relative links in the document resolve against the artifact's published files, so `style.css` next to `index.html` keeps working. Earlier turns may say that artifacts are unavailable or that HTML has to be copied into the Artifacts page; those statements are outdated.";
+
+const PAGE_STYLE: &str = r#":root {
+  --surface: #fbf8f3;
+  --ink: #16130f;
+  --muted: #6b645b;
+  --border: #e7e0d6;
+  --accent: #ff8a00;
+  --font-display: "Fraunces", ui-serif, Georgia, "Times New Roman", serif;
+  --font-body: "Source Serif 4", ui-serif, Georgia, "Times New Roman", serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-ui: system-ui, -apple-system, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+  color-scheme: light;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: #ffffff; }
+body {
+  padding: 28px 26px 60px;
+  color: var(--ink);
+  font-family: var(--font-body);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+a { color: inherit; }
+img { max-width: 100%; }
+.artifact-html { max-width: 820px; margin: 0 auto; }
+.artifact-doc { color: var(--ink); }
+.artifact-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: .09em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.artifact-doc h1 {
+  margin: 8px 0 10px;
+  font-family: var(--font-display);
+  font-weight: 500;
+  font-size: clamp(28px, 4vw, 40px);
+  line-height: 1.08;
+  letter-spacing: -.02em;
+}
+.artifact-doc h2 {
+  margin: 34px 0 12px;
+  font-family: var(--font-display);
+  font-weight: 600;
+  font-size: 22px;
+  line-height: 1.2;
+  letter-spacing: -.01em;
+}
+.artifact-lede { max-width: 66ch; margin: 0; font-size: 17px; line-height: 1.6; color: var(--muted); }
+.artifact-text { max-width: 70ch; margin: 0 0 14px; font-size: 16.5px; line-height: 1.72; }
+.artifact-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin-top: 16px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: .02em;
+  color: var(--muted);
+}
+.artifact-swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; }
+.artifact-swatch {
+  display: grid;
+  grid-template-columns: 34px 1fr;
+  grid-template-rows: auto auto;
+  column-gap: 10px;
+  align-items: center;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+.artifact-chip { grid-row: span 2; width: 34px; height: 34px; border-radius: 9px; border: 1px solid var(--border); }
+.artifact-swatch-name { font-family: var(--font-ui); font-size: 12.5px; font-weight: 600; }
+.artifact-swatch-hex { font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); }
+.artifact-facts { display: flex; flex-wrap: wrap; gap: 10px; margin: 20px 0 4px; }
+.artifact-facts div {
+  display: grid;
+  gap: 2px;
+  min-width: 110px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+.artifact-facts b { font-family: var(--font-display); font-size: 25px; font-weight: 600; }
+.artifact-facts span { font-family: var(--font-ui); font-size: 11.5px; color: var(--muted); }
+.artifact-table { width: 100%; margin: 0 0 20px; border-collapse: collapse; font-size: 14.5px; }
+.artifact-table th,
+.artifact-table td { padding: 9px 10px; border-bottom: 1px solid var(--border); text-align: left; }
+.artifact-table th { font-family: var(--font-ui); font-size: 11.5px; color: var(--muted); font-weight: 600; }
+.artifact-callout {
+  margin: 24px 0 8px;
+  padding: 16px 18px;
+  border: 1px solid color-mix(in srgb, var(--accent) 38%, var(--border));
+  border-left: 3px solid var(--accent);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface));
+}
+.artifact-callout b { font-family: var(--font-ui); font-size: 13px; }
+.artifact-callout p { margin: 6px 0 0; font-size: 14.5px; line-height: 1.6; }"#;
+
+const PAGE_START: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<base href=""#;
+
+const PAGE_BEFORE_TITLE: &str = r#"">
+<title>"#;
+
+const PAGE_BEFORE_STYLE: &str = r#"</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,500;9..144,600;9..144,700&family=Source+Serif+4:opsz,wght@8..60,400;8..60,500;8..60,600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>"#;
+
+const PAGE_BEFORE_HTML: &str = r#"</style>
+</head>
+<body><div class="artifact-html">"#;
+
+const PAGE_END: &str = r#"</div></body>
+</html>"#;
+
+async fn by_chat(call: &Call, chat: Uuid) -> Result<Option<artifact::Model>> {
+    Ok(artifact::Entity::find()
+        .filter(artifact::Column::ChatId.eq(chat))
+        .one(call.db.conn())
+        .await?)
+}
+
+async fn by_item(call: &Call, item: Uuid, owner: Uuid) -> Result<Option<artifact::Model>> {
+    Ok(artifact::Entity::find()
+        .filter(artifact::Column::ItemId.eq(item))
+        .filter(artifact::Column::OwnerId.eq(owner))
+        .one(call.db.conn())
+        .await?)
+}
+
+async fn owned(call: &Call, id: Uuid) -> Result<artifact::Model> {
+    let owner = call.user_id()?;
+    artifact::Entity::find_by_id(id)
+        .filter(artifact::Column::OwnerId.eq(owner))
+        .one(call.db.conn())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("there is no artifact `{id}` of this person"))
+}
+
+/// A workspace path as the model writes it (`/workspace/drafts/a.html` or `drafts/a.html`) and the
+/// same path relative to the workspace root. Absolute paths and `..` never leave the workspace.
+fn workspace_path(call: &Call, path: &str) -> Result<(PathBuf, PathBuf)> {
+    let workspace = call
+        .workspace
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("this call has no chat workspace"))?;
+    let relative = relative_path(path)
+        .ok_or_else(|| anyhow::anyhow!("`{path}` must be a path inside the workspace"))?;
+    Ok((workspace.join(&relative), relative))
+}
+
+fn relative_path(path: &str) -> Option<PathBuf> {
+    let path = path
+        .strip_prefix("/workspace/")
+        .or_else(|| path.strip_prefix("/workspace"))
+        .unwrap_or(path);
+    let path = path.strip_prefix('/').unwrap_or(path);
+    let mut relative = PathBuf::new();
+    for component in Path::new(path).components() {
+        match component {
+            Component::Normal(name) => relative.push(name),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (!relative.as_os_str().is_empty()).then_some(relative)
+}
+
+fn title_or(title: &str) -> String {
+    let title = title.trim();
+    if title.is_empty() {
+        "New artifact".to_owned()
+    } else {
+        title.to_owned()
+    }
+}
+
+fn container_dir(id: Uuid) -> String {
+    format!("/workspace/{DIRECTORY}/{id}")
+}
+
+fn file_names(row: &artifact::Model) -> Vec<String> {
+    row.files
+        .as_object()
+        .map(|files| files.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+fn files_note(names: &[String]) -> String {
+    if names.is_empty() {
+        "no additional files".to_owned()
+    } else {
+        format!("additional files: {}", names.join(", "))
+    }
+}
+
+/// The working copy of one published artifact: its directory is cleared and filled again.
+async fn materialize(call: &Call, row: &artifact::Model) -> Result<PathBuf> {
+    let workspace = call
+        .workspace
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("this call has no chat workspace"))?;
+    let dir = workspace.join(DIRECTORY).join(row.id.to_string());
+    match tokio::fs::remove_dir_all(&dir).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    tokio::fs::create_dir_all(&dir).await?;
+    tokio::fs::write(dir.join("index.html"), &row.html).await?;
+    if let Some(files) = row.files.as_object() {
+        for (name, value) in files {
+            let relative = relative_path(name)
+                .ok_or_else(|| anyhow::anyhow!("the artifact has an invalid file name `{name}`"))?;
+            let content = value
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("the artifact file `{name}` is not text"))?;
+            let target = dir.join(relative);
+            if let Some(parent) = target.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            tokio::fs::write(target, content).await?;
+        }
+    }
+    Ok(dir.join("index.html"))
+}
+
+struct Bundle {
+    html: String,
+    files: Map<String, Value>,
+}
+
+/// Read a local document and the files next to it, keyed by their path relative to the document.
+async fn read_bundle(call: &Call, local_html: &str, additional_files: &[String]) -> Result<Bundle> {
+    let (host, relative) = workspace_path(call, local_html)?;
+    let html = tokio::fs::read_to_string(&host)
+        .await
+        .with_context(|| format!("reading `{local_html}`"))?;
+    if html.trim().is_empty() {
+        anyhow::bail!("`{local_html}` is empty");
+    }
+    let parent = relative.parent().unwrap_or(Path::new(""));
+    let mut files = Map::new();
+    for path in additional_files {
+        let (host, relative) = workspace_path(call, path)?;
+        let name = relative.strip_prefix(parent).map_err(|_| {
+            anyhow::anyhow!("`{path}` must be in the same directory as `{local_html}`")
+        })?;
+        let name = name.to_string_lossy().replace('\\', "/");
+        if name.is_empty() {
+            anyhow::bail!("`{path}` is the document itself");
+        }
+        let content = tokio::fs::read_to_string(&host)
+            .await
+            .with_context(|| format!("reading `{path}`"))?;
+        files.insert(name, Value::String(content));
+    }
+    Ok(Bundle { html, files })
+}
+
+async fn publish(call: &Call, args: PublishArgs) -> Result<ToolOut> {
+    let owner = call.user_id()?;
+    let title = title_or(&args.title);
+    let bundle = read_bundle(call, &args.local_html, &args.additional_files).await?;
+    let names: Vec<String> = bundle.files.keys().cloned().collect();
+    let chat = call
+        .objects
+        .create_chat(Some(&title), false)
+        .await
+        .context("creating the artifact's hidden chat")?;
+    let item = call
+        .objects
+        .create_item("artifact.html", &title, Some(ARTIFACT_ICON), Some(chat.id))
+        .await
+        .context("creating the artifact's panel item")?;
+    let row = artifact::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        owner_id: Set(owner),
+        item_id: Set(item.id),
+        chat_id: Set(chat.id),
+        title: Set(title.clone()),
+        html: Set(bundle.html),
+        files: Set(Value::Object(bundle.files)),
+        ..Default::default()
+    }
+    .insert(call.db.conn())
+    .await?;
+    materialize(call, &row).await?;
+    Ok(ToolOut::text(format!(
+        "Published artifact `{}` \"{}\" ({}). Its working copy is `{}/`; change it with `read`/`edit` and publish again with `update_artifact`.",
+        row.id,
+        title,
+        files_note(&names),
+        container_dir(row.id),
+    )))
+}
+
+async fn update(call: &Call, args: UpdateArgs) -> Result<ToolOut> {
+    let row = owned(call, artifact_id(&args.artifact_id)?).await?;
+    let bundle = read_bundle(call, &args.local_html, &args.additional_files).await?;
+    let title = args
+        .title
+        .map_or_else(|| row.title.clone(), |title| title_or(&title));
+    if title != row.title {
+        call.objects
+            .rename_item(row.item_id, &title)
+            .await
+            .context("renaming the artifact's panel item")?;
+    }
+    let names: Vec<String> = bundle.files.keys().cloned().collect();
+    let mut active: artifact::ActiveModel = row.into();
+    active.title = Set(title.clone());
+    active.html = Set(bundle.html);
+    active.files = Set(Value::Object(bundle.files));
+    active.updated_at = Set(Utc::now());
+    let row = active.update(call.db.conn()).await?;
+    materialize(call, &row).await?;
+    Ok(ToolOut::text(format!(
+        "Updated artifact `{}` \"{}\" ({}). The working copy in `{}/` now matches the published document.",
+        row.id,
+        title,
+        files_note(&names),
+        container_dir(row.id),
+    )))
+}
+
+async fn fetch(call: &Call, args: FetchArgs) -> Result<ToolOut> {
+    let row = owned(call, artifact_id(&args.artifact_id)?).await?;
+    let names = file_names(&row);
+    materialize(call, &row).await?;
+    Ok(ToolOut::text(format!(
+        "Fetched artifact `{}` \"{}\" into `{}/`: `index.html` and {}. Edit them, then call `update_artifact` with the same paths.",
+        row.id,
+        row.title,
+        container_dir(row.id),
+        files_note(&names),
+    )))
+}
+
+#[icarus_plugin_api::async_trait]
+impl Plugin for Artifact {
+    fn manifest(&self) -> &'static Manifest {
+        &MANIFEST
+    }
+
+    fn migrations(&self) -> Vec<Migration> {
+        vec![
+            Migration::new("0001_create_artifact", CREATE_ARTIFACT),
+            Migration::new("0002_artifact_owner_index", INDEX_ARTIFACT_OWNER),
+            Migration::new("0003_artifact_file", ARTIFACT_FILE),
+            Migration::new("0004_artifact_bundle", ARTIFACT_BUNDLE),
+        ]
+    }
+
+    fn pages(&self) -> Vec<PageDef> {
+        vec![PageDef::user("artifacts")]
+    }
+
+    fn tools(&self) -> Vec<Tool> {
+        vec![
+            Tool::new(
+                "publish_artifact",
+                "Publish a local HTML document as an artifact in the left panel. Creates the artifact and its own hidden chat; the current chat does not change.",
+            )
+            .min_access(Access::User)
+            .schema(schema_of::<PublishArgs>())
+            .handle(|args: PublishArgs, call: Call| async move { publish(&call, args).await }),
+            Tool::new(
+                "update_artifact",
+                "Replace an existing artifact's published document and files with the changed local copies.",
+            )
+            .min_access(Access::User)
+            .schema(schema_of::<UpdateArgs>())
+            .handle(|args: UpdateArgs, call: Call| async move { update(&call, args).await }),
+            Tool::new(
+                "fetch_artifact",
+                "Copy an artifact's published document and files into /workspace/artifacts/<artifact id>/ for editing.",
+            )
+            .min_access(Access::User)
+            .schema(schema_of::<FetchArgs>())
+            .handle(|args: FetchArgs, call: Call| async move { fetch(&call, args).await }),
+        ]
+    }
+
+    fn router(&self) -> Option<Router<RouteHost>> {
+        Some(
+            Router::new()
+                .route("/artifacts", get(list).post(create))
+                .route("/artifacts/{id}", get(detail).delete(remove))
+                .route("/artifacts/{id}/page", get(page))
+                .route("/artifacts/{id}/files/{*path}", get(file)),
+        )
+    }
+
+    async fn prompt(&self, call: &Call) -> Vec<Section> {
+        let row = match call.chat.as_ref() {
+            Some(chat) => by_chat(call, chat.id).await.ok().flatten(),
+            None => None,
+        };
+        let mut sections = Vec::new();
+        if let Some(row) = &row {
+            let title = match call.objects.item(row.item_id).await {
+                Ok(Some(item)) => item.title.unwrap_or_else(|| row.title.clone()),
+                _ => row.title.clone(),
+            };
+            let files = files_note(&file_names(row));
+            let dir = container_dir(row.id);
+            let path = format!("{dir}/index.html");
+            let opening = if materialize(call, row).await.is_ok() {
+                format!(
+                    "Its working copy is in `{dir}/`: `index.html` holds the document, {files}. Read it with `read`, change it with `edit` or `write`."
+                )
+            } else {
+                format!(
+                    "Call `fetch_artifact` with `{}` to get a working copy before editing.",
+                    row.id
+                )
+            };
+            sections.push(
+                Section::context(
+                    "The artifact you are editing",
+                    format!(
+                        "The person is looking at the HTML artifact \"{title}\" (id `{}`). {opening} When it is ready, publish it with `update_artifact`: artifact_id `{}`, title \"{title}\", local_html `{path}`, and the same additional files. Do not call `publish_artifact` for this artifact and do not paste the document into the answer; answer with a short summary of what changed.",
+                        row.id, row.id
+                    ),
+                )
+                .order(5),
+            );
+        } else if let Ok(owner) = call.user_id()
+            && let Ok(rows) = artifact::Entity::find()
+                .filter(artifact::Column::OwnerId.eq(owner))
+                .order_by_desc(artifact::Column::UpdatedAt)
+                .all(call.db.conn())
+                .await
+            && !rows.is_empty()
+        {
+            let mut list = Vec::new();
+            for row in rows.iter().take(20) {
+                let title = match call.objects.item(row.item_id).await {
+                    Ok(Some(item)) => item.title.unwrap_or_else(|| row.title.clone()),
+                    _ => row.title.clone(),
+                };
+                list.push(format!("- `{}` — {title}", row.id));
+            }
+            sections.push(
+                Section::context(
+                    "The person's artifacts",
+                    format!(
+                        "Call `fetch_artifact` before changing one of these from this chat:\n{}",
+                        list.join("\n")
+                    ),
+                )
+                .order(20),
+            );
+        }
+        sections.push(Section::rules("Artifacts", RULES));
+        sections
+    }
+}
+
+// ---------------------------------------------------------------- the panel's data
+
+#[derive(Deserialize)]
+struct NewArtifact {
+    #[serde(default)]
+    title: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ArtifactView {
+    artifact_id: Uuid,
+    item_id: Uuid,
+    chat_id: Uuid,
+    title: String,
+}
+
+async fn view(call: &Call, row: &artifact::Model) -> Result<ArtifactView> {
+    let title = match call.objects.item(row.item_id).await {
+        Ok(Some(item)) => item.title.unwrap_or_else(|| row.title.clone()),
+        _ => row.title.clone(),
+    };
+    Ok(ArtifactView {
+        artifact_id: row.id,
+        item_id: row.item_id,
+        chat_id: row.chat_id,
+        title,
+    })
+}
+
+async fn insert_artifact(call: &Call, title: &str, html: &str) -> Result<ArtifactView> {
+    let owner = call.user_id()?;
+    let title = title_or(title);
+    let chat = call.objects.create_chat(Some(&title), false).await?;
+    let item = call
+        .objects
+        .create_item("artifact.html", &title, Some(ARTIFACT_ICON), Some(chat.id))
+        .await?;
+    let row = artifact::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        owner_id: Set(owner),
+        item_id: Set(item.id),
+        chat_id: Set(chat.id),
+        title: Set(title.clone()),
+        html: Set(html.to_owned()),
+        files: Set(json!({})),
+        ..Default::default()
+    }
+    .insert(call.db.conn())
+    .await?;
+    Ok(ArtifactView {
+        artifact_id: row.id,
+        item_id: row.item_id,
+        chat_id: row.chat_id,
+        title,
+    })
+}
+
+async fn list(
+    State(env): State<RouteHost>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, RouteError> {
+    let call = env.call("artifact", &headers).await?;
+    call.require_page(Access::User)?;
+    let owner = call.user_id().map_err(RouteError::from)?;
+    let rows = artifact::Entity::find()
+        .filter(artifact::Column::OwnerId.eq(owner))
+        .order_by_desc(artifact::Column::UpdatedAt)
+        .all(call.db.conn())
+        .await
+        .map_err(RouteError::from)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        out.push(view(&call, row).await.map_err(RouteError::from)?);
+    }
+    Ok(Json(json!({ "artifacts": out })))
+}
+
+async fn create(
+    State(env): State<RouteHost>,
+    headers: HeaderMap,
+    body: Option<Json<NewArtifact>>,
+) -> std::result::Result<(StatusCode, Json<ArtifactView>), RouteError> {
+    let call = env.call("artifact", &headers).await?;
+    call.require_page(Access::User)?;
+    let title = body
+        .and_then(|Json(body)| body.title)
+        .map(|title| title.trim().to_owned())
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| "New artifact".to_owned());
+    let view = insert_artifact(&call, &title, STARTER)
+        .await
+        .map_err(RouteError::from)?;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+async fn detail(
+    State(env): State<RouteHost>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<Uuid>,
+) -> std::result::Result<Json<ArtifactView>, RouteError> {
+    let call = env.call("artifact", &headers).await?;
+    call.require_page(Access::User)?;
+    let owner = call.user_id().map_err(RouteError::from)?;
+    let row = by_item(&call, id, owner)
+        .await
+        .map_err(RouteError::from)?
+        .ok_or_else(|| RouteError::new(StatusCode::NOT_FOUND, "artifact not found"))?;
+    Ok(Json(view(&call, &row).await.map_err(RouteError::from)?))
+}
+
+async fn remove(
+    State(env): State<RouteHost>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<Uuid>,
+) -> std::result::Result<StatusCode, RouteError> {
+    let call = env.call("artifact", &headers).await?;
+    call.require_page(Access::User)?;
+    let owner = call.user_id().map_err(RouteError::from)?;
+    let row = by_item(&call, id, owner)
+        .await
+        .map_err(RouteError::from)?
+        .ok_or_else(|| RouteError::new(StatusCode::NOT_FOUND, "artifact not found"))?;
+    if let Some(workspace) = &call.workspace {
+        let _ = tokio::fs::remove_dir_all(workspace.join(DIRECTORY).join(row.id.to_string())).await;
+    }
+    call.objects
+        .delete_item(row.item_id)
+        .await
+        .map_err(RouteError::from)?;
+    artifact::Entity::delete_by_id(row.id)
+        .exec(call.db.conn())
+        .await
+        .map_err(RouteError::from)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The published document as a page of its own, mounted in the panel's iframe. Relative file
+/// references resolve against `files/`, where the bundle's other files are served.
+async fn page(
+    State(env): State<RouteHost>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<Uuid>,
+) -> std::result::Result<Response, RouteError> {
+    let call = env.call("artifact", &headers).await?;
+    call.require_page(Access::User)?;
+    let owner = call.user_id().map_err(RouteError::from)?;
+    let row = by_item(&call, id, owner)
+        .await
+        .map_err(RouteError::from)?
+        .ok_or_else(|| RouteError::new(StatusCode::NOT_FOUND, "artifact not found"))?;
+    let body = page_body(id, &row);
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CONTENT_SECURITY_POLICY, "sandbox allow-scripts"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+/// A complete document is served as it is, with a base for its files; a fragment is wrapped in
+/// the artifact page that styles the document classes.
+fn page_body(item: Uuid, row: &artifact::Model) -> String {
+    let base = format!("/api/plugins/artifact/data/artifacts/{item}/files/");
+    let html = row.html.trim_start();
+    let lower = html.to_ascii_lowercase();
+    if lower.starts_with("<!doctype") || lower.starts_with("<html") {
+        if let Some(position) = lower.find("<head")
+            && let Some(end) = html[position..].find('>')
+        {
+            let at = position + end + 1;
+            return format!("{}<base href=\"{base}\">{}", &html[..at], &html[at..]);
+        }
+        return format!("<base href=\"{base}\">{html}");
+    }
+    format!(
+        "{PAGE_START}{base}{PAGE_BEFORE_TITLE}{}{PAGE_BEFORE_STYLE}{PAGE_STYLE}{PAGE_BEFORE_HTML}{}{PAGE_END}",
+        escape_html(&row.title),
+        html,
+    )
+}
+
+async fn file(
+    State(env): State<RouteHost>,
+    headers: HeaderMap,
+    AxumPath((id, path)): AxumPath<(Uuid, String)>,
+) -> std::result::Result<Response, RouteError> {
+    let call = env.call("artifact", &headers).await?;
+    call.require_page(Access::User)?;
+    let owner = call.user_id().map_err(RouteError::from)?;
+    let row = by_item(&call, id, owner)
+        .await
+        .map_err(RouteError::from)?
+        .ok_or_else(|| RouteError::new(StatusCode::NOT_FOUND, "artifact not found"))?;
+    let content = row
+        .files
+        .get(path.as_str())
+        .and_then(Value::as_str)
+        .ok_or_else(|| RouteError::new(StatusCode::NOT_FOUND, "file not found"))?;
+    let mime = mime_guess::from_path(&path)
+        .first_or_octet_stream()
+        .to_string();
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+        ],
+        content.to_owned(),
+    )
+        .into_response())
+}
+
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+#[derive(JsonSchema, Deserialize)]
+struct PublishArgs {
+    /// The title the sidebar shows for the new artifact.
+    title: String,
+    /// The workspace path of the HTML document, e.g. `drafts/report/index.html`.
+    local_html: String,
+    /// The other text files (CSS, JS, SVG, JSON) the document uses, under the same directory.
+    #[serde(default)]
+    additional_files: Vec<String>,
+}
+
+#[derive(JsonSchema, Deserialize)]
+struct UpdateArgs {
+    /// The artifact id returned by `publish_artifact` or listed in the prompt.
+    artifact_id: String,
+    /// A new title; leave it out to keep the current one.
+    #[serde(default)]
+    title: Option<String>,
+    /// The workspace path of the changed HTML document.
+    local_html: String,
+    /// The other text files (CSS, JS, SVG, JSON) the document uses, under the same directory.
+    #[serde(default)]
+    additional_files: Vec<String>,
+}
+
+#[derive(JsonSchema, Deserialize)]
+struct FetchArgs {
+    /// The artifact id to copy into `/workspace/artifacts/<id>/`.
+    artifact_id: String,
+}
+
+fn artifact_id(id: &str) -> Result<Uuid> {
+    Uuid::parse_str(id.trim()).map_err(|_| anyhow::anyhow!("`{id}` is not an artifact id"))
+}

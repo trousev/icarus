@@ -293,6 +293,18 @@ async fn check(
     }
     let mut row = temporary_row(&write);
     let user = call.user_id().map_err(bad)?;
+    // A check reads the stored token and writes the row's tool list, so it needs the same right
+    // as editing that row. Without it any signed-in person could point somebody else's server at
+    // a host of their own and read the key there.
+    if let Some(id) = write.id {
+        let (stored, groups) = row_for(&call, id).await?;
+        let group_ids: Vec<Uuid> = groups.iter().map(|group| group.id).collect();
+        if !servers::may_edit(&stored, user, &group_ids, call.access) {
+            return Err(RouteError::forbidden(
+                "this MCP server is not yours to check",
+            ));
+        }
+    }
     let mut token = None;
     match row.auth.as_str() {
         "bearer" => {
