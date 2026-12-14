@@ -71,6 +71,8 @@ pub struct Pi {
     keys: Arc<Vault>,
     /// Per-conversation lock: while a turn runs, a second request does not start pi.
     turns: Mutex<HashMap<Uuid, Arc<Mutex<()>>>>,
+    /// The event log of the turn in each conversation, for a panel that reloaded mid-answer.
+    live: Mutex<HashMap<Uuid, Arc<LiveTurn>>>,
     sessions: Mutex<HashMap<Uuid, Arc<PiSession>>>,
     /// Lifecycle lock: limits and start/stop must not overtake each other.
     lifecycle: Mutex<()>,
@@ -100,6 +102,52 @@ pub enum TurnEvent {
         result: String,
         is_error: bool,
     },
+}
+
+/// One event of a live turn as a reconnecting client sees it: the turn events and its ending.
+#[derive(Clone, Debug)]
+pub enum LiveEvent {
+    Turn(TurnEvent),
+    Done,
+    Error(String),
+}
+
+impl LiveEvent {
+    pub fn is_finished(&self) -> bool {
+        matches!(self, Self::Done | Self::Error(_))
+    }
+}
+
+/// The event log of the turn running in one conversation. A panel that reloaded replays `seen`
+/// and then follows `events`, so the answer keeps streaming into the new page.
+pub struct LiveTurn {
+    events: broadcast::Sender<LiveEvent>,
+    seen: std::sync::Mutex<Vec<LiveEvent>>,
+}
+
+impl LiveTurn {
+    fn new() -> Self {
+        let (events, _) = broadcast::channel(4096);
+        Self {
+            events,
+            seen: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Keep the event for the clients that come later and hand it to the ones already here.
+    pub fn publish(&self, event: LiveEvent) {
+        let mut seen = self.seen.lock().expect("live turn log");
+        let _ = self.events.send(event.clone());
+        seen.push(event);
+    }
+
+    /// Everything so far, and the subscription that continues it. The lock makes the handover
+    /// exact: an event is either in `seen` or arrives on the receiver, never both and never neither.
+    pub fn attach(&self) -> (Vec<LiveEvent>, broadcast::Receiver<LiveEvent>) {
+        let seen = self.seen.lock().expect("live turn log");
+        let events = self.events.subscribe();
+        (seen.clone(), events)
+    }
 }
 
 /// An image for pi's vision input: base64 without the data prefix.
@@ -178,6 +226,7 @@ impl Pi {
             bridge_socket: config.bridge_socket.clone(),
             keys,
             turns: Mutex::new(HashMap::new()),
+            live: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             lifecycle: Mutex::new(()),
         })
@@ -201,6 +250,23 @@ impl Pi {
             Some(lock) => lock.try_lock().is_err(),
             None => false,
         }
+    }
+
+    /// Start the event log of a turn before it publishes anything.
+    pub async fn open_live_turn(&self, chat_id: Uuid) -> Arc<LiveTurn> {
+        let turn = Arc::new(LiveTurn::new());
+        self.live.lock().await.insert(chat_id, turn.clone());
+        turn
+    }
+
+    /// The turn running in this chat, if a reloaded panel can still join it.
+    pub async fn live_turn(&self, chat_id: Uuid) -> Option<Arc<LiveTurn>> {
+        self.live.lock().await.get(&chat_id).cloned()
+    }
+
+    /// The turn is over: its history is saved and new clients read it from the database.
+    pub async fn finish_live_turn(&self, chat_id: Uuid) {
+        self.live.lock().await.remove(&chat_id);
     }
 
     /// The live session of a conversation; a dead container is replaced by a new one with the same session id.

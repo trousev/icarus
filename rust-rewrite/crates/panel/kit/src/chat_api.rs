@@ -142,7 +142,7 @@ pub async fn stream_message(
     chat_id: &str,
     text: &str,
     attachment_ids: &[String],
-    mut on_event: impl FnMut(StreamEvent),
+    on_event: impl FnMut(StreamEvent),
 ) -> Result<Option<String>, String> {
     let body = SendMessageRequest {
         text,
@@ -163,6 +163,29 @@ pub async fn stream_message(
     if !response.ok() {
         return Err(error_message(response).await);
     }
+    read_events(response, on_event).await
+}
+
+/// Join the turn already running in a chat after a reload. `204` means it just ended and the
+/// history has the answer; the caller reads it with [`get_chat`].
+pub async fn stream_events(chat_id: &str, on_event: impl FnMut(StreamEvent)) -> Result<(), String> {
+    let init = RequestInit::new();
+    init.set_method("GET");
+    let response = fetch(&format!("/api/chats/{chat_id}/events"), &init).await?;
+    if response.status() == 204 {
+        return Ok(());
+    }
+    if !response.ok() {
+        return Err(error_message(response).await);
+    }
+    read_events(response, on_event).await.map(|_| ())
+}
+
+/// The SSE body both chat streams share: events go into `on_event`, `done` ends the turn.
+async fn read_events(
+    response: web_sys::Response,
+    mut on_event: impl FnMut(StreamEvent),
+) -> Result<Option<String>, String> {
     let Some(stream) = response.body() else {
         return Err(crate::i18n::tr(
             "the server did not return a response stream",

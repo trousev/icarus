@@ -111,6 +111,8 @@ pub struct ChatDetail {
     pub id: String,
     pub title: String,
     pub messages: Vec<ChatMessage>,
+    /// pi is still answering: the panel joins the live turn instead of waiting for a reload.
+    pub working: bool,
 }
 
 /// One message in the feed. `ts` is Unix milliseconds.

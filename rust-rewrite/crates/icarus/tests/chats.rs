@@ -64,6 +64,15 @@ async fn send(state: AppState, id: Uuid, message: &str) -> Response {
     call(state, request).await
 }
 
+/// Join the turn that is still running in a chat, as a reloaded panel does.
+async fn events_of(state: AppState, id: Uuid) -> Response {
+    let request = Request::builder()
+        .uri(format!("/api/chats/{id}/events"))
+        .body(Body::empty())
+        .unwrap();
+    call(state, request).await
+}
+
 async fn list(state: AppState) -> Vec<Value> {
     let request = Request::builder()
         .uri("/api/chats")
@@ -538,6 +547,71 @@ async fn working_is_true_while_the_turn_runs(pool: sqlx::PgPool) {
     }
     assert_eq!(list(fixture.state.clone()).await[0]["working"], true);
     drop(response);
+}
+
+#[sqlx::test(migrations = false)]
+async fn reload_keeps_the_question_and_joins_the_running_turn(pool: sqlx::PgPool) {
+    let fixture = Fixture::with_env(pool, vec![("FAKE_PI_DELAY".to_owned(), "1".to_owned())]).await;
+    let id = create_id(fixture.state.clone(), "Reload").await;
+
+    let response = send(fixture.state.clone(), id, "slow").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    // The browser closed the first stream: the turn keeps running on the server.
+    drop(response);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let chat = loop {
+        let chat = detail(fixture.state.clone(), id).await;
+        if chat["working"] == true {
+            break chat;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["text"], "slow");
+
+    // A second message waits for the turn instead of being stored twice.
+    assert_eq!(
+        send(fixture.state.clone(), id, "again").await.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        detail(fixture.state.clone(), id).await["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // The reloaded panel replays what it missed and follows the rest of the answer.
+    let response = events_of(fixture.state.clone(), id).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let streamed = events(&text(response).await);
+    assert_eq!(content(&streamed), "echo: slow");
+    assert_eq!(streamed.last().unwrap()["type"], "done");
+
+    let chat = detail(fixture.state.clone(), id).await;
+    assert_eq!(chat["working"], false);
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(messages[1]["text"], "echo: slow");
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_finished_turn_has_no_live_stream(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let id = create_id(fixture.state.clone(), "Finished").await;
+    let response = send(fixture.state.clone(), id, "hello").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = text(response).await;
+
+    assert_eq!(
+        events_of(fixture.state.clone(), id).await.status(),
+        StatusCode::NO_CONTENT
+    );
 }
 
 #[sqlx::test(migrations = false)]
