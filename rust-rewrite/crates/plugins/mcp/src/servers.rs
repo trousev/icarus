@@ -384,13 +384,8 @@ pub fn normalize(call: &Call, write: &ServerWrite, groups: &[GroupRef]) -> Resul
         other => anyhow::bail!("unknown authorization `{other}`"),
     };
     if transport == "http" {
-        let url = write.url.trim();
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
-            anyhow::bail!("the server URL must start with http:// or https://");
-        }
-        if url::Url::parse(url).is_err() {
-            anyhow::bail!("the server URL is not a URL");
-        }
+        crate::client::endpoint(write.url.trim(), "the server URL")
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
     }
     let command = write.command.trim().to_owned();
     if transport == "stdin" && command.is_empty() {

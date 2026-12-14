@@ -99,12 +99,9 @@ pub fn client_metadata(origin: &str) -> Value {
 
 fn secure(url: &str, where_: &str) -> anyhow::Result<url::Url> {
     let parsed =
-        url::Url::parse(url).map_err(|_| anyhow::anyhow!("{where_}: `{url}` is not a URL"))?;
+        crate::client::endpoint(url, where_).map_err(|error| anyhow::anyhow!("{error}"))?;
     if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_loopback(&parsed)) {
         anyhow::bail!("{where_}: HTTPS is required (HTTP only on localhost)");
-    }
-    if parsed.username() != "" || parsed.password().is_some() || parsed.fragment().is_some() {
-        anyhow::bail!("{where_}: the URL must not carry a login or a fragment");
     }
     Ok(parsed)
 }
@@ -209,8 +206,10 @@ async fn challenge(
     token: Option<&str>,
 ) -> anyhow::Result<(Option<String>, Option<String>)> {
     let client = http()?;
+    let url = crate::client::endpoint(&row.url, "MCP server URL")
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
     let mut request = client
-        .post(&row.url)
+        .post(url)
         .header(ACCEPT, "application/json, text/event-stream")
         .header(CONTENT_TYPE, "application/json")
         .body(

@@ -3169,6 +3169,66 @@ async fn mcp_calls_a_tool_and_caches_what_the_server_announced(pool: sqlx::PgPoo
 }
 
 #[sqlx::test(migrations = false)]
+async fn mcp_refuses_a_metadata_address_and_allows_a_home_one(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("mcp").await;
+    let metadata = "http://169.254.169.254/latest/meta-data/";
+
+    // Saving a metadata address is refused with a reason, not with "not a URL".
+    let response = create_mcp(
+        &fixture, "local", "Metadata", "http", "none", metadata, "", "", "user", None,
+    )
+    .await;
+    let status = response.status();
+    let refused = body(response).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert!(
+        refused["error"].as_str().unwrap().contains("link-local"),
+        "{refused}"
+    );
+
+    // So is a check of one, before anything goes out.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("local"),
+        "POST",
+        "/api/plugins/mcp/data/check",
+        Some(json!({"auth": "none", "url": metadata})),
+    )
+    .await;
+    let status = response.status();
+    let checked = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{checked}");
+    assert_eq!(checked["ok"], false, "{checked}");
+    assert!(
+        checked["error"].as_str().unwrap().contains("link-local"),
+        "{checked}"
+    );
+
+    // Plain HTTP on the LAN stays the point of the plugin: it is saved and it connects.
+    let url = mock_mcp(false).await;
+    let response = create_mcp(
+        &fixture, "local", "Home", "http", "none", &url, "", "", "user", None,
+    )
+    .await;
+    let status = response.status();
+    let created = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let response = call_as(
+        fixture.state.clone(),
+        Some("local"),
+        "POST",
+        "/api/plugins/mcp/data/check",
+        Some(json!({"id": created["id"], "auth": "none", "url": url})),
+    )
+    .await;
+    let status = response.status();
+    let checked = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{checked}");
+    assert_eq!(checked["ok"], true, "{checked}");
+}
+
+#[sqlx::test(migrations = false)]
 async fn mcp_does_not_follow_a_redirect(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     fixture.enable("mcp").await;
