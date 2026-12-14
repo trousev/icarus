@@ -75,6 +75,8 @@ struct Draft {
     transport: String,
     auth: String,
     url: String,
+    /// The address as saved: a token is kept only while the address stays the same.
+    original_url: String,
     command: String,
     args: String,
     header_name: String,
@@ -94,6 +96,7 @@ impl Draft {
             transport: "http".to_owned(),
             auth: "none".to_owned(),
             url: String::new(),
+            original_url: String::new(),
             command: String::new(),
             args: String::new(),
             header_name: "Authorization".to_owned(),
@@ -113,6 +116,7 @@ impl Draft {
             transport: server.transport.clone(),
             auth: server.auth.clone(),
             url: server.url.clone(),
+            original_url: server.url.clone(),
             command: server.command.clone(),
             args: server.args.join(" "),
             header_name: server.header_name.clone(),
@@ -1210,7 +1214,12 @@ fn McpEditor(
                     autocomplete="off"
                     spellcheck="false"
                     placeholder=move || {
-                        if is_edit && draft.get().and_then(|draft| draft.token_hint).is_some() {
+                        // The stored token travels with the address, so a new address means the
+                        // token is gone: the server refuses the save without a new one.
+                        let kept = draft
+                            .get()
+                            .is_some_and(|draft| draft.url.trim() == draft.original_url);
+                        if is_edit && kept && draft.get().and_then(|draft| draft.token_hint).is_some() {
                             tr("Leave empty to keep the stored token")
                         } else {
                             tr("The token")

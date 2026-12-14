@@ -136,6 +136,13 @@ async fn update(
     }
     let normalized = servers::normalize(&call, &write, &groups).map_err(bad)?;
     let token = normalized.token.clone();
+    // A stored token is not something the editor can read, so it must not be moved to an address
+    // they chose: whoever changes the address enters the token in the same request.
+    if normalized.auth == "bearer" && normalized.url != row.url && token.is_none() {
+        return Err(bad(
+            "the address changed: enter the token again, so a stored one does not travel to a new host",
+        ));
+    }
     if normalized.auth == "bearer"
         && token.is_none()
         && servers::read_bearer(&call, row.id)
