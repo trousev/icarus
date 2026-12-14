@@ -2434,6 +2434,22 @@ body.lightbox-open { overflow: hidden; }
 }
 .btn-ghost:hover:not(:disabled) { color: var(--ink); border-color: var(--ink); }
 .btn-ghost:disabled { opacity: .4; cursor: not-allowed; }
+.btn-danger {
+  appearance: none;
+  -webkit-appearance: none;
+  height: 42px;
+  padding: 0 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: transparent;
+  color: rgb(178, 58, 31);
+  font-family: var(--font-ui);
+  font-weight: 600;
+  font-size: 13.5px;
+  cursor: pointer;
+  transition: background .16s var(--ease), border-color .16s var(--ease), color .16s var(--ease);
+}
+.btn-danger:hover { background: rgb(178, 58, 31); border-color: rgb(178, 58, 31); color: var(--bg); }
 
 /* ---------- plugins: the list and its details ---------- */
 .ext-toolbar {
