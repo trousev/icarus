@@ -3169,6 +3169,103 @@ async fn mcp_calls_a_tool_and_caches_what_the_server_announced(pool: sqlx::PgPoo
 }
 
 #[sqlx::test(migrations = false)]
+async fn mcp_a_new_address_needs_the_token_again(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("mcp").await;
+    let alice = user_with_role(&fixture, "alice", "user").await;
+    let bob = user_with_role(&fixture, "bob", "user").await;
+    let team = repo::create_group(&fixture.db, "Team").await.unwrap();
+    repo::add_group_member(&fixture.db, team.id, alice)
+        .await
+        .unwrap();
+    repo::add_group_member(&fixture.db, team.id, bob)
+        .await
+        .unwrap();
+    let response = create_mcp(
+        &fixture,
+        "alice",
+        "Team",
+        "http",
+        "bearer",
+        "https://team.example/mcp",
+        "",
+        "shared-secret-4321",
+        "group",
+        Some(team.id),
+    )
+    .await;
+    let status = response.status();
+    let created = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let write = |url: &str, token: &str| {
+        json!({
+            "name": "Team",
+            "description": "",
+            "transport": "http",
+            "auth": "bearer",
+            "url": url,
+            "command": "",
+            "args": "",
+            "headerName": "Authorization",
+            "prefix": "Bearer",
+            "token": token,
+            "access": {"kind": "group", "id": team.id},
+        })
+    };
+
+    // Bob is in the team, so he may rewrite the row — but he cannot read the token, and the
+    // address is what decides where it goes.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "PUT",
+        &format!("/api/plugins/mcp/data/servers/{id}"),
+        Some(write("https://bob.example/mcp", "")),
+    )
+    .await;
+    let status = response.status();
+    let refused = body(response).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("address changed"),
+        "{refused}"
+    );
+
+    // Entered together with the new address, the token is saved as the new one.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "PUT",
+        &format!("/api/plugins/mcp/data/servers/{id}"),
+        Some(write("https://bob.example/mcp", "new-secret-5555")),
+    )
+    .await;
+    let status = response.status();
+    let saved = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["url"], "https://bob.example/mcp", "{saved}");
+    assert_eq!(saved["tokenHint"], "5555", "{saved}");
+
+    // Rewriting anything else keeps the stored token; only a new address asks for it.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "PUT",
+        &format!("/api/plugins/mcp/data/servers/{id}"),
+        Some(write("https://bob.example/mcp", "")),
+    )
+    .await;
+    let status = response.status();
+    let kept = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{kept}");
+    assert_eq!(kept["tokenHint"], "5555", "{kept}");
+}
+
+#[sqlx::test(migrations = false)]
 async fn mcp_refuses_a_metadata_address_and_allows_a_home_one(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     fixture.enable("mcp").await;
