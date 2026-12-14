@@ -24,6 +24,10 @@ pub struct Call {
     pub settings: Arc<Settings>,
     /// `data_dir/plugins/<id>` when the plugin declares `Files`.
     pub files: Option<PathBuf>,
+    /// The chat owner's pi workspace on the host, when the call has a chat. In the container it
+    /// is mounted at `/workspace`; a plugin that keeps a document for the model to edit writes it
+    /// here and names the `/workspace/...` path in its prompt.
+    pub workspace: Option<PathBuf>,
     /// The vault door of this plugin when it declares `Secrets`.
     pub secrets: Option<Arc<dyn Secrets>>,
     /// One-shot completions when it declares `Model`.

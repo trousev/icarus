@@ -4,7 +4,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -42,6 +42,195 @@ pub struct ToolDef {
 enum ToolKind {
     Rust,
     Extension { file: String },
+    Builtin(Builtin),
+}
+
+/// pi's own coding tools. The real bridge keeps them active next to the host's; the harness
+/// implements the file ones so a plugin that edits a workspace document is evaluated the same
+/// way.
+#[derive(Clone, Copy)]
+enum Builtin {
+    Read,
+    Write,
+    Edit,
+}
+
+impl Builtin {
+    fn definitions() -> Vec<ToolDef> {
+        vec![
+            ToolDef {
+                name: "read".to_owned(),
+                description: "Read the contents of a file. Use offset/limit for large files."
+                    .to_owned(),
+                schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Path to the file to read (relative or absolute)"},
+                        "offset": {"type": "number", "description": "Line number to start reading from (1-indexed)"},
+                        "limit": {"type": "number", "description": "Maximum number of lines to read"}
+                    },
+                    "required": ["path"]
+                }),
+                kind: ToolKind::Builtin(Builtin::Read),
+            },
+            ToolDef {
+                name: "write".to_owned(),
+                description: "Write content to a file. Creates the file if it does not exist, overwrites if it does. Automatically creates parent directories.".to_owned(),
+                schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Path to the file to write (relative or absolute)"},
+                        "content": {"type": "string", "description": "Content to write to the file"}
+                    },
+                    "required": ["path", "content"]
+                }),
+                kind: ToolKind::Builtin(Builtin::Write),
+            },
+            ToolDef {
+                name: "edit".to_owned(),
+                description: "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file.".to_owned(),
+                schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Path to the file to edit (relative or absolute)"},
+                        "edits": {
+                            "type": "array",
+                            "description": "One or more targeted replacements, matched against the original file",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "oldText": {"type": "string"},
+                                    "newText": {"type": "string"}
+                                },
+                                "required": ["oldText", "newText"]
+                            }
+                        }
+                    },
+                    "required": ["path", "edits"]
+                }),
+                kind: ToolKind::Builtin(Builtin::Edit),
+            },
+        ]
+    }
+
+    fn call(self, name: &str, args: &Value, world: &World) -> anyhow::Result<(String, bool)> {
+        match self {
+            Builtin::Read => read_file(args, world),
+            Builtin::Write => write_file(args, world),
+            Builtin::Edit => edit_file(args, world),
+        }
+        .map_err(|error| anyhow::anyhow!("{name}: {error}"))
+        .map(|text| (text, false))
+    }
+}
+
+fn resolve_path(world: &World, path: &str) -> PathBuf {
+    let relative = path.strip_prefix("/workspace/").unwrap_or(path);
+    let relative = relative.strip_prefix('/').unwrap_or(relative);
+    world.workspace().join(relative)
+}
+
+fn read_file(args: &Value, world: &World) -> anyhow::Result<String> {
+    let path = args["path"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("`path` is required"))?;
+    let content = std::fs::read_to_string(resolve_path(world, path))
+        .with_context(|| format!("reading {path}"))?;
+    let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
+    let limit = args["limit"].as_u64().map(|limit| limit as usize);
+    let lines: Vec<&str> = content.lines().skip(offset - 1).collect();
+    let lines = match limit {
+        Some(limit) => &lines[..lines.len().min(limit)],
+        None => &lines[..],
+    };
+    Ok(lines.join(
+        "
+",
+    ))
+}
+
+fn write_file(args: &Value, world: &World) -> anyhow::Result<String> {
+    let path = args["path"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("`path` is required"))?;
+    let content = args["content"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("`content` is required"))?;
+    let absolute = resolve_path(world, path);
+    if let Some(parent) = absolute.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&absolute, content).with_context(|| format!("writing {path}"))?;
+    Ok(format!("Wrote {} bytes to {path}.", content.len()))
+}
+
+fn edit_file(args: &Value, world: &World) -> anyhow::Result<String> {
+    let path = args["path"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("`path` is required"))?;
+    let absolute = resolve_path(world, path);
+    let mut content = std::fs::read_to_string(&absolute)
+        .with_context(|| format!("reading {path} before the edit"))?;
+    let mut edits: Vec<(String, String)> = Vec::new();
+    let mut add = |value: &Value| -> anyhow::Result<()> {
+        let old = value["oldText"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("`oldText` is required"))?;
+        let new = value["newText"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("`newText` is required"))?;
+        edits.push((old.to_owned(), new.to_owned()));
+        Ok(())
+    };
+    match &args["edits"] {
+        Value::Array(list) => {
+            for edit in list {
+                add(edit)?;
+            }
+        }
+        Value::Object(_) => add(&args["edits"])?,
+        Value::String(text) => {
+            let parsed: Value =
+                serde_json::from_str(text).with_context(|| "`edits` is a string but not JSON")?;
+            match parsed {
+                Value::Array(list) => {
+                    for edit in &list {
+                        add(edit)?;
+                    }
+                }
+                Value::Object(_) => add(&parsed)?,
+                _ => anyhow::bail!("`edits` must be an array or an object"),
+            }
+        }
+        _ => {
+            if !args["oldText"].is_null() {
+                add(args)?;
+            } else {
+                anyhow::bail!("`edits` must contain at least one replacement");
+            }
+        }
+    }
+    if edits.is_empty() {
+        anyhow::bail!("`edits` must contain at least one replacement");
+    }
+    for (old, new) in &edits {
+        if old.is_empty() {
+            anyhow::bail!("`oldText` must not be empty");
+        }
+        let count = content.matches(old).count();
+        if count == 0 {
+            anyhow::bail!("could not find the exact text in {path}");
+        }
+        if count > 1 {
+            anyhow::bail!("found {count} occurrences of the text in {path}; it must be unique");
+        }
+        content = content.replacen(old, new, 1);
+    }
+    std::fs::write(&absolute, &content).with_context(|| format!("writing {path}"))?;
+    Ok(format!(
+        "Successfully replaced {} block(s) in {path}.",
+        edits.len()
+    ))
 }
 
 impl Surface {
@@ -55,15 +244,13 @@ impl Surface {
         let extensions = plugin.extensions();
         let defaults = default_settings(plugin.as_ref());
 
-        let mut definitions: Vec<ToolDef> = rust_tools
-            .iter()
-            .map(|tool| ToolDef {
-                name: tool.name.to_owned(),
-                description: tool.description.to_owned(),
-                schema: tool.schema.clone(),
-                kind: ToolKind::Rust,
-            })
-            .collect();
+        let mut definitions: Vec<ToolDef> = Builtin::definitions();
+        definitions.extend(rust_tools.iter().map(|tool| ToolDef {
+            name: tool.name.to_owned(),
+            description: tool.description.to_owned(),
+            schema: tool.schema.clone(),
+            kind: ToolKind::Rust,
+        }));
 
         let mut runner = None;
         if !extensions.is_empty() {
@@ -236,6 +423,7 @@ impl Surface {
                 let env = extension_env(self.plugin.manifest(), &self.plugin.settings(), settings);
                 runner.call(file, name, &args, &env).await
             }
+            ToolKind::Builtin(builtin) => builtin.call(name, &args, world),
         }
     }
 
@@ -265,6 +453,7 @@ impl Surface {
             objects: world.objects(),
             settings: Arc::new(settings.clone()),
             files: None,
+            workspace: Some(world.workspace().to_path_buf()),
             secrets: None,
             model: if manifest.has(Capability::Model) {
                 world.model()

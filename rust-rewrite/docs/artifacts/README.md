@@ -1,0 +1,71 @@
+# Artifacts, end to end
+
+Screenshots from a local run (`./script/server --port 8081 --debug`) with the `artifact` plugin
+switched on and a real model behind it.
+
+## What an artifact is
+
+An artifact is an HTML document with an id, owned by the server, not by the workspace. It has a
+row in the left panel (`artifact.html`), a hidden chat that edits it, and a published bundle in
+the plugin's own table: the document plus any extra files it refers to. The panel renders the
+published page in an iframe, so relative links such as `style.css` work and the document's own
+markup cannot leak into the panel.
+
+The model still edits artifacts as if they were local files. The difference is the working copy:
+the server copies the published bundle to `/workspace/artifacts/<artifact id>/`, the model changes
+`index.html` with pi's built-in `read`, `edit` and `write`, and the artifact plugin publishes the
+changed copy back.
+
+## The three tools
+
+| Tool | When |
+|---|---|
+| `publish_artifact(title, local_html, additional_files)` | A new artifact becomes a panel object. Creates its own hidden chat; the current chat does not change. |
+| `update_artifact(artifact_id, title, local_html, additional_files)` | The document or its files changed, and a published artifact is already open (or was fetched). |
+| `fetch_artifact(artifact_id)` | Work on an existing artifact from another chat: fetch it first, which clears `/workspace/artifacts/<id>/` and fills it with the published copy. |
+
+The prompt in an artifact's own chat already fetches the working copy before the turn, so that
+chat only needs `read`/`edit`/`write` and `update_artifact`. The prompt in any other chat lists
+the person's artifacts with their ids and tells the model to `fetch_artifact` first.
+
+## The artifact screen and the chat that edits it
+
+The object in the left panel is `artifact.html`, rendered by the artifact plugin. The chat on the
+right is a hidden chat: it is not a row in the sidebar, and the panel mounts the same
+`Conversation` component the main screen uses. The person asked for a new heading; the model read
+`/workspace/artifacts/<id>/index.html` and changed it with pi's built-in `edit` tool, then
+published it with `update_artifact`, and the document updated beside the chat. The chat's
+collapsed tool group counts the `read`, `edit` and `update_artifact` calls.
+
+![The artifact screen with the chat beside it](live-edit.png)
+
+## Creating an artifact from an ordinary chat
+
+The person wrote "Make this an artifact" in a normal chat. The model used the built-in `write`
+tool to create a small skeleton under `/workspace/drafts/`, added the sections with the built-in
+`edit` tool, and called `publish_artifact` with the title and the local HTML path. The published
+copy lives in the plugin's table; the draft stays a workspace file, and the only files under
+`/workspace/artifacts/` are fetched working copies. That created the artifact in the left
+panel with its own hidden chat. The source chat ("Artifact demo") stayed exactly as it was; the
+new artifact opens on its own document and chat.
+
+![An artifact created from a chat](created-from-chat.png)
+
+## A bundle with its own stylesheet
+
+The document may link extra files: `publish_artifact` stores them next to the document and serves
+them from the artifact URL, so `style.css` keeps resolving. The panel renders the published page
+in an iframe, isolated from the panel's own styles and scripts.
+
+![An artifact with its published stylesheet](published-bundle.png)
+
+## An object is renamed, pinned and filed like a chat
+
+The object menu works on the panel item, not on a chat: rename, pin and folders are the same
+actions the sidebar offers for conversations.
+
+![The object menu](object-menu.png)
+
+## The plugin page
+
+![The Artifacts page](plugin-page.png)

@@ -56,10 +56,18 @@ fn api(state: AppState) -> Router {
 
     Router::new()
         .route("/api/health", get(health))
-        .route("/api/chats", get(chat_api::list).post(chat_api::create))
+        .route("/api/chats", get(chat_api::chats).post(chat_api::create))
         .route(
             "/api/chats/{id}",
             get(chat_api::detail).patch(chat_api::update),
+        )
+        .route(
+            "/api/panel/items",
+            get(chat_api::list).post(chat_api::create),
+        )
+        .route(
+            "/api/panel/items/{id}",
+            get(chat_api::item).patch(chat_api::update),
         )
         .route(
             "/api/folders",

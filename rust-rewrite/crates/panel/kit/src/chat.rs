@@ -1,9 +1,12 @@
 //! The pieces of the chat screen: the sidebar rows, the composer, the feed and the overlays.
 
-use icarus_core::{ChatAttachment, ChatFolder, ChatMessage, ChatSummary, ChatTool, Impersonation};
+use icarus_core::{ChatAttachment, ChatFolder, ChatMessage, ChatSummary, ChatTool};
 use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
 
-use crate::api::{PersonaChoice, StreamEvent};
+use crate::alive::Alive;
+use crate::chat_api::{self, PersonaChoice, StreamEvent};
 use crate::i18n::{format_bytes, format_time, tr, trn, trp};
 use crate::icons::{
     AttachIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, DotsIcon,
@@ -12,50 +15,15 @@ use crate::icons::{
 };
 use crate::logo::IcarusMark;
 use crate::markdown;
+use crate::mcp_auth::McpAuthCard;
+
+/// The icon of an object whose plugin did not set one: the design's artifact page.
+const OBJECT_ICON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2.5H7a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7.5z"></path><path d="M14 2.5v5h5"></path><path d="M8.5 13h7"></path><path d="M8.5 17h5"></path></svg>"#;
 
 #[derive(Clone)]
 pub struct DraftAttachment {
     pub file: web_sys::File,
     pub url: String,
-}
-
-#[component]
-pub fn ImpersonationBanner(impersonating: Impersonation, on_stop: Callback<()>) -> impl IntoView {
-    let login = impersonating.login;
-    view! {
-        <div class="impersonation-banner" role="status">
-            <span>{move || trp("You're impersonating {name}", &[("name", &login)])}</span>
-            <button type="button" on:click=move |_| on_stop.run(())>
-                {move || tr("Stop impersonating")}
-            </button>
-        </div>
-    }
-}
-
-#[component]
-pub fn GuestScreen(with_banner: bool) -> impl IntoView {
-    let class = if with_banner {
-        "guest with-banner"
-    } else {
-        "guest"
-    };
-    view! {
-        <div class=class>
-            <div class="guest-inner">
-                <span class="guest-mark" aria-hidden="true">
-                    <IcarusMark />
-                </span>
-                <h1>{move || tr("No access yet")}</h1>
-                <p>
-                    {move || {
-                        tr(
-                            "Sorry, you have not been given access yet — but one day you certainly will be.",
-                        )
-                    }}
-                </p>
-            </div>
-        </div>
-    }
 }
 
 #[component]
@@ -71,6 +39,8 @@ pub fn ChatRow(
 ) -> impl IntoView {
     let id = chat.id.clone();
     let title = chat.title.clone();
+    let is_chat = chat.kind == "chat";
+    let icon = chat.icon.clone();
     let dot = if chat.working {
         " is-working"
     } else if chat.unread && !active {
@@ -83,10 +53,11 @@ pub fn ChatRow(
         if menu_open { " menu-open" } else { "" },
         if dragging { " dragging" } else { "" }
     );
-    let item_class = if active {
-        "chat-item active"
-    } else {
-        "chat-item"
+    let item_class = match (active, is_chat) {
+        (true, true) => "chat-item active",
+        (true, false) => "chat-item active is-object",
+        (false, true) => "chat-item",
+        (false, false) => "chat-item is-object",
     };
     view! {
         <div class=row_class data-chat-id=id>
@@ -99,15 +70,32 @@ pub fn ChatRow(
                 on:dragstart=move |event: web_sys::DragEvent| on_drag_start.run(event)
                 on:dragend=move |_| on_drag_end.run(())
             >
-                <span class="chat-lead" aria-hidden="true">
-                    <span class=format!("chat-dot{dot}")></span>
-                </span>
+                {is_chat
+                    .then(|| {
+                        view! {
+                            <span class="chat-lead" aria-hidden="true">
+                                <span class=format!("chat-dot{dot}")></span>
+                            </span>
+                        }
+                    })}
+                {(!is_chat)
+                    .then(|| {
+                        view! {
+                            <span
+                                class="chat-lead is-object"
+                                aria-hidden="true"
+                                inner_html=icon
+                                    .clone()
+                                    .unwrap_or_else(|| OBJECT_ICON.to_owned())
+                            ></span>
+                        }
+                    })}
                 <span class="chat-name od-truncate">{title.clone()}</span>
             </button>
             <button
                 class="chat-more"
                 type="button"
-                aria-label=move || trp("Chat actions: {name}", &[("name", &title)])
+                aria-label=move || trp("Item actions: {name}", &[("name", &title)])
                 aria-haspopup="menu"
                 aria-expanded=menu_open.to_string()
                 on:click=move |event: web_sys::MouseEvent| {
@@ -972,7 +960,7 @@ pub fn Typing(#[prop(into)] assistant_name: Signal<String>) -> impl IntoView {
 /// on the tool, so it moves into thinking.
 pub fn apply_stream_event(messages: &mut Vec<ChatMessage>, event: StreamEvent) {
     if messages.last().map(|message| message.role.as_str()) != Some("assistant") {
-        messages.push(crate::api::assistant_message());
+        messages.push(crate::chat_api::assistant_message());
     }
     let Some(message) = messages.last_mut() else {
         return;
@@ -1027,7 +1015,7 @@ pub fn apply_stream_event(messages: &mut Vec<ChatMessage>, event: StreamEvent) {
 #[cfg(test)]
 mod tests {
     use super::apply_stream_event;
-    use crate::api::StreamEvent;
+    use crate::chat_api::StreamEvent;
     use icarus_core::{ChatMessage, ChatTool};
 
     fn assistant() -> ChatMessage {
@@ -1130,4 +1118,675 @@ mod tests {
         assert!(messages[0].tools[0].error.is_some());
         assert!(messages[0].tools[0].result.is_none());
     }
+}
+
+/// One conversation, rendered whole: the feed, the composer, the persona picker and the stream.
+///
+/// The main screen and a plugin's own page mount this same component. `side` only narrows the
+/// column — the interface, the state and the transport are one implementation.
+#[component]
+pub fn Conversation(
+    /// The conversation to show; `None` is the "new chat" screen.
+    chat_id: Signal<Option<String>>,
+    /// A chat was created, a turn settled or a title changed: the panel refreshes its lists.
+    on_changed: Callback<()>,
+    /// The id of a chat the composer just created: the main screen opens it; a side column
+    /// already knows its chat and passes nothing.
+    #[prop(optional)]
+    on_created: Option<Callback<String>>,
+    /// A narrow column beside an object instead of the main screen.
+    #[prop(optional)]
+    side: bool,
+) -> impl IntoView {
+    let messages = RwSignal::new(Vec::<ChatMessage>::new());
+    let draft = RwSignal::new(String::new());
+    let drafts = RwSignal::new(Vec::<DraftAttachment>::new());
+    let pending_chat_id = RwSignal::new(None::<String>);
+    let uploading = RwSignal::new(false);
+    let persona_picker = RwSignal::new(None::<chat_api::PersonaPicker>);
+    let persona_choice = RwSignal::new(None::<String>);
+    let error = RwSignal::new(None::<String>);
+    let dragging = RwSignal::new(false);
+    let lightbox = RwSignal::new(None::<(Vec<ChatAttachment>, usize)>);
+    let thread_ref = NodeRef::<leptos::html::Section>::new();
+    let textarea_ref = NodeRef::<leptos::html::Textarea>::new();
+    let active_ref = StoredValue::new(None::<String>);
+    let load_ref = StoredValue::new(0u64);
+    // The conversation may unmount while a request or a turn is still running.
+    let alive = Alive::new();
+    {
+        let alive = alive.clone();
+        on_cleanup(move || alive.dispose());
+    }
+
+    let welcome = Memo::new(move |_| chat_id.get().is_none() || messages.get().is_empty());
+    let sending = Memo::new(move |_| pending_chat_id.get().is_some());
+    let busy = Memo::new(move |_| sending.get() || uploading.get());
+    let typing = Memo::new(move |_| {
+        pending_chat_id.get().is_some() && pending_chat_id.get() == chat_id.get()
+    });
+    let active_persona = Memo::new(move |_| {
+        let data = persona_picker.get();
+        if chat_id.get().is_none() {
+            if let Some(id) = persona_choice.get() {
+                if let Some(found) = data
+                    .as_ref()
+                    .and_then(|data| data.choices.iter().find(|choice| choice.id == id))
+                {
+                    return Some(found.clone());
+                }
+            }
+        }
+        data.and_then(|data| data.active)
+    });
+    let persona_choices = Memo::new(move |_| {
+        persona_picker
+            .get()
+            .map(|data| data.choices)
+            .unwrap_or_default()
+    });
+    let assistant_name = Memo::new(move |_| {
+        active_persona
+            .get()
+            .map(|persona| persona.name)
+            .unwrap_or_else(|| "Icarus".to_owned())
+    });
+
+    // The URL (or the owner of a side column) names the open chat; a chat created by the
+    // composer is already in memory, so it marks itself open before asking to navigate and
+    // this effect leaves its stream alone.
+    let alive_load = alive.clone();
+    Effect::new(move |_| {
+        let Some(id) = chat_id.get() else {
+            active_ref.set_value(None);
+            load_ref.update_value(|value| *value += 1);
+            messages.set(Vec::new());
+            draft.set(String::new());
+            drafts.set(Vec::new());
+            return;
+        };
+        if active_ref.get_value().as_deref() == Some(id.as_str()) {
+            return;
+        }
+        active_ref.set_value(Some(id.clone()));
+        let request = load_ref.get_value() + 1;
+        load_ref.set_value(request);
+        let alive = alive_load.clone();
+        leptos::task::spawn_local(async move {
+            match chat_api::get_chat(&id).await {
+                Ok(chat) => {
+                    if !alive.is_alive() || load_ref.get_value() != request {
+                        return;
+                    }
+                    messages.set(chat.messages);
+                    let read_id = chat.id.clone();
+                    leptos::task::spawn_local(async move {
+                        let _ = chat_api::mark_chat_read(&read_id).await;
+                    });
+                    error.set(None);
+                }
+                Err(cause) => {
+                    if alive.is_alive() && load_ref.get_value() == request {
+                        error.set(Some(cause));
+                    }
+                }
+            }
+        });
+    });
+
+    // The persona picker belongs to the chat: the plugin resolves its default and remembers the
+    // chosen one. A switched-off plugin answers 404, and the chat keeps the product's own name.
+    let alive_persona = alive.clone();
+    Effect::new(move |_| {
+        let chat = chat_id.get();
+        persona_choice.set(None);
+        let alive = alive_persona.clone();
+        leptos::task::spawn_local(async move {
+            let picker = chat_api::persona_picker(chat.as_deref()).await;
+            if !alive.is_alive() {
+                return;
+            }
+            match picker {
+                Ok(picker) => persona_picker.set(Some(picker)),
+                Err(_) => persona_picker.set(None),
+            }
+        });
+    });
+
+    // The composer grows with its text, up to eight lines.
+    Effect::new(move |_| {
+        let _ = draft.get();
+        let _ = chat_id.get();
+        if let Some(textarea) = textarea_ref.get() {
+            let style = web_sys::HtmlElement::style(&textarea);
+            let _ = style.set_property("height", "auto");
+            let height = textarea.scroll_height().min(168);
+            let _ = style.set_property("height", &format!("{height}px"));
+        }
+    });
+
+    // The feed follows the last message.
+    Effect::new(move |_| {
+        let _ = chat_id.get();
+        let _ = messages.get();
+        let _ = pending_chat_id.get();
+        let thread = thread_ref;
+        crate::js::request_animation_frame(move || {
+            if let Some(section) = thread.get_untracked() {
+                section.set_scroll_top(section.scroll_height());
+            }
+        });
+    });
+
+    // The image viewer owns the keyboard while it is open.
+    let alive_lightbox = alive.clone();
+    Effect::new(move |_| {
+        if lightbox.get().is_none() {
+            return;
+        }
+        let key_alive = alive_lightbox.clone();
+        let key = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(
+            move |event: web_sys::KeyboardEvent| {
+                if !key_alive.is_alive() {
+                    return;
+                }
+                if event.key() == "Escape" {
+                    lightbox.set(None);
+                    return;
+                }
+                if event.key() != "ArrowLeft" && event.key() != "ArrowRight" {
+                    return;
+                }
+                event.prevent_default();
+                let step: isize = if event.key() == "ArrowRight" { 1 } else { -1 };
+                lightbox.update(|state| {
+                    if let Some((images, index)) = state {
+                        if images.len() < 2 {
+                            return;
+                        }
+                        let length = images.len() as isize;
+                        *index = ((*index as isize + step + length) % length) as usize;
+                    }
+                });
+            },
+        );
+        let document = crate::js::document();
+        let _ = document.add_event_listener_with_callback("keydown", key.as_ref().unchecked_ref());
+        key.forget();
+    });
+
+    let add_files = move |files: Vec<web_sys::File>| {
+        if files.is_empty() {
+            return;
+        }
+        drafts.update(|list| {
+            for file in files {
+                let url = web_sys::Url::create_object_url_with_blob(&file).unwrap_or_default();
+                list.push(DraftAttachment { file, url });
+            }
+        });
+    };
+    let remove_draft = move |index: usize| {
+        drafts.update(|list| {
+            if index < list.len() {
+                let item = list.remove(index);
+                let _ = web_sys::Url::revoke_object_url(&item.url);
+            }
+        });
+    };
+    let handle_drag_over = move |event: web_sys::DragEvent| {
+        if let Some(transfer) = event.data_transfer() {
+            if crate::js::types_include(&transfer, "Files") {
+                event.prevent_default();
+                dragging.set(true);
+            }
+        }
+    };
+    let handle_drag_leave = move |event: web_sys::DragEvent| {
+        if crate::js::related_target_inside(&event) {
+            return;
+        }
+        dragging.set(false);
+    };
+    let handle_drop = move |event: web_sys::DragEvent| {
+        let Some(transfer) = event.data_transfer() else {
+            return;
+        };
+        if !crate::js::types_include(&transfer, "Files") {
+            return;
+        };
+        event.prevent_default();
+        dragging.set(false);
+        if let Some(files) = transfer.files() {
+            add_files(crate::js::file_list_to_vec(&files));
+        }
+    };
+
+    let open_image = move |attachment: ChatAttachment| {
+        let images: Vec<ChatAttachment> = messages
+            .get()
+            .into_iter()
+            .flat_map(|message| message.attachments)
+            .filter(|item| item.kind == "image")
+            .collect();
+        let index = images
+            .iter()
+            .position(|item| item.id == attachment.id)
+            .unwrap_or(0);
+        lightbox.set(Some((images, index)));
+    };
+
+    let alive_select = alive.clone();
+    let select_persona = Callback::new(move |id: String| {
+        if let Some(chat) = chat_id.get_untracked() {
+            let bind_id = id.clone();
+            let alive = alive_select.clone();
+            leptos::task::spawn_local(async move {
+                if let Err(cause) = chat_api::bind_persona(&chat, &bind_id).await {
+                    if alive.is_alive() {
+                        error.set(Some(cause));
+                    }
+                }
+            });
+            persona_picker.update(|data| {
+                if let Some(data) = data {
+                    data.active = data.choices.iter().find(|choice| choice.id == id).cloned();
+                }
+            });
+        } else {
+            persona_choice.set(Some(id));
+        }
+    });
+
+    let alive_send = alive.clone();
+    let send = Callback::new(move |raw: Option<String>| {
+        let text = raw.unwrap_or_else(|| draft.get()).trim().to_owned();
+        let initial_drafts = drafts.get();
+        if (text.is_empty() && initial_drafts.is_empty()) || busy.get() {
+            return;
+        }
+        let alive = alive_send.clone();
+        leptos::task::spawn_local(async move {
+            error.set(None);
+            let mut chat = chat_id.get_untracked();
+            if chat.is_none() {
+                let source = if text.is_empty() {
+                    initial_drafts
+                        .first()
+                        .map(|draft| draft.file.name())
+                        .unwrap_or_else(|| tr("Attachment"))
+                } else {
+                    text.clone()
+                };
+                let title = chat_api::make_title(&source);
+                let chosen = persona_choice.get_untracked().or_else(|| {
+                    persona_picker
+                        .get_untracked()
+                        .and_then(|data| data.active.map(|persona| persona.id))
+                });
+                let created = chat_api::create_chat(&title).await;
+                if !alive.is_alive() {
+                    return;
+                }
+                match created {
+                    Ok(created) => {
+                        if let Some(persona) = chosen {
+                            let _ = chat_api::bind_persona(&created.id, &persona).await;
+                            let active = persona_picker.with_untracked(|data| {
+                                data.as_ref().and_then(|data| {
+                                    data.choices
+                                        .iter()
+                                        .find(|choice| choice.id == persona)
+                                        .cloned()
+                                })
+                            });
+                            persona_picker.update(|data| {
+                                if let Some(data) = data {
+                                    data.active = active;
+                                }
+                            });
+                        }
+                        active_ref.set_value(Some(created.id.clone()));
+                        chat = Some(created.id.clone());
+                        messages.set(Vec::new());
+                        if let Some(on_created) = on_created {
+                            on_created.run(created.id.clone());
+                        }
+                        on_changed.run(());
+                    }
+                    Err(cause) => {
+                        error.set(Some(cause));
+                        return;
+                    }
+                }
+            }
+            let Some(id) = chat else {
+                return;
+            };
+
+            let mut uploaded: Vec<ChatAttachment> = Vec::new();
+            if !initial_drafts.is_empty() {
+                uploading.set(true);
+                let files: Vec<web_sys::File> = initial_drafts
+                    .iter()
+                    .map(|draft| draft.file.clone())
+                    .collect();
+                let result = chat_api::upload_attachments(&id, &files).await;
+                if !alive.is_alive() {
+                    return;
+                }
+                uploading.set(false);
+                match result {
+                    Ok(list) => uploaded = list,
+                    Err(cause) => {
+                        error.set(Some(cause));
+                        return;
+                    }
+                }
+            }
+
+            for item in &initial_drafts {
+                let _ = web_sys::Url::revoke_object_url(&item.url);
+            }
+            drafts.set(Vec::new());
+            draft.set(String::new());
+            messages.update(|list| {
+                list.push(ChatMessage {
+                    role: "user".to_owned(),
+                    text: text.clone(),
+                    ts: crate::js::now_millis(),
+                    thinking: None,
+                    thinking_seconds: None,
+                    tools: Vec::new(),
+                    attachments: uploaded.clone(),
+                    error: None,
+                })
+            });
+            pending_chat_id.set(Some(id.clone()));
+            on_changed.run(());
+            crate::js::request_animation_frame(move || {
+                if let Some(textarea) = textarea_ref.get() {
+                    let _ = textarea.focus();
+                }
+            });
+
+            let mut finished = false;
+            let mut failure: Option<String> = None;
+            let attachment_ids: Vec<String> = uploaded.iter().map(|item| item.id.clone()).collect();
+            {
+                let stream_id = id.clone();
+                let stream_alive = alive.clone();
+                let result = chat_api::stream_message(&id, &text, &attachment_ids, move |event| {
+                    if !stream_alive.is_alive()
+                        || active_ref.get_value().as_deref() != Some(stream_id.as_str())
+                    {
+                        return;
+                    }
+                    messages.update(|list| apply_stream_event(list, event));
+                })
+                .await;
+                if !alive.is_alive() {
+                    return;
+                }
+                match result {
+                    Ok(reason) => {
+                        finished = true;
+                        failure = reason;
+                    }
+                    Err(cause) => error.set(Some(cause)),
+                }
+            }
+            pending_chat_id.update(|pending| {
+                if pending.as_deref() == Some(id.as_str()) {
+                    *pending = None;
+                }
+            });
+
+            if finished {
+                if active_ref.get_value().as_deref() == Some(id.as_str()) {
+                    let _ = chat_api::mark_chat_read(&id).await;
+                    if let Ok(detail) = chat_api::get_chat(&id).await {
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        if active_ref.get_value().as_deref() == Some(id.as_str()) {
+                            // A turn that died before its history was saved has no message to show it.
+                            let shown = detail
+                                .messages
+                                .iter()
+                                .any(|message| message.error.is_some());
+                            messages.set(detail.messages);
+                            if let Some(reason) = failure.take() {
+                                if !shown {
+                                    error.set(Some(reason));
+                                }
+                            }
+                        }
+                    }
+                }
+                on_changed.run(());
+            } else {
+                on_changed.run(());
+            }
+        });
+    });
+
+    let send_hero = send;
+    let send_footer = send;
+
+    let class = if side {
+        "chat-col discuss-col"
+    } else {
+        "chat-col"
+    };
+
+    view! {
+        <div
+            class=class
+            id=if side { "discussChat" } else { "chatCol" }
+            on:dragover=move |event: web_sys::DragEvent| handle_drag_over(event)
+            on:dragleave=move |event: web_sys::DragEvent| handle_drag_leave(event)
+            on:drop=move |event: web_sys::DragEvent| handle_drop(event)
+        >
+            {move || {
+                dragging
+                    .get()
+                    .then(|| {
+                        view! {
+                            <div class="drop-overlay" id="dropOverlay">
+                                <div class="drop-overlay-inner">
+                                    <AttachIcon />
+                                    <span>{move || tr("Drop files to attach them")}</span>
+                                </div>
+                            </div>
+                        }
+                    })
+            }}
+            <section
+                class="thread"
+                id=if side { "discussThread" } else { "thread" }
+                aria-label=move || tr("Conversation")
+                node_ref=thread_ref
+            >
+                <div class="thread-inner">
+                    {move || {
+                        if welcome.get() {
+                            view! {
+                                <div class="welcome" id="welcome">
+                                    <div class="welcome-mark">
+                                        <IcarusMark />
+                                    </div>
+                                    <h2>{move || tr("How can I help today?")}</h2>
+                                    <div class="hero-composer" id="heroComposer">
+                                        <Composer
+                                            value=Signal::derive(move || draft.get())
+                                            disabled=Signal::derive(move || busy.get())
+                                            attachments=Signal::derive(move || drafts.get())
+                                            textarea_ref=textarea_ref
+                                            on_change=Callback::new(move |value| draft.set(value))
+                                            on_files=Callback::new(add_files)
+                                            on_remove_attachment=Callback::new(remove_draft)
+                                            on_send=Callback::new(move |_| send_hero.run(None))
+                                            hero=true
+                                        />
+                                    </div>
+                                    <div class="suggestions" id="suggestions">
+                                        {suggestions()
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(index, (title, sub))| {
+                                                let send = send_hero;
+                                                view! {
+                                                    <button
+                                                        class="suggestion"
+                                                        type="button"
+                                                        on:click=move |_| {
+                                                            send.run(Some(title()));
+                                                        }
+                                                    >
+                                                        <span class="sug-num">
+                                                            {format!("{:02}", index + 1)}
+                                                        </span>
+                                                        <span class="sug-title">{move || title()}</span>
+                                                        <span class="sug-sub">{move || sub()}</span>
+                                                    </button>
+                                                }
+                                            })
+                                            .collect_view()}
+                                    </div>
+                                    <PersonaPicker
+                                        choices=Signal::derive(move || persona_choices.get())
+                                        active=Signal::derive(move || {
+                                            active_persona.get().map(|persona| persona.id)
+                                        })
+                                        on_select=Callback::new(move |id| select_persona.run(id))
+                                    />
+                                </div>
+                            }
+                                .into_any()
+                        } else {
+                            view! {
+                                <div class="messages" id="messages">
+                                    <For
+                                        each=move || 0..messages.get().len()
+                                        key=|index| *index
+                                        let:index
+                                    >
+                                        <MessageView
+                                            index=index
+                                            messages=messages
+                                            assistant_name=assistant_name
+                                            on_image_click=Callback::new(move |attachment: ChatAttachment| {
+                                                open_image(attachment)
+                                            })
+                                        />
+                                    </For>
+                                </div>
+                                {(!side)
+                                    .then(|| {
+                                        view! {
+                                            <McpAuthCard chat=Signal::derive(move || {
+                                                chat_id.get().unwrap_or_default()
+                                            }) />
+                                        }
+                                    })}
+                                {move || {
+                                    typing
+                                        .get()
+                                        .then(|| {
+                                            view! { <Typing assistant_name=assistant_name /> }
+                                        })
+                                }}
+                            }
+                                .into_any()
+                        }
+                    }}
+                    // A failure is a message too: it stands in the feed, not under the composer.
+                    {move || {
+                        error
+                            .get()
+                            .map(|message| {
+                                view! {
+                                    <article class="msg assistant thread-error">
+                                        <div class="msg-head">
+                                            <span class="msg-avatar" aria-hidden="true">
+                                                <IcarusMark />
+                                            </span>
+                                            <span class="msg-name">
+                                                {move || assistant_name.get()}
+                                            </span>
+                                        </div>
+                                        <div class="msg-error" role="alert">{message}</div>
+                                    </article>
+                                }
+                            })
+                    }}
+                </div>
+            </section>
+
+            {move || {
+                (!welcome.get())
+                    .then(|| {
+                        view! {
+                            <Composer
+                                value=Signal::derive(move || draft.get())
+                                disabled=Signal::derive(move || busy.get())
+                                attachments=Signal::derive(move || drafts.get())
+                                textarea_ref=textarea_ref
+                                on_change=Callback::new(move |value| draft.set(value))
+                                on_files=Callback::new(add_files)
+                                on_remove_attachment=Callback::new(remove_draft)
+                                on_send=Callback::new(move |_| send_footer.run(None))
+                            />
+                        }
+                    })
+            }}
+        </div>
+        {move || {
+            lightbox
+                .get()
+                .map(|(images, index)| {
+                    let step_images = images.clone();
+                    view! {
+                        <Lightbox
+                            images=images
+                            index=index
+                            on_close=Callback::new(move |_| lightbox.set(None))
+                            on_step=Callback::new(move |step: isize| {
+                                let length = step_images.len() as isize;
+                                if length < 2 {
+                                    return;
+                                }
+                                lightbox.update(|state| {
+                                    if let Some((_, index)) = state {
+                                        *index = ((*index as isize + step + length) % length)
+                                            as usize;
+                                    }
+                                });
+                            })
+                        />
+                    }
+                })
+        }}
+    }
+}
+
+/// What a new chat offers when there is nothing to say yet.
+type Suggestion = (fn() -> String, fn() -> String);
+
+fn suggestions() -> [Suggestion; 3] {
+    [
+        (
+            || tr("Put together a palette for a warm dark theme"),
+            || tr("A dark background and one accent"),
+        ),
+        (
+            || tr("Suggest a minimal set of components"),
+            || tr("For a chat interface"),
+        ),
+        (
+            || tr("How to describe the voice of Icarus"),
+            || tr("Tone, vocabulary and examples"),
+        ),
+    ]
 }

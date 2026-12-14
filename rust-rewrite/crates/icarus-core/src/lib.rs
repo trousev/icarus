@@ -68,23 +68,38 @@ pub struct Health {
     pub db: bool,
 }
 
-/// A chat row in the panel.
+/// A row in the left panel. A chat is one kind of item; a plugin may add kinds of its own.
+///
+/// The item owns what the panel shows — title, pin, folder, icon — while the conversation
+/// behind a chat item keeps its messages and its pi session. A chat without an item is hidden:
+/// it exists, but the sidebar never lists it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ChatSummary {
+pub struct PanelItem {
     pub id: String,
+    /// `chat` for a conversation, otherwise the plugin's own type (`artifact.html`).
+    pub kind: String,
+    /// The plugin that renders a non-chat item; `None` for a chat.
+    pub plugin: Option<String>,
+    /// The conversation behind a chat item; `None` for every other kind.
+    pub chat_id: Option<String>,
+    /// A custom icon: the SVG markup a plugin asked for.
+    pub icon: Option<String>,
     pub title: String,
-    /// The answer has not been opened yet.
+    /// The answer has not been opened yet; chat items only.
     pub unread: bool,
-    /// pi is working on this chat.
+    /// pi is working on this chat; chat items only.
     pub working: bool,
-    /// The chat is in the "Pinned" section.
+    /// The item is in the "Pinned" section.
     pub pinned: bool,
-    /// The chat's folder; `None` means "Recent".
+    /// The item's folder; `None` means "Recent".
     pub folder_id: Option<String>,
 }
 
-/// A folder that groups chats.
+/// The old name of [`PanelItem`], kept for the chat-only callers.
+pub type ChatSummary = PanelItem;
+
+/// A folder that groups panel items.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatFolder {
     pub id: String,

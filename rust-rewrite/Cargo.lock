@@ -1453,6 +1453,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "icarus-plugin-artifact"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "icarus-plugin-api",
+ "mime_guess",
+ "schemars",
+ "sea-orm",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "icarus-plugin-clock"
 version = "0.1.0"
 dependencies = [
@@ -1570,6 +1587,7 @@ name = "icarus-pluginset"
 version = "0.1.0"
 dependencies = [
  "icarus-plugin-api",
+ "icarus-plugin-artifact",
  "icarus-plugin-clock",
  "icarus-plugin-host",
  "icarus-plugin-mcp",

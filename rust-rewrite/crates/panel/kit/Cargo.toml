@@ -13,7 +13,9 @@ wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+pulldown-cmark = { version = "0.13", default-features = false }
+linkify = "0.10"
 
 [dependencies.web-sys]
 version = "0.3"
-features = ["Document", "EventTarget", "Headers", "History", "MediaQueryList", "Navigator", "Request", "RequestInit", "RequestMode", "Response", "Window", "DataTransfer", "DragEvent", "File", "FileList"]
+features = ["Blob", "CssStyleDeclaration", "DataTransfer", "Document", "DragEvent", "Element", "Event", "EventTarget", "File", "FileList", "FormData", "Headers", "History", "HtmlElement", "KeyboardEvent", "MediaQueryList", "MediaQueryListEvent", "MouseEvent", "Navigator", "Node", "ReadableStream", "ReadableStreamDefaultReader", "Request", "RequestInit", "RequestMode", "Response", "TextDecoder", "Url", "Window"]

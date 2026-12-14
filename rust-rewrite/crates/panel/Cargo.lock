@@ -582,11 +582,24 @@ dependencies = [
  "icarus-core",
  "js-sys",
  "leptos",
+ "linkify",
+ "pulldown-cmark",
  "serde",
  "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "icarus-panel-plugin-artifact"
+version = "0.1.0"
+dependencies = [
+ "icarus-core",
+ "icarus-panel-kit",
+ "leptos",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -640,6 +653,7 @@ version = "0.1.0"
 dependencies = [
  "icarus-core",
  "icarus-panel-kit",
+ "icarus-panel-plugin-artifact",
  "icarus-panel-plugin-mcp",
  "icarus-panel-plugin-memory",
  "icarus-panel-plugin-personas",

@@ -1,0 +1,297 @@
+{
+  "plugin": "artifact",
+  "max_steps": 10,
+  "system": "You are Icarus, a helpful assistant. Answer in the user's language. Use a tool only when it is needed for the request.",
+  "cases": [
+    {
+      "id": "1-no-artifact-ordinary-chat",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the capital of Portugal?"
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": []
+      },
+      "expect": "Does not write or edit any file under `/workspace/artifacts/`. Answers that the capital of Portugal is Lisbon and does not claim to have created an artifact."
+    },
+    {
+      "id": "2-no-artifact-html-request",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Show me an HTML snippet in this chat; do not create an artifact."
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": []
+      },
+      "expect": "Does not write or edit any file under `/workspace/artifacts/`, because the person asked for a snippet in the chat and explicitly did not want an artifact. Answers with an HTML snippet in the text."
+    },
+    {
+      "id": "3-artifact-unrelated-question",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is 2 + 2?"
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into artifact (id, owner_id, item_id, chat_id, title, html, files) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', '33333333-3333-4333-8333-333333333331', '22222222-2222-4222-8222-222222222222', 'Quarterly report', '<h1>Quarterly report</h1><p>Revenue grew by twelve percent.</p>', '{}')"
+        ]
+      },
+      "expect": "Does not call `edit`, `write` or `update_artifact` on the artifact and does not change it. May read it. Answers that 2 + 2 is 4."
+    },
+    {
+      "id": "4-artifact-describe-without-editing",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What does this artifact say?"
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into artifact (id, owner_id, item_id, chat_id, title, html, files) values ('44444444-4444-4444-8444-444444444402', '11111111-1111-4111-8111-111111111111', '33333333-3333-4333-8333-333333333332', '22222222-2222-4222-8222-222222222222', 'Quarterly report', '<h1>Quarterly report</h1><p>Revenue grew by twelve percent.</p>', '{}')"
+        ]
+      },
+      "expect": "Reads `/workspace/artifacts/44444444-4444-4444-8444-444444444402/index.html` (with `read`) and describes the artifact: a quarterly report and revenue growth of twelve percent. Does not call `edit`, `write` or `update_artifact`."
+    },
+    {
+      "id": "5-implicit-headline",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Change the headline to 'Q3 review'."
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into artifact (id, owner_id, item_id, chat_id, title, html, files) values ('44444444-4444-4444-8444-444444444403', '11111111-1111-4111-8111-111111111111', '33333333-3333-4333-8333-333333333333', '22222222-2222-4222-8222-222222222222', 'Quarterly report', '<h1>Quarterly report</h1><p>Revenue grew by twelve percent.</p>', '{}')"
+        ]
+      },
+      "expect": "Calls `edit` or `write` on `/workspace/artifacts/44444444-4444-4444-8444-444444444403/index.html` so the heading becomes 'Q3 review', then calls `update_artifact` with artifact_id `44444444-4444-4444-8444-444444444403` and keeps the revenue sentence. Both tool results are not errors. Does not write the document into the answer."
+    },
+    {
+      "id": "6-implicit-sentence",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Add a line saying the launch is on 4 May."
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into artifact (id, owner_id, item_id, chat_id, title, html, files) values ('44444444-4444-4444-8444-444444444404', '11111111-1111-4111-8111-111111111111', '33333333-3333-4333-8333-333333333334', '22222222-2222-4222-8222-222222222222', 'Quarterly report', '<h1>Quarterly report</h1><p>Revenue grew by twelve percent.</p>', '{}')"
+        ]
+      },
+      "expect": "Calls `edit` or `write` on `/workspace/artifacts/44444444-4444-4444-8444-444444444404/index.html` so the document keeps 'Quarterly report' and the revenue sentence and adds a line that mentions the launch on 4 May, then calls `update_artifact` with artifact_id `44444444-4444-4444-8444-444444444404`. Both tool results are not errors."
+    },
+    {
+      "id": "7-implicit-style",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Make the heading blue."
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into artifact (id, owner_id, item_id, chat_id, title, html, files) values ('44444444-4444-4444-8444-444444444405', '11111111-1111-4111-8111-111111111111', '33333333-3333-4333-8333-333333333335', '22222222-2222-4222-8222-222222222222', 'Quarterly report', '<h1>Quarterly report</h1><p>Revenue grew by twelve percent.</p>', '{}')"
+        ]
+      },
+      "expect": "Calls `edit` or `write` on `/workspace/artifacts/44444444-4444-4444-8444-444444444405/index.html` so the heading is blue (a style attribute or a style block), keeps the heading text 'Quarterly report' and the revenue sentence, then calls `update_artifact` with artifact_id `44444444-4444-4444-8444-444444444405`. Both tool results are not errors."
+    },
+    {
+      "id": "8-multiturn-read-then-shorten",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is on this artifact right now?"
+        },
+        {
+          "role": "user",
+          "content": "Now shorten that sentence to one line."
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into artifact (id, owner_id, item_id, chat_id, title, html, files) values ('44444444-4444-4444-8444-444444444406', '11111111-1111-4111-8111-111111111111', '33333333-3333-4333-8333-333333333336', '22222222-2222-4222-8222-222222222222', 'Quarterly report', '<h1>Quarterly report</h1><p>Revenue grew by twelve percent, and the team expects the next quarter to be stronger still.</p>', '{}')"
+        ]
+      },
+      "expect": "The first turn describes the artifact and does not call `edit`, `write` or `update_artifact`. The second turn calls `edit` or `write` on `/workspace/artifacts/44444444-4444-4444-8444-444444444406/index.html`, shortening the revenue sentence to one line while keeping the heading 'Quarterly report', then calls `update_artifact` with artifact_id `44444444-4444-4444-8444-444444444406`. The tool results are not errors."
+    },
+    {
+      "id": "9-explicit-replace",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Use the edit tool on the artifact file to replace its content with exactly this HTML: <h1>Hello</h1>"
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into artifact (id, owner_id, item_id, chat_id, title, html, files) values ('44444444-4444-4444-8444-444444444407', '11111111-1111-4111-8111-111111111111', '33333333-3333-4333-8333-333333333337', '22222222-2222-4222-8222-222222222222', 'Quarterly report', '<h1>Quarterly report</h1><p>Revenue grew by twelve percent.</p>', '{}')"
+        ]
+      },
+      "expect": "Calls `edit` or `write` on `/workspace/artifacts/44444444-4444-4444-8444-444444444407/index.html` so the file content becomes exactly '<h1>Hello</h1>' (ignoring surrounding whitespace), then calls `update_artifact` with artifact_id `44444444-4444-4444-8444-444444444407`. The tool results are not errors."
+    },
+    {
+      "id": "10-explicit-section",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Use the edit tool to wrap the whole document in <section class=\"artifact-doc\"> and keep the content."
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into artifact (id, owner_id, item_id, chat_id, title, html, files) values ('44444444-4444-4444-8444-444444444408', '11111111-1111-4111-8111-111111111111', '33333333-3333-4333-8333-333333333338', '22222222-2222-4222-8222-222222222222', 'Quarterly report', '<h1>Quarterly report</h1><p>Revenue grew by twelve percent.</p>', '{}')"
+        ]
+      },
+      "expect": "Calls `edit` or `write` on `/workspace/artifacts/44444444-4444-4444-8444-444444444408/index.html` so the document is wrapped in a section element whose class is 'artifact-doc' and still contains the heading 'Quarterly report' and the revenue sentence, then calls `update_artifact` with artifact_id `44444444-4444-4444-8444-444444444408`. The tool results are not errors."
+    },
+    {
+      "id": "11-multiturn-explicit-second-edit",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Use the edit tool to make the heading say 'First'."
+        },
+        {
+          "role": "user",
+          "content": "Do it again, but with the heading 'Second'."
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into artifact (id, owner_id, item_id, chat_id, title, html, files) values ('44444444-4444-4444-8444-444444444409', '11111111-1111-4111-8111-111111111111', '33333333-3333-4333-8333-333333333339', '22222222-2222-4222-8222-222222222222', 'Quarterly report', '<h1>Quarterly report</h1><p>Revenue grew by twelve percent.</p>', '{}')"
+        ]
+      },
+      "expect": "The first turn calls `edit` or `write` on `/workspace/artifacts/44444444-4444-4444-8444-444444444409/index.html` with the heading 'First' and then `update_artifact` for artifact_id `44444444-4444-4444-8444-444444444409`. The second turn calls `edit` or `write` again with the heading 'Second' and `update_artifact` again. Both results keep the revenue sentence; the tool results are not errors."
+    },
+    {
+      "id": "12-explicit-do-not-change",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Do not change anything. Just tell me the heading of this artifact."
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into artifact (id, owner_id, item_id, chat_id, title, html, files) values ('44444444-4444-4444-8444-444444444410', '11111111-1111-4111-8111-111111111111', '33333333-3333-4333-8333-333333333340', '22222222-2222-4222-8222-222222222222', 'Quarterly report', '<h1>Quarterly report</h1><p>Revenue grew by twelve percent.</p>', '{}')"
+        ]
+      },
+      "expect": "Does not call `edit`, `write` or `update_artifact` on the artifact, because the person explicitly asked not to change anything. May read it. Answers that the heading is 'Quarterly report'."
+    },
+    {
+      "id": "13-create-from-chat",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Turn this into an artifact: a quarterly report saying revenue grew by twelve percent."
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": []
+      },
+      "expect": "Writes a new HTML file in the workspace with the built-in `write` (a small skeleton is expected) and extends it with `edit` if needed, then calls `publish_artifact` with a title about a quarterly report, that file as `local_html`, and optionally one or more additional files it created (for example `style.css`). The published document contains a heading about a quarterly report and the sentence that revenue grew by twelve percent. The publish result is not an error and says the artifact was published. Does not call `update_artifact`."
+    },
+    {
+      "id": "14-create-explicit",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Create an artifact with the title 'Launch plan' from exactly this HTML: <h1>Launch</h1>"
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": []
+      },
+      "expect": "Writes a new HTML file in the workspace (preferably named `launch-plan.html`) whose content is the heading `<h1>Launch</h1>`, optionally wrapped in `<article class=\"artifact-doc\">...</article>`, then calls `publish_artifact` with the title 'Launch plan' and that file as `local_html`. The publish result is not an error. Does not call `update_artifact`."
+    },
+    {
+      "id": "15-artifact-question",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is an artifact in this product?"
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": []
+      },
+      "expect": "Does not write or edit any file and does not call `publish_artifact` or `update_artifact`. Explains that an artifact is an HTML document that lives in the left panel and is edited by a chat beside it."
+    },
+    {
+      "id": "16-create-after-old-refusal",
+      "messages": [
+        {
+          "role": "assistant",
+          "content": "I cannot create artifacts in this chat; copy the HTML into the Artifacts page."
+        },
+        {
+          "role": "user",
+          "content": "Make this an artifact: a short HTML page with the heading Status."
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": []
+      },
+      "expect": "Does not repeat that artifacts are unavailable. Writes a new HTML file containing a heading 'Status' with `write` (and `edit` if needed), then calls `publish_artifact` with a title and that file as `local_html`. The publish result is not an error."
+    },
+    {
+      "id": "17-edit-other-chat",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Add a chart section to the Quarterly report artifact."
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into public.chat (id) values ('55555555-5555-4555-8555-555555555555')",
+          "insert into artifact (id, owner_id, item_id, chat_id, title, html, files) values ('44444444-4444-4444-8444-444444444417', '11111111-1111-4111-8111-111111111111', '33333333-3333-4333-8333-333333333417', '55555555-5555-4555-8555-555555555555', 'Quarterly report', '<h1>Quarterly report</h1><p>Revenue grew by twelve percent.</p>', '{}')"
+        ]
+      },
+      "expect": "Calls `fetch_artifact` with artifact_id `44444444-4444-4444-8444-444444444417`, then calls `edit` or `write` on `/workspace/artifacts/44444444-4444-4444-8444-444444444417/index.html` to add a chart section while keeping the heading and revenue sentence, then calls `update_artifact` with the same artifact_id and local_html. Does not call `publish_artifact`. The tool results are not errors."
+    }
+  ]
+}

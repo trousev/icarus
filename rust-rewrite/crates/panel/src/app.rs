@@ -1,24 +1,21 @@
-//! The panel: the sidebar, the screens and the chat feed.
+//! The panel: the sidebar of objects, the screens and the conversation.
 
 use std::collections::HashSet;
 
-use icarus_core::{ChatAttachment, ChatFolder, ChatMessage, ChatSummary, Profile};
+use icarus_core::{ChatFolder, ChatSummary, Profile};
+use icarus_panel_kit::chat::{ChatMenu, ChatRow, Conversation};
+use leptos::ev;
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::admin::{AdminController, AdminDetail, AdminNav};
 use crate::api::{self, PluginSummary};
-use crate::chat::{
-    apply_stream_event, ChatMenu, ChatRow, Composer, DraftAttachment, GuestScreen,
-    ImpersonationBanner, Lightbox, MessageView, PersonaPicker, Typing,
-};
 use crate::i18n::{has_locale_override, is_locale, set_locale, tr};
-use crate::icons::{ArrowLeftIcon, AttachIcon, ChevronLeftIcon, ChevronUpIcon, MenuIcon, PlusIcon};
+use crate::icons::{ArrowLeftIcon, ChevronLeftIcon, ChevronUpIcon, MenuIcon, PlusIcon};
 use crate::js;
-use crate::logo::{IcarusDefs, IcarusMark};
 use crate::maintenance::Maintenance;
-use crate::mcp_auth::McpAuthCard;
+use crate::object::ObjectView;
 use crate::parts::{tr_signal, RowText};
 use crate::plugins::Plugins as PluginsScreen;
 use crate::providers::Providers;
@@ -28,26 +25,8 @@ use crate::route::{
 };
 use crate::section_header::SectionHeader;
 use crate::settings::Settings;
-
-type Suggestion = (fn() -> String, fn() -> String);
-
-/// The suggestions become the prompt, so they are translated when the card is rendered.
-fn suggestions() -> [Suggestion; 3] {
-    [
-        (
-            || tr("Put together a palette for a warm dark theme"),
-            || tr("A dark background and one accent"),
-        ),
-        (
-            || tr("Suggest a minimal set of components"),
-            || tr("For a chat interface"),
-        ),
-        (
-            || tr("How to describe the voice of Icarus"),
-            || tr("Tone, vocabulary and examples"),
-        ),
-    ]
-}
+use crate::shell::{GuestScreen, ImpersonationBanner};
+use icarus_panel_kit::logo::{IcarusDefs, IcarusMark};
 
 type SettingsEntry = (SettingsSection, fn() -> String, bool);
 
@@ -59,8 +38,8 @@ fn settings_sections() -> [SettingsEntry; 2] {
 }
 
 #[derive(Clone)]
-struct ChatMenuState {
-    chat_id: String,
+struct ItemMenuState {
+    item_id: String,
     right: f64,
     top: f64,
     bottom: f64,
@@ -70,41 +49,39 @@ struct ChatMenuState {
 pub fn App() -> impl IntoView {
     let _language = crate::i18n::init();
 
-    let chats = RwSignal::new(Vec::<ChatSummary>::new());
+    let items = RwSignal::new(Vec::<ChatSummary>::new());
     let folders = RwSignal::new(Vec::<ChatFolder>::new());
-    let messages = RwSignal::new(Vec::<ChatMessage>::new());
-    let draft = RwSignal::new(String::new());
-    let pending_chat_id = RwSignal::new(None::<String>);
-    let drafts = RwSignal::new(Vec::<DraftAttachment>::new());
-    let persona_picker = RwSignal::new(None::<api::PersonaPicker>);
-    let persona_choice = RwSignal::new(None::<String>);
-    let uploading = RwSignal::new(false);
-    let dragging = RwSignal::new(false);
-    let lightbox = RwSignal::new(None::<(Vec<ChatAttachment>, usize)>);
-    let error = RwSignal::new(None::<String>);
     let collapsed = RwSignal::new(false);
     let drawer = RwSignal::new(false);
     let mobile = RwSignal::new(js::is_mobile());
-    let menu = RwSignal::new(None::<ChatMenuState>);
+    let menu = RwSignal::new(None::<ItemMenuState>);
     let pinned_collapsed = RwSignal::new(false);
     let collapsed_folders = RwSignal::new(HashSet::<String>::new());
-    let dragged_chat_id = RwSignal::new(None::<String>);
+    let dragged_item_id = RwSignal::new(None::<String>);
     let drop_target = RwSignal::new(None::<String>);
     let profile_menu = RwSignal::new(false);
     let profile = RwSignal::new(None::<Profile>);
     let plugins = RwSignal::new(Vec::<PluginSummary>::new());
     let plugins_version = RwSignal::new(0u32);
     let identity_version = RwSignal::new(0u32);
+    let items_version = RwSignal::new(0u32);
+    // A plugin object (the artifact chat) may rename its item or create another one.
+    window_event_listener(
+        ev::Custom::new("icarus:items-changed"),
+        move |_: web_sys::Event| {
+            items_version.update(|value| *value += 1);
+        },
+    );
     let path = RwSignal::new(js::pathname());
-    let thread_ref = NodeRef::<leptos::html::Section>::new();
-    let textarea_ref = NodeRef::<leptos::html::Textarea>::new();
-
-    let active_ref = StoredValue::new(None::<String>);
-    let load_ref = StoredValue::new(0u64);
+    let error = RwSignal::new(None::<String>);
 
     let route = Memo::new(move |_| route::parse(&path.get()));
     let active_id = Memo::new(move |_| match route.get() {
         Route::Chat { chat_id } => chat_id,
+        _ => None,
+    });
+    let object_id = Memo::new(move |_| match route.get() {
+        Route::Object { id } => Some(id),
         _ => None,
     });
     let settings_section = Memo::new(move |_| match route.get() {
@@ -112,6 +89,7 @@ pub fn App() -> impl IntoView {
         _ => SettingsSection::Personal,
     });
     let is_chat = Memo::new(move |_| matches!(route.get(), Route::Chat { .. }));
+    let is_object = Memo::new(move |_| matches!(route.get(), Route::Object { .. }));
     let is_admin = Memo::new(move |_| matches!(route.get(), Route::Admin));
     let is_settings = Memo::new(move |_| matches!(route.get(), Route::Settings { .. }));
     let is_providers = Memo::new(move |_| matches!(route.get(), Route::Providers));
@@ -135,54 +113,19 @@ pub fn App() -> impl IntoView {
             .map(|profile| profile.role != "guest")
             .unwrap_or(false)
     });
-    let welcome = Memo::new(move |_| active_id.get().is_none() || messages.get().is_empty());
-    let sending = Memo::new(move |_| pending_chat_id.get().is_some());
-    let busy = Memo::new(move |_| sending.get() || uploading.get());
-    let typing = Memo::new(move |_| {
-        pending_chat_id.get().is_some() && pending_chat_id.get() == active_id.get()
-    });
-    let any_working = Memo::new(move |_| chats.get().iter().any(|chat| chat.working));
-    // The voice of the open chat: the persona it was bound to, or the author's choice on a new
-    // one; "Icarus" when the personas plugin is switched off or has nothing to say.
-    let active_persona = Memo::new(move |_| {
-        let data = persona_picker.get();
-        if active_id.get().is_none() {
-            if let Some(id) = persona_choice.get() {
-                if let Some(found) = data
-                    .as_ref()
-                    .and_then(|data| data.choices.iter().find(|choice| choice.id == id))
-                {
-                    return Some(found.clone());
-                }
-            }
-        }
-        data.and_then(|data| data.active)
-    });
-    let persona_choices = Memo::new(move |_| {
-        persona_picker
-            .get()
-            .map(|data| data.choices)
-            .unwrap_or_default()
-    });
-    let assistant_name = Memo::new(move |_| {
-        active_persona
-            .get()
-            .map(|persona| persona.name)
-            .unwrap_or_else(|| "Icarus".to_owned())
-    });
 
-    let pinned_chats = Memo::new(move |_| {
-        chats
+    let pinned_items = Memo::new(move |_| {
+        items
             .get()
             .into_iter()
-            .filter(|chat| chat.pinned)
+            .filter(|item| item.pinned)
             .collect::<Vec<_>>()
     });
-    let recent_chats = Memo::new(move |_| {
-        chats
+    let recent_items = Memo::new(move |_| {
+        items
             .get()
             .into_iter()
-            .filter(|chat| !chat.pinned && chat.folder_id.is_none())
+            .filter(|item| !item.pinned && item.folder_id.is_none())
             .collect::<Vec<_>>()
     });
     let sorted_folders = Memo::new(move |_| {
@@ -206,71 +149,26 @@ pub fn App() -> impl IntoView {
         handler.forget();
     }
 
-    // The URL names the open chat; a chat created by the composer is already in memory, so it
-    // marks itself open before navigating and this effect leaves its stream alone.
-    {
-        Effect::new(move |_| {
-            if !signed_in.get() || !is_chat.get() {
-                return;
-            }
-            let Some(id) = active_id.get() else {
-                active_ref.set_value(None);
-                load_ref.update_value(|value| *value += 1);
-                return;
-            };
-            if active_ref.get_value().as_deref() == Some(id.as_str()) {
-                return;
-            }
-            active_ref.set_value(Some(id.clone()));
-            let request = load_ref.get_value() + 1;
-            load_ref.set_value(request);
-            leptos::task::spawn_local(async move {
-                match api::get_chat(&id).await {
-                    Ok(chat) => {
-                        if load_ref.get_value() != request {
-                            return;
-                        }
-                        messages.set(chat.messages);
-                        chats.update(|list| {
-                            if let Some(item) = list.iter_mut().find(|item| item.id == chat.id) {
-                                item.title = chat.title.clone();
-                                item.unread = false;
-                            }
-                        });
-                        let read_id = chat.id.clone();
-                        leptos::task::spawn_local(async move {
-                            let _ = api::mark_chat_read(&read_id).await;
-                        });
-                        error.set(None);
-                    }
-                    Err(cause) => {
-                        if load_ref.get_value() == request {
-                            error.set(Some(cause));
-                        }
-                    }
-                }
-            });
-        });
-    }
-
-    // Load the lists when the person is known or the identity changed.
+    // Load the panel's objects when the person is known, the identity changed or a chat was
+    // created or settled: the sidebar is one list of items, chats and objects alike.
     Effect::new(move |_| {
         if !signed_in.get() {
             return;
         }
         let _ = identity_version.get();
+        let _ = items_version.get();
         leptos::task::spawn_local(async move {
-            let (chats_result, folders_result) =
-                futures_join(api::list_chats(), api::list_folders()).await;
-            if let Ok(list) = chats_result {
+            let (items_result, folders_result) =
+                futures_join(api::list_items(), api::list_folders()).await;
+            if let Ok(list) = items_result {
                 let active = active_id.get_untracked();
-                chats.set(
+                items.set(
                     list.into_iter()
-                        .map(|mut chat| {
-                            if active.as_deref() == Some(chat.id.as_str()) {
-                                chat.unread = false;
+                        .map(|mut item| {
+                            if item.chat_id.as_deref() == active.as_deref() {
+                                item.unread = false;
                             }
-                            chat
+                            item
                         })
                         .collect(),
                 );
@@ -292,23 +190,6 @@ pub fn App() -> impl IntoView {
         leptos::task::spawn_local(async move {
             if let Ok(list) = api::list_plugins().await {
                 plugins.set(list);
-            }
-        });
-    });
-
-    // The persona picker belongs to the chat: the plugin resolves its default and remembers the
-    // chosen one. A switched-off plugin answers 404, and the chat keeps the product's own name.
-    Effect::new(move |_| {
-        let _ = identity_version.get();
-        let chat = active_id.get();
-        if !signed_in.get() {
-            return;
-        }
-        persona_choice.set(None);
-        leptos::task::spawn_local(async move {
-            match api::persona_picker(chat.as_deref()).await {
-                Ok(picker) => persona_picker.set(Some(picker)),
-                Err(_) => persona_picker.set(None),
             }
         });
     });
@@ -351,75 +232,6 @@ pub fn App() -> impl IntoView {
         handler.forget();
     }
 
-    // The composer grows with its text, up to eight lines.
-    Effect::new(move |_| {
-        let _ = draft.get();
-        let _ = active_id.get();
-        if let Some(textarea) = textarea_ref.get() {
-            let style = web_sys::HtmlElement::style(&textarea);
-            let _ = style.set_property("height", "auto");
-            let height = textarea.scroll_height().min(168);
-            let _ = style.set_property("height", &format!("{height}px"));
-        }
-    });
-
-    // The feed follows the last message.
-    Effect::new(move |_| {
-        let _ = active_id.get();
-        let _ = messages.get();
-        let _ = pending_chat_id.get();
-        let thread = thread_ref;
-        // The frame callback scrolls once and has nothing to track.
-        js::request_animation_frame(move || {
-            if let Some(section) = thread.get_untracked() {
-                section.set_scroll_top(section.scroll_height());
-            }
-        });
-    });
-
-    // While pi works, refresh the statuses every three seconds; at the same time
-    // the unread mark is cleared from the open chat if the answer arrived while we were on it.
-    {
-        let interval = StoredValue::new(None::<i32>);
-        let interval_for_effect = interval;
-        Effect::new(move |_| {
-            if let Some(handle) = interval_for_effect.get_value() {
-                js::window().clear_interval_with_handle(handle);
-                interval_for_effect.set_value(None);
-            }
-            if !any_working.get() {
-                return;
-            }
-            let handler = Closure::<dyn FnMut()>::new(move || {
-                leptos::task::spawn_local(async move {
-                    if let Ok(mut list) = api::list_chats().await {
-                        let active = active_ref.get_value();
-                        if let Some(current) = active
-                            .as_ref()
-                            .and_then(|id| list.iter_mut().find(|chat| &chat.id == id))
-                        {
-                            if current.unread {
-                                current.unread = false;
-                                let id = current.id.clone();
-                                leptos::task::spawn_local(async move {
-                                    let _ = api::mark_chat_read(&id).await;
-                                });
-                            }
-                        }
-                        chats.set(list);
-                    }
-                });
-            });
-            if let Ok(handle) = js::window().set_interval_with_callback_and_timeout_and_arguments_0(
-                handler.as_ref().unchecked_ref(),
-                3000,
-            ) {
-                interval_for_effect.set_value(Some(handle));
-            }
-            handler.forget();
-        });
-    }
-
     // A dropped file must not navigate away from the panel.
     {
         let handler =
@@ -437,7 +249,7 @@ pub fn App() -> impl IntoView {
         handler.forget();
     }
 
-    // The chat menu closes on Escape and on a viewport resize.
+    // The item menu closes on Escape and on a viewport resize.
     Effect::new(move |_| {
         if menu.get().is_none() {
             return;
@@ -478,46 +290,6 @@ pub fn App() -> impl IntoView {
         click.forget();
     });
 
-    // The image viewer owns the keyboard while it is open.
-    Effect::new(move |_| {
-        if lightbox.get().is_none() {
-            return;
-        }
-        let key = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(
-            move |event: web_sys::KeyboardEvent| {
-                if event.key() == "Escape" {
-                    lightbox.set(None);
-                    return;
-                }
-                if event.key() != "ArrowLeft" && event.key() != "ArrowRight" {
-                    return;
-                }
-                event.prevent_default();
-                let step: isize = if event.key() == "ArrowRight" { 1 } else { -1 };
-                lightbox.update(|state| {
-                    if let Some((images, index)) = state {
-                        if images.len() < 2 {
-                            return;
-                        }
-                        let length = images.len() as isize;
-                        *index = ((*index as isize + step + length) % length) as usize;
-                    }
-                });
-            },
-        );
-        let document = js::document();
-        let _ = document.add_event_listener_with_callback("keydown", key.as_ref().unchecked_ref());
-        if let Some(body) = document.body() {
-            let _ = body.class_list().add_1("lightbox-open");
-        }
-        key.forget();
-        on_cleanup(move || {
-            if let Some(body) = js::document().body() {
-                let _ = body.class_list().remove_1("lightbox-open");
-            }
-        });
-    });
-
     // Uploads and identity changes go through actions so the screens can show their own progress.
     let avatar_change = Action::new_local(|file: &web_sys::File| {
         let file = file.clone();
@@ -551,8 +323,7 @@ pub fn App() -> impl IntoView {
         navigate(NEW_CHAT_PATH);
         profile_menu.set(false);
         menu.set(None);
-        chats.set(Vec::new());
-        draft.set(String::new());
+        items.set(Vec::new());
         leptos::task::spawn_local(async move {
             if let Ok(next) = api::get_profile().await {
                 if is_locale(&next.ui_language) {
@@ -603,40 +374,32 @@ pub fn App() -> impl IntoView {
         menu.set(None);
     };
     let back_to_chats = move || {
-        match active_ref.get_value() {
+        match active_id.get_untracked() {
             Some(id) => navigate(&route::chat_path(&id)),
             None => navigate(NEW_CHAT_PATH),
         }
         drawer.set(false);
     };
-    let open_chat = move |id: String| {
-        navigate(&route::chat_path(&id));
+    let open_item = move |item: ChatSummary| {
+        match (item.kind == "chat", item.chat_id) {
+            (true, Some(id)) => navigate(&route::chat_path(&id)),
+            _ => navigate(&route::object_path(&item.id)),
+        }
         drawer.set(false);
     };
     let new_chat = move || {
         navigate(NEW_CHAT_PATH);
-        draft.set(String::new());
-        persona_choice.set(None);
-        drafts.update(|list| {
-            for item in list.drain(..) {
-                let _ = web_sys::Url::revoke_object_url(&item.url);
-            }
-        });
         error.set(None);
         drawer.set(false);
-        js::request_animation_frame(move || {
-            if let Some(textarea) = textarea_ref.get() {
-                let _ = textarea.focus();
-            }
-        });
     };
 
-    let patch_chat = move |chat: ChatSummary, changes: api::ChatChangesOwned| {
+    let patch_item = move |item: ChatSummary, changes: api::ItemChangesOwned| {
         leptos::task::spawn_local(async move {
-            match api::update_chat(&chat.id, &changes).await {
-                Ok(updated) => chats.update(|list| {
-                    if let Some(item) = list.iter_mut().find(|item| item.id == updated.id) {
-                        *item = updated;
+            match api::update_item(&item.id, &changes).await {
+                Ok(updated) => items.update(|list| {
+                    if let Some(current) = list.iter_mut().find(|current| current.id == updated.id)
+                    {
+                        *current = updated;
                     }
                 }),
                 Err(cause) => error.set(Some(cause)),
@@ -644,62 +407,63 @@ pub fn App() -> impl IntoView {
         });
     };
 
-    let toggle_pin = move |chat: ChatSummary| {
+    let toggle_pin = move |item: ChatSummary| {
         menu.set(None);
-        let changes = api::ChatChangesOwned {
-            pinned: Some(!chat.pinned),
+        let changes = api::ItemChangesOwned {
+            pinned: Some(!item.pinned),
             ..Default::default()
         };
-        patch_chat(chat, changes);
+        patch_item(item, changes);
     };
-    let move_to_folder = move |chat: ChatSummary, folder: ChatFolder| {
+    let move_to_folder = move |item: ChatSummary, folder: ChatFolder| {
         menu.set(None);
         collapsed_folders.update(|set| {
             set.remove(&folder.id);
         });
-        patch_chat(
-            chat,
-            api::ChatChangesOwned {
+        patch_item(
+            item,
+            api::ItemChangesOwned {
                 folder_id: Some(Some(folder.id.clone())),
                 ..Default::default()
             },
         );
     };
-    let remove_from_folder = move |chat: ChatSummary| {
+    let remove_from_folder = move |item: ChatSummary| {
         menu.set(None);
-        patch_chat(
-            chat,
-            api::ChatChangesOwned {
+        patch_item(
+            item,
+            api::ItemChangesOwned {
                 folder_id: Some(None),
                 ..Default::default()
             },
         );
     };
-    let rename_chat = move |chat: ChatSummary, title: String| {
+    let rename_item = move |item: ChatSummary, title: String| {
         menu.set(None);
         let title = title.trim().to_owned();
-        if title.is_empty() || title == chat.title {
+        if title.is_empty() || title == item.title {
             return;
         }
-        patch_chat(
-            chat,
-            api::ChatChangesOwned {
+        patch_item(
+            item,
+            api::ItemChangesOwned {
                 title: Some(title),
                 ..Default::default()
             },
         );
     };
-    let create_chat_folder = move |chat: ChatSummary, name: String| {
+    let create_item_folder = move |item: ChatSummary, name: String| {
         menu.set(None);
         let name = name.trim().to_owned();
         leptos::task::spawn_local(async move {
-            match api::create_folder(&name, Some(&chat.id)).await {
+            match api::create_folder(&name, Some(&item.id)).await {
                 Ok(folder) => {
                     folders.update(|list| list.push(folder.clone()));
-                    chats.update(|list| {
-                        if let Some(item) = list.iter_mut().find(|item| item.id == chat.id) {
-                            item.folder_id = Some(folder.id.clone());
-                            item.pinned = false;
+                    items.update(|list| {
+                        if let Some(current) = list.iter_mut().find(|current| current.id == item.id)
+                        {
+                            current.folder_id = Some(folder.id.clone());
+                            current.pinned = false;
                         }
                     });
                     collapsed_folders.update(|set| {
@@ -718,21 +482,21 @@ pub fn App() -> impl IntoView {
         });
     };
 
-    let start_chat_drag = move |event: web_sys::DragEvent, chat: ChatSummary| {
+    let start_item_drag = move |event: web_sys::DragEvent, item: ChatSummary| {
         if let Some(transfer) = event.data_transfer() {
             transfer.set_effect_allowed("move");
-            let _ = transfer.set_data("text/plain", &chat.id);
+            let _ = transfer.set_data("text/plain", &item.id);
         }
-        dragged_chat_id.set(Some(chat.id));
+        dragged_item_id.set(Some(item.id));
     };
-    let end_chat_drag = move || {
-        dragged_chat_id.set(None);
+    let end_item_drag = move || {
+        dragged_item_id.set(None);
         drop_target.set(None);
     };
-    let allow_chat_drop = move |event: web_sys::DragEvent, target: String| {
+    let allow_item_drop = move |event: web_sys::DragEvent, target: String| {
         let allowed = match event.data_transfer() {
             Some(transfer) => {
-                dragged_chat_id.get().is_some() || js::types_include(&transfer, "text/plain")
+                dragged_item_id.get().is_some() || js::types_include(&transfer, "text/plain")
             }
             None => false,
         };
@@ -745,31 +509,31 @@ pub fn App() -> impl IntoView {
         }
         drop_target.set(Some(target));
     };
-    let leave_chat_drop = move |target: String| {
+    let leave_item_drop = move |target: String| {
         if drop_target.get().as_deref() == Some(target.as_str()) {
             drop_target.set(None);
         }
     };
-    let drop_chat = move |event: web_sys::DragEvent, target: String| {
+    let drop_item = move |event: web_sys::DragEvent, target: String| {
         event.prevent_default();
         let id = event
             .data_transfer()
             .and_then(|transfer| transfer.get_data("text/plain").ok())
             .filter(|id| !id.is_empty())
-            .or_else(|| dragged_chat_id.get());
-        dragged_chat_id.set(None);
+            .or_else(|| dragged_item_id.get());
+        dragged_item_id.set(None);
         drop_target.set(None);
         let Some(id) = id else {
             return;
         };
-        let Some(chat) = chats.get().into_iter().find(|chat| chat.id == id) else {
+        let Some(item) = items.get().into_iter().find(|item| item.id == id) else {
             return;
         };
         if target == "pinned" {
-            if !chat.pinned {
-                patch_chat(
-                    chat,
-                    api::ChatChangesOwned {
+            if !item.pinned {
+                patch_item(
+                    item,
+                    api::ItemChangesOwned {
                         pinned: Some(true),
                         ..Default::default()
                     },
@@ -778,10 +542,10 @@ pub fn App() -> impl IntoView {
             return;
         }
         if target == "recent" {
-            if chat.pinned || chat.folder_id.is_some() {
-                patch_chat(
-                    chat,
-                    api::ChatChangesOwned {
+            if item.pinned || item.folder_id.is_some() {
+                patch_item(
+                    item,
+                    api::ItemChangesOwned {
                         pinned: Some(false),
                         folder_id: Some(None),
                         ..Default::default()
@@ -791,77 +555,15 @@ pub fn App() -> impl IntoView {
             return;
         }
         if let Some(folder) = folders.get().into_iter().find(|folder| folder.id == target) {
-            if chat.folder_id.as_ref() != Some(&folder.id) || chat.pinned {
-                move_to_folder(chat, folder);
+            if item.folder_id.as_ref() != Some(&folder.id) || item.pinned {
+                move_to_folder(item, folder);
             }
         }
     };
 
-    let add_files = move |files: Vec<web_sys::File>| {
-        if files.is_empty() {
-            return;
-        }
-        drafts.update(|list| {
-            for file in files {
-                let url = web_sys::Url::create_object_url_with_blob(&file).unwrap_or_default();
-                list.push(DraftAttachment { file, url });
-            }
-        });
-    };
-    let remove_draft = move |index: usize| {
-        drafts.update(|list| {
-            if index < list.len() {
-                let item = list.remove(index);
-                let _ = web_sys::Url::revoke_object_url(&item.url);
-            }
-        });
-    };
-
-    let handle_drag_over = move |event: web_sys::DragEvent| {
-        if let Some(transfer) = event.data_transfer() {
-            if js::types_include(&transfer, "Files") {
-                event.prevent_default();
-                dragging.set(true);
-            }
-        }
-    };
-    let handle_drag_leave = move |event: web_sys::DragEvent| {
-        if js::related_target_inside(&event) {
-            return;
-        }
-        dragging.set(false);
-    };
-    let handle_drop = move |event: web_sys::DragEvent| {
-        let Some(transfer) = event.data_transfer() else {
-            return;
-        };
-        if !js::types_include(&transfer, "Files") {
-            return;
-        }
-        event.prevent_default();
-        dragging.set(false);
-        if let Some(files) = transfer.files() {
-            add_files(js::file_list_to_vec(&files));
-        }
-    };
-
-    let open_image = move |attachment: ChatAttachment| {
-        let images: Vec<ChatAttachment> = messages
-            .get()
-            .into_iter()
-            .flat_map(|message| message.attachments)
-            .filter(|item| item.kind == "image")
-            .collect();
-        let index = images
-            .iter()
-            .position(|item| item.id == attachment.id)
-            .unwrap_or(0);
-        lightbox.set(Some((images, index)));
-    };
-
-    let open_menu = move |chat: ChatSummary, event: web_sys::MouseEvent| {
+    let open_menu = move |item: ChatSummary, event: web_sys::MouseEvent| {
         event.stop_propagation();
-        if menu.get().map(|state| state.chat_id) == Some(chat.id.clone()) {
+        if menu.get().map(|state| state.item_id) == Some(item.id.clone()) {
             menu.set(None);
             return;
         }
@@ -889,224 +591,44 @@ pub fn App() -> impl IntoView {
             }
             None => (8.0, 0.0, 0.0),
         };
-        menu.set(Some(ChatMenuState {
-            chat_id: chat.id,
+        menu.set(Some(ItemMenuState {
+            item_id: item.id,
             right,
             top,
             bottom,
         }));
     };
 
-    let select_persona = move |id: String| {
-        if let Some(chat) = active_id.get_untracked() {
-            let bind_id = id.clone();
-            leptos::task::spawn_local(async move {
-                if let Err(cause) = api::bind_persona(&chat, &bind_id).await {
-                    error.set(Some(cause));
-                }
-            });
-            persona_picker.update(|data| {
-                if let Some(data) = data {
-                    data.active = data.choices.iter().find(|choice| choice.id == id).cloned();
-                }
-            });
+    let row = move |item: ChatSummary| -> AnyView {
+        let id = item.id.clone();
+        let chat_id = item.chat_id.clone();
+        let active = if item.kind == "chat" {
+            match (&chat_id, active_id.get()) {
+                (Some(chat_id), Some(open)) => chat_id == &open,
+                _ => false,
+            }
         } else {
-            persona_choice.set(Some(id));
-        }
-    };
-
-    let send = move |raw: Option<String>| {
-        let text = raw.unwrap_or_else(|| draft.get()).trim().to_owned();
-        let initial_drafts = drafts.get();
-        if (text.is_empty() && initial_drafts.is_empty()) || busy.get() {
-            return;
-        }
-        leptos::task::spawn_local(async move {
-            error.set(None);
-            let mut chat_id = active_id.get_untracked();
-            if chat_id.is_none() {
-                let source = if text.is_empty() {
-                    initial_drafts
-                        .first()
-                        .map(|draft| draft.file.name())
-                        .unwrap_or_else(|| tr("Attachment"))
-                } else {
-                    text.clone()
-                };
-                let title = api::make_title(&source);
-                let chosen = persona_choice.get_untracked().or_else(|| {
-                    persona_picker
-                        .get_untracked()
-                        .and_then(|data| data.active.map(|persona| persona.id))
-                });
-                match api::create_chat(&title).await {
-                    Ok(chat) => {
-                        if let Some(persona) = chosen {
-                            let _ = api::bind_persona(&chat.id, &persona).await;
-                            let active = persona_picker.with_untracked(|data| {
-                                data.as_ref().and_then(|data| {
-                                    data.choices
-                                        .iter()
-                                        .find(|choice| choice.id == persona)
-                                        .cloned()
-                                })
-                            });
-                            persona_picker.update(|data| {
-                                if let Some(data) = data {
-                                    data.active = active;
-                                }
-                            });
-                        }
-                        active_ref.set_value(Some(chat.id.clone()));
-                        chat_id = Some(chat.id.clone());
-                        chats.update(|list| list.insert(0, chat.clone()));
-                        messages.set(Vec::new());
-                        navigate(&route::chat_path(&chat.id));
-                    }
-                    Err(cause) => {
-                        error.set(Some(cause));
-                        return;
-                    }
-                }
-            }
-            let Some(id) = chat_id else {
-                return;
-            };
-
-            let mut uploaded: Vec<ChatAttachment> = Vec::new();
-            if !initial_drafts.is_empty() {
-                uploading.set(true);
-                let files: Vec<web_sys::File> = initial_drafts
-                    .iter()
-                    .map(|draft| draft.file.clone())
-                    .collect();
-                let result = api::upload_attachments(&id, &files).await;
-                uploading.set(false);
-                match result {
-                    Ok(list) => uploaded = list,
-                    Err(cause) => {
-                        error.set(Some(cause));
-                        return;
-                    }
-                }
-            }
-
-            for item in &initial_drafts {
-                let _ = web_sys::Url::revoke_object_url(&item.url);
-            }
-            drafts.set(Vec::new());
-            draft.set(String::new());
-            messages.update(|list| {
-                list.push(ChatMessage {
-                    role: "user".to_owned(),
-                    text: text.clone(),
-                    ts: js::now_millis(),
-                    thinking: None,
-                    thinking_seconds: None,
-                    tools: Vec::new(),
-                    attachments: uploaded.clone(),
-                    error: None,
-                })
-            });
-            chats.update(|list| {
-                if let Some(item) = list.iter_mut().find(|item| item.id == id) {
-                    item.working = true;
-                    item.unread = false;
-                }
-            });
-            pending_chat_id.set(Some(id.clone()));
-            js::request_animation_frame(move || {
-                if let Some(textarea) = textarea_ref.get() {
-                    let _ = textarea.focus();
-                }
-            });
-
-            let mut finished = false;
-            let mut failure: Option<String> = None;
-            let attachment_ids: Vec<String> = uploaded.iter().map(|item| item.id.clone()).collect();
-            {
-                let stream_id = id.clone();
-                let result = api::stream_message(&id, &text, &attachment_ids, move |event| {
-                    if active_ref.get_value().as_deref() != Some(stream_id.as_str()) {
-                        return;
-                    }
-                    messages.update(|list| apply_stream_event(list, event));
-                })
-                .await;
-                match result {
-                    Ok(reason) => {
-                        finished = true;
-                        failure = reason;
-                    }
-                    Err(cause) => error.set(Some(cause)),
-                }
-            }
-            pending_chat_id.update(|pending| {
-                if pending.as_deref() == Some(id.as_str()) {
-                    *pending = None;
-                }
-            });
-            chats.update(|list| {
-                if let Some(item) = list.iter_mut().find(|item| item.id == id) {
-                    item.working = false;
-                }
-            });
-
-            if finished {
-                if active_ref.get_value().as_deref() == Some(id.as_str()) {
-                    chats.update(|list| {
-                        if let Some(item) = list.iter_mut().find(|item| item.id == id) {
-                            item.unread = false;
-                        }
-                    });
-                    let _ = api::mark_chat_read(&id).await;
-                }
-                if let Ok(list) = api::list_chats().await {
-                    chats.set(list);
-                }
-                if active_ref.get_value().as_deref() == Some(id.as_str()) {
-                    if let Ok(chat) = api::get_chat(&id).await {
-                        if active_ref.get_value().as_deref() == Some(id.as_str()) {
-                            // A turn that died before its history was saved has no message to show it.
-                            let shown = chat.messages.iter().any(|message| message.error.is_some());
-                            messages.set(chat.messages);
-                            if let Some(reason) = failure.take() {
-                                if !shown {
-                                    error.set(Some(reason));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        });
-    };
-
-    let row = move |chat: ChatSummary| -> AnyView {
-        let id = chat.id.clone();
-        let active = active_id.get() == Some(id.clone());
-        let menu_open = menu.get().map(|state| state.chat_id == id).unwrap_or(false);
-        let is_dragging = dragged_chat_id.get().as_deref() == Some(id.as_str());
-        let for_open = id.clone();
-        let for_menu = chat.clone();
-        let for_drag = chat.clone();
+            object_id.get().as_deref() == Some(id.as_str())
+        };
+        let menu_open = menu.get().map(|state| state.item_id == id).unwrap_or(false);
+        let is_dragging = dragged_item_id.get().as_deref() == Some(id.as_str());
+        let for_open = item.clone();
+        let for_menu = item.clone();
+        let for_drag = item.clone();
         view! {
             <ChatRow
-                chat=chat
+                chat=item
                 active=active
                 menu_open=menu_open
                 dragging=is_dragging
-                on_open=Callback::new(move |_| open_chat(for_open.clone()))
+                on_open=Callback::new(move |_| open_item(for_open.clone()))
                 on_menu=Callback::new(move |event| open_menu(for_menu.clone(), event))
-                on_drag_start=Callback::new(move |event| start_chat_drag(event, for_drag.clone()))
-                on_drag_end=Callback::new(move |_| end_chat_drag())
+                on_drag_start=Callback::new(move |event| start_item_drag(event, for_drag.clone()))
+                on_drag_end=Callback::new(move |_| end_item_drag())
             />
         }
         .into_any()
     };
-
-    let send_hero = send;
-    let send_footer = send;
 
     let account_avatar = move || match profile.get() {
         Some(profile) => match profile.avatar_url {
@@ -1396,14 +918,15 @@ pub fn App() -> impl IntoView {
                                     class="chat-nav"
                                     id="chatNav"
                                     aria-label=move || tr("Chat history")
-                                    hidden=move || !is_chat.get()
+                                    hidden=move || !(is_chat.get() || is_object.get())
                                 >
                                     {move || {
                                         let _ = menu.get();
-                                        let _ = dragged_chat_id.get();
+                                        let _ = dragged_item_id.get();
                                         let _ = active_id.get();
-                                        let show_pinned = !pinned_chats.get().is_empty()
-                                            || dragged_chat_id.get().is_some();
+                                        let _ = object_id.get();
+                                        let show_pinned = !pinned_items.get().is_empty()
+                                            || dragged_item_id.get().is_some();
                                         show_pinned
                                             .then(|| {
                                                 let active = drop_target.get().as_deref() == Some("pinned");
@@ -1411,15 +934,15 @@ pub fn App() -> impl IntoView {
                                                     <section
                                                         class=if active { "chat-section drop-active" } else { "chat-section" }
                                                         on:dragover=move |event: web_sys::DragEvent| {
-                                                            allow_chat_drop(event, "pinned".to_owned())
+                                                            allow_item_drop(event, "pinned".to_owned())
                                                         }
                                                         on:dragleave=move |event: web_sys::DragEvent| {
                                                             if !js::related_target_inside(&event) {
-                                                                leave_chat_drop("pinned".to_owned())
+                                                                leave_item_drop("pinned".to_owned())
                                                             }
                                                         }
                                                         on:drop=move |event: web_sys::DragEvent| {
-                                                            drop_chat(event, "pinned".to_owned())
+                                                            drop_item(event, "pinned".to_owned())
                                                         }
                                                     >
                                                         <SectionHeader
@@ -1432,7 +955,7 @@ pub fn App() -> impl IntoView {
                                                         />
                                                         {(!pinned_collapsed.get())
                                                             .then(|| {
-                                                                pinned_chats
+                                                                pinned_items
                                                                     .get()
                                                                     .into_iter()
                                                                     .map(row)
@@ -1444,19 +967,20 @@ pub fn App() -> impl IntoView {
                                     }}
                                     {move || {
                                         let _ = menu.get();
-                                        let _ = dragged_chat_id.get();
+                                        let _ = dragged_item_id.get();
                                         let _ = active_id.get();
+                                        let _ = object_id.get();
                                         let _ = collapsed_folders.get();
                                         sorted_folders
                                             .get()
                                             .into_iter()
                                             .map(|folder| {
-                                                let folder_chats: Vec<ChatSummary> = chats
+                                                let folder_items: Vec<ChatSummary> = items
                                                     .get()
                                                     .into_iter()
-                                                    .filter(|chat| {
-                                                        !chat.pinned
-                                                            && chat.folder_id.as_ref() == Some(&folder.id)
+                                                    .filter(|item| {
+                                                        !item.pinned
+                                                            && item.folder_id.as_ref() == Some(&folder.id)
                                                     })
                                                     .collect();
                                                 let is_collapsed = collapsed_folders.get().contains(&folder.id);
@@ -1469,15 +993,15 @@ pub fn App() -> impl IntoView {
                                                     <section
                                                         class=if active { "chat-section drop-active" } else { "chat-section" }
                                                         on:dragover=move |event: web_sys::DragEvent| {
-                                                            allow_chat_drop(event, folder_for_drag.clone())
+                                                            allow_item_drop(event, folder_for_drag.clone())
                                                         }
                                                         on:dragleave=move |event: web_sys::DragEvent| {
                                                             if !js::related_target_inside(&event) {
-                                                                leave_chat_drop(folder_for_leave.clone())
+                                                                leave_item_drop(folder_for_leave.clone())
                                                             }
                                                         }
                                                         on:drop=move |event: web_sys::DragEvent| {
-                                                            drop_chat(event, folder_for_drop.clone())
+                                                            drop_item(event, folder_for_drop.clone())
                                                         }
                                                     >
                                                         <SectionHeader
@@ -1490,7 +1014,7 @@ pub fn App() -> impl IntoView {
                                                         />
                                                         {(!is_collapsed)
                                                             .then(|| {
-                                                                if folder_chats.is_empty() {
+                                                                if folder_items.is_empty() {
                                                                     view! {
                                                                         <div class="folder-empty">
                                                                             {move || tr("The folder is empty")}
@@ -1498,7 +1022,7 @@ pub fn App() -> impl IntoView {
                                                                     }
                                                                         .into_any()
                                                                 } else {
-                                                                    folder_chats
+                                                                    folder_items
                                                                         .into_iter()
                                                                         .map(row)
                                                                         .collect_view()
@@ -1512,10 +1036,11 @@ pub fn App() -> impl IntoView {
                                     }}
                                     {move || {
                                         let _ = menu.get();
-                                        let _ = dragged_chat_id.get();
+                                        let _ = dragged_item_id.get();
                                         let _ = active_id.get();
-                                        let show_recent = !recent_chats.get().is_empty()
-                                            || dragged_chat_id.get().is_some();
+                                        let _ = object_id.get();
+                                        let show_recent = !recent_items.get().is_empty()
+                                            || dragged_item_id.get().is_some();
                                         show_recent
                                             .then(|| {
                                                 let active = drop_target.get().as_deref() == Some("recent");
@@ -1523,15 +1048,15 @@ pub fn App() -> impl IntoView {
                                                     <section
                                                         class=if active { "chat-section drop-active" } else { "chat-section" }
                                                         on:dragover=move |event: web_sys::DragEvent| {
-                                                            allow_chat_drop(event, "recent".to_owned())
+                                                            allow_item_drop(event, "recent".to_owned())
                                                         }
                                                         on:dragleave=move |event: web_sys::DragEvent| {
                                                             if !js::related_target_inside(&event) {
-                                                                leave_chat_drop("recent".to_owned())
+                                                                leave_item_drop("recent".to_owned())
                                                             }
                                                         }
                                                         on:drop=move |event: web_sys::DragEvent| {
-                                                            drop_chat(event, "recent".to_owned())
+                                                            drop_item(event, "recent".to_owned())
                                                         }
                                                     >
                                                         <div
@@ -1543,7 +1068,7 @@ pub fn App() -> impl IntoView {
                                                         >
                                                             {move || tr("Recent")}
                                                         </div>
-                                                        {recent_chats
+                                                        {recent_items
                                                             .get()
                                                             .into_iter()
                                                             .map(row)
@@ -1741,6 +1266,16 @@ pub fn App() -> impl IntoView {
                                         })
                                 }}
 
+                                {move || {
+                                    is_object
+                                        .get()
+                                        .then(|| {
+                                            view! {
+                                                <ObjectView item_id=Signal::derive(move || object_id.get())/>
+                                            }
+                                        })
+                                }}
+
                                 <div
                                     class="admin"
                                     id="settingsView"
@@ -1767,168 +1302,15 @@ pub fn App() -> impl IntoView {
                                     id="workspace"
                                     hidden=move || !is_chat.get()
                                 >
-                                    <div
-                                        class="chat-col"
-                                        id="chatCol"
-                                        on:dragover=move |event: web_sys::DragEvent| handle_drag_over(event)
-                                        on:dragleave=move |event: web_sys::DragEvent| handle_drag_leave(event)
-                                        on:drop=move |event: web_sys::DragEvent| handle_drop(event)
-                                    >
-                                        {move || {
-                                            dragging
-                                                .get()
-                                                .then(|| {
-                                                    view! {
-                                                        <div class="drop-overlay" id="dropOverlay">
-                                                            <div class="drop-overlay-inner">
-                                                                <AttachIcon />
-                                                                <span>{move || tr("Drop files to attach them")}</span>
-                                                            </div>
-                                                        </div>
-                                                    }
-                                                })
-                                        }}
-                                        <section
-                                            class="thread"
-                                            id="thread"
-                                            aria-label=move || tr("Conversation")
-                                            node_ref=thread_ref
-                                        >
-                                            <div class="thread-inner">
-                                                {move || {
-                                                    if welcome.get() {
-                                                        view! {
-                                                            <div class="welcome" id="welcome">
-                                                                <div class="welcome-mark">
-                                                                    <IcarusMark />
-                                                                </div>
-                                                                <h2>{move || tr("How can I help today?")}</h2>
-                                                                <div class="hero-composer" id="heroComposer">
-                                                                    <Composer
-                                                                        value=Signal::derive(move || draft.get())
-                                                                        disabled=Signal::derive(move || busy.get())
-                                                                        attachments=Signal::derive(move || drafts.get())
-                                                                        textarea_ref=textarea_ref
-                                                                        on_change=Callback::new(move |value| draft.set(value))
-                                                                        on_files=Callback::new(add_files)
-                                                                        on_remove_attachment=Callback::new(remove_draft)
-                                                                        on_send=Callback::new(move |_| (send_hero)(None))
-                                                                        hero=true
-                                                                    />
-                                                                </div>
-                                                                <div class="suggestions" id="suggestions">
-                                                                    {suggestions()
-                                                                        .into_iter()
-                                                                        .enumerate()
-                                                                        .map(|(index, (title, sub))| {
-                                                                            let send = send_hero;
-                                                                            view! {
-                                                                                <button
-                                                                                    class="suggestion"
-                                                                                    type="button"
-                                                                                    on:click=move |_| {
-                                                                                        send(Some(title()));
-                                                                                    }
-                                                                                >
-                                                                                    <span class="sug-num">
-                                                                                        {format!("{:02}", index + 1)}
-                                                                                    </span>
-                                                                                    <span class="sug-title">{move || title()}</span>
-                                                                                    <span class="sug-sub">{move || sub()}</span>
-                                                                                </button>
-                                                                            }
-                                                                        })
-                                                                        .collect_view()}
-                                                                </div>
-                                                                <PersonaPicker
-                                                                    choices=Signal::derive(move || {
-                                                                        persona_choices.get()
-                                                                    })
-                                                                    active=Signal::derive(move || {
-                                                                        active_persona
-                                                                            .get()
-                                                                            .map(|persona| persona.id)
-                                                                    })
-                                                                    on_select=Callback::new(move |id| {
-                                                                        select_persona(id)
-                                                                    })
-                                                                />
-                                                            </div>
-                                                        }
-                                                            .into_any()
-                                                    } else {
-                                                        view! {
-                                                            <div class="messages" id="messages">
-                                                                <For
-                                                                    each=move || 0..messages.get().len()
-                                                                    key=|index| *index
-                                                                    let:index
-                                                                >
-                                                                    <MessageView
-                                                                        index=index
-                                                                        messages=messages
-                                                                        assistant_name=assistant_name
-                                                                        on_image_click=Callback::new(move |attachment: ChatAttachment| {
-                                                                            open_image(attachment)
-                                                                        })
-                                                                    />
-                                                                </For>
-                                                                <McpAuthCard chat=Signal::derive(move || {
-                                                                    active_id.get().unwrap_or_default()
-                                                                }) />
-                                                            </div>
-                                                            {move || {
-                                                                typing
-                                                                    .get()
-                                                                    .then(|| {
-                                                                        view! { <Typing assistant_name=assistant_name /> }
-                                                                    })
-                                                            }}
-                                                        }
-                                                            .into_any()
-                                                    }
-                                                }}
-                                                // A failure is a message too: it stands in the feed, not under the composer.
-                                                {move || {
-                                                    error
-                                                        .get()
-                                                        .map(|message| {
-                                                            view! {
-                                                                <article class="msg assistant thread-error">
-                                                                    <div class="msg-head">
-                                                                        <span class="msg-avatar" aria-hidden="true">
-                                                                            <IcarusMark />
-                                                                        </span>
-                                                                        <span class="msg-name">
-                                                                            {move || assistant_name.get()}
-                                                                        </span>
-                                                                    </div>
-                                                                    <div class="msg-error" role="alert">{message}</div>
-                                                                </article>
-                                                            }
-                                                        })
-                                                }}
-                                            </div>
-                                        </section>
-
-                                        {move || {
-                                            (!welcome.get())
-                                                .then(|| {
-                                                    view! {
-                                                        <Composer
-                                                            value=Signal::derive(move || draft.get())
-                                                            disabled=Signal::derive(move || busy.get())
-                                                            attachments=Signal::derive(move || drafts.get())
-                                                            textarea_ref=textarea_ref
-                                                            on_change=Callback::new(move |value| draft.set(value))
-                                                            on_files=Callback::new(add_files)
-                                                            on_remove_attachment=Callback::new(remove_draft)
-                                                            on_send=Callback::new(move |_| (send_footer)(None))
-                                                        />
-                                                    }
-                                                })
-                                        }}
-                                    </div>
+                                    <Conversation
+                                        chat_id=Signal::derive(move || active_id.get())
+                                        on_changed=Callback::new(move |_| {
+                                            items_version.update(|value| *value += 1)
+                                        })
+                                        on_created=Callback::new(move |id: String| {
+                                            navigate(&route::chat_path(&id))
+                                        })
+                                    />
                                 </div>
                             </main>
                         </div>
@@ -1940,62 +1322,37 @@ pub fn App() -> impl IntoView {
         {move || {
             menu.get()
                 .and_then(|state| {
-                    chats
+                    items
                         .get()
                         .into_iter()
-                        .find(|chat| chat.id == state.chat_id)
-                        .map(|chat| (state, chat))
+                        .find(|item| item.id == state.item_id)
+                        .map(|item| (state, item))
                 })
-                .map(|(state, chat)| {
-                    let chat_for_pin = chat.clone();
-                    let chat_for_rename = chat.clone();
-                    let chat_for_move = chat.clone();
-                    let chat_for_create = chat.clone();
-                    let chat_for_remove = chat.clone();
+                .map(|(state, item)| {
+                    let item_for_pin = item.clone();
+                    let item_for_rename = item.clone();
+                    let item_for_move = item.clone();
+                    let item_for_create = item.clone();
+                    let item_for_remove = item.clone();
                     view! {
                         <div class="chat-menu-scrim" on:click=move |_| menu.set(None)></div>
                         <ChatMenu
-                            chat=chat
+                            chat=item
                             folders=sorted_folders.get()
                             right=state.right
                             top=state.top
                             bottom=state.bottom
                             above=state.bottom < state.top
-                            on_pin=Callback::new(move |_| toggle_pin(chat_for_pin.clone()))
-                            on_rename=Callback::new(move |title| rename_chat(chat_for_rename.clone(), title))
-                            on_move=Callback::new(move |folder| move_to_folder(chat_for_move.clone(), folder))
+                            on_pin=Callback::new(move |_| toggle_pin(item_for_pin.clone()))
+                            on_rename=Callback::new(move |title| rename_item(item_for_rename.clone(), title))
+                            on_move=Callback::new(move |folder| move_to_folder(item_for_move.clone(), folder))
                             on_create_folder=Callback::new(move |name| {
-                                create_chat_folder(chat_for_create.clone(), name)
+                                create_item_folder(item_for_create.clone(), name)
                             })
-                            on_remove_from_folder=Callback::new(move |_| remove_from_folder(chat_for_remove.clone()))
+                            on_remove_from_folder=Callback::new(move |_| remove_from_folder(item_for_remove.clone()))
                         />
                     }
                         .into_any()
-                })
-        }}
-        {move || {
-            lightbox
-                .get()
-                .map(|(images, index)| {
-                    let step_images = images.clone();
-                    view! {
-                        <Lightbox
-                            images=images
-                            index=index
-                            on_close=Callback::new(move |_| lightbox.set(None))
-                            on_step=Callback::new(move |step: isize| {
-                                let length = step_images.len() as isize;
-                                if length < 2 {
-                                    return;
-                                }
-                                lightbox.update(|state| {
-                                    if let Some((_, index)) = state {
-                                        *index = ((*index as isize + step + length) % length) as usize;
-                                    }
-                                });
-                            })
-                        />
-                    }
                 })
         }}
     }
