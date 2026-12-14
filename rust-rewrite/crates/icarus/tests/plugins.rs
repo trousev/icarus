@@ -2797,6 +2797,11 @@ async fn mock_mcp(oauth: bool) -> String {
     let url = format!("{base}/mcp");
     let app = Router::new()
         .route("/mcp", post(endpoint))
+        // 307 keeps the method and the body: a client that follows it reaches the working /mcp.
+        .route(
+            "/moved",
+            post(|| async { (StatusCode::TEMPORARY_REDIRECT, [("location", "/mcp")]) }),
+        )
         .route("/.well-known/oauth-protected-resource", get(resource))
         .route(
             "/.well-known/oauth-authorization-server",
@@ -3161,6 +3166,44 @@ async fn mcp_calls_a_tool_and_caches_what_the_server_announced(pool: sqlx::PgPoo
     // The announcement is kept: the details page and the next prompt read it without a call.
     let overview = mcp_overview(&fixture, "local").await;
     assert_eq!(mcp_server(&overview, "Echo")["tools"][0]["name"], "ping");
+}
+
+#[sqlx::test(migrations = false)]
+async fn mcp_does_not_follow_a_redirect(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("mcp").await;
+    // The address answers 307 to a working MCP server, so a client that follows the redirect
+    // would report the tool and no error at all.
+    let moved = mock_mcp(false).await.replace("/mcp", "/moved");
+    let response = create_mcp(
+        &fixture, "local", "Moved", "http", "none", &moved, "", "", "user", None,
+    )
+    .await;
+    let status = response.status();
+    let created = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+
+    let response = call_as(
+        fixture.state.clone(),
+        Some("local"),
+        "POST",
+        "/api/plugins/mcp/data/check",
+        Some(json!({"id": id, "auth": "none", "url": moved})),
+    )
+    .await;
+    let status = response.status();
+    let checked = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{checked}");
+    assert_eq!(checked["ok"], false, "{checked}");
+    assert!(
+        checked["error"].as_str().unwrap().contains("redirects"),
+        "{checked}"
+    );
+    assert!(
+        checked["tools"].as_array().is_none_or(Vec::is_empty),
+        "{checked}"
+    );
 }
 
 #[sqlx::test(migrations = false)]
