@@ -7,6 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+icarus-plugin-artifact = { path = "../plugins/artifact" }
 icarus-plugin-api = { path = "../icarus-plugin-api" }
 icarus-plugin-host = { path = "../icarus-plugin-host" }
 icarus-plugin-clock = { path = "../plugins/clock" }

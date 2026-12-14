@@ -2797,6 +2797,11 @@ async fn mock_mcp(oauth: bool) -> String {
     let url = format!("{base}/mcp");
     let app = Router::new()
         .route("/mcp", post(endpoint))
+        // 307 keeps the method and the body: a client that follows it reaches the working /mcp.
+        .route(
+            "/moved",
+            post(|| async { (StatusCode::TEMPORARY_REDIRECT, [("location", "/mcp")]) }),
+        )
         .route("/.well-known/oauth-protected-resource", get(resource))
         .route(
             "/.well-known/oauth-authorization-server",
@@ -3258,6 +3263,218 @@ async fn mcp_a_new_address_needs_the_token_again(pool: sqlx::PgPool) {
     let kept = body(response).await;
     assert_eq!(status, StatusCode::OK, "{kept}");
     assert_eq!(kept["tokenHint"], "5555", "{kept}");
+}
+
+#[sqlx::test(migrations = false)]
+async fn mcp_refuses_a_metadata_address_and_allows_a_home_one(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("mcp").await;
+    let metadata = "http://169.254.169.254/latest/meta-data/";
+
+    // Saving a metadata address is refused with a reason, not with "not a URL".
+    let response = create_mcp(
+        &fixture, "local", "Metadata", "http", "none", metadata, "", "", "user", None,
+    )
+    .await;
+    let status = response.status();
+    let refused = body(response).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert!(
+        refused["error"].as_str().unwrap().contains("link-local"),
+        "{refused}"
+    );
+
+    // So is a check of one, before anything goes out.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("local"),
+        "POST",
+        "/api/plugins/mcp/data/check",
+        Some(json!({"auth": "none", "url": metadata})),
+    )
+    .await;
+    let status = response.status();
+    let checked = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{checked}");
+    assert_eq!(checked["ok"], false, "{checked}");
+    assert!(
+        checked["error"].as_str().unwrap().contains("link-local"),
+        "{checked}"
+    );
+
+    // Plain HTTP on the LAN stays the point of the plugin: it is saved and it connects.
+    let url = mock_mcp(false).await;
+    let response = create_mcp(
+        &fixture, "local", "Home", "http", "none", &url, "", "", "user", None,
+    )
+    .await;
+    let status = response.status();
+    let created = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let response = call_as(
+        fixture.state.clone(),
+        Some("local"),
+        "POST",
+        "/api/plugins/mcp/data/check",
+        Some(json!({"id": created["id"], "auth": "none", "url": url})),
+    )
+    .await;
+    let status = response.status();
+    let checked = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{checked}");
+    assert_eq!(checked["ok"], true, "{checked}");
+}
+
+#[sqlx::test(migrations = false)]
+async fn mcp_does_not_follow_a_redirect(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("mcp").await;
+    // The address answers 307 to a working MCP server, so a client that follows the redirect
+    // would report the tool and no error at all.
+    let moved = mock_mcp(false).await.replace("/mcp", "/moved");
+    let response = create_mcp(
+        &fixture, "local", "Moved", "http", "none", &moved, "", "", "user", None,
+    )
+    .await;
+    let status = response.status();
+    let created = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+
+    let response = call_as(
+        fixture.state.clone(),
+        Some("local"),
+        "POST",
+        "/api/plugins/mcp/data/check",
+        Some(json!({"id": id, "auth": "none", "url": moved})),
+    )
+    .await;
+    let status = response.status();
+    let checked = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{checked}");
+    assert_eq!(checked["ok"], false, "{checked}");
+    assert!(
+        checked["error"].as_str().unwrap().contains("redirects"),
+        "{checked}"
+    );
+    assert!(
+        checked["tools"].as_array().is_none_or(Vec::is_empty),
+        "{checked}"
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn mcp_check_needs_the_right_to_edit_the_server(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("mcp").await;
+    let alice = user_with_role(&fixture, "alice", "user").await;
+    let bob = user_with_role(&fixture, "bob", "user").await;
+    user_with_role(&fixture, "carol", "user").await;
+    let team = repo::create_group(&fixture.db, "Team").await.unwrap();
+    repo::add_group_member(&fixture.db, team.id, alice)
+        .await
+        .unwrap();
+    repo::add_group_member(&fixture.db, team.id, bob)
+        .await
+        .unwrap();
+    let url = mock_mcp(false).await;
+    let response = create_mcp(
+        &fixture,
+        "alice",
+        "Private",
+        "http",
+        "bearer",
+        &url,
+        "",
+        "test-token",
+        "user",
+        None,
+    )
+    .await;
+    let status = response.status();
+    let created = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let private = created["id"].as_str().unwrap().to_owned();
+
+    // A check reads the stored token and writes the tool list, so it is an edit: Bob may not
+    // point Alice's server at his own host and read the key there. Refused before any request.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "POST",
+        "/api/plugins/mcp/data/check",
+        Some(json!({
+            "id": private,
+            "auth": "bearer",
+            "url": "https://bob.example/mcp",
+            "token": "",
+        })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::NOT_FOUND,
+        "{}",
+        body(response).await
+    );
+
+    // On a server Bob may edit the check still works, with the token the row already holds.
+    let response = create_mcp(
+        &fixture,
+        "alice",
+        "Team",
+        "http",
+        "bearer",
+        &url,
+        "",
+        "test-token",
+        "group",
+        Some(team.id),
+    )
+    .await;
+    let status = response.status();
+    let created = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let shared = created["id"].as_str().unwrap().to_owned();
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "POST",
+        "/api/plugins/mcp/data/check",
+        Some(json!({
+            "id": shared,
+            "auth": "bearer",
+            "url": url,
+            "token": "",
+        })),
+    )
+    .await;
+    let status = response.status();
+    let checked = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{checked}");
+    assert_eq!(checked["ok"], true, "{checked}");
+    assert_eq!(checked["tools"][0]["name"], "ping", "{checked}");
+
+    // Carol is not in the team, so the same check is somebody else's server to her.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("carol"),
+        "POST",
+        "/api/plugins/mcp/data/check",
+        Some(json!({
+            "id": shared,
+            "auth": "bearer",
+            "url": url,
+            "token": "",
+        })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::NOT_FOUND,
+        "{}",
+        body(response).await
+    );
 }
 
 #[sqlx::test(migrations = false)]

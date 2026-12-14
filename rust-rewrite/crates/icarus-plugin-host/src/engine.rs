@@ -13,8 +13,14 @@ use uuid::Uuid;
 
 #[async_trait]
 pub trait Engine: Send + Sync {
-    /// Chats, folders, people and groups as this caller may see them.
-    fn objects(&self, user: Option<&UserRef>, access: Access) -> Arc<dyn Objects>;
+    /// Chats, folders, people, groups and panel items as this caller may see them. The plugin
+    /// id is bound here so `create_item` can only mint kinds it owns.
+    fn objects(
+        &self,
+        plugin: &'static str,
+        user: Option<&UserRef>,
+        access: Access,
+    ) -> Arc<dyn Objects>;
 
     /// One name behind a plugin's vault door; every read is audited by the engine.
     async fn secret(

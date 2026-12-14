@@ -259,6 +259,56 @@ let groups = call.objects.groups().await?;                 // user level and abo
 too. A plugin acting for a person can do exactly what that person can do; an install-wide job has
 `user: None` and `Access::Admin`, and that path is explicit.
 
+### A chat outside the sidebar
+
+`create_chat(title, visible)` lets a plugin own a conversation. With `visible: false` the chat
+never appears in the left panel; the plugin keeps its `ChatRef.id` and renders it wherever it
+likes. The panel kit has the same conversation the main screen mounts:
+
+```rust
+use icarus_panel_kit::chat::Conversation;
+
+view! {
+    <Conversation
+        chat_id=Signal::derive(move || Some(chat_id.clone()))
+        on_changed=Callback::new(move |_| refresh.run(()))
+        side=true
+    />
+}
+```
+
+`side` only narrows the column; the feed, the composer, personas, streaming and attachments are
+one implementation. `on_changed` fires when a turn settles, so the host page can refetch what the
+chat edited.
+
+### An object in the sidebar
+
+An item that is not a chat is created with `create_item`:
+
+```rust
+let item = call.objects
+    .create_item("artifact.html", "Quarterly report", Some(ICON), Some(hidden_chat.id))
+    .await?;
+```
+
+`kind` must start with your plugin id. The panel stores it together with the icon and the host
+plugin; `rename_item` changes the title the sidebar shows. A panel crate renders the object
+through the `panel-plugins` set:
+
+```rust
+// crates/panel/plugins/src/lib.rs
+pub fn objects() -> Vec<ObjectPage> {
+    vec![ObjectPage {
+        plugin: "artifact",
+        kind: "artifact.html",
+        view: icarus_panel_plugin_artifact::object,
+    }]
+}
+```
+
+The page is opened at `/objects/{item}`. `ui` covers both pages and object views; the router
+serves the data the view reads, under `/api/plugins/<id>/data/…`.
+
 ## One-shot model calls
 
 Declare `Model` and ask for a **role**, never a provider, URL or key (D11):
@@ -537,6 +587,7 @@ labelled dataset in `evals/<id>/dataset.json` (10–20 conversations) and a gree
 - [ ] `min_access` on tools and pages, and `require_page` in the route.
 - [ ] New English strings translated in `locales/ru.json`; `./script/lint` is clean.
 - [ ] A test that switches the plugin on, calls it, and checks the effect.
+- [ ] A hidden chat or a panel object: `create_chat(.., false)` / `create_item`, plus a panel crate entry for the kind.
 - [ ] A labelled dataset in `evals/<id>/` and a green `./script/evals --plugin <id>`.
 
 ## Where to look
@@ -549,6 +600,7 @@ labelled dataset in `evals/<id>/dataset.json` (10–20 conversations) and a gree
 | `crates/plugins/websearch` | provider routing with priorities, vault keys, a schema, tools and a page |
 | `crates/plugins/memory` | schema + migrations, vector search, tools, a prompt section, a manager page with history, an API |
 | `crates/plugins/recall` | `requires`, another plugin's API |
+| `crates/plugins/artifact` | a panel object, a hidden chat, a published document, and a workspace working copy edited by pi's built-in `read`/`edit`/`write` |
 
 Read the code next to the design: `crates/icarus-plugin-api` is the whole contract, and
 `crates/icarus-plugin-host` is what happens to what you return.

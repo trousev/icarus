@@ -5,12 +5,16 @@
 //! `--embedded` mode, a fresh schema per case, the plugin's own migrations and the case's SQL.
 //! The engine itself is not here: only the tables a plugin may point a foreign key at.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
+};
 
 use anyhow::Context;
 use icarus_plugin_api::{
-    ChatRef, Db, FolderRef, GroupRef, MessageRef, Model, ModelRequest, Objects, Plugin, Result,
-    Role, UserRef, async_trait,
+    ChatRef, Db, FolderRef, GroupRef, ItemRef, MessageRef, Model, ModelRequest, Objects, Plugin,
+    Result, Role, UserRef, async_trait,
 };
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection,
@@ -117,6 +121,7 @@ impl Embedded {
                 ..State::default()
             })),
             model,
+            workspace: fresh_workspace(),
         })
     }
 
@@ -168,6 +173,18 @@ pub struct World {
     db: Db,
     state: Arc<Mutex<State>>,
     model: Option<Arc<dyn Model>>,
+    /// The owner's pi workspace: the artifact plugin keeps the document here for the model's
+    /// own file tools.
+    workspace: PathBuf,
+}
+
+/// A fresh workspace per case: `/workspace` in the container, this directory in the harness.
+fn fresh_workspace() -> PathBuf {
+    let path = std::env::temp_dir()
+        .join("icarus-eval-workspaces")
+        .join(Uuid::new_v4().to_string());
+    let _ = std::fs::create_dir_all(&path);
+    path
 }
 
 impl World {
@@ -179,6 +196,7 @@ impl World {
             db: Db::new(DatabaseConnectionType::Disconnected.into(), String::new()),
             state: Arc::new(Mutex::new(State::default())),
             model: None,
+            workspace: fresh_workspace(),
         }
     }
 
@@ -244,11 +262,17 @@ impl World {
         })
     }
 
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
     pub fn objects(&self) -> Arc<dyn Objects> {
         Arc::new(WorldObjects {
             user: self.user.clone(),
             groups: self.groups.clone(),
             state: Arc::clone(&self.state),
+            db: self.db.clone(),
+            created: Mutex::new(CreatedObjects::default()),
         })
     }
 
@@ -355,11 +379,20 @@ impl Model for ModelDoor {
     }
 }
 
+/// Chats and panel items a tool created during one call; the world's database keeps the rows.
+#[derive(Default)]
+struct CreatedObjects {
+    chats: Vec<ChatRef>,
+    items: HashMap<Uuid, ItemRef>,
+}
+
 /// The empty engine plus the people, chats and groups the world declares.
 struct WorldObjects {
     user: Option<UserRef>,
     groups: Vec<GroupRef>,
     state: Arc<Mutex<State>>,
+    db: Db,
+    created: Mutex<CreatedObjects>,
 }
 
 impl WorldObjects {
@@ -370,12 +403,115 @@ impl WorldObjects {
 
 #[async_trait]
 impl Objects for WorldObjects {
+    async fn create_chat(&self, title: Option<&str>, visible: bool) -> Result<ChatRef> {
+        let Some(user) = self.user.as_ref() else {
+            anyhow::bail!("the eval world has no person to create a chat for")
+        };
+        if self.db.schema().is_empty() {
+            anyhow::bail!("the eval world has no database to create a chat in");
+        }
+        let id = Uuid::new_v4();
+        // The artifact table has a foreign key into `public.chat`; the created chat must exist.
+        self.db
+            .conn()
+            .execute_unprepared(&format!("insert into public.chat (id) values ('{id}')"))
+            .await?;
+        let chat = ChatRef {
+            id,
+            owner_id: user.id,
+            title: title.map(str::to_owned),
+        };
+        let mut created = self
+            .created
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        created.chats.push(chat.clone());
+        if visible {
+            let item = ItemRef {
+                id: Uuid::new_v4(),
+                kind: "chat".to_owned(),
+                plugin: None,
+                chat_id: Some(id),
+                title: chat.title.clone(),
+                icon: None,
+                pinned: false,
+                folder_id: None,
+            };
+            created.items.insert(item.id, item);
+        }
+        Ok(chat)
+    }
+
+    async fn create_item(
+        &self,
+        kind: &str,
+        title: &str,
+        icon: Option<&str>,
+        chat: Option<Uuid>,
+    ) -> Result<ItemRef> {
+        let plugin = (kind != "chat").then(|| kind.split('.').next().unwrap_or(kind).to_owned());
+        let item = ItemRef {
+            id: Uuid::new_v4(),
+            kind: kind.to_owned(),
+            plugin,
+            chat_id: chat,
+            title: Some(title.to_owned()),
+            icon: icon.map(str::to_owned),
+            pinned: false,
+            folder_id: None,
+        };
+        self.created
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .items
+            .insert(item.id, item.clone());
+        Ok(item)
+    }
+
+    async fn item(&self, id: Uuid) -> Result<Option<ItemRef>> {
+        Ok(self
+            .created
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .items
+            .get(&id)
+            .cloned())
+    }
+
+    async fn delete_item(&self, id: Uuid) -> Result<()> {
+        self.created
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .items
+            .remove(&id);
+        Ok(())
+    }
+
     async fn chat(&self, id: Uuid) -> Result<Option<ChatRef>> {
-        Ok(self.state().chat.clone().filter(|chat| chat.id == id))
+        if let Some(chat) = self.state().chat.clone().filter(|chat| chat.id == id) {
+            return Ok(Some(chat));
+        }
+        Ok(self
+            .created
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .chats
+            .iter()
+            .find(|chat| chat.id == id)
+            .cloned())
     }
 
     async fn chats(&self, _limit: u32) -> Result<Vec<ChatRef>> {
-        Ok(self.state().chat.clone().into_iter().collect())
+        let mut chats: Vec<ChatRef> = self.state().chat.clone().into_iter().collect();
+        chats.extend(
+            self.created
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .chats
+                .iter()
+                .cloned(),
+        );
+        Ok(chats)
     }
 
     async fn history(&self, chat: Uuid) -> Result<Vec<MessageRef>> {
@@ -384,6 +520,17 @@ impl Objects for WorldObjects {
             Some(known) if known.id == chat => state.history.clone(),
             _ => Vec::new(),
         })
+    }
+
+    async fn rename_item(&self, id: Uuid, title: &str) -> Result<()> {
+        let mut created = self
+            .created
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(item) = created.items.get_mut(&id) {
+            item.title = Some(title.to_owned());
+        }
+        Ok(())
     }
 
     async fn rename_chat(&self, chat: Uuid, title: &str) -> Result<()> {

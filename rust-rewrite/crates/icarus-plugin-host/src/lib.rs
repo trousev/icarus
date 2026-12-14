@@ -347,15 +347,28 @@ impl Host {
                 plugin: manifest.id,
             }) as Arc<dyn Model>
         });
+        // A chat's workspace belongs to its owner; a plugin page works in the caller's own.
+        let workspace_owner = chat
+            .as_ref()
+            .map(|chat| chat.owner_id)
+            .or_else(|| user.as_ref().map(|user| user.id));
+        let workspace = workspace_owner.map(|owner| {
+            self.engine
+                .data_dir()
+                .join("users")
+                .join(owner.to_string())
+                .join("workspace")
+        });
         Ok(Call {
             plugin: manifest.id,
             user: user.clone(),
             access,
             chat,
             db: Db::new(self.db.clone(), manifest.schema()),
-            objects: self.engine.objects(user.as_ref(), access),
+            objects: self.engine.objects(manifest.id, user.as_ref(), access),
             settings: Arc::new(settings),
             files,
+            workspace,
             secrets,
             model,
         })

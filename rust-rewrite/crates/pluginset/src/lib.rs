@@ -9,6 +9,7 @@ use icarus_plugin_api::Plugin;
 /// binary at all.
 pub fn install() -> Vec<Box<dyn Plugin>> {
     vec![
+        Box::new(icarus_plugin_artifact::Artifact),
         Box::new(icarus_plugin_clock::Clock),
         Box::new(icarus_plugin_titles::Titles),
         Box::new(icarus_plugin_personas::Personas),

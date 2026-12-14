@@ -26,6 +26,17 @@ pub fn go(to: &str, replace: bool) {
     } else {
         let _ = history.push_state_with_url(&JsValue::NULL, "", Some(to));
     }
+    // A plugin page navigates with this too; the panel's router listens for `popstate`.
+    if let Ok(event) = web_sys::Event::new("popstate") {
+        let _ = window().dispatch_event(&event);
+    }
+}
+
+/// A plugin object changed the panel's items (a title, a new object): the sidebar refetches.
+pub fn announce_items_changed() {
+    if let Ok(event) = web_sys::CustomEvent::new("icarus:items-changed") {
+        let _ = window().dispatch_event(&event);
+    }
 }
 
 pub fn set_document_lang(lang: &str) {

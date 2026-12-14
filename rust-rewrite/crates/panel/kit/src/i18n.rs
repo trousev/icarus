@@ -16,13 +16,14 @@ thread_local! {
     static LOCALE: RefCell<Option<RwSignal<String>>> = const { RefCell::new(None) };
 }
 
-static CATALOG: std::sync::OnceLock<HashMap<String, serde_json::Value>> =
-    std::sync::OnceLock::new();
+static CATALOG: std::sync::RwLock<Option<HashMap<String, serde_json::Value>>> =
+    std::sync::RwLock::new(None);
 
 /// The one catalog, handed over by the panel (its `locales/ru.json`) before the first render.
+/// Loading it again replaces it, which is what a test wants and production never does.
 pub fn load(json: &str) {
     let catalog = serde_json::from_str(json).unwrap_or_default();
-    let _ = CATALOG.set(catalog);
+    *CATALOG.write().unwrap_or_else(|poison| poison.into_inner()) = Some(catalog);
 }
 
 /// Installs the language for this load; the app calls it once, before the first render.
@@ -83,14 +84,16 @@ pub fn trp(source: &str, params: &[(&str, &str)]) -> String {
 /// A plural message: `trn("{count} member", "{count} members", count)`.
 pub fn trn(one: &str, other: &str, count: usize) -> String {
     let language = current();
-    let template = catalog()
-        .get(one)
-        .and_then(|value| value.as_object())
-        .and_then(|forms| {
-            let key = plural_form(&language, count);
-            forms.get(key).and_then(|form| form.as_str())
+    let template = catalog_entry(one)
+        .and_then(|value| {
+            value.as_object().and_then(|forms| {
+                let key = plural_form(&language, count);
+                forms
+                    .get(key)
+                    .and_then(|form| form.as_str())
+                    .map(str::to_owned)
+            })
         })
-        .map(|form| form.to_owned())
         .unwrap_or_else(|| {
             if count == 1 {
                 one.to_owned()
@@ -105,14 +108,18 @@ fn translate(language: &str, source: &str) -> Option<String> {
     if language == "en" {
         return None;
     }
-    catalog()
-        .get(source)
-        .and_then(|value| value.as_str())
+    catalog_entry(source)?
+        .as_str()
         .map(|message| message.to_owned())
 }
 
-fn catalog() -> &'static HashMap<String, serde_json::Value> {
-    CATALOG.get_or_init(HashMap::new)
+fn catalog_entry(key: &str) -> Option<serde_json::Value> {
+    CATALOG
+        .read()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .as_ref()?
+        .get(key)
+        .cloned()
 }
 
 fn interpolate(template: &str, params: &[(&str, &str)]) -> String {

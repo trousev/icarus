@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::entity::{
     ai_provider, ai_provider_model, app_group, app_user, chat, chat_attachment, chat_folder,
-    chat_message, group_member, model_role, pi_instance, service_setting,
+    chat_message, group_member, model_role, panel_item, pi_instance, service_setting,
 };
 use crate::providers::CatalogModel;
 
@@ -385,38 +385,136 @@ pub async fn update_chat_title(
     chat.update(db).await
 }
 
-/// Pin or unpin a chat. This does not change the "Recent" order.
-pub async fn set_chat_pinned(
+/// The chat's row in the left panel, when it has one: a chat without an item is hidden.
+pub async fn panel_item_for_chat(
     db: &DatabaseConnection,
     chat_id: Uuid,
-    pinned: bool,
-) -> Result<chat::Model, DbErr> {
-    let mut chat: chat::ActiveModel = chat::Entity::find_by_id(chat_id)
+) -> Result<Option<panel_item::Model>, DbErr> {
+    panel_item::Entity::find()
+        .filter(panel_item::Column::ChatId.eq(chat_id))
         .one(db)
-        .await?
-        .ok_or_else(|| DbErr::RecordNotFound("chat".to_owned()))?
-        .into();
-    chat.pinned = Set(pinned);
-    chat.update(db).await
+        .await
 }
 
-/// Put a chat into a folder (or remove it from one). As in the mockup, moving a chat
-/// into a folder unpins it: pinned chats are shown in a separate section.
-pub async fn set_chat_folder(
+/// Make a chat visible in the panel. Its id doubles as the item id: a route or a tool that
+/// names a chat names the row the sidebar shows.
+pub async fn create_chat_item(
     db: &DatabaseConnection,
-    chat_id: Uuid,
-    folder_id: Option<Uuid>,
-) -> Result<chat::Model, DbErr> {
-    let mut chat: chat::ActiveModel = chat::Entity::find_by_id(chat_id)
+    chat: &chat::Model,
+) -> Result<panel_item::Model, DbErr> {
+    panel_item::ActiveModel {
+        id: Set(chat.id),
+        owner_id: Set(chat.owner_id),
+        kind: Set("chat".to_owned()),
+        chat_id: Set(Some(chat.id)),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+}
+
+/// Create an item the panel shows. A chat item points at its conversation; anything else
+/// belongs to a plugin and carries its own type, title and icon.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_panel_item(
+    db: &DatabaseConnection,
+    owner_id: Uuid,
+    id: Uuid,
+    kind: &str,
+    plugin: Option<&str>,
+    chat_id: Option<Uuid>,
+    title: Option<&str>,
+    icon: Option<&str>,
+) -> Result<panel_item::Model, DbErr> {
+    panel_item::ActiveModel {
+        id: Set(id),
+        owner_id: Set(owner_id),
+        kind: Set(kind.to_owned()),
+        plugin: Set(plugin.map(str::to_owned)),
+        chat_id: Set(chat_id),
+        title: Set(title.map(str::to_owned)),
+        icon: Set(icon.map(str::to_owned)),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+}
+
+/// Every item the owner sees in the panel, most recently touched first.
+pub async fn list_panel_items(
+    db: &DatabaseConnection,
+    owner_id: Uuid,
+) -> Result<Vec<panel_item::Model>, DbErr> {
+    panel_item::Entity::find()
+        .filter(panel_item::Column::OwnerId.eq(owner_id))
+        .order_by_desc(panel_item::Column::UpdatedAt)
+        .limit(200)
+        .all(db)
+        .await
+}
+
+pub async fn find_panel_item(
+    db: &DatabaseConnection,
+    id: Uuid,
+) -> Result<Option<panel_item::Model>, DbErr> {
+    panel_item::Entity::find_by_id(id).one(db).await
+}
+
+pub async fn delete_panel_item(db: &DatabaseConnection, id: Uuid) -> Result<(), DbErr> {
+    panel_item::Entity::delete_by_id(id).exec(db).await?;
+    Ok(())
+}
+
+/// Rename a non-chat item. A chat item takes its title from the chat.
+pub async fn update_panel_item_title(
+    db: &DatabaseConnection,
+    id: Uuid,
+    title: &str,
+) -> Result<panel_item::Model, DbErr> {
+    let mut item: panel_item::ActiveModel = panel_item::Entity::find_by_id(id)
         .one(db)
         .await?
-        .ok_or_else(|| DbErr::RecordNotFound("chat".to_owned()))?
+        .ok_or_else(|| DbErr::RecordNotFound("panel_item".to_owned()))?
         .into();
-    chat.folder_id = Set(folder_id);
+    item.title = Set(Some(title.to_owned()));
+    item.updated_at = Set(Utc::now());
+    item.update(db).await
+}
+
+/// Pin or unpin an item. This does not change the "Recent" order.
+pub async fn set_panel_item_pinned(
+    db: &DatabaseConnection,
+    id: Uuid,
+    pinned: bool,
+) -> Result<panel_item::Model, DbErr> {
+    let mut item: panel_item::ActiveModel = panel_item::Entity::find_by_id(id)
+        .one(db)
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("panel_item".to_owned()))?
+        .into();
+    item.pinned = Set(pinned);
+    item.updated_at = Set(Utc::now());
+    item.update(db).await
+}
+
+/// Put an item into a folder (or remove it from one). As in the mockup, moving an item
+/// into a folder unpins it: pinned items are shown in a separate section.
+pub async fn set_panel_item_folder(
+    db: &DatabaseConnection,
+    id: Uuid,
+    folder_id: Option<Uuid>,
+) -> Result<panel_item::Model, DbErr> {
+    let mut item: panel_item::ActiveModel = panel_item::Entity::find_by_id(id)
+        .one(db)
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("panel_item".to_owned()))?
+        .into();
+    item.folder_id = Set(folder_id);
     if folder_id.is_some() {
-        chat.pinned = Set(false);
+        item.pinned = Set(false);
     }
-    chat.update(db).await
+    item.updated_at = Set(Utc::now());
+    item.update(db).await
 }
 
 /// Replace the chat history snapshot: delete the old rows, insert the new ones in order,

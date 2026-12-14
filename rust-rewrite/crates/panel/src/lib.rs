@@ -1,18 +1,16 @@
 mod admin;
 mod api;
 mod app;
-mod chat;
 mod format;
 mod i18n;
-mod logo;
 mod maintenance;
-mod markdown;
-mod mcp_auth;
+mod object;
 mod plugins;
 mod providers;
 mod route;
 mod section_header;
 mod settings;
+mod shell;
 
 pub use icarus_panel_kit::{icons, js, parts};
 
