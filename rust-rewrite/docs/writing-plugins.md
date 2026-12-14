@@ -122,6 +122,7 @@ working. The check covers:
 | `pages()`, `router()` | `Ui` |
 | `jobs()` | `Jobs` |
 | `extensions()` | `PiExtension` |
+| `session_files()` | `Session` |
 | `settings()` | `Settings` |
 | `prompt()` sections | `Prompt(Soul)` / `Prompt(Context)` / `Prompt(Rules)`, per section |
 | `api()` | `PluginApi` |
@@ -384,6 +385,25 @@ fn extensions(&self) -> Vec<Extension> {
   `ICARUS_PLUGIN_CLOCK_FORMAT` per declared key (secrets excluded) and
   `ICARUS_PLUGIN_CLOCK_SETTINGS` as one JSON object. A change applies to the next session; there is
   no hot path.
+
+## Files for the harness
+
+Some harness features are configured by a file in the agent directory rather than by an extension.
+`session_files()` writes those files once per container, for the person the container is for:
+
+```rust
+async fn session_files(&self, call: &Call) -> Result<Vec<SessionFile>> {
+    Ok(vec![SessionFile {
+        path: "mcp.json",               // relative to the agent directory
+        content: serde_json::to_string(&servers)?,
+    }])
+}
+```
+
+The path may not leave the agent directory. The file is written after `session.json` and the
+extensions, before `docker run`; it is not rewritten during a live container. The one exception in
+the engine: pi starts with `--no-mcp` unless a plugin wrote `mcp.json`, so a harness feature that
+is off must not leave an empty file behind.
 
 ## A page (UI)
 

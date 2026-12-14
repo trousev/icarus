@@ -8,7 +8,7 @@ publish = false
 # The panel is its own workspace: it builds for wasm32 with a release profile tuned for it
 # (fat LTO, panic = abort), which the service workspace cannot override per package.
 [workspace]
-members = ["kit", "plugins", "plugins/personas", "plugins/websearch"]
+members = ["kit", "plugins", "plugins/personas", "plugins/websearch", "plugins/mcp"]
 
 [lib]
 crate-type = ["cdylib"]

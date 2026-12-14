@@ -1,0 +1,578 @@
+//! The MCP page's API: the list, the form, the switch, the check and the OAuth flow.
+//!
+//! Everything is checked here, not in the page: a hidden control is not a permission. The page
+//! only shows what `canEdit` says, and the server refuses the same calls independently.
+
+use std::sync::Arc;
+
+use axum::{
+    Extension, Json, Router,
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post, put},
+};
+use icarus_plugin_api::{Access, Call, GroupRef, RouteError, RouteHost};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{
+    auth::Auth,
+    client,
+    entity::server,
+    oauth,
+    servers::{self, ServerView, ServerWrite, ToolView},
+};
+
+/// The plugin's own state, next to the host the routes already get.
+pub struct Env {
+    pub auth: Auth,
+}
+
+fn bad(error: impl std::fmt::Display) -> RouteError {
+    RouteError::new(StatusCode::BAD_REQUEST, error.to_string())
+}
+
+async fn groups_of(call: &Call) -> Result<Vec<GroupRef>, RouteError> {
+    Ok(call.objects.groups().await?)
+}
+
+async fn row_for(call: &Call, id: Uuid) -> Result<(server::Model, Vec<GroupRef>), RouteError> {
+    let (rows, groups) = servers::visible_servers(call).await.map_err(|error| {
+        RouteError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
+    })?;
+    let row = rows
+        .into_iter()
+        .find(|row| row.id == id)
+        .ok_or_else(|| RouteError::not_found("there is no such MCP server"))?;
+    Ok((row, groups))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Overview {
+    servers: Vec<ServerView>,
+    groups: Vec<GroupChoice>,
+    admin: bool,
+}
+
+#[derive(Serialize)]
+struct GroupChoice {
+    id: Uuid,
+    name: String,
+}
+
+async fn overview(
+    State(host): State<RouteHost>,
+    headers: HeaderMap,
+) -> Result<Json<Overview>, RouteError> {
+    let call = host.call("mcp", &headers).await?;
+    call.require_page(Access::User)?;
+    let servers = servers::views(&call).await.map_err(bad)?;
+    let groups = groups_of(&call)
+        .await?
+        .into_iter()
+        .map(|group| GroupChoice {
+            id: group.id,
+            name: group.name,
+        })
+        .collect();
+    Ok(Json(Overview {
+        servers,
+        groups,
+        admin: call.access >= Access::Admin,
+    }))
+}
+
+async fn create(
+    State(host): State<RouteHost>,
+    headers: HeaderMap,
+    Json(write): Json<ServerWrite>,
+) -> Result<Json<ServerView>, RouteError> {
+    let call = host.call("mcp", &headers).await?;
+    call.require_page(Access::User)?;
+    if write.access.kind == servers::SYSTEM && call.access < Access::Admin {
+        return Err(RouteError::forbidden(
+            "only an administrator shares a server with the whole service",
+        ));
+    }
+    let groups = groups_of(&call).await?;
+    let normalized = servers::normalize(&call, &write, &groups).map_err(bad)?;
+    if normalized.auth == "bearer" && normalized.token.is_none() {
+        return Err(bad("a bearer token is required"));
+    }
+    let token = normalized.token.clone();
+    let row = servers::insert(&call, normalized).await.map_err(bad)?;
+    if let Some(token) = token {
+        servers::write_bearer(&call, row.id, &token)
+            .await
+            .map_err(bad)?;
+    }
+    let group_ids: Vec<Uuid> = groups.iter().map(|group| group.id).collect();
+    let view = servers::view(&call, &row, &group_ids).await.map_err(bad)?;
+    Ok(Json(view))
+}
+
+async fn update(
+    State(host): State<RouteHost>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(write): Json<ServerWrite>,
+) -> Result<Json<ServerView>, RouteError> {
+    let call = host.call("mcp", &headers).await?;
+    call.require_page(Access::User)?;
+    let (row, groups) = row_for(&call, id).await?;
+    let group_ids: Vec<Uuid> = groups.iter().map(|group| group.id).collect();
+    if !servers::may_edit(&row, call.user_id().map_err(bad)?, &group_ids, call.access) {
+        return Err(RouteError::forbidden(
+            "this MCP server is not yours to edit",
+        ));
+    }
+    if write.access.kind == servers::SYSTEM && call.access < Access::Admin {
+        return Err(RouteError::forbidden(
+            "only an administrator shares a server with the whole service",
+        ));
+    }
+    let normalized = servers::normalize(&call, &write, &groups).map_err(bad)?;
+    let token = normalized.token.clone();
+    if normalized.auth == "bearer"
+        && token.is_none()
+        && servers::read_bearer(&call, row.id)
+            .await
+            .map_err(bad)?
+            .is_none()
+    {
+        return Err(bad("a bearer token is required"));
+    }
+    let row = servers::update(&call, &row, normalized)
+        .await
+        .map_err(bad)?;
+    if let Some(token) = token {
+        servers::write_bearer(&call, row.id, &token)
+            .await
+            .map_err(bad)?;
+    }
+    let view = servers::view(&call, &row, &group_ids).await.map_err(bad)?;
+    Ok(Json(view))
+}
+
+async fn remove(
+    State(host): State<RouteHost>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, RouteError> {
+    let call = host.call("mcp", &headers).await?;
+    call.require_page(Access::User)?;
+    let (row, groups) = row_for(&call, id).await?;
+    let group_ids: Vec<Uuid> = groups.iter().map(|group| group.id).collect();
+    if !servers::may_edit(&row, call.user_id().map_err(bad)?, &group_ids, call.access) {
+        return Err(RouteError::forbidden(
+            "this MCP server is not yours to delete",
+        ));
+    }
+    servers::remove(&call, id).await.map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct ToggleWrite {
+    enabled: bool,
+}
+
+async fn toggle(
+    State(host): State<RouteHost>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(write): Json<ToggleWrite>,
+) -> Result<Json<ServerView>, RouteError> {
+    let call = host.call("mcp", &headers).await?;
+    call.require_page(Access::User)?;
+    let (row, groups) = row_for(&call, id).await?;
+    let group_ids: Vec<Uuid> = groups.iter().map(|group| group.id).collect();
+    if !servers::may_edit(&row, call.user_id().map_err(bad)?, &group_ids, call.access) {
+        return Err(RouteError::forbidden(
+            "this MCP server is not yours to switch",
+        ));
+    }
+    let row = servers::set_enabled(&call, &row, write.enabled)
+        .await
+        .map_err(bad)?;
+    let view = servers::view(&call, &row, &group_ids).await.map_err(bad)?;
+    Ok(Json(view))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckWrite {
+    #[serde(default)]
+    id: Option<Uuid>,
+    #[serde(default)]
+    transport: String,
+    #[serde(default)]
+    auth: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    header_name: String,
+    #[serde(default)]
+    prefix: String,
+    #[serde(default)]
+    token: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckResult {
+    ok: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<ToolView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    needs_auth: bool,
+}
+
+fn temporary_row(write: &CheckWrite) -> server::Model {
+    let now = chrono::Utc::now();
+    server::Model {
+        id: write.id.unwrap_or_else(Uuid::nil),
+        owner_id: Uuid::nil(),
+        name: String::new(),
+        description: String::new(),
+        transport: "http".to_owned(),
+        auth: write.auth.clone(),
+        url: write.url.trim().to_owned(),
+        command: String::new(),
+        args: json!([]),
+        header_name: if write.header_name.trim().is_empty() {
+            "Authorization".to_owned()
+        } else {
+            write.header_name.trim().to_owned()
+        },
+        prefix: write.prefix.trim().to_owned(),
+        target_kind: servers::USER.to_owned(),
+        target_id: None,
+        enabled: true,
+        tools: json!([]),
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+async fn check(
+    State(host): State<RouteHost>,
+    headers: HeaderMap,
+    Json(write): Json<CheckWrite>,
+) -> Result<Json<CheckResult>, RouteError> {
+    let call = host.call("mcp", &headers).await?;
+    call.require_page(Access::User)?;
+    let transport = if write.transport.trim().is_empty() {
+        "http"
+    } else {
+        write.transport.trim()
+    };
+    if transport == "stdin" {
+        return Ok(Json(CheckResult {
+            ok: false,
+            tools: Vec::new(),
+            error: Some(
+                "a stdin server is started by the conversation's container; it cannot be checked from here"
+                    .to_owned(),
+            ),
+            needs_auth: false,
+        }));
+    }
+    if url::Url::parse(write.url.trim()).is_err() {
+        return Ok(Json(CheckResult {
+            ok: false,
+            tools: Vec::new(),
+            error: Some("the server URL is not a valid URL".to_owned()),
+            needs_auth: false,
+        }));
+    }
+    let mut row = temporary_row(&write);
+    let user = call.user_id().map_err(bad)?;
+    let mut token = None;
+    match row.auth.as_str() {
+        "bearer" => {
+            let typed = write.token.trim();
+            token = if typed.is_empty() {
+                match write.id {
+                    Some(id) => servers::read_bearer(&call, id).await.map_err(bad)?,
+                    None => None,
+                }
+            } else {
+                Some(typed.to_owned())
+            };
+            if token.is_none() {
+                return Ok(Json(CheckResult {
+                    ok: false,
+                    tools: Vec::new(),
+                    error: Some("a bearer token is required".to_owned()),
+                    needs_auth: false,
+                }));
+            }
+        }
+        "oauth" => {
+            let Some(id) = write.id else {
+                return Ok(Json(CheckResult {
+                    ok: false,
+                    tools: Vec::new(),
+                    error: Some("save the server first, then sign in".to_owned()),
+                    needs_auth: true,
+                }));
+            };
+            let Some(mut credentials) = servers::read_oauth(&call, id, user).await.map_err(bad)?
+            else {
+                return Ok(Json(CheckResult {
+                    ok: false,
+                    tools: Vec::new(),
+                    error: Some("sign in before checking the connection".to_owned()),
+                    needs_auth: true,
+                }));
+            };
+            if !credentials.fresh()
+                && let Ok(refreshed) = oauth::refresh(&credentials).await
+            {
+                servers::write_oauth(&call, id, user, &refreshed)
+                    .await
+                    .map_err(bad)?;
+                credentials = refreshed;
+            }
+            if !credentials.fresh() {
+                return Ok(Json(CheckResult {
+                    ok: false,
+                    tools: Vec::new(),
+                    error: Some("the OAuth grant expired: sign in again".to_owned()),
+                    needs_auth: true,
+                }));
+            }
+            token = Some(credentials.access_token);
+            row.id = id;
+        }
+        _ => {}
+    }
+    match client::probe(&row, token.as_deref()).await {
+        Ok(probe) => {
+            if let Some(id) = write.id {
+                servers::set_tools(&call, id, &probe.tools)
+                    .await
+                    .map_err(bad)?;
+            }
+            Ok(Json(CheckResult {
+                ok: true,
+                tools: probe.tools,
+                error: None,
+                needs_auth: false,
+            }))
+        }
+        Err(client::ClientError::Auth) => Ok(Json(CheckResult {
+            ok: false,
+            tools: Vec::new(),
+            error: Some("the server requires authorization".to_owned()),
+            needs_auth: true,
+        })),
+        Err(client::ClientError::Message(message)) => Ok(Json(CheckResult {
+            ok: false,
+            tools: Vec::new(),
+            error: Some(message),
+            needs_auth: false,
+        })),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StartWrite {
+    id: Uuid,
+    #[serde(default)]
+    chat: Option<Uuid>,
+}
+
+#[derive(Serialize)]
+struct StartResult {
+    url: String,
+}
+
+async fn oauth_start(
+    State(host): State<RouteHost>,
+    Extension(plugin): Extension<Arc<Env>>,
+    headers: HeaderMap,
+    Json(write): Json<StartWrite>,
+) -> Result<Json<StartResult>, RouteError> {
+    let call = host.call("mcp", &headers).await?;
+    call.require_page(Access::User)?;
+    let (row, _) = row_for(&call, write.id).await?;
+    if row.auth != "oauth" || row.transport != "http" {
+        return Err(bad("this MCP server does not use OAuth"));
+    }
+    let user = call.user_id().map_err(bad)?;
+    let stored = servers::read_oauth(&call, row.id, user)
+        .await
+        .map_err(bad)?;
+    let flow = oauth::start(&row, &oauth::origin(&headers), stored.as_ref())
+        .await
+        .map_err(bad)?;
+    let wait = write
+        .chat
+        .and_then(|chat| plugin.auth.waiter_for(user, Some(chat), row.id));
+    let url = flow.url.clone();
+    plugin.auth.add_flow(flow, user, row.id, wait);
+    Ok(Json(StartResult { url }))
+}
+
+#[derive(Deserialize)]
+struct CallbackQuery {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    error_description: Option<String>,
+}
+
+/// The error text is external input: it comes from the authorization server's query string.
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn page(title: &str, text: &str) -> Html<String> {
+    let title = escape(title);
+    let text = escape(text);
+    Html(format!(
+        "<!doctype html><meta charset=\"utf-8\"><title>{title}</title>\
+         <body style=\"font-family:system-ui,sans-serif;display:grid;place-items:center;height:100vh;margin:0\">\
+         <div style=\"text-align:center;max-width:32rem\"><h1 style=\"font-size:1.25rem\">{title}</h1><p>{text}</p></div>\
+         <script>setTimeout(function(){{window.close()}}, 1200)</script></body>"
+    ))
+}
+
+async fn callback(
+    State(host): State<RouteHost>,
+    Extension(plugin): Extension<Arc<Env>>,
+    headers: HeaderMap,
+    Query(query): Query<CallbackQuery>,
+) -> Response {
+    if let Some(error) = &query.error {
+        let text = query.error_description.as_deref().unwrap_or(error);
+        return page("Authorization failed", text).into_response();
+    }
+    let (Some(state), Some(code)) = (query.state.as_deref(), query.code.as_deref()) else {
+        return page("Authorization failed", "The server did not return a code.").into_response();
+    };
+    let Ok(call) = host.call("mcp", &headers).await else {
+        return page(
+            "Authorization failed",
+            "The service could not identify the person who started the sign-in.",
+        )
+        .into_response();
+    };
+    let Some((flow, user, server, wait)) = plugin.auth.take_flow(state) else {
+        return page(
+            "Authorization failed",
+            "This sign-in link has expired or was already used. Start again.",
+        )
+        .into_response();
+    };
+    if call.user_id().ok() != Some(user) {
+        return page(
+            "Authorization failed",
+            "This sign-in belongs to another person.",
+        )
+        .into_response();
+    }
+    match oauth::complete(&flow, code).await {
+        Ok(credentials) => {
+            if let Err(error) = servers::write_oauth(&call, server, user, &credentials).await {
+                return page("Authorization failed", &format!("{error:#}")).into_response();
+            }
+            plugin.auth.authorize(wait, &credentials);
+            page(
+                "All set",
+                "The MCP server is connected. You can close this window and return to Icarus.",
+            )
+            .into_response()
+        }
+        Err(error) => page("Authorization failed", &format!("{error:#}")).into_response(),
+    }
+}
+
+async fn client_metadata(headers: HeaderMap) -> Response {
+    let origin = oauth::origin(&headers);
+    (
+        [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+        Json(oauth::client_metadata(&origin)),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct PendingQuery {
+    #[serde(default)]
+    chat: Option<Uuid>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingView {
+    server: Uuid,
+    name: String,
+}
+
+async fn pending(
+    State(host): State<RouteHost>,
+    Extension(plugin): Extension<Arc<Env>>,
+    headers: HeaderMap,
+    Query(query): Query<PendingQuery>,
+) -> Result<Json<Option<PendingView>>, RouteError> {
+    let call = host.call("mcp", &headers).await?;
+    let Some(chat) = query.chat else {
+        return Ok(Json(None));
+    };
+    let user = call.user_id().map_err(bad)?;
+    Ok(Json(
+        plugin
+            .auth
+            .waiting_for(user, chat)
+            .map(|(server, name)| PendingView { server, name }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct CancelWrite {
+    chat: Uuid,
+}
+
+async fn cancel(
+    State(host): State<RouteHost>,
+    Extension(plugin): Extension<Arc<Env>>,
+    headers: HeaderMap,
+    Json(write): Json<CancelWrite>,
+) -> Result<Json<Value>, RouteError> {
+    let call = host.call("mcp", &headers).await?;
+    let user = call.user_id().map_err(bad)?;
+    let cancelled = plugin.auth.cancel(user, write.chat);
+    Ok(Json(json!({ "cancelled": cancelled })))
+}
+
+pub fn router(plugin: Arc<Env>) -> Router<RouteHost> {
+    Router::new()
+        .route("/overview", get(overview))
+        .route("/servers", post(create))
+        .route("/servers/{id}", put(update).delete(remove))
+        .route("/servers/{id}/toggle", post(toggle))
+        .route("/check", post(check))
+        .route("/oauth/start", post(oauth_start))
+        .route("/oauth/callback", get(callback))
+        .route("/oauth/client-metadata.json", get(client_metadata))
+        .route("/oauth/cancel", post(cancel))
+        .route("/pending", get(pending))
+        .layer(Extension(plugin))
+}

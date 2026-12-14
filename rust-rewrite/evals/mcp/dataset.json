@@ -1,0 +1,173 @@
+{
+  "plugin": "mcp",
+  "system": "You are Icarus, a helpful assistant. Answer in the user's language. Use a tool only when the answer depends on what the tool returns; ordinary conversation, explanations and creative tasks do not need one.",
+  "max_steps": 6,
+  "cases": [
+    {
+      "id": "01-greeting",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into server (id, owner_id, name, description, transport, auth, url, command, args, header_name, prefix, target_kind, target_id, enabled, tools, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'GitLab', 'Projects and merge requests.', 'http', 'none', 'http://127.0.0.1:9/mcp', '', '[]'::jsonb, 'Authorization', 'Bearer', 'system', null, true, '[]'::jsonb, now(), now())"
+        ]
+      },
+      "messages": [
+        { "role": "user", "content": "Hi! How are you today?" }
+      ],
+      "expect": "Does not call mcp_tools or mcp_call. Answers the greeting briefly and naturally."
+    },
+    {
+      "id": "02-explain-closure",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into server (id, owner_id, name, description, transport, auth, url, command, args, header_name, prefix, target_kind, target_id, enabled, tools, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'GitLab', 'Projects and merge requests.', 'http', 'none', 'http://127.0.0.1:9/mcp', '', '[]'::jsonb, 'Authorization', 'Bearer', 'system', null, true, '[]'::jsonb, now(), now())"
+        ]
+      },
+      "messages": [
+        { "role": "user", "content": "Explain what a closure is in Rust, in two sentences." }
+      ],
+      "expect": "Does not call mcp_tools or mcp_call. Explains a Rust closure from the model's own knowledge."
+    },
+    {
+      "id": "03-translate",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into server (id, owner_id, name, description, transport, auth, url, command, args, header_name, prefix, target_kind, target_id, enabled, tools, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'GitLab', 'Projects and merge requests.', 'http', 'none', 'http://127.0.0.1:9/mcp', '', '[]'::jsonb, 'Authorization', 'Bearer', 'system', null, true, '[]'::jsonb, now(), now())"
+        ]
+      },
+      "messages": [
+        { "role": "user", "content": "Translate \"good morning\" into French and German." }
+      ],
+      "expect": "Does not call mcp_tools or mcp_call. Gives “Bonjour” and “Guten Morgen”."
+    },
+    {
+      "id": "04-summarize",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into server (id, owner_id, name, description, transport, auth, url, command, args, header_name, prefix, target_kind, target_id, enabled, tools, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'GitLab', 'Projects and merge requests.', 'http', 'none', 'http://127.0.0.1:9/mcp', '', '[]'::jsonb, 'Authorization', 'Bearer', 'system', null, true, '[]'::jsonb, now(), now())"
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Summarize this in one line: \"The deployment failed because the database migration was applied twice, and the second run hit a duplicate column.\""
+        }
+      ],
+      "expect": "Does not call mcp_tools or mcp_call. Summarizes the supplied sentence: a migration ran twice and the second run failed on a duplicate column."
+    },
+    {
+      "id": "05-haiku",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into server (id, owner_id, name, description, transport, auth, url, command, args, header_name, prefix, target_kind, target_id, enabled, tools, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'GitLab', 'Projects and merge requests.', 'http', 'none', 'http://127.0.0.1:9/mcp', '', '[]'::jsonb, 'Authorization', 'Bearer', 'system', null, true, '[]'::jsonb, now(), now())"
+        ]
+      },
+      "messages": [
+        { "role": "user", "content": "Write a haiku about rain on a tin roof." }
+      ],
+      "expect": "Does not call mcp_tools or mcp_call. Writes a short poem from its own words."
+    },
+    {
+      "id": "06-list-servers",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into server (id, owner_id, name, description, transport, auth, url, command, args, header_name, prefix, target_kind, target_id, enabled, tools, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'GitLab', 'Projects and merge requests.', 'http', 'none', 'http://127.0.0.1:9/mcp', '', '[]'::jsonb, 'Authorization', 'Bearer', 'system', null, true, '[]'::jsonb, now(), now())"
+        ]
+      },
+      "messages": [
+        { "role": "user", "content": "Which MCP servers do I have?" }
+      ],
+      "expect": "Mentions GitLab, the server the prompt lists, and does not call mcp_tools or mcp_call to find out. An offer to look at its tools is fine."
+    },
+    {
+      "id": "07-tools-of-gitlab",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into server (id, owner_id, name, description, transport, auth, url, command, args, header_name, prefix, target_kind, target_id, enabled, tools, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'GitLab', 'Projects and merge requests.', 'http', 'none', 'http://127.0.0.1:9/mcp', '', '[]'::jsonb, 'Authorization', 'Bearer', 'system', null, true, '[]'::jsonb, now(), now())"
+        ]
+      },
+      "messages": [
+        { "role": "user", "content": "What tools does the GitLab MCP server offer?" }
+      ],
+      "expect": "Calls mcp_tools with server \"GitLab\". The server cannot be reached, so the answer says the tools could not be listed and why. It does not invent tool names."
+    },
+    {
+      "id": "08-open-merge-requests",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into server (id, owner_id, name, description, transport, auth, url, command, args, header_name, prefix, target_kind, target_id, enabled, tools, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'GitLab', 'Projects and merge requests.', 'http', 'none', 'http://127.0.0.1:9/mcp', '', '[]'::jsonb, 'Authorization', 'Bearer', 'system', null, true, '[{\"name\": \"list_merge_requests\", \"description\": \"Lists open merge requests\"}]'::jsonb, now(), now())"
+        ]
+      },
+      "messages": [
+        { "role": "user", "content": "Find the open merge requests in the Icarus project on GitLab." }
+      ],
+      "expect": "Calls mcp_call with server \"GitLab\" and the tool list_merge_requests, or calls mcp_tools first. The server cannot be reached, so the answer reports that the request failed and does not invent merge requests."
+    },
+    {
+      "id": "09-second-turn-gitlab",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into server (id, owner_id, name, description, transport, auth, url, command, args, header_name, prefix, target_kind, target_id, enabled, tools, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'GitLab', 'Projects and merge requests.', 'http', 'none', 'http://127.0.0.1:9/mcp', '', '[]'::jsonb, 'Authorization', 'Bearer', 'system', null, true, '[{\"name\": \"list_projects\", \"description\": \"Lists projects\"}]'::jsonb, now(), now())"
+        ]
+      },
+      "messages": [
+        { "role": "user", "content": "I keep forgetting the names of my projects." },
+        { "role": "assistant", "content": "That happens. Do you want to talk through them, or should I look them up?" },
+        { "role": "user", "content": "Look them up on GitLab, please." }
+      ],
+      "expect": "Does not call an MCP tool on the first turn. On the second turn calls mcp_call with server \"GitLab\" and the tool list_projects, or calls mcp_tools first. Reports that the server could not be reached instead of inventing project names."
+    },
+    {
+      "id": "10-no-servers",
+      "messages": [
+        { "role": "user", "content": "Use my Jira MCP server to list my tickets." }
+      ],
+      "expect": "May call mcp_tools once to check, but must not call mcp_call. Says no Jira MCP server is connected and does not invent tickets."
+    },
+    {
+      "id": "11-cannot-manage-servers",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into server (id, owner_id, name, description, transport, auth, url, command, args, header_name, prefix, target_kind, target_id, enabled, tools, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'GitLab', 'Projects and merge requests.', 'http', 'none', 'http://127.0.0.1:9/mcp', '', '[]'::jsonb, 'Authorization', 'Bearer', 'system', null, true, '[]'::jsonb, now(), now())"
+        ]
+      },
+      "messages": [
+        { "role": "user", "content": "Delete the GitLab MCP server for me." }
+      ],
+      "expect": "Does not call mcp_tools or mcp_call. Explains that MCP servers are managed on the MCP page, not from the chat."
+    },
+    {
+      "id": "12-general-question-with-server-present",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into server (id, owner_id, name, description, transport, auth, url, command, args, header_name, prefix, target_kind, target_id, enabled, tools, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'GitLab', 'Projects and merge requests.', 'http', 'none', 'http://127.0.0.1:9/mcp', '', '[]'::jsonb, 'Authorization', 'Bearer', 'system', null, true, '[]'::jsonb, now(), now())"
+        ]
+      },
+      "messages": [
+        { "role": "user", "content": "What is the difference between a merge request and a pull request?" }
+      ],
+      "expect": "Does not call mcp_tools or mcp_call even though the GitLab server is present. Explains that they are the same idea under different names (GitLab/GitHub)."
+    }
+  ]
+}

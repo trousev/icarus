@@ -17,6 +17,7 @@ use crate::i18n::{has_locale_override, is_locale, set_locale, tr};
 use crate::icons::{ArrowLeftIcon, AttachIcon, ChevronLeftIcon, ChevronUpIcon, MenuIcon, PlusIcon};
 use crate::js;
 use crate::logo::{IcarusDefs, IcarusMark};
+use crate::mcp_auth::McpAuthCard;
 use crate::parts::{tr_signal, RowText};
 use crate::plugins::Plugins as PluginsScreen;
 use crate::providers::Providers;
@@ -1829,6 +1830,9 @@ pub fn App() -> impl IntoView {
                                                                         })
                                                                     />
                                                                 </For>
+                                                                <McpAuthCard chat=Signal::derive(move || {
+                                                                    active_id.get().unwrap_or_default()
+                                                                }) />
                                                             </div>
                                                             {move || {
                                                                 typing

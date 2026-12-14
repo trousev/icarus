@@ -205,7 +205,9 @@ impl Vault {
     /// Write a key for a door, or replace the one that is already there.
     ///
     /// Replacing keeps the door but resets the last-use fields: that use belonged to the old
-    /// secret. An administrator writes any key; a person writes only their own.
+    /// secret. An administrator writes any key; a person writes only their own, except behind a
+    /// plugin's door: installation-level plugin keys (a shared MCP bearer token) are written by
+    /// the person who configured the server, and the plugin decides who may do that.
     pub async fn put(
         &self,
         actor: Actor<'_>,
@@ -214,7 +216,7 @@ impl Vault {
         owner: Owner,
         secret: &str,
     ) -> Result<(), Error> {
-        allow_write(actor, owner)?;
+        allow_write(actor, feature, owner)?;
         let door = door(feature, object);
         let sealed = self.secrets.seal(&door, secret);
         let hint = hint(secret);
@@ -302,7 +304,7 @@ impl Vault {
         object: &str,
         owner: Owner,
     ) -> Result<bool, Error> {
-        allow_write(actor, owner)?;
+        allow_write(actor, feature, owner)?;
         let deleted = api_key::Entity::delete_many()
             .filter(api_key::Column::Feature.eq(feature.slug()))
             .filter(api_key::Column::Object.eq(object))
@@ -360,7 +362,7 @@ impl Vault {
     }
 }
 
-fn allow_write(actor: Actor<'_>, owner: Owner) -> Result<(), Error> {
+fn allow_write(actor: Actor<'_>, feature: Feature, owner: Owner) -> Result<(), Error> {
     let Actor::Person(user) = actor else {
         return Err(Error::Forbidden);
     };
@@ -368,6 +370,9 @@ fn allow_write(actor: Actor<'_>, owner: Owner) -> Result<(), Error> {
         return Ok(());
     }
     match owner {
+        // A plugin door is installation-wide on purpose: the plugin's own access rules decide
+        // who may write the shared key, and the vault cannot see them.
+        Owner::System if matches!(feature, Feature::Plugin(_)) => Ok(()),
         Owner::User(id) if id == user.id => Ok(()),
         _ => Err(Error::Forbidden),
     }

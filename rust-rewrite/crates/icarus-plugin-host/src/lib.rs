@@ -24,8 +24,8 @@ use chrono::Utc;
 use icarus_core::Access;
 use icarus_plugin_api::{
     Call, Capability, ChatRef, Db, Event, Extension, Job, Manifest, Model, Prompt, PromptPart,
-    Result, RouteError, RouteHost, Secrets, Section, SettingDef, Settings, Tool, ToolInfo, ToolOut,
-    UserRef,
+    Result, RouteError, RouteHost, Secrets, Section, SessionFile, SettingDef, Settings, Tool,
+    ToolInfo, ToolOut, UserRef,
 };
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 use serde_json::{Value, json};
@@ -59,6 +59,9 @@ pub struct Session {
     pub context: String,
     pub extensions: Vec<Extension>,
     pub env: Vec<(String, String)>,
+    /// Files a plugin wrote into the agent directory (`mcp.json`): written by the service at
+    /// container start, not by an extension.
+    pub files: Vec<SessionFile>,
 }
 
 impl Session {
@@ -523,7 +526,7 @@ impl Host {
         chat: Option<ChatRef>,
         agent_dir: &Path,
     ) -> anyhow::Result<Session> {
-        let session = self.session(user, access, chat).await?;
+        let mut session = self.session(user.clone(), access, chat.clone()).await?;
         tokio::fs::create_dir_all(agent_dir.join("extensions")).await?;
         tokio::fs::write(agent_dir.join("session.json"), session.json())
             .await
@@ -533,6 +536,38 @@ impl Host {
             tokio::fs::write(&path, extension.source)
                 .await
                 .with_context(|| format!("writing the pi extension {}", path.display()))?;
+        }
+        // Session files come after the manifest and the extensions: a plugin that configures the
+        // harness through a file (`mcp.json`) is asked for that file once per container, for the
+        // person the container is for.
+        for index in self.registry.order.clone() {
+            let plugin = &self.registry.plugins[index];
+            if !self.enabled(plugin.id()) || !plugin.manifest().has(Capability::Session) {
+                continue;
+            }
+            let call = self
+                .call_index(index, user.clone(), access, chat.clone())
+                .await?;
+            for file in plugin.plugin.session_files(&call).await? {
+                if file.path.is_empty()
+                    || file.path.starts_with('/')
+                    || file.path.split('/').any(|part| part == "..")
+                {
+                    anyhow::bail!(
+                        "plugin `{}` wants the session file `{}`, which is outside the agent directory",
+                        plugin.id(),
+                        file.path
+                    );
+                }
+                let path = agent_dir.join(file.path);
+                if let Some(parent) = path.parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                tokio::fs::write(&path, &file.content)
+                    .await
+                    .with_context(|| format!("writing the session file {}", path.display()))?;
+                session.files.push(file);
+            }
         }
         Ok(session)
     }
@@ -624,6 +659,7 @@ impl Host {
                 .map(|(_, extension)| extension)
                 .collect(),
             env,
+            files: Vec::new(),
         })
     }
 
@@ -978,6 +1014,7 @@ fn capability_label(capability: Capability) -> String {
             Capability::Ui => "ui",
             Capability::PluginApi => "pluginApi",
             Capability::PiExtension => "piExtension",
+            Capability::Session => "session",
             Capability::Prompt(_) => unreachable!(),
         }
         .to_owned(),

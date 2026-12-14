@@ -31,6 +31,13 @@ pub fn pages() -> Vec<Page> {
             min_access: Access::Admin,
             view: || icarus_panel_plugin_websearch::page().into_any(),
         },
+        Page {
+            plugin: "mcp",
+            id: "mcp",
+            title: "MCP",
+            min_access: Access::User,
+            view: || icarus_panel_plugin_mcp::page().into_any(),
+        },
     ]
 }
 
