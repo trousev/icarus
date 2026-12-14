@@ -3164,6 +3164,120 @@ async fn mcp_calls_a_tool_and_caches_what_the_server_announced(pool: sqlx::PgPoo
 }
 
 #[sqlx::test(migrations = false)]
+async fn mcp_check_needs_the_right_to_edit_the_server(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("mcp").await;
+    let alice = user_with_role(&fixture, "alice", "user").await;
+    let bob = user_with_role(&fixture, "bob", "user").await;
+    user_with_role(&fixture, "carol", "user").await;
+    let team = repo::create_group(&fixture.db, "Team").await.unwrap();
+    repo::add_group_member(&fixture.db, team.id, alice)
+        .await
+        .unwrap();
+    repo::add_group_member(&fixture.db, team.id, bob)
+        .await
+        .unwrap();
+    let url = mock_mcp(false).await;
+    let response = create_mcp(
+        &fixture,
+        "alice",
+        "Private",
+        "http",
+        "bearer",
+        &url,
+        "",
+        "test-token",
+        "user",
+        None,
+    )
+    .await;
+    let status = response.status();
+    let created = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let private = created["id"].as_str().unwrap().to_owned();
+
+    // A check reads the stored token and writes the tool list, so it is an edit: Bob may not
+    // point Alice's server at his own host and read the key there. Refused before any request.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "POST",
+        "/api/plugins/mcp/data/check",
+        Some(json!({
+            "id": private,
+            "auth": "bearer",
+            "url": "https://bob.example/mcp",
+            "token": "",
+        })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::NOT_FOUND,
+        "{}",
+        body(response).await
+    );
+
+    // On a server Bob may edit the check still works, with the token the row already holds.
+    let response = create_mcp(
+        &fixture,
+        "alice",
+        "Team",
+        "http",
+        "bearer",
+        &url,
+        "",
+        "test-token",
+        "group",
+        Some(team.id),
+    )
+    .await;
+    let status = response.status();
+    let created = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let shared = created["id"].as_str().unwrap().to_owned();
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "POST",
+        "/api/plugins/mcp/data/check",
+        Some(json!({
+            "id": shared,
+            "auth": "bearer",
+            "url": url,
+            "token": "",
+        })),
+    )
+    .await;
+    let status = response.status();
+    let checked = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{checked}");
+    assert_eq!(checked["ok"], true, "{checked}");
+    assert_eq!(checked["tools"][0]["name"], "ping", "{checked}");
+
+    // Carol is not in the team, so the same check is somebody else's server to her.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("carol"),
+        "POST",
+        "/api/plugins/mcp/data/check",
+        Some(json!({
+            "id": shared,
+            "auth": "bearer",
+            "url": url,
+            "token": "",
+        })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::NOT_FOUND,
+        "{}",
+        body(response).await
+    );
+}
+
+#[sqlx::test(migrations = false)]
 async fn mcp_oauth_holds_the_call_until_the_person_cancels(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     fixture.enable("mcp").await;
