@@ -212,12 +212,15 @@ async fn folder_deletion_keeps_the_chat(pool: sqlx::PgPool) {
         .await
         .unwrap();
 
-    let moved = repo::set_chat_folder(&db, chat.id, Some(folder.id))
+    let item = repo::create_chat_item(&db, &chat).await.unwrap();
+    let moved = repo::set_panel_item_folder(&db, item.id, Some(folder.id))
         .await
         .unwrap();
     assert_eq!(moved.folder_id, Some(folder.id));
 
-    let pinned = repo::set_chat_pinned(&db, chat.id, true).await.unwrap();
+    let pinned = repo::set_panel_item_pinned(&db, item.id, true)
+        .await
+        .unwrap();
     assert!(pinned.pinned);
 
     chat_folder::Entity::delete_by_id(folder.id)
@@ -225,9 +228,10 @@ async fn folder_deletion_keeps_the_chat(pool: sqlx::PgPool) {
         .await
         .unwrap();
 
-    let found = repo::find_chat(&db, chat.id).await.unwrap().unwrap();
+    let found = repo::find_panel_item(&db, item.id).await.unwrap().unwrap();
     assert_eq!(found.folder_id, None);
     assert!(found.pinned);
+    assert!(repo::find_chat(&db, chat.id).await.unwrap().is_some());
 }
 
 #[sqlx::test(migrations = false)]

@@ -1,0 +1,13 @@
+[package]
+name = "icarus-panel-plugin-artifact"
+description = "The Artifacts page and the HTML artifact viewer"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+icarus-core = { path = "../../../icarus-core" }
+icarus-panel-kit = { path = "../../kit" }
+leptos = { version = "0.8", features = ["csr"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

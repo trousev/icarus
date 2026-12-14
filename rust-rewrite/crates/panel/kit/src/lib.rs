@@ -4,10 +4,16 @@
 //! markup the screens share, and `http` is the transport. The panel re-exports all of them, so
 //! its own code says `crate::tr` and a plugin page says `icarus_panel_kit::tr`.
 
+pub mod alive;
+pub mod chat;
+pub mod chat_api;
 pub mod http;
 pub mod i18n;
 pub mod icons;
 pub mod js;
+pub mod logo;
+pub mod markdown;
+pub mod mcp_auth;
 pub mod parts;
 
 pub use i18n::{tr, trn, trp};

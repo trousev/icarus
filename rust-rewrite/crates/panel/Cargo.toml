@@ -12,6 +12,7 @@ members = [
     "kit",
     "plugins",
     "plugins/personas",
+    "plugins/artifact",
     "plugins/websearch",
     "plugins/memory",
     "plugins/mcp",

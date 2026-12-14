@@ -28,7 +28,7 @@ use icarus_plugin_api::ChatRef;
 use crate::{
     access,
     api_error::ApiError,
-    entity::{app_user, chat, chat_attachment, chat_folder, chat_message},
+    entity::{app_user, chat, chat_attachment, chat_folder, chat_message, panel_item},
     http::AppState,
     pi::{ImageInput, PiSession, TurnEvent, content_text, shorten, tool_arg},
     plugin_engine, repo,
@@ -57,7 +57,10 @@ pub struct SendMessageRequest {
 #[serde(rename_all = "camelCase")]
 pub struct CreateFolderRequest {
     name: String,
-    /// The chat that moves into the new folder right away.
+    /// The panel item that moves into the new folder right away.
+    #[serde(default)]
+    item_id: Option<Uuid>,
+    /// The old spelling: a chat item is named by its chat.
     #[serde(default)]
     chat_id: Option<Uuid>,
 }
@@ -86,15 +89,65 @@ pub async fn list(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<ChatSummary>>, ApiError> {
+    collect(state, headers, false).await
+}
+
+/// `GET /api/chats`: only chat items, for a caller that asks for conversations rather than for
+/// the panel's whole list of objects.
+pub async fn chats(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ChatSummary>>, ApiError> {
+    collect(state, headers, true).await
+}
+
+async fn collect(
+    state: AppState,
+    headers: HeaderMap,
+    only_chats: bool,
+) -> Result<Json<Vec<ChatSummary>>, ApiError> {
     let user = access::member(&state, &headers).await?;
+    let items = repo::list_panel_items(&state.db, user.id)
+        .await
+        .map_err(ApiError::db)?;
     let chats = repo::list_chats(&state.db, user.id)
         .await
         .map_err(ApiError::db)?;
-    let mut out = Vec::with_capacity(chats.len());
-    for chat in &chats {
-        out.push(summary(chat, state.pi.is_busy(chat.id).await));
+    let by_id: HashMap<Uuid, &chat::Model> = chats.iter().map(|chat| (chat.id, chat)).collect();
+    let mut out = Vec::with_capacity(items.len());
+    for item in &items {
+        if only_chats && item.kind != "chat" {
+            continue;
+        }
+        let chat = item.chat_id.and_then(|id| by_id.get(&id).copied());
+        let working = match item.chat_id {
+            Some(id) => state.pi.is_busy(id).await,
+            None => false,
+        };
+        // A chat item follows its conversation: a turn touches the chat, not the panel row.
+        let touched = chat.map(|chat| chat.updated_at).unwrap_or(item.updated_at);
+        out.push((touched, item_view(item, chat, working)));
     }
-    Ok(Json(out))
+    out.sort_by_key(|item| std::cmp::Reverse(item.0));
+    Ok(Json(out.into_iter().map(|(_, item)| item).collect()))
+}
+
+pub async fn item(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ChatSummary>, ApiError> {
+    let user = access::member(&state, &headers).await?;
+    let item = item_or_404(&state, id, user.id).await?;
+    let chat = match item.chat_id {
+        Some(chat_id) => Some(chat_or_404(&state, chat_id, user.id).await?),
+        None => None,
+    };
+    let working = match chat.as_ref() {
+        Some(chat) => state.pi.is_busy(chat.id).await,
+        None => false,
+    };
+    Ok(Json(item_view(&item, chat.as_ref(), working)))
 }
 
 pub async fn folders(
@@ -118,15 +171,24 @@ pub async fn create_folder(
         return Err(ApiError::bad_request("empty folder name"));
     }
     let user = access::member(&state, &headers).await?;
-    let chat = match request.chat_id {
-        Some(id) => Some(chat_or_404(&state, id, user.id).await?),
-        None => None,
+    let item = match (request.item_id, request.chat_id) {
+        (Some(id), _) => Some(item_or_404(&state, id, user.id).await?),
+        (None, Some(id)) => {
+            let chat = chat_or_404(&state, id, user.id).await?;
+            Some(
+                repo::panel_item_for_chat(&state.db, chat.id)
+                    .await
+                    .map_err(ApiError::db)?
+                    .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "chat item not found"))?,
+            )
+        }
+        (None, None) => None,
     };
     let folder = repo::create_folder(&state.db, user.id, name)
         .await
         .map_err(ApiError::db)?;
-    if let Some(chat) = chat {
-        repo::set_chat_folder(&state.db, chat.id, Some(folder.id))
+    if let Some(item) = item {
+        repo::set_panel_item_folder(&state.db, item.id, Some(folder.id))
             .await
             .map_err(ApiError::db)?;
     }
@@ -141,16 +203,27 @@ pub async fn update(
     Json(request): Json<UpdateChatRequest>,
 ) -> Result<Json<ChatSummary>, ApiError> {
     let user = access::member(&state, &headers).await?;
-    let mut chat = chat_or_404(&state, id, user.id).await?;
+    let mut item = item_or_404(&state, id, user.id).await?;
 
     if let Some(title) = request.title {
         let title = title.trim();
         if title.is_empty() {
-            return Err(ApiError::bad_request("empty chat name"));
+            return Err(ApiError::bad_request("an item needs a name"));
         }
-        chat = repo::update_chat_title(&state.db, chat.id, Some(title))
-            .await
-            .map_err(ApiError::db)?;
+        // A chat item is named by its conversation; an object keeps its own title even when a
+        // hidden chat sits behind it.
+        if item.kind == "chat"
+            && let Some(chat_id) = item.chat_id
+        {
+            let chat = chat_or_404(&state, chat_id, user.id).await?;
+            repo::update_chat_title(&state.db, chat.id, Some(title))
+                .await
+                .map_err(ApiError::db)?;
+        } else {
+            item = repo::update_panel_item_title(&state.db, item.id, title)
+                .await
+                .map_err(ApiError::db)?;
+        }
     }
     if let Some(folder_id) = request.folder_id {
         if let Some(folder_id) = folder_id {
@@ -160,18 +233,25 @@ pub async fn update(
                 .filter(|folder| folder.owner_id == user.id)
                 .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "folder not found"))?;
         }
-        chat = repo::set_chat_folder(&state.db, chat.id, folder_id)
+        item = repo::set_panel_item_folder(&state.db, item.id, folder_id)
             .await
             .map_err(ApiError::db)?;
     }
     if let Some(pinned) = request.pinned {
-        chat = repo::set_chat_pinned(&state.db, chat.id, pinned)
+        item = repo::set_panel_item_pinned(&state.db, item.id, pinned)
             .await
             .map_err(ApiError::db)?;
     }
 
-    let working = state.pi.is_busy(chat.id).await;
-    Ok(Json(summary(&chat, working)))
+    let chat = match item.chat_id {
+        Some(chat_id) => Some(chat_or_404(&state, chat_id, user.id).await?),
+        None => None,
+    };
+    let working = match chat.as_ref() {
+        Some(chat) => state.pi.is_busy(chat.id).await,
+        None => false,
+    };
+    Ok(Json(item_view(&item, chat.as_ref(), working)))
 }
 
 pub async fn create(
@@ -193,8 +273,15 @@ pub async fn create(
     )
     .await
     .map_err(ApiError::db)?;
+    let item = repo::create_chat_item(&state.db, &chat)
+        .await
+        .map_err(ApiError::db)?;
     emit_chat_created(&state, &user, &chat);
-    Ok((StatusCode::CREATED, Json(summary(&chat, false))).into_response())
+    Ok((
+        StatusCode::CREATED,
+        Json(item_view(&item, Some(&chat), false)),
+    )
+        .into_response())
 }
 
 /// `chat.created`, in a task of its own, like `turn.settled`.
@@ -447,14 +534,30 @@ fn emit_turn_settled(state: &AppState, chat_id: Uuid) {
     });
 }
 
-fn summary(chat: &chat::Model, working: bool) -> ChatSummary {
+/// A panel row from its item and, for a chat item, the conversation behind it.
+fn item_view(item: &panel_item::Model, chat: Option<&chat::Model>, working: bool) -> ChatSummary {
+    let from_chat = item.kind == "chat";
+    let title = match chat.filter(|_| from_chat) {
+        Some(chat) => title_of_chat(chat),
+        None => item
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .unwrap_or("Untitled")
+            .to_owned(),
+    };
     ChatSummary {
-        id: chat.id.to_string(),
-        title: title_of_chat(chat),
-        unread: chat.unread,
-        working,
-        pinned: chat.pinned,
-        folder_id: chat.folder_id.map(|id| id.to_string()),
+        id: item.id.to_string(),
+        kind: item.kind.clone(),
+        plugin: item.plugin.clone(),
+        chat_id: item.chat_id.map(|id| id.to_string()),
+        icon: item.icon.clone(),
+        title,
+        unread: chat.filter(|_| from_chat).is_some_and(|chat| chat.unread),
+        working: working && from_chat,
+        pinned: item.pinned,
+        folder_id: item.folder_id.map(|id| id.to_string()),
     }
 }
 
@@ -886,6 +989,18 @@ pub(crate) async fn current_user(
     headers: &HeaderMap,
 ) -> Result<app_user::Model, ApiError> {
     access::person(&state.db, &state.config, headers).await
+}
+
+async fn item_or_404(
+    state: &AppState,
+    id: Uuid,
+    owner_id: Uuid,
+) -> Result<panel_item::Model, ApiError> {
+    repo::find_panel_item(&state.db, id)
+        .await
+        .map_err(ApiError::db)?
+        .filter(|item| item.owner_id == owner_id)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "panel item not found"))
 }
 
 async fn chat_or_404(state: &AppState, id: Uuid, owner_id: Uuid) -> Result<chat::Model, ApiError> {

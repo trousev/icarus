@@ -9,6 +9,7 @@ publish = false
 leptos = { version = "0.8", features = ["csr"] }
 icarus-core = { path = "../../icarus-core" }
 icarus-panel-kit = { path = "../kit" }
+icarus-panel-plugin-artifact = { path = "artifact" }
 icarus-panel-plugin-personas = { path = "personas" }
 icarus-panel-plugin-websearch = { path = "websearch" }
 icarus-panel-plugin-memory = { path = "memory" }
