@@ -15,3 +15,4 @@ icarus-plugin-memory = { path = "../plugins/memory" }
 icarus-plugin-recall = { path = "../plugins/recall" }
 icarus-plugin-personas = { path = "../plugins/personas" }
 icarus-plugin-websearch = { path = "../plugins/websearch" }
+icarus-plugin-mcp = { path = "../plugins/mcp" }

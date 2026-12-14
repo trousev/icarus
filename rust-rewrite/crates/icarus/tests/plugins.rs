@@ -10,8 +10,8 @@ use std::{
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use axum::response::Response;
-use axum::routing::post;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use http_body_util::BodyExt;
 use icarus::http::{AppState, router};
@@ -2613,4 +2613,764 @@ async fn a_job_runs_only_while_its_plugin_is_on(pool: sqlx::PgPool) {
         .set_enabled("ticker", false, None)
         .await
         .unwrap();
+}
+
+// ------------------------------------------------------------ MCP
+
+#[allow(clippy::too_many_arguments)]
+async fn create_mcp(
+    fixture: &Fixture,
+    login: &str,
+    name: &str,
+    transport: &str,
+    auth: &str,
+    url: &str,
+    command: &str,
+    token: &str,
+    kind: &str,
+    group: Option<Uuid>,
+) -> Response {
+    call_as(
+        fixture.state.clone(),
+        Some(login),
+        "POST",
+        "/api/plugins/mcp/data/servers",
+        Some(json!({
+            "name": name,
+            "description": format!("{name} for the test."),
+            "transport": transport,
+            "auth": auth,
+            "url": url,
+            "command": command,
+            "args": "",
+            "headerName": "Authorization",
+            "prefix": "Bearer",
+            "token": token,
+            "access": {"kind": kind, "id": group},
+        })),
+    )
+    .await
+}
+
+async fn mcp_overview(fixture: &Fixture, login: &str) -> Value {
+    let response = call_as(
+        fixture.state.clone(),
+        Some(login),
+        "GET",
+        "/api/plugins/mcp/data/overview",
+        None,
+    )
+    .await;
+    let status = response.status();
+    let payload = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    payload
+}
+
+fn mcp_names(overview: &Value) -> Vec<String> {
+    overview["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|server| server["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn mcp_server<'a>(overview: &'a Value, name: &str) -> &'a Value {
+    overview["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|server| server["name"] == name)
+        .unwrap_or_else(|| panic!("no `{name}` in {overview}"))
+}
+
+#[derive(Clone)]
+struct MockState {
+    base: String,
+    oauth: bool,
+}
+
+/// A real Streamable HTTP MCP server on a free port: initialize, tools/list and tools/call.
+/// With `oauth`, every request is answered with the 401 challenge discovery starts from.
+async fn mock_mcp(oauth: bool) -> String {
+    async fn endpoint(
+        axum::extract::State(state): axum::extract::State<MockState>,
+        headers: axum::http::HeaderMap,
+        axum::Json(request): axum::Json<Value>,
+    ) -> Response {
+        let authorized = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            == Some("Bearer test-token");
+        if state.oauth && !authorized {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(
+                    header::WWW_AUTHENTICATE,
+                    format!(
+                        "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\"",
+                        state.base
+                    ),
+                )],
+                "",
+            )
+                .into_response();
+        }
+        let id = request["id"].clone();
+        match request["method"].as_str().unwrap_or_default() {
+            "initialize" => Json(json!({
+                "jsonrpc": "2.0", "id": id,
+                "result": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "serverInfo": {"name": "mock", "version": "0"}
+                }
+            }))
+            .into_response(),
+            "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+            "tools/list" => Json(json!({
+                "jsonrpc": "2.0", "id": id,
+                "result": {"tools": [{
+                    "name": "ping",
+                    "description": "Answers pong",
+                    "inputSchema": {"type": "object", "properties": {}}
+                }]}
+            }))
+            .into_response(),
+            "tools/call" => Json(json!({
+                "jsonrpc": "2.0", "id": id,
+                "result": {"content": [{"type": "text", "text": "pong"}]}
+            }))
+            .into_response(),
+            _ => Json(json!({
+                "jsonrpc": "2.0", "id": id, "error": {"message": "unknown method"}
+            }))
+            .into_response(),
+        }
+    }
+
+    async fn resource(axum::extract::State(state): axum::extract::State<MockState>) -> Json<Value> {
+        Json(json!({
+            "resource": state.base,
+            "authorization_servers": [state.base],
+            "scopes_supported": ["mcp"]
+        }))
+    }
+
+    async fn authorization_server(
+        axum::extract::State(state): axum::extract::State<MockState>,
+    ) -> Json<Value> {
+        Json(json!({
+            "issuer": state.base,
+            "authorization_endpoint": format!("{}/authorize", state.base),
+            "token_endpoint": format!("{}/token", state.base),
+            "registration_endpoint": format!("{}/register", state.base),
+            "response_types_supported": ["code"],
+            "code_challenge_methods_supported": ["S256"],
+            "token_endpoint_auth_methods_supported": ["none"]
+        }))
+    }
+
+    async fn register() -> Json<Value> {
+        Json(json!({
+            "client_id": "test-client",
+            "token_endpoint_auth_method": "none"
+        }))
+    }
+
+    async fn authorize() -> &'static str {
+        "authorized"
+    }
+
+    async fn token() -> Json<Value> {
+        Json(json!({
+            "access_token": "test-token",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": "test-refresh"
+        }))
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("{base}/mcp");
+    let app = Router::new()
+        .route("/mcp", post(endpoint))
+        .route("/.well-known/oauth-protected-resource", get(resource))
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(authorization_server),
+        )
+        .route("/register", post(register))
+        .route("/authorize", get(authorize))
+        .route("/token", post(token))
+        .with_state(MockState { base, oauth });
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    url
+}
+
+#[sqlx::test(migrations = false)]
+async fn mcp_servers_share_with_groups_and_never_show_tokens(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("mcp").await;
+    let alice = user_with_role(&fixture, "alice", "user").await;
+    let bob = user_with_role(&fixture, "bob", "user").await;
+    user_with_role(&fixture, "carol", "user").await;
+    let team = repo::create_group(&fixture.db, "Team").await.unwrap();
+    repo::add_group_member(&fixture.db, team.id, alice)
+        .await
+        .unwrap();
+    repo::add_group_member(&fixture.db, team.id, bob)
+        .await
+        .unwrap();
+
+    // Alice's personal server is hers alone.
+    let response = create_mcp(
+        &fixture,
+        "alice",
+        "Private",
+        "http",
+        "bearer",
+        "https://private.example/mcp",
+        "",
+        "alice-secret-9876",
+        "user",
+        None,
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    assert_eq!(
+        mcp_names(&mcp_overview(&fixture, "alice").await),
+        ["Private"]
+    );
+    assert!(mcp_names(&mcp_overview(&fixture, "bob").await).is_empty());
+
+    // A group server: its bearer token is the server's, and the page sees only the last four.
+    let response = create_mcp(
+        &fixture,
+        "alice",
+        "Team",
+        "http",
+        "bearer",
+        "https://team.example/mcp",
+        "",
+        "shared-secret-4321",
+        "group",
+        Some(team.id),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let work = body(response).await;
+    assert_eq!(work["tokenHint"], "4321");
+    assert_eq!(work["access"]["kind"], "group");
+    assert!(work.get("token").is_none(), "{work}");
+
+    let bob_view = mcp_overview(&fixture, "bob").await;
+    let team_view = mcp_server(&bob_view, "Team");
+    assert_eq!(team_view["canEdit"], true);
+    assert_eq!(team_view["tokenHint"], "4321");
+    assert_eq!(team_view["authorized"], false);
+    let id = team_view["id"].as_str().unwrap();
+
+    // Bob may rewrite the server without knowing the token: an empty field keeps it.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "PUT",
+        &format!("/api/plugins/mcp/data/servers/{id}"),
+        Some(json!({
+            "name": "Team",
+            "description": "Bob renamed this.",
+            "transport": "http",
+            "auth": "bearer",
+            "url": "https://team.example/mcp",
+            "command": "",
+            "args": "",
+            "headerName": "Authorization",
+            "prefix": "Bearer",
+            "token": "",
+            "access": {"kind": "group", "id": team.id},
+        })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    assert_eq!(
+        mcp_server(&mcp_overview(&fixture, "alice").await, "Team")["tokenHint"],
+        "4321"
+    );
+
+    // Replacing it with his own is allowed; reading the old one was not.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "PUT",
+        &format!("/api/plugins/mcp/data/servers/{id}"),
+        Some(json!({
+            "name": "Team",
+            "description": "Bob replaced the key.",
+            "transport": "http",
+            "auth": "bearer",
+            "url": "https://team.example/mcp",
+            "command": "",
+            "args": "",
+            "headerName": "Authorization",
+            "prefix": "Bearer",
+            "token": "bob-token-1234",
+            "access": {"kind": "group", "id": team.id},
+        })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    assert_eq!(
+        mcp_server(&mcp_overview(&fixture, "alice").await, "Team")["tokenHint"],
+        "1234"
+    );
+
+    // Carol is not in the group: neither server is hers.
+    assert!(mcp_names(&mcp_overview(&fixture, "carol").await).is_empty());
+
+    // Only an administrator shares with the whole service, and only an administrator edits
+    // a global server.
+    let response = create_mcp(
+        &fixture,
+        "alice",
+        "Global",
+        "http",
+        "none",
+        "https://global.example/mcp",
+        "",
+        "",
+        "system",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = create_mcp(
+        &fixture,
+        "local",
+        "Global",
+        "http",
+        "none",
+        "https://global.example/mcp",
+        "",
+        "",
+        "system",
+        None,
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let global_id = body(response).await["id"].as_str().unwrap().to_owned();
+    let bob_view = mcp_overview(&fixture, "bob").await;
+    assert_eq!(mcp_server(&bob_view, "Global")["canEdit"], false);
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "PUT",
+        &format!("/api/plugins/mcp/data/servers/{global_id}"),
+        Some(json!({
+            "name": "Global",
+            "description": "Bob's",
+            "transport": "http",
+            "auth": "none",
+            "url": "https://global.example/mcp",
+            "command": "",
+            "args": "",
+            "headerName": "Authorization",
+            "prefix": "Bearer",
+            "token": "",
+            "access": {"kind": "system"},
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[sqlx::test(migrations = false)]
+async fn mcp_switch_is_global_and_stdin_servers_go_to_pi(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("mcp").await;
+    let alice = user_with_role(&fixture, "alice", "user").await;
+    let bob = user_with_role(&fixture, "bob", "user").await;
+    let team = repo::create_group(&fixture.db, "Team").await.unwrap();
+    repo::add_group_member(&fixture.db, team.id, alice)
+        .await
+        .unwrap();
+    repo::add_group_member(&fixture.db, team.id, bob)
+        .await
+        .unwrap();
+
+    let response = create_mcp(
+        &fixture,
+        "alice",
+        "Shared",
+        "http",
+        "none",
+        "https://shared.example/mcp",
+        "",
+        "",
+        "group",
+        Some(team.id),
+    )
+    .await;
+    let shared = body(response).await;
+    let id = shared["id"].as_str().unwrap();
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        &format!("/api/plugins/mcp/data/servers/{id}/toggle"),
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    // The switch is the server's, not Alice's: Bob sees it off without touching it.
+    assert_eq!(
+        mcp_server(&mcp_overview(&fixture, "bob").await, "Shared")["enabled"],
+        false
+    );
+
+    // A stdin server is pi's own: the plugin writes mcp.json for the session and the service
+    // stops passing `--no-mcp`.
+    let response = create_mcp(
+        &fixture,
+        "local",
+        "Local tools",
+        "stdin",
+        "none",
+        "",
+        "npx",
+        "",
+        "user",
+        None,
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let local = caller(&fixture, "local").await;
+    let agent = fixture.data_dir.join("agent");
+    let session = fixture
+        .state
+        .plugins
+        .prepare_session(Some(local), Access::User, None, &agent)
+        .await
+        .unwrap();
+    let written: Value =
+        serde_json::from_str(&std::fs::read_to_string(agent.join("mcp.json")).unwrap()).unwrap();
+    assert_eq!(written["mcpServers"]["local-tools"]["command"], "npx");
+    assert!(session.files.iter().any(|file| file.path == "mcp.json"));
+
+    let chat = new_chat(&fixture).await;
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        &format!("/api/chats/{}/messages", chat.id),
+        Some(json!({"text": "hi"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let specs = fixture.runtime.specs();
+    let args = specs.last().unwrap().docker_args().join(" ");
+    assert!(!args.contains("--no-mcp"), "{args}");
+}
+
+#[sqlx::test(migrations = false)]
+async fn mcp_calls_a_tool_and_caches_what_the_server_announced(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("mcp").await;
+    let url = mock_mcp(false).await;
+    let response = create_mcp(
+        &fixture, "local", "Echo", "http", "none", &url, "", "", "user", None,
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let local = caller(&fixture, "local").await;
+
+    let tools = fixture
+        .state
+        .plugins
+        .call_tool(
+            "mcp_tools",
+            json!({"server": "Echo"}),
+            Some(local.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!tools.is_error, "{tools:?}");
+    assert!(tools.text.contains("ping"), "{tools:?}");
+    assert!(tools.text.contains("Answers pong"), "{tools:?}");
+
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "mcp_call",
+            json!({"server": "Echo", "tool": "ping", "arguments": {}}),
+            Some(local),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!out.is_error, "{out:?}");
+    assert_eq!(out.text, "pong");
+
+    // The announcement is kept: the details page and the next prompt read it without a call.
+    let overview = mcp_overview(&fixture, "local").await;
+    assert_eq!(mcp_server(&overview, "Echo")["tools"][0]["name"], "ping");
+}
+
+#[sqlx::test(migrations = false)]
+async fn mcp_oauth_holds_the_call_until_the_person_cancels(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("mcp").await;
+    user_with_role(&fixture, "alice", "user").await;
+    let url = mock_mcp(true).await;
+    let response = create_mcp(
+        &fixture, "alice", "GitLab", "http", "oauth", &url, "", "", "user", None,
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let id = body(response).await["id"].as_str().unwrap().to_owned();
+    let alice = caller(&fixture, "alice").await;
+    let chat_id = Uuid::new_v4();
+    let chat = icarus_plugin_api::ChatRef {
+        id: chat_id,
+        owner_id: alice.id,
+        title: None,
+    };
+    let plugins = fixture.state.plugins.clone();
+    let alice_for_call = alice.clone();
+    let waiting = tokio::spawn(async move {
+        plugins
+            .call_tool(
+                "mcp_call",
+                json!({"server": "GitLab", "tool": "ping", "arguments": {}}),
+                Some(alice_for_call),
+                Access::User,
+                Some(chat),
+            )
+            .await
+    });
+
+    // The call sits in the service, waiting for a person; the page can see that.
+    let mut pending = Value::Null;
+    for _ in 0..100 {
+        let response = call_as(
+            fixture.state.clone(),
+            Some("alice"),
+            "GET",
+            &format!("/api/plugins/mcp/data/pending?chat={chat_id}"),
+            None,
+        )
+        .await;
+        pending = body(response).await;
+        if !pending.is_null() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(pending["name"], "GitLab", "{pending}");
+
+    // Starting the flow returns the address the panel opens; cancelling ends the wait and the
+    // model finally hears that the person refused.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        "/api/plugins/mcp/data/oauth/start",
+        Some(json!({"id": id, "chat": chat_id})),
+    )
+    .await;
+    let status = response.status();
+    let started = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    assert!(
+        started["url"].as_str().unwrap().contains("/authorize"),
+        "{started}"
+    );
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        "/api/plugins/mcp/data/oauth/cancel",
+        Some(json!({"chat": chat_id})),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let out = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(out.is_error, "{out:?}");
+    assert!(out.text.contains("cancelled"), "{out:?}");
+}
+
+#[sqlx::test(migrations = false)]
+async fn mcp_oauth_resumes_the_call_after_the_person_signs_in(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("mcp").await;
+    user_with_role(&fixture, "alice", "user").await;
+    let url = mock_mcp(true).await;
+    let response = create_mcp(
+        &fixture, "alice", "GitLab", "http", "oauth", &url, "", "", "user", None,
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let id = body(response).await["id"].as_str().unwrap().to_owned();
+    let alice = caller(&fixture, "alice").await;
+    let chat_id = Uuid::new_v4();
+    let chat = icarus_plugin_api::ChatRef {
+        id: chat_id,
+        owner_id: alice.id,
+        title: None,
+    };
+    let plugins = fixture.state.plugins.clone();
+    let alice_for_call = alice.clone();
+    let waiting = tokio::spawn(async move {
+        plugins
+            .call_tool(
+                "mcp_call",
+                json!({"server": "GitLab", "tool": "ping", "arguments": {}}),
+                Some(alice_for_call),
+                Access::User,
+                Some(chat),
+            )
+            .await
+    });
+
+    let mut pending = Value::Null;
+    for _ in 0..100 {
+        let response = call_as(
+            fixture.state.clone(),
+            Some("alice"),
+            "GET",
+            &format!("/api/plugins/mcp/data/pending?chat={chat_id}"),
+            None,
+        )
+        .await;
+        pending = body(response).await;
+        if !pending.is_null() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(pending["name"], "GitLab", "{pending}");
+
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        "/api/plugins/mcp/data/oauth/start",
+        Some(json!({"id": id, "chat": chat_id})),
+    )
+    .await;
+    let started = body(response).await;
+    let authorize_url = started["url"].as_str().unwrap();
+    let state = authorize_url
+        .split("state=")
+        .nth(1)
+        .and_then(|part| part.split('&').next())
+        .expect("the authorization URL carries the state")
+        .to_owned();
+
+    // The authorization server sends the browser back here; the tool behind the panel resumes
+    // on its own, with the model never seeing the sign-in.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "GET",
+        &format!("/api/plugins/mcp/data/oauth/callback?state={state}&code=test-code"),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = String::from_utf8(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(page.contains("All set"), "{page}");
+
+    let out = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!out.is_error, "{out:?}");
+    assert_eq!(out.text, "pong");
+
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "GET",
+        &format!("/api/plugins/mcp/data/pending?chat={chat_id}"),
+        None,
+    )
+    .await;
+    assert!(body(response).await.is_null(), "the wait is over");
 }

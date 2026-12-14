@@ -173,6 +173,15 @@ impl Extension {
     }
 }
 
+/// A file the plugin writes into the container's agent directory before pi starts: the way to
+/// configure a harness feature that is read from a file (`mcp.json`) rather than from an
+/// extension. The path is relative to the agent directory.
+#[derive(Clone, Debug)]
+pub struct SessionFile {
+    pub path: &'static str,
+    pub content: String,
+}
+
 /// The host as a plugin sees it at start: who else is installed, what is enabled, and the typed
 /// APIs other plugins publish.
 #[async_trait]
@@ -239,6 +248,12 @@ pub trait Plugin: Send + Sync + 'static {
     /// Needs `PiExtension`.
     fn extensions(&self) -> Vec<Extension> {
         Vec::new()
+    }
+
+    /// Needs `Session`: files written into the agent directory before pi starts, for this
+    /// person. Called once per container start, not per turn.
+    async fn session_files(&self, _call: &Call) -> Result<Vec<SessionFile>> {
+        Ok(Vec::new())
     }
 
     /// Needs `Settings`.

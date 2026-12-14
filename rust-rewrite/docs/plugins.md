@@ -479,9 +479,11 @@ renamed the chat, and that the tool result came back to the model.
    and the assistant's name in the chat.
 5. **Search** — done: `crates/plugins/websearch` routes search and page reading over the providers
    the administrator ordered, with priorities, quarantines and a page of its own.
-6. **MCP** — not built. The shape is settled: servers as settings, secrets under the plugin's door,
-   per-person on/off as a user-scoped setting, and a pi extension or a generated `mcp.json` shipped
-   by the plugin.
+6. **MCP** — done: servers as rows with one audience (`user`, `group` or `system`) and one global
+   switch; the bearer token sits under the plugin's vault door and travels with the server, while an
+   OAuth grant belongs to one person. HTTP servers are called by the plugin's own Rust client
+   (`mcp_tools`/`mcp_call`), so a missing grant holds the call while the chat shows the sign-in card;
+   stdin servers go to pi through a generated `mcp.json` (`Session`).
 
 **Non-goals.** Hot reload of Rust plugins, dynamic libraries, a sandbox for untrusted plugin code,
 a marketplace, a second UI stack, and moving engine features (people, groups, chats, providers)

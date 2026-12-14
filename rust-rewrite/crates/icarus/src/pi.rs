@@ -550,13 +550,20 @@ impl Pi {
         args.extend(
             [
                 "--no-extensions",
-                "--no-mcp",
                 "--no-skills",
                 "--no-prompt-templates",
                 "--no-context-files",
             ]
             .map(str::to_owned),
         );
+        // pi's own MCP is off unless a plugin wrote the servers it should read: the plugin is the
+        // only source of a session's MCP configuration.
+        let session_mcp = session
+            .map(|session| session.files.iter().any(|file| file.path == "mcp.json"))
+            .unwrap_or(false);
+        if !session_mcp {
+            args.push("--no-mcp".to_owned());
+        }
         // The stock extensions first, then the plugins' own: dependency order is the host's,
         // not the filesystem's.
         args.push("-e".to_owned());

@@ -18,6 +18,7 @@ use crate::icons::{ArrowLeftIcon, AttachIcon, ChevronLeftIcon, ChevronUpIcon, Me
 use crate::js;
 use crate::logo::{IcarusDefs, IcarusMark};
 use crate::maintenance::Maintenance;
+use crate::mcp_auth::McpAuthCard;
 use crate::parts::{tr_signal, RowText};
 use crate::plugins::Plugins as PluginsScreen;
 use crate::providers::Providers;
@@ -1872,6 +1873,9 @@ pub fn App() -> impl IntoView {
                                                                         })
                                                                     />
                                                                 </For>
+                                                                <McpAuthCard chat=Signal::derive(move || {
+                                                                    active_id.get().unwrap_or_default()
+                                                                }) />
                                                             </div>
                                                             {move || {
                                                                 typing

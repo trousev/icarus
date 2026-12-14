@@ -7,6 +7,7 @@ mod i18n;
 mod logo;
 mod maintenance;
 mod markdown;
+mod mcp_auth;
 mod plugins;
 mod providers;
 mod route;
