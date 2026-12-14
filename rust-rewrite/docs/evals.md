@@ -97,7 +97,7 @@ belongs where a reviewer can read it.
 
 - **10–20 cases.** More is not better: 15 well-chosen cases catch more than 200 generated ones
   and stay readable. Do not generate a dataset to look thorough. A plugin with a genuinely broad
-  surface — memory has scopes, sections, contradictions and recency — may go to about 30.
+  surface — memory has scopes, sections, contradictions and recency — may go to about 40.
 - **Three bands**, roughly five cases each:
   - **negative** — the plugin must stay out of the way: ordinary chats where the tool must not
     be called and the plugin's context must not leak;

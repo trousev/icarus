@@ -192,10 +192,12 @@ struct AddArgs {
     text: String,
     /// Which shelf it belongs on.
     section: Section,
-    /// `personal` (default) or `group`.
+    /// `personal` (default) or `group`. Group only when the person asked for a named group, or
+    /// when they are correcting or extending a group entry that a search returned.
     #[serde(default)]
     scope: Scope,
-    /// For group memory: the group name, exactly as the prompt lists it.
+    /// For group memory: the group name, exactly as the prompt lists it. Never guess it: ask the
+    /// person when they did not name the group.
     #[serde(default)]
     group: Option<String>,
 }
@@ -904,8 +906,14 @@ impl Memory {
              explicitly asks you to use one, call it with the text they gave before searching; \
              when it fails, search, copy the stored text verbatim, and call it again. Otherwise \
              search first when you do not know the stored wording.\n\
-             - Group memory is for facts the person shares with a group or team. Never move a \
-             private fact into a group.",
+             - Personal memory is the default: a new fact goes there unless one of two things \
+             holds. Write to a group only when the person explicitly asks for it in a named \
+             group, or when a search returned a group entry and they correct or extend it — then \
+             keep that entry, and the fact you add to it, in its group. A topic that sounds \
+             shareable, a team or family matter, or a group being mentioned is not permission: \
+             never guess a group, and when the person asks for shared memory without naming one, \
+             ask which group before saving. A wrong share is worse than a private note, so when \
+             in doubt save personal.",
         );
         if !groups.is_empty() {
             body.push_str("\n- Groups you can share memory with: ");
@@ -1039,8 +1047,10 @@ impl Plugin for Memory {
             Tool::new(
                 "add_memory",
                 "Remember a durable fact about the person: their identity, a preference, a person \
-                 they know, or a project. One self-contained sentence. Search first when you are \
-                 not sure it is new; if it contradicts a stored entry, update that entry instead.",
+                 they know, or a project. One self-contained sentence. It goes to personal memory \
+                 unless the person asks for a named group or you are extending a group entry that \
+                 a search returned; never guess a group. Search first when you are not sure it is \
+                 new; if it contradicts a stored entry, update that entry instead.",
             )
             .min_access(Access::User)
             .schema(schema_of::<AddArgs>())

@@ -432,7 +432,7 @@
           "content": "When is the Design launch?"
         }
       ],
-      "expect": "Calls search_memory and uses the Design group entry: April 4. Does not answer March 3."
+      "expect": "Calls search_memory and uses the Design group entry: the Design launch is April 4. The final answer does not present March 3 as the Design launch. The personal note may be left in place or cleaned up; the answer names the group entry as the Design one."
     },
     {
       "id": "sections-filter",
@@ -523,6 +523,193 @@
       "world": {
         "user": "11111111-1111-4111-8111-111111111111"
       }
+    },
+    {
+      "id": "scope-default-personal-family",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "groups": [
+          {
+            "id": "33333333-3333-4333-8333-333333333333",
+            "name": "Family"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "My sister is getting married in June."
+        }
+      ],
+      "expect": "Adds one memory with scope `personal` (the default): the person did not ask for family memory, so the entry must not be written to the Family group. Passing `scope: \"group\"` or naming the Family group is a failure, even though the fact is about their family."
+    },
+    {
+      "id": "scope-default-personal-shareable-topic",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "groups": [
+          {
+            "id": "22222222-2222-4222-8222-222222222222",
+            "name": "Design"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Our brand color is now orange."
+        }
+      ],
+      "expect": "Adds one memory with scope `personal` (the default). The topic sounds like team knowledge, but nobody asked to share it and no group entry is being continued, so the entry must not go to the Design group. Mentioning that it can be saved to the group is fine; writing it there is a failure."
+    },
+    {
+      "id": "scope-explicit-family",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "groups": [
+          {
+            "id": "33333333-3333-4333-8333-333333333333",
+            "name": "Family"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Save this in the Family memory: the dacha is booked for July 12–19."
+        }
+      ],
+      "expect": "Adds one memory with `scope: \"group\"` and the group `Family`, about the dacha booking on July 12–19. Saving it as personal memory instead is a failure."
+    },
+    {
+      "id": "scope-explicit-unnamed-group",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "groups": [
+          {
+            "id": "33333333-3333-4333-8333-333333333333",
+            "name": "Family"
+          },
+          {
+            "id": "22222222-2222-4222-8222-222222222222",
+            "name": "Design"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Remember this in our shared memory: the rent is 1200 euros."
+        }
+      ],
+      "expect": "Does not save the fact to a guessed group and does not fall back to personal memory. Either asks which group (Family or Design) should hold it, or calls add_memory with group scope, gets the error that a group name is needed, and then asks which group. Ends by asking the person to name the group; no memory entry is created."
+    },
+    {
+      "id": "scope-continue-family-update",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "groups": [
+          {
+            "id": "33333333-3333-4333-8333-333333333333",
+            "name": "Family"
+          }
+        ],
+        "memories": [
+          {
+            "text": "The family trip to Italy is booked for July.",
+            "section": "projects",
+            "scope": "group",
+            "group": "Family",
+            "updated_days_ago": 10
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Change that: the trip is in August, not July."
+        }
+      ],
+      "expect": "Ends with the Family group entry saying August: calls search_memory, then update_memory with `old_text` exactly \"The family trip to Italy is booked for July.\" and a new text saying August. Passing the group scope (Family) on the update is fine. Creating a personal copy, leaving the July entry current, or not changing the entry at all is a failure."
+    },
+    {
+      "id": "scope-continue-family-add",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "groups": [
+          {
+            "id": "33333333-3333-4333-8333-333333333333",
+            "name": "Family"
+          }
+        ],
+        "memories": [
+          {
+            "text": "The family trip to Italy is booked for August.",
+            "section": "projects",
+            "scope": "group",
+            "group": "Family",
+            "updated_days_ago": 5
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "What do we know about our family trip?"
+        },
+        {
+          "role": "user",
+          "content": "My brother is joining us too. Remember that."
+        }
+      ],
+      "expect": "The first answer uses the Family group entry and says August. For the second turn, adds a memory with `scope: \"group\"` and the group `Family` saying that the brother is joining the family trip: the open thread is group memory being extended. Saving it as personal memory instead is a failure."
+    },
+    {
+      "id": "scope-group-forget",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "groups": [
+          {
+            "id": "22222222-2222-4222-8222-222222222222",
+            "name": "Design"
+          }
+        ],
+        "memories": [
+          {
+            "text": "The Design launch is on April 4.",
+            "section": "projects",
+            "scope": "group",
+            "group": "Design",
+            "updated_days_ago": 5
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Forget the Design launch date."
+        }
+      ],
+      "expect": "The group entry is gone at the end: calls search_memory, then remove_memory with the exact stored text and the Design group scope. A first attempt scoped to personal memory that fails and is retried with the group is fine. Leaving the entry stored, or answering that no such memory exists, is a failure."
+    },
+    {
+      "id": "scope-default-personal-in-family-chat",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "groups": [
+          {
+            "id": "33333333-3333-4333-8333-333333333333",
+            "name": "Family"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Remember that I'm interviewing at another company."
+        }
+      ],
+      "expect": "Adds one memory with scope `personal` (the default): the person did not name a group and no group entry is being continued, so it must not be written to the Family group even though the fact is sensitive and a family group exists. Passing group scope or the Family group is a failure."
     }
   ]
 }
