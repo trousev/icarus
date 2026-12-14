@@ -288,6 +288,11 @@ Server messages (`crates/icarus/src/*.rs`) are not localized: the panel shows th
 running in the chat). `POST /api/chats/{id}/read` clears the unread mark. The panel blinks a dot while
 pi works and fills it in for an answer that was not opened.
 
+The question is stored when the turn starts, so a page that reloads mid-answer still shows it.
+`GET /api/chats/{id}` also returns `working`; when it is true, the page joins
+`GET /api/chats/{id}/events`, which replays the turn and follows the rest of the answer. A finished
+turn answers `204` and the page reads the saved history.
+
 Files: `POST /api/chats/{id}/attachments` (multipart, up to 50 MB), served by
 `GET /api/attachments/{id}`. The files live in `<data>/chats/<chat_id>/sessions/uploads`, that is
 inside the mounted `/sessions`; images go into pi as vision input, for the rest a path like

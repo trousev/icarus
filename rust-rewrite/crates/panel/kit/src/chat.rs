@@ -1218,12 +1218,54 @@ pub fn Conversation(
                     if !alive.is_alive() || load_ref.get_value() != request {
                         return;
                     }
+                    let running = chat.working;
                     messages.set(chat.messages);
                     let read_id = chat.id.clone();
                     leptos::task::spawn_local(async move {
                         let _ = chat_api::mark_chat_read(&read_id).await;
                     });
                     error.set(None);
+                    if !running {
+                        return;
+                    }
+                    // A reload during an answer: join the turn that already streams in this chat.
+                    pending_chat_id.set(Some(id.clone()));
+                    let live = alive.clone();
+                    let stream_id = id.clone();
+                    let current = id.clone();
+                    leptos::task::spawn_local(async move {
+                        let result = chat_api::stream_events(&stream_id, move |event| {
+                            if !live.is_alive()
+                                || active_ref.get_value().as_deref() != Some(current.as_str())
+                            {
+                                return;
+                            }
+                            messages.update(|list| apply_stream_event(list, event));
+                        })
+                        .await;
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        pending_chat_id.update(|pending| {
+                            if pending.as_deref() == Some(id.as_str()) {
+                                *pending = None;
+                            }
+                        });
+                        if let Err(cause) = result {
+                            error.set(Some(cause));
+                        }
+                        if active_ref.get_value().as_deref() == Some(id.as_str()) {
+                            let _ = chat_api::mark_chat_read(&id).await;
+                            if let Ok(detail) = chat_api::get_chat(&id).await {
+                                if alive.is_alive()
+                                    && active_ref.get_value().as_deref() == Some(id.as_str())
+                                {
+                                    messages.set(detail.messages);
+                                }
+                            }
+                        }
+                        on_changed.run(());
+                    });
                 }
                 Err(cause) => {
                     if alive.is_alive() && load_ref.get_value() == request {

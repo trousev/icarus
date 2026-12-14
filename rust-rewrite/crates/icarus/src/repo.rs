@@ -517,6 +517,36 @@ pub async fn set_panel_item_folder(
     item.update(db).await
 }
 
+/// Record the user message before pi answers. A panel that reloads mid-turn still sees what it
+/// asked; the finished turn replaces the whole snapshot in [`save_history`].
+pub async fn append_user_message(
+    db: &DatabaseConnection,
+    chat_id: Uuid,
+    text: &str,
+) -> Result<(), DbErr> {
+    let seq = chat_message::Entity::find()
+        .filter(chat_message::Column::ChatId.eq(chat_id))
+        .order_by_desc(chat_message::Column::Seq)
+        .one(db)
+        .await?
+        .map(|row| row.seq + 1)
+        .unwrap_or(0);
+    chat_message::ActiveModel {
+        chat_id: Set(chat_id),
+        seq: Set(seq),
+        role: Set("user".to_owned()),
+        payload: Set(serde_json::json!({
+            "role": "user",
+            "content": text,
+            "timestamp": Utc::now().timestamp_millis(),
+        })),
+        ..Default::default()
+    }
+    .insert(db)
+    .await?;
+    Ok(())
+}
+
 /// Replace the chat history snapshot: delete the old rows, insert the new ones in order,
 /// update `chat.updated_at` — in one transaction.
 pub async fn save_history(

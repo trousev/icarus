@@ -19,7 +19,7 @@ use icarus_core::{
     Access, ChatAttachment, ChatDetail, ChatFolder, ChatMessage, ChatSummary, ChatTool, title_of,
 };
 use serde::{Deserialize, Deserializer, Serialize};
-use tokio::sync::{OwnedMutexGuard, mpsc};
+use tokio::sync::{OwnedMutexGuard, broadcast, mpsc};
 use tokio_stream::{StreamExt, wrappers::UnboundedReceiverStream};
 use uuid::Uuid;
 
@@ -30,7 +30,7 @@ use crate::{
     api_error::ApiError,
     entity::{app_user, chat, chat_attachment, chat_folder, chat_message, panel_item},
     http::AppState,
-    pi::{ImageInput, PiSession, TurnEvent, content_text, shorten, tool_arg},
+    pi::{ImageInput, LiveEvent, LiveTurn, PiSession, TurnEvent, content_text, shorten, tool_arg},
     plugin_engine, repo,
 };
 
@@ -318,6 +318,9 @@ pub async fn detail(
 ) -> Result<Json<ChatDetail>, ApiError> {
     let user = access::member(&state, &headers).await?;
     let chat = chat_or_404(&state, id, user.id).await?;
+    // Before the history: a turn that ends between the two calls has already saved its answer,
+    // and a turn that runs gets joined through its live event log.
+    let working = state.pi.is_busy(chat.id).await;
     let rows = repo::chat_history(&state.db, chat.id)
         .await
         .map_err(ApiError::db)?;
@@ -328,7 +331,26 @@ pub async fn detail(
         id: chat.id.to_string(),
         title: title_of_chat(&chat),
         messages: history(&rows, &attachments),
+        working,
     }))
+}
+
+/// A panel that reloaded while pi is answering: the events it missed, then the live ones.
+/// No live turn (the answer just landed) is `204` and the panel reads the history instead.
+pub async fn events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    let user = access::member(&state, &headers).await?;
+    let chat = chat_or_404(&state, id, user.id).await?;
+    let Some(live) = state.pi.live_turn(chat.id).await else {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    };
+    let (tx, rx) = mpsc::unbounded_channel::<ChatEvent>();
+    let (seen, later) = live.attach();
+    tokio::spawn(relay(seen, later, tx));
+    Ok(sse(rx))
 }
 
 /// One turn: text deltas and the final `done` leave as SSE events.
@@ -402,13 +424,23 @@ pub async fn send(
             "a reply is already running in this chat",
         )
     })?;
-    let session = state.pi.session(&state.db, &chat).await.map_err(|error| {
-        tracing::error!(error = %error, "starting the pi container");
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!("the pi container did not start: {error:#}"),
-        )
-    })?;
+    // The message is stored before pi answers: a reload during the turn must not lose it.
+    let live = state.pi.open_live_turn(chat.id).await;
+    if let Err(error) = repo::append_user_message(&state.db, chat.id, &prompt).await {
+        state.pi.finish_live_turn(chat.id).await;
+        return Err(ApiError::db(error));
+    }
+    let session = match state.pi.session(&state.db, &chat).await {
+        Ok(session) => session,
+        Err(error) => {
+            state.pi.finish_live_turn(chat.id).await;
+            tracing::error!(error = %error, "starting the pi container");
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("the pi container did not start: {error:#}"),
+            ));
+        }
+    };
     Ok(stream(
         state,
         session,
@@ -417,6 +449,7 @@ pub async fn send(
         images,
         attachment_ids,
         turn,
+        live,
     ))
 }
 
@@ -429,30 +462,17 @@ fn stream(
     images: Vec<ImageInput>,
     attachment_ids: Vec<Uuid>,
     turn: OwnedMutexGuard<()>,
+    live: std::sync::Arc<LiveTurn>,
 ) -> Response {
     let (tx, rx) = mpsc::unbounded_channel::<ChatEvent>();
+    let (seen, later) = live.attach();
+    tokio::spawn(relay(seen, later, tx));
     tokio::spawn(async move {
         let turn = turn;
-        let deltas = tx.clone();
+        let events = live.clone();
         let result = session
             .run_turn(&state.db, &prompt, &images, |event| {
-                let event = match event {
-                    TurnEvent::Text(text) => ChatEvent::Delta { text },
-                    TurnEvent::Thinking(text) => ChatEvent::ThinkingDelta { text },
-                    TurnEvent::ToolStart { id, name, arg } => {
-                        ChatEvent::ToolStart { id, name, arg }
-                    }
-                    TurnEvent::ToolEnd {
-                        id,
-                        result,
-                        is_error,
-                    } => ChatEvent::ToolEnd {
-                        id,
-                        result,
-                        is_error,
-                    },
-                };
-                let _ = deltas.send(event);
+                events.publish(LiveEvent::Turn(event));
             })
             .await;
         if result.is_ok() && !attachment_ids.is_empty() {
@@ -470,25 +490,82 @@ fn stream(
                 }
             }
         }
+        let finished = result.is_ok();
+        let event = match result {
+            Ok(_) => LiveEvent::Done,
+            Err(error) => {
+                tracing::error!(error = %error, "pi turn");
+                LiveEvent::Error(format!("{error:#}"))
+            }
+        };
+        live.publish(event);
+        // Remove the log while the turn still holds the chat: the next turn opens its own.
+        state.pi.finish_live_turn(chat_id).await;
         // Release the turn before `done`: after the answer the panel immediately asks for the
         // chat list and must not see itself as "busy".
         drop(turn);
-        let finished = result.is_ok();
         if finished {
             emit_turn_settled(&state, chat_id);
         }
-        let event = match result {
-            Ok(_) => ChatEvent::Done,
-            Err(error) => {
-                tracing::error!(error = %error, "pi turn");
-                ChatEvent::Error {
-                    message: format!("{error:#}"),
+    });
+    sse(rx)
+}
+
+/// Follow a live turn to its SSE stream: first what already happened, then what still arrives.
+async fn relay(
+    seen: Vec<LiveEvent>,
+    mut later: broadcast::Receiver<LiveEvent>,
+    tx: mpsc::UnboundedSender<ChatEvent>,
+) {
+    for event in seen {
+        let finished = event.is_finished();
+        let _ = tx.send(chat_event(event));
+        if finished {
+            return;
+        }
+    }
+    loop {
+        match later.recv().await {
+            Ok(event) => {
+                let finished = event.is_finished();
+                let _ = tx.send(chat_event(event));
+                if finished {
+                    return;
                 }
             }
-        };
-        let _ = tx.send(event);
-    });
+            Err(broadcast::error::RecvError::Lagged(lost)) => {
+                let _ = tx.send(ChatEvent::Error {
+                    message: format!("{lost} events lost"),
+                });
+                return;
+            }
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
 
+fn chat_event(event: LiveEvent) -> ChatEvent {
+    match event {
+        LiveEvent::Turn(TurnEvent::Text(text)) => ChatEvent::Delta { text },
+        LiveEvent::Turn(TurnEvent::Thinking(text)) => ChatEvent::ThinkingDelta { text },
+        LiveEvent::Turn(TurnEvent::ToolStart { id, name, arg }) => {
+            ChatEvent::ToolStart { id, name, arg }
+        }
+        LiveEvent::Turn(TurnEvent::ToolEnd {
+            id,
+            result,
+            is_error,
+        }) => ChatEvent::ToolEnd {
+            id,
+            result,
+            is_error,
+        },
+        LiveEvent::Done => ChatEvent::Done,
+        LiveEvent::Error(message) => ChatEvent::Error { message },
+    }
+}
+
+fn sse(rx: mpsc::UnboundedReceiver<ChatEvent>) -> Response {
     let stream = UnboundedReceiverStream::new(rx).map(|event| {
         let data = serde_json::to_string(&event).unwrap_or_default();
         Ok::<_, Infallible>(Event::default().data(data))

@@ -79,6 +79,7 @@ fn api(state: AppState) -> Router {
             post(chat_api::upload).layer(DefaultBodyLimit::max(50 * 1024 * 1024)),
         )
         .route("/api/chats/{id}/messages", post(chat_api::send))
+        .route("/api/chats/{id}/events", get(chat_api::events))
         .route("/api/attachments/{id}", get(chat_api::download))
         .route("/api/users", get(admin_api::users))
         .route("/api/users/{id}", patch(admin_api::update_user))
