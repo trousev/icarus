@@ -26,6 +26,12 @@ export type TelegramForumTopicCreated = {
 /** Topic name limit per the Bot API docs: we trim the conversation name by it too. */
 export const TOPIC_NAME_LIMIT = 128;
 
+/** The Bot API's answer to creating a topic: the number by which everything else lives. */
+export type TelegramForumTopic = {
+  message_thread_id: number;
+  name: string;
+};
+
 /** Photo: the same frame as a ladder of sizes, down to a compressed JPEG at the end. */
 export type TelegramPhotoSize = {
   file_id: string;
@@ -463,6 +469,19 @@ export class TelegramApi {
       chat_id: chatId,
       message_id: messageId,
       reaction: emoji === null ? [] : [{ type: 'emoji', emoji }],
+    });
+  }
+
+  /**
+   * A new topic in a chat with topics. This is how the bot starts a conversation itself:
+   * it is the one who has to make the place, while usually the place is made by the person
+   * and the bot only answers. Works in a private chat too — if the person turned topics on
+   * (BotFather → Threads Settings); without them Telegram refuses, and honestly says so.
+   */
+  createForumTopic(chatId: number, name: string): Promise<TelegramForumTopic> {
+    return this.call<TelegramForumTopic>('createForumTopic', {
+      chat_id: chatId,
+      name: name.slice(0, TOPIC_NAME_LIMIT),
     });
   }
 

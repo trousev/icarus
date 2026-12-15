@@ -28,6 +28,7 @@ import type { SessionRegistry } from '../sessions/registry.ts';
 import type { PiSession } from '../sessions/pi-session.ts';
 import {
   archiveChat,
+  findChatByTelegramPlace,
   findChatRecord,
   lastTurnOf,
   recordTurn,
@@ -75,6 +76,8 @@ import {
   type TelegramUpdate,
 } from './api.ts';
 import { TelegramReply } from './reply.ts';
+import { privateChatOf, rememberPrivateChat } from './destination.ts';
+import type { TelegramNotifyInput, TelegramNotifyOutcome } from './notify.ts';
 import { answerFiles, deliverFiles, filesFailedText, stripLocalRefs, type FileRef } from './outgoing.ts';
 
 // Texts and command parsing are shared with the web chat (sessions/commands.ts). The
@@ -232,6 +235,18 @@ export function topicDeliveryFailed(reason: string): string {
     '',
     'Ответа в топике не будет — напиши в корень чата, и продолжим здесь.',
   ].join('\n');
+}
+
+/**
+ * Telegram refused to create a topic. In a private chat with the bot this is almost always
+ * the same reason: topics are off in BotFather, and then the bot has no place to start
+ * a conversation itself.
+ */
+export function topicRefused(reason: string): string {
+  return (
+    `Телеграм не завёл топик: ${reason}. Похоже, у бота выключены топики — ` +
+    'включи их в @BotFather (My bots → бот → Bot Settings → Threads Settings).'
+  );
 }
 
 export const NO_USERNAME =
@@ -624,9 +639,13 @@ export class TelegramBot {
       return;
     }
 
+    // The private chat is the address for a proactive write: the bot needs it to write first
+    // itself, and it has no other way to learn it (see destination.ts).
+    if (message.chat.type === 'private') rememberPrivateChat(this.config, user, chatId);
+
     // We count where the reply belongs once: the queue, the answer and the pi session must
     // all speak of the same place.
-    const route = this.routeFor(message, user.id, thread);
+    const route = this.routeFor(message, user, thread);
     // The log shows both the topic and the conversation: complaints of “the answer went to
     // the wrong place” are later sorted out by these lines — Telegram itself doesn't show
     // topic numbers.
@@ -687,14 +706,32 @@ export class TelegramBot {
    * topic reaches the topic. A message from the general feed has no topic, and it can't have
    * an anchor — otherwise the answer would return to the feed.
    */
-  private routeFor(message: TelegramMessage, userId: string, thread: ThreadRoute): Route {
+  private routeFor(message: TelegramMessage, user: UserConfig, thread: ThreadRoute): Route {
     return {
       threadId: thread.threadId,
-      conversationId: conversationIdFor(message, userId, thread.threadId),
+      conversationId: this.conversationForPlace(message, user, thread.threadId),
       ...(thread.threadId !== null && topicThreadId(message) === thread.threadId
         ? { anchor: message.message_id }
         : {}),
     };
+  }
+
+  /**
+   * Which conversation a message in this place belongs to. Usually the id is derived from the
+   * chat and the topic (conversationIdFor), but the agent may have moved a conversation to
+   * Telegram by its own decision: then the topic is bound to that conversation's own id
+   * (see notify), and the person's reply must return to the same session rather than start
+   * a new one under a name built from the topic number.
+   *
+   * Only topics count: the chat root is the shared feed, and binding it would send every
+   * message of the DM into one conversation.
+   */
+  private conversationForPlace(message: TelegramMessage, user: UserConfig, threadId: number | null): string {
+    if (threadId !== null) {
+      const bound = findChatByTelegramPlace(this.config, user, message.chat.id, threadId);
+      if (bound) return bound.conversationId ?? bound.id;
+    }
+    return conversationIdFor(message, user.id, threadId);
   }
 
   /**
@@ -1043,7 +1080,7 @@ export class TelegramBot {
     const user = findTelegramUser(this.config, message.from?.username);
     if (!user) return;
     const threadId = topicThreadId(message);
-    const conversationId = conversationIdFor(message, user.id, threadId);
+    const conversationId = this.conversationForPlace(message, user, threadId);
     const chat = findChatRecord(this.config, user, conversationId);
     if (!chat || chat.topicTitle === name) return;
     renameChat(this.config, user, conversationId, name);
@@ -1243,6 +1280,78 @@ export class TelegramBot {
       chatId: place.chatId,
       threadId: place.threadId,
     });
+  }
+
+  /**
+   * The conversation moves to Telegram by the agent's decision, and the bot says the first word.
+   *
+   * Usually the person makes the place: they create a topic, write in it and get an answer.
+   * Here it's the other way round — the bot has to make the place itself: create a topic, bind it
+   * to the conversation and write into it. From that moment the conversation has two entrances:
+   * the person's reply in the topic comes into the same pi session (see conversationForPlace),
+   * while the panel keeps the same conversation, only now with a Telegram home.
+   *
+   * We bind the place before sending: the answer to our own first message must find the
+   * conversation even if Telegram delivers an update for it.
+   */
+  async notify(user: UserConfig, input: TelegramNotifyInput): Promise<TelegramNotifyOutcome> {
+    const text = input.text.trim();
+    if (!text) return { ok: false, error: 'нечего писать: пустое сообщение' };
+    const chat = findChatRecord(this.config, user, input.conversationId);
+    if (!chat) return { ok: false, error: `разговор ${input.conversationId} не нашёлся в реестре` };
+    const conversationId = chat.conversationId ?? chat.id;
+
+    // The conversation already lives in Telegram — we write where it already is, no second topic.
+    const place = chat.telegram;
+    if (place && place.threadId !== null) {
+      await this.writeToTopic(place.chatId, place.threadId, text);
+      return {
+        ok: true,
+        chatId: place.chatId,
+        threadId: place.threadId,
+        created: false,
+        topic: chat.topicTitle ?? chat.title,
+      };
+    }
+
+    const chatId = privateChatOf(this.config, user);
+    if (chatId === null) {
+      return { ok: false, error: 'человек ещё не писал боту в личку — начать переписку не с чего' };
+    }
+    // The topic name is a line in the chat list: a long title would be trimmed by Telegram anyway.
+    const name = (input.topic ?? chat.title).replace(/\s+/g, ' ').trim().slice(0, TOPIC_NAME_LIMIT);
+    if (!name) return { ok: false, error: 'у разговора нет названия — назови топик сам' };
+
+    let threadId: number;
+    try {
+      const topic = await this.api.createForumTopic(chatId, name);
+      threadId = topic.message_thread_id;
+    } catch (error) {
+      return { ok: false, error: topicRefused(describeTelegramError(error)) };
+    }
+
+    setChatTelegram(this.config, user, conversationId, chatId, threadId);
+    setTopicTitle(this.config, user, conversationId, name);
+    await this.writeToTopic(chatId, threadId, text);
+    log.info('телеграм: разговор переехал по решению агента', {
+      user: user.id,
+      conversation: conversationId,
+      chatId,
+      threadId,
+      topic: name,
+    });
+    return { ok: true, chatId, threadId, created: true, topic: name };
+  }
+
+  /**
+   * The first message of a moved conversation. It's sent as an ordinary answer — with the same
+   * markdown-to-HTML markup and the same splitting into several messages — so that the person
+   * sees it exactly like any other reply from Icarus.
+   */
+  private async writeToTopic(chatId: number, threadId: number, text: string): Promise<void> {
+    const reply = new TelegramReply(this.api, chatId, { threadId, intervalMs: this.editIntervalMs });
+    reply.push(text);
+    await reply.finish('');
   }
 
   /**

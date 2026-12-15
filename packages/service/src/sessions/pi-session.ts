@@ -171,6 +171,13 @@ export class PiSession {
         // The search router lives in the service, and pi — in the container on the same
         // docker network: the compose service name resolves, no token needed.
         ICARUS_SEARCH_URL: `http://${SERVICE_NAME}:${config.port}`,
+        // The same address for the other tools that ask the service (a proactive message to
+        // Telegram, see telegram/notify.ts): the name `search` was too narrow for that.
+        ICARUS_SERVICE_URL: `http://${SERVICE_NAME}:${config.port}`,
+        // Which conversation this pi session belongs to: the agent's tools work with the
+        // conversation, not with the process (a proactive message to Telegram moves the very
+        // conversation), and the id is the only name it has in the service's registry.
+        ICARUS_CONVERSATION_ID: conversationId,
         ...modelTierEnv(config),
         // The reply language — the same story as panel keys below: the container got
         // ICARUS_LANGUAGE at creation, but a person who switched the language in the panel

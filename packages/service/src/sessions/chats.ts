@@ -421,6 +421,25 @@ export function telegramPlaceOf(
   return findChatRecord(config, user, conversationId)?.telegram ?? null;
 }
 
+/**
+ * The conversation that lives in this Telegram place. Needed in the direction opposite to
+ * telegramPlaceOf: usually the bot derives the conversation id from the chat and the topic itself,
+ * but a conversation that moved to Telegram keeps its own id — the person's reply must return to
+ * the same session rather than start a new one under a name built from the topic number.
+ */
+export function findChatByTelegramPlace(
+  config: IcarusConfig,
+  user: UserConfig,
+  chatId: number,
+  threadId: number | null,
+): ChatRecord | null {
+  return (
+    readChats(config, user).find(
+      (chat) => chat.telegram?.chatId === chatId && (chat.telegram?.threadId ?? null) === threadId,
+    ) ?? null
+  );
+}
+
 /** The topic was deleted together with the messages — the conversation has no Telegram place anymore. */
 function clearChatTelegram(config: IcarusConfig, user: UserConfig, conversationId: string): void {
   const chats = readChats(config, user);
