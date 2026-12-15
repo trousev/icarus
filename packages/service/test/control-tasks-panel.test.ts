@@ -69,6 +69,7 @@ test('the "Tasks" section is in the sidebar and opens', async () => {
     assert.match(html, /id="task-name"/, 'у задачи есть своё название');
     assert.match(html, /id="task-prompt"/, 'поле промпта на месте');
     assert.match(html, /id="task-workspace"/, 'папку запуска выбирают в форме');
+    assert.match(html, /id="task-cron"/, 'расписание можно задать выражением cron');
     assert.match(html, /window\.__TASKS_CFG__/, 'клиент знает свой раздел');
     assert.match(html, /Europe\/Dublin/, 'человек видит, в каком поясе считается расписание');
     assert.match(html, /id="task-list"/);
@@ -247,5 +248,46 @@ test('an archived chat of the last run stays a link but does not interfere with 
     ]);
     const body = await taskBody(await get(base));
     assert.equal(body.tasks[0].lastChat?.title, 'Старая сводка');
+  });
+});
+
+test('a cron schedule is stored as written and gets a next run', async () => {
+  await withServer(async (base, config) => {
+    const created = await post(base, 'create', {
+      prompt: PROMPT,
+      repeat: { kind: 'cron', expr: '0 8,11,14,17,20 * * *' },
+    });
+    assert.equal(created.status, 200);
+    const task = ((await created.json()) as { task: ScheduledTask }).task;
+    assert.deepEqual(task.repeat, { kind: 'cron', expr: '0 8,11,14,17,20 * * *' });
+    assert.ok(task.nextRunAt, 'следующий запуск посчитан');
+
+    const body = await taskBody(await get(base));
+    assert.deepEqual(body.tasks[0].repeat, { kind: 'cron', expr: '0 8,11,14,17,20 * * *' });
+    assert.equal(readTasks(config, probe('probe')).length, 1);
+  });
+});
+
+test('a broken cron expression is refused with a hint about the five fields', async () => {
+  await withServer(async (base, config) => {
+    const response = await post(base, 'create', {
+      prompt: PROMPT,
+      repeat: { kind: 'cron', expr: 'каждые пять минут' },
+    });
+    assert.equal(response.status, 400);
+    assert.match(((await response.json()) as { error: { message: string } }).error.message, /пять полей/);
+    assert.equal(readTasks(config, probe('probe')).length, 0);
+  });
+});
+
+test('a cron rule that never comes around is refused honestly', async () => {
+  await withServer(async (base, config) => {
+    const response = await post(base, 'create', {
+      prompt: PROMPT,
+      repeat: { kind: 'cron', expr: '0 0 31 2 *' },
+    });
+    assert.equal(response.status, 400);
+    assert.match(((await response.json()) as { error: { message: string } }).error.message, /четыре года/);
+    assert.equal(readTasks(config, probe('probe')).length, 0);
   });
 });

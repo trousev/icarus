@@ -264,3 +264,30 @@ test('the panel sees that a run is due', () => {
   assert.equal(taskView(task, new Date('2026-11-08T07:59:59Z')).due, false);
   assert.equal(taskView({ ...task, enabled: false }, new Date('2026-11-08T09:00:00Z')).due, false);
 });
+
+test('a cron task fires as many times a day as the expression says', async () => {
+  const { config, user, launcher, launches } = setup();
+  const created = new Date('2026-11-08T07:00:00Z');
+  createTask(
+    config,
+    user,
+    { prompt: 'Собери сводку по проекту X', repeat: { kind: 'cron', expr: '0 8,12,18 * * *' } },
+    created,
+  );
+  assert.equal(readTasks(config, user)[0].nextRunAt, '2026-11-08T08:00:00.000Z');
+
+  const morning = new Date('2026-11-08T08:00:00Z');
+  assert.deepEqual(
+    await new ScheduledTasks(config, { launch: launcher, now: () => morning }).tick(),
+    { fired: 1, started: 1, failed: 0, skipped: 0 },
+  );
+  assert.equal(readTasks(config, user)[0].nextRunAt, '2026-11-08T12:00:00.000Z', 'в полдень — снова');
+
+  const noon = new Date('2026-11-08T12:00:00Z');
+  assert.deepEqual(
+    await new ScheduledTasks(config, { launch: launcher, now: () => noon }).tick(),
+    { fired: 1, started: 1, failed: 0, skipped: 0 },
+  );
+  assert.equal(readTasks(config, user)[0].nextRunAt, '2026-11-08T18:00:00.000Z');
+  assert.equal(launches.length, 2, 'два запуска за день');
+});

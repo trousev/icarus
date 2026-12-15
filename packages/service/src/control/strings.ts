@@ -303,6 +303,11 @@ export type PanelStrings = {
   tasksPromptLabel: string;
   tasksPromptPlaceholder: string;
   tasksWhen: string;
+  /** «Cron-расписание» — расписание, заданное выражением из пяти полей. */
+  tasksCron: string;
+  tasksCronLabel: string;
+  /** «Пять полей: минуты часы день-месяца месяц день-недели…». */
+  tasksCronHint: string;
   tasksTime: string;
   tasksDate: string;
   tasksWeekdays: string;
@@ -338,6 +343,8 @@ export type PanelStrings = {
   tasksRepeatWeekly: string;
   /** «каждую неделю в {time}». */
   tasksRepeatEveryWeek: string;
+  /** «по cron: {expr}». */
+  tasksRepeatCron: string;
   tasksToday: string;
   tasksTomorrow: string;
 
@@ -670,6 +677,11 @@ const RU: PanelStrings = {
   tasksPromptLabel: 'Что должен сделать агент',
   tasksPromptPlaceholder: 'Например: собери сводку по проекту X и приложи список рисков',
   tasksWhen: 'Когда',
+  tasksCron: 'Cron-расписание',
+  tasksCronLabel: 'Выражение cron',
+  tasksCronHint:
+    'Пять полей: минуты часы день-месяца месяц день-недели. Например: */5 * * * * — каждые 5 минут, ' +
+    '0 8,12,18 * * * — три раза в день, 0 9 * * 1-5 — по будням в 9.',
   tasksTime: 'Время',
   tasksDate: 'Дата',
   tasksWeekdays: 'Дни недели',
@@ -697,6 +709,7 @@ const RU: PanelStrings = {
   tasksRepeatDaily: 'каждый день в {time}',
   tasksRepeatWeekly: 'по {days} в {time}',
   tasksRepeatEveryWeek: 'каждую неделю в {time}',
+  tasksRepeatCron: 'по cron: {expr}',
   tasksToday: 'сегодня',
   tasksTomorrow: 'завтра',
 
@@ -1034,6 +1047,11 @@ const EN: PanelStrings = {
   tasksPromptLabel: 'What the agent should do',
   tasksPromptPlaceholder: 'For example: gather a summary of project X and list the risks',
   tasksWhen: 'When',
+  tasksCron: 'Cron schedule',
+  tasksCronLabel: 'Cron expression',
+  tasksCronHint:
+    'Five fields: minute hour day-of-month month day-of-week. For example: */5 * * * * — every 5 minutes, ' +
+    '0 8,12,18 * * * — three times a day, 0 9 * * 1-5 — on weekdays at 9.',
   tasksTime: 'Time',
   tasksDate: 'Date',
   tasksWeekdays: 'Weekdays',
@@ -1061,6 +1079,7 @@ const EN: PanelStrings = {
   tasksRepeatDaily: 'every day at {time}',
   tasksRepeatWeekly: 'on {days} at {time}',
   tasksRepeatEveryWeek: 'every week at {time}',
+  tasksRepeatCron: 'on cron: {expr}',
   tasksToday: 'today',
   tasksTomorrow: 'tomorrow',
 
