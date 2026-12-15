@@ -345,6 +345,17 @@ pub async fn chat_history(
         .await
 }
 
+/// Every message of the given chats, for the sidebar search.
+pub async fn chat_messages_for_chats(
+    db: &DatabaseConnection,
+    chat_ids: &[Uuid],
+) -> Result<Vec<chat_message::Model>, DbErr> {
+    chat_message::Entity::find()
+        .filter(chat_message::Column::ChatId.is_in(chat_ids.iter().copied()))
+        .all(db)
+        .await
+}
+
 /// The owner's conversations, newest first.
 pub async fn list_chats_by_owner(
     db: &DatabaseConnection,

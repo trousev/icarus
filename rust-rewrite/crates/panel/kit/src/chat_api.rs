@@ -82,6 +82,14 @@ pub async fn list_items() -> Result<Vec<PanelItem>, String> {
     get("/api/panel/items").await
 }
 
+/// The rows whose title or chat messages contain the query.
+pub async fn search_items(query: &str) -> Result<Vec<PanelItem>, String> {
+    let encoded = js_sys::encode_uri_component(query)
+        .as_string()
+        .unwrap_or_default();
+    get(&format!("/api/panel/items?q={encoded}")).await
+}
+
 pub async fn list_folders() -> Result<Vec<ChatFolder>, String> {
     get("/api/folders").await
 }
