@@ -108,10 +108,11 @@
     return weekdayFmt.format(new Date(Date.UTC(2024, 0, 7 + Number(day))));
   }
 
-  /** Schedule in words: «every day at 08:00», «on Mon, Wed at 09:30». */
+  /** Schedule in words: «every day at 08:00», «on Mon, Wed at 09:30», «on cron: <expression>». */
   function repeatLabel(task) {
     const repeat = task.repeat || {};
     const time = repeat.time || '';
+    if (repeat.kind === 'cron') return fill(ui.tasksRepeatCron, { expr: repeat.expr || '' });
     if (repeat.kind === 'once') return fill(ui.tasksRepeatOnce, { when: calendarDate(repeat.date) + ', ' + time });
     if (repeat.kind === 'weekly') {
       const days = (repeat.weekdays || []).map(weekdayName).join(', ');
@@ -206,6 +207,9 @@
     const kind = el('task-repeat').value;
     el('task-date-field').hidden = kind !== 'once';
     el('task-days-field').hidden = kind !== 'weekly';
+    el('task-cron-field').hidden = kind !== 'cron';
+    // A cron expression carries its own minutes and hours: the separate time field would lie.
+    el('task-time-field').hidden = kind === 'cron';
   }
 
   function showForm(on) {
@@ -225,6 +229,7 @@
     el('task-repeat').value = 'daily';
     el('task-time').value = '08:00';
     el('task-date').value = today();
+    el('task-cron').value = '0 8,12,18 * * *';
     for (const box of document.querySelectorAll('#task-days input')) box.checked = box.value === '1';
     repeatChanged();
   }
@@ -232,6 +237,7 @@
   function repeatValue() {
     const kind = el('task-repeat').value;
     const time = el('task-time').value;
+    if (kind === 'cron') return { kind: kind, expr: el('task-cron').value };
     if (kind === 'once') return { kind: kind, date: el('task-date').value, time: time };
     if (kind === 'weekly') {
       const weekdays = [...document.querySelectorAll('#task-days input:checked')].map((box) => Number(box.value));

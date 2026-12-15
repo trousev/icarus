@@ -17,10 +17,150 @@ export type TaskRepeat =
   /** Every day at the specified time. */
   | { kind: 'daily'; time: string }
   /** On the selected weekdays (0 — Sunday, like Date.getDay). */
-  | { kind: 'weekly'; time: string; weekdays: number[] };
+  | { kind: 'weekly'; time: string; weekdays: number[] }
+  /**
+   * Cron: five fields (minute hour day-of-month month day-of-week), plus the usual macros.
+   * The daily/weekly kinds stay: they are the common case and read better in the panel, and
+   * old tasks must not be re-parsed. Cron is for what they can't say — "five times a day",
+   * "every 15 minutes", "on the 1st and the 15th".
+   */
+  | { kind: 'cron'; expr: string };
 
 export type TimeOfDay = { hour: number; minute: number };
 export type CalendarDate = { year: number; month: number; day: number };
+
+/** Cron fields as number sets: what a five-field expression expands into. */
+export type CronFields = {
+  minutes: number[];
+  hours: number[];
+  daysOfMonth: number[];
+  months: number[];
+  /** 0 — Sunday, like Date.getDay; "7" in an expression is read as Sunday too. */
+  daysOfWeek: number[];
+  /**
+   * Whether the day field was written as something other than `*`. Standard cron joins the
+   * two day fields with OR when both are restricted — "the 1st or Monday" — and only one of
+   * them decides when the other is `*`; without these flags the rule can't be told from `*`.
+   */
+  dayOfMonthSet: boolean;
+  dayOfWeekSet: boolean;
+};
+
+/** The usual @-macros: cron spells them out, and so do we, so that users can use them. */
+const CRON_MACROS: Record<string, string> = {
+  '@hourly': '0 * * * *',
+  '@daily': '0 0 * * *',
+  '@midnight': '0 0 * * *',
+  '@weekly': '0 0 * * 0',
+  '@monthly': '0 0 1 * *',
+  '@yearly': '0 0 1 1 *',
+  '@annually': '0 0 1 1 *',
+};
+
+const MONTH_NAMES = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+const WEEKDAY_NAMES = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+
+type CronFieldKind = 'minute' | 'hour' | 'dom' | 'month' | 'dow';
+
+const CRON_BOUNDS: Record<CronFieldKind, { min: number; max: number; names?: string[] }> = {
+  minute: { min: 0, max: 59 },
+  hour: { min: 0, max: 23 },
+  dom: { min: 1, max: 31 },
+  month: { min: 1, max: 12, names: MONTH_NAMES },
+  dow: { min: 0, max: 7, names: WEEKDAY_NAMES },
+};
+
+/** A number or a name in one cron field. The names are the usual three-letter ones. */
+function cronAtom(token: string, kind: CronFieldKind): number | null {
+  const lower = token.trim().toLowerCase();
+  if (!lower) return null;
+  const names = CRON_BOUNDS[kind].names;
+  if (names) {
+    const index = names.indexOf(lower.slice(0, 3));
+    // "march" and "mar" are the same month; a number is never a name.
+    if (index >= 0 && /^[a-z]+$/.test(lower)) return kind === 'month' ? index + 1 : index;
+  }
+  if (!/^\d{1,2}$/.test(lower)) return null;
+  return Number(lower);
+}
+
+/** One comma-separated piece: `*`, `5`, `1-5`, a step after `*` or after a range (`/2`), or `5/15`. */
+function parseCronPiece(piece: string, kind: CronFieldKind): number[] | null {
+  const bounds = CRON_BOUNDS[kind];
+  const [rangeRaw, stepRaw, ...extra] = piece.split('/');
+  if (extra.length > 0) return null;
+  let step = 1;
+  if (stepRaw !== undefined) {
+    const clean = stepRaw.trim();
+    if (!/^\d{1,2}$/.test(clean) || Number(clean) === 0) return null;
+    step = Number(clean);
+  }
+  const source = (rangeRaw ?? '').trim();
+  if (!source) return null;
+  let from: number;
+  let to: number;
+  if (source === '*') {
+    from = bounds.min;
+    to = bounds.max;
+  } else {
+    const dash = source.split('-');
+    if (dash.length > 2) return null;
+    const start = cronAtom(dash[0], kind);
+    if (start === null) return null;
+    // `5/15` is `5,20,35,...` — the walk goes on to the end of the range, not to nothing.
+    const stop = dash.length === 2 ? cronAtom(dash[1], kind) : stepRaw === undefined ? start : bounds.max;
+    if (stop === null) return null;
+    from = start;
+    to = stop;
+  }
+  if (from < bounds.min || from > bounds.max || to < bounds.min || to > bounds.max || from > to) return null;
+  const values: number[] = [];
+  for (let value = from; value <= to; value += step) {
+    // Sunday is both 0 and 7; inside the rule there is only one Sunday.
+    values.push(kind === 'dow' && value === 7 ? 0 : value);
+  }
+  return values;
+}
+
+/** One cron field into a sorted set of numbers; garbage gives null. */
+function parseCronField(field: string, kind: CronFieldKind): number[] | null {
+  const values = new Set<number>();
+  for (const piece of field.split(',')) {
+    const parsed = parseCronPiece(piece.trim(), kind);
+    if (!parsed) return null;
+    for (const value of parsed) values.add(value);
+  }
+  return values.size > 0 ? [...values].sort((left, right) => left - right) : null;
+}
+
+/**
+ * A five-field cron expression into number sets. Deliberately compatible with the usual cron:
+ * `*`, lists, ranges and steps, the three-letter month and weekday names, `7` for Sunday and
+ * the `@daily` macros. Seconds and the sixth field are not supported — a run is a separate
+ * conversation with an agent, and "every second" would not be a schedule.
+ */
+export function parseCron(expr: string): CronFields | null {
+  const source = expr.trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!source) return null;
+  const fields = (CRON_MACROS[source] ?? source).split(' ');
+  if (fields.length !== 5) return null;
+  const minutes = parseCronField(fields[0], 'minute');
+  const hours = parseCronField(fields[1], 'hour');
+  const daysOfMonth = parseCronField(fields[2], 'dom');
+  const months = parseCronField(fields[3], 'month');
+  const daysOfWeek = parseCronField(fields[4], 'dow');
+  if (!minutes || !hours || !daysOfMonth || !months || !daysOfWeek) return null;
+  return {
+    minutes,
+    hours,
+    daysOfMonth,
+    months,
+    daysOfWeek,
+    // Like the usual cron: a field that starts with a star means "every", even with a step.
+    dayOfMonthSet: !fields[2].startsWith('*'),
+    dayOfWeekSet: !fields[4].startsWith('*'),
+  };
+}
 
 const TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -165,9 +305,14 @@ function weekdayOf(date: CalendarDate): number {
  * (a one-off task is left in the past).
  */
 export function nextRunAt(repeat: TaskRepeat, after: Date, timeZone: string): Date | null {
+  const afterMs = after.getTime();
+  if (repeat.kind === 'cron') {
+    const fields = parseCron(repeat.expr ?? '');
+    if (!fields) return null;
+    return cronNextRun(fields, afterMs, timeZone, wallClockOf(after, timeZone));
+  }
   const time = parseTimeOfDay(repeat.time);
   if (!time) return null;
-  const afterMs = after.getTime();
 
   if (repeat.kind === 'once') {
     const date = parseCalendarDate(repeat.date);
@@ -190,10 +335,48 @@ export function nextRunAt(repeat: TaskRepeat, after: Date, timeZone: string): Da
   return null;
 }
 
+/** How far ahead a cron rule may look: February 29 comes around only once in four years. */
+const CRON_HORIZON_DAYS = 366 * 4 + 1;
+
+/** Does the day fit the rule? Standard cron: of two restricted day fields, one match is enough. */
+function cronDayMatches(fields: CronFields, date: CalendarDate): boolean {
+  if (!fields.months.includes(date.month)) return false;
+  const byMonthDay = fields.daysOfMonth.includes(date.day);
+  const byWeekday = fields.daysOfWeek.includes(weekdayOf(date));
+  if (fields.dayOfMonthSet && fields.dayOfWeekSet) return byMonthDay || byWeekday;
+  if (fields.dayOfMonthSet) return byMonthDay;
+  if (fields.dayOfWeekSet) return byWeekday;
+  return true;
+}
+
+/**
+ * The first cron run strictly after `after`. We walk the calendar in the person's zone — the
+ * same way the daily rule works: the run happens at the hour on the wall clock, not at a
+ * fixed offset from UTC. Within a day the hours and minutes are sorted, so the first match
+ * that lies ahead is the next run.
+ */
+function cronNextRun(fields: CronFields, afterMs: number, timeZone: string, from: WallClock): Date | null {
+  for (let shift = 0; shift <= CRON_HORIZON_DAYS; shift += 1) {
+    const date = shiftDays(from, shift);
+    if (!cronDayMatches(fields, date)) continue;
+    for (const hour of fields.hours) {
+      for (const minute of fields.minutes) {
+        const instant = instantFromWall({ ...date, hour, minute }, timeZone);
+        if (instant.getTime() > afterMs) return instant;
+      }
+    }
+  }
+  return null;
+}
+
 /** Parsing the rule from the request body: garbage must not create a "someday" task. */
 export function parseRepeat(value: unknown): TaskRepeat | null {
   if (!value || typeof value !== 'object') return null;
   const raw = value as Record<string, unknown>;
+  if (raw.kind === 'cron') {
+    const expr = typeof raw.expr === 'string' ? raw.expr.trim().toLowerCase().replace(/\s+/g, ' ') : '';
+    return expr && parseCron(expr) ? { kind: 'cron', expr } : null;
+  }
   const time = parseTimeOfDay(raw.time);
   if (!time) return null;
   if (raw.kind === 'once') {

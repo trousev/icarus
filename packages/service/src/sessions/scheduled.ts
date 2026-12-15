@@ -147,14 +147,25 @@ export function parseTaskInput(value: unknown, timeZone: string, now = new Date(
     .trim()
     .slice(0, NAME_LIMIT);
   const repeat = parseRepeat(raw.repeat);
-  if (!repeat) throw new TaskInputError('расписание не разобрал: нужен день, время или правило повтора');
+  if (!repeat) {
+    // A cron line and a bad "day and time" are answered differently: in the first case the person
+    // wrote an expression and is waiting for what is wrong with it, not for a general hint.
+    const requested = raw.repeat && typeof raw.repeat === 'object' ? (raw.repeat as { kind?: unknown }).kind : undefined;
+    throw new TaskInputError(
+      requested === 'cron'
+        ? 'cron-выражение не разобрал: пять полей — минуты часы день-месяца месяц день-недели'
+        : 'расписание не разобрал: нужен день, время или правило повтора',
+    );
+  }
   // A one-off "run it yesterday" is not a task but a misunderstanding: the next run
   // would never come, and the person would be waiting in silence.
   if (nextRunAt(repeat, now, timeZone) === null) {
     throw new TaskInputError(
       repeat.kind === 'once'
         ? 'это время уже прошло — выбери будущее'
-        : 'не удалось посчитать следующий запуск: проверь время и дни недели',
+        : repeat.kind === 'cron'
+          ? 'по этому выражению запуск не наступает в ближайшие четыре года — проверь cron'
+          : 'не удалось посчитать следующий запуск: проверь время и дни недели',
     );
   }
   return { ...(name ? { name } : {}), prompt, repeat };

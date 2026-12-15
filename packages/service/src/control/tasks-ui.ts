@@ -69,13 +69,19 @@ ${settingsAside(session, 'tasks')}
           <select id="task-repeat">
             <option value="daily">${escapeHtml(ui.tasksEveryDay)}</option>
             <option value="weekly">${escapeHtml(ui.tasksByWeekdays)}</option>
+            <option value="cron">${escapeHtml(ui.tasksCron)}</option>
             <option value="once">${escapeHtml(ui.tasksOnce)}</option>
           </select>
         </div>
-        <div class="field">
+        <div class="field" id="task-time-field">
           <label for="task-time">${escapeHtml(ui.tasksTime)}</label>
           <input type="time" id="task-time" value="08:00">
         </div>
+      </div>
+      <div class="field" id="task-cron-field" hidden>
+        <label for="task-cron">${escapeHtml(ui.tasksCronLabel)}</label>
+        <input type="text" id="task-cron" value="0 8,12,18 * * *" spellcheck="false" autocomplete="off">
+        <p class="task-hint">${escapeHtml(ui.tasksCronHint)}</p>
       </div>
       <div class="field" id="task-date-field" hidden>
         <label for="task-date">${escapeHtml(ui.tasksDate)}</label>
