@@ -12,7 +12,7 @@ use web_sys::{Headers, RequestInit};
 use icarus_panel_kit::http::{error_message, fetch, get, json, post_json, request_json, send};
 
 pub use icarus_panel_kit::chat_api::{
-    create_folder, list_folders, list_items, update_item, ItemChangesOwned,
+    create_folder, list_folders, list_items, search_items, update_item, ItemChangesOwned,
 };
 
 #[derive(Serialize)]

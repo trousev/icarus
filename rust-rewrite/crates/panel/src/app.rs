@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use gloo_timers::future::TimeoutFuture;
 use icarus_core::{ChatFolder, ChatSummary, Profile};
 use icarus_panel_kit::chat::{ChatMenu, ChatRow, Conversation};
 use leptos::ev;
@@ -12,7 +13,9 @@ use wasm_bindgen::JsCast;
 use crate::admin::{AdminController, AdminDetail, AdminNav};
 use crate::api::{self, PluginSummary};
 use crate::i18n::{has_locale_override, is_locale, set_locale, tr};
-use crate::icons::{ArrowLeftIcon, ChevronLeftIcon, ChevronUpIcon, MenuIcon, PlusIcon};
+use crate::icons::{
+    ArrowLeftIcon, ChevronLeftIcon, ChevronUpIcon, MenuIcon, PlusIcon, SearchIcon, XIcon,
+};
 use crate::js;
 use crate::maintenance::Maintenance;
 use crate::object::ObjectView;
@@ -65,6 +68,9 @@ pub fn App() -> impl IntoView {
     let plugins_version = RwSignal::new(0u32);
     let identity_version = RwSignal::new(0u32);
     let items_version = RwSignal::new(0u32);
+    let chat_query = RwSignal::new(String::new());
+    let search_results = RwSignal::new(None::<Vec<ChatSummary>>);
+    let search_input = NodeRef::<leptos::html::Input>::new();
     // A plugin object (the artifact chat) may rename its item or create another one.
     window_event_listener(
         ev::Custom::new("icarus:items-changed"),
@@ -90,6 +96,8 @@ pub fn App() -> impl IntoView {
     });
     let is_chat = Memo::new(move |_| matches!(route.get(), Route::Chat { .. }));
     let is_object = Memo::new(move |_| matches!(route.get(), Route::Object { .. }));
+    let chat_search = Memo::new(move |_| chat_query.get().trim().to_owned());
+    let searching = Memo::new(move |_| !chat_search.get().is_empty());
     let is_admin = Memo::new(move |_| matches!(route.get(), Route::Admin));
     let is_settings = Memo::new(move |_| matches!(route.get(), Route::Settings { .. }));
     let is_providers = Memo::new(move |_| matches!(route.get(), Route::Providers));
@@ -175,6 +183,30 @@ pub fn App() -> impl IntoView {
             }
             if let Ok(list) = folders_result {
                 folders.set(list);
+            }
+        });
+    });
+
+    // The sidebar search narrows items by title and by chat message text; the debounce keeps
+    // one keystroke from hitting the database twice.
+    Effect::new(move |_| {
+        let query = chat_search.get();
+        if query.is_empty() {
+            search_results.set(None);
+            return;
+        }
+        let _ = items_version.get();
+        leptos::task::spawn_local(async move {
+            TimeoutFuture::new(150).await;
+            if chat_search.get_untracked() != query {
+                return;
+            }
+            match api::search_items(&query).await {
+                Ok(found) if chat_search.get_untracked() == query => {
+                    search_results.set(Some(found));
+                }
+                Ok(_) => {}
+                Err(cause) => error.set(Some(cause)),
             }
         });
     });
@@ -914,6 +946,43 @@ pub fn App() -> impl IntoView {
                                     }}
                                 </nav>
 
+                                <div class="admin-search" hidden=move || !(is_chat.get() || is_object.get())>
+                                    <span class="admin-search-icon" aria-hidden="true">
+                                        <SearchIcon />
+                                    </span>
+                                    <input
+                                        node_ref=search_input
+                                        type="search"
+                                        prop:value=move || chat_query.get()
+                                        placeholder=move || tr("Search chats")
+                                        aria-label=move || tr("Search chats")
+                                        autocomplete="off"
+                                        spellcheck="false"
+                                        on:input=move |event| chat_query.set(event_target_value(&event))
+                                        on:keydown=move |event: web_sys::KeyboardEvent| {
+                                            if event.key() == "Escape" && !chat_query.get_untracked().is_empty() {
+                                                event.stop_propagation();
+                                                chat_query.set(String::new());
+                                            }
+                                        }
+                                    />
+                                    {move || (!chat_query.get().is_empty()).then(|| view! {
+                                        <button
+                                            class="admin-search-clear"
+                                            type="button"
+                                            aria-label=move || tr("Clear search")
+                                            on:click=move |_| {
+                                                chat_query.set(String::new());
+                                                if let Some(input) = search_input.get() {
+                                                    let _ = input.focus();
+                                                }
+                                            }
+                                        >
+                                            <XIcon />
+                                        </button>
+                                    })}
+                                </div>
+
                                 <nav
                                     class="chat-nav"
                                     id="chatNav"
@@ -921,6 +990,9 @@ pub fn App() -> impl IntoView {
                                     hidden=move || !(is_chat.get() || is_object.get())
                                 >
                                     {move || {
+                                        if searching.get() {
+                                            return None;
+                                        }
                                         let _ = menu.get();
                                         let _ = dragged_item_id.get();
                                         let _ = active_id.get();
@@ -966,12 +1038,15 @@ pub fn App() -> impl IntoView {
                                             })
                                     }}
                                     {move || {
+                                        if searching.get() {
+                                            return None;
+                                        }
                                         let _ = menu.get();
                                         let _ = dragged_item_id.get();
                                         let _ = active_id.get();
                                         let _ = object_id.get();
                                         let _ = collapsed_folders.get();
-                                        sorted_folders
+                                        Some(sorted_folders
                                             .get()
                                             .into_iter()
                                             .map(|folder| {
@@ -1033,8 +1108,12 @@ pub fn App() -> impl IntoView {
                                                 }
                                             })
                                             .collect_view()
+                                            .into_any())
                                     }}
                                     {move || {
+                                        if searching.get() {
+                                            return None;
+                                        }
                                         let _ = menu.get();
                                         let _ = dragged_item_id.get();
                                         let _ = active_id.get();
@@ -1076,6 +1155,25 @@ pub fn App() -> impl IntoView {
                                                     </section>
                                                 }
                                             })
+                                    }}
+                                    {move || {
+                                        if !searching.get() {
+                                            return None;
+                                        }
+                                        Some(view! {
+                                            <div class="chat-group-label">{move || tr("Search results")}</div>
+                                            {move || match search_results.get() {
+                                                Some(results) if results.is_empty() => {
+                                                    Some(view! {
+                                                        <div class="folder-empty">{move || tr("Nothing found")}</div>
+                                                    }.into_any())
+                                                }
+                                                Some(results) => {
+                                                    Some(results.into_iter().map(row).collect_view().into_any())
+                                                }
+                                                None => None,
+                                            }}
+                                        })
                                     }}
                                 </nav>
 

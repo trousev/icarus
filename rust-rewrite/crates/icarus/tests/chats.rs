@@ -83,6 +83,16 @@ async fn list(state: AppState) -> Vec<Value> {
     body(response).await.as_array().unwrap().clone()
 }
 
+async fn search(state: AppState, query: &str) -> Vec<Value> {
+    let request = Request::builder()
+        .uri(format!("/api/panel/items?q={query}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = call(state, request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    body(response).await.as_array().unwrap().clone()
+}
+
 async fn detail(state: AppState, id: Uuid) -> Value {
     let request = Request::builder()
         .uri(format!("/api/chats/{id}"))
@@ -252,6 +262,31 @@ async fn first_message_names_an_untitled_chat(pool: sqlx::PgPool) {
 
     let chats = list(fixture.state.clone()).await;
     assert_eq!(chats[0]["title"], "Build a palette for a warm dark th…");
+}
+
+#[sqlx::test(migrations = false)]
+async fn search_matches_titles_and_message_text(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let design = create_id(fixture.state.clone(), "Design system").await;
+    let palette = create_id(fixture.state.clone(), "Palette").await;
+    let sent = send(fixture.state.clone(), palette, "warm dark \u{0451}").await;
+    assert_eq!(sent.status(), StatusCode::OK);
+
+    let by_title = search(fixture.state.clone(), "DESIGN").await;
+    assert_eq!(by_title.len(), 1);
+    assert_eq!(by_title[0]["id"], design.to_string());
+
+    let by_message = search(fixture.state.clone(), "dark").await;
+    assert_eq!(by_message.len(), 1);
+    assert_eq!(by_message[0]["id"], palette.to_string());
+
+    // `yo` and `ye` are the same letter for the search, as in the design.
+    let by_yo = search(fixture.state.clone(), "%D0%B5").await;
+    assert_eq!(by_yo.len(), 1);
+    assert_eq!(by_yo[0]["id"], palette.to_string());
+
+    assert!(search(fixture.state.clone(), "absent").await.is_empty());
+    assert_eq!(search(fixture.state.clone(), "%20").await.len(), 2);
 }
 
 #[sqlx::test(migrations = false)]

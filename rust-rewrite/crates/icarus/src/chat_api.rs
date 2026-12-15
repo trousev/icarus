@@ -3,11 +3,15 @@
 //! For now there is one local person: the panel does not ask who they are. This is the only
 //! place where the panel touches the database directly; the history is still written by `pi::run_turn`.
 
-use std::{collections::HashMap, convert::Infallible, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    convert::Infallible,
+    path::PathBuf,
+};
 
 use axum::{
     Json,
-    extract::{Multipart, Path, State},
+    extract::{Multipart, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{
         IntoResponse, Response,
@@ -85,11 +89,18 @@ where
     Option::<Uuid>::deserialize(deserializer).map(Some)
 }
 
+#[derive(Deserialize, Default)]
+pub struct ListQuery {
+    #[serde(default)]
+    q: String,
+}
+
 pub async fn list(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<ListQuery>,
 ) -> Result<Json<Vec<ChatSummary>>, ApiError> {
-    collect(state, headers, false).await
+    collect(state, headers, false, &query.q).await
 }
 
 /// `GET /api/chats`: only chat items, for a caller that asks for conversations rather than for
@@ -98,15 +109,21 @@ pub async fn chats(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<ChatSummary>>, ApiError> {
-    collect(state, headers, true).await
+    collect(state, headers, true, "").await
+}
+
+fn normalize_search(text: &str) -> String {
+    text.trim().to_lowercase().replace('\u{0451}', "\u{0435}")
 }
 
 async fn collect(
     state: AppState,
     headers: HeaderMap,
     only_chats: bool,
+    query: &str,
 ) -> Result<Json<Vec<ChatSummary>>, ApiError> {
     let user = access::member(&state, &headers).await?;
+    let needle = normalize_search(query);
     let items = repo::list_panel_items(&state.db, user.id)
         .await
         .map_err(ApiError::db)?;
@@ -114,6 +131,31 @@ async fn collect(
         .await
         .map_err(ApiError::db)?;
     let by_id: HashMap<Uuid, &chat::Model> = chats.iter().map(|chat| (chat.id, chat)).collect();
+
+    let mut matched_chats = HashSet::new();
+    if !needle.is_empty() {
+        let chat_ids: Vec<Uuid> = items
+            .iter()
+            .filter(|item| item.kind == "chat")
+            .filter_map(|item| item.chat_id)
+            .collect();
+        if !chat_ids.is_empty() {
+            let rows = repo::chat_messages_for_chats(&state.db, &chat_ids)
+                .await
+                .map_err(ApiError::db)?;
+            for row in rows {
+                let text = match row.role.as_str() {
+                    "user" => strip_attachment_note(&content_text(&row.payload["content"])),
+                    "assistant" => content_text(&row.payload["content"]),
+                    _ => continue,
+                };
+                if normalize_search(&text).contains(&needle) {
+                    matched_chats.insert(row.chat_id);
+                }
+            }
+        }
+    }
+
     let mut out = Vec::with_capacity(items.len());
     for item in &items {
         if only_chats && item.kind != "chat" {
@@ -124,9 +166,16 @@ async fn collect(
             Some(id) => state.pi.is_busy(id).await,
             None => false,
         };
+        let view = item_view(item, chat, working);
+        let title_matches = normalize_search(&view.title).contains(&needle);
+        let message_matches =
+            item.kind == "chat" && item.chat_id.is_some_and(|id| matched_chats.contains(&id));
+        if !needle.is_empty() && !title_matches && !message_matches {
+            continue;
+        }
         // A chat item follows its conversation: a turn touches the chat, not the panel row.
         let touched = chat.map(|chat| chat.updated_at).unwrap_or(item.updated_at);
-        out.push((touched, item_view(item, chat, working)));
+        out.push((touched, view));
     }
     out.sort_by_key(|item| std::cmp::Reverse(item.0));
     Ok(Json(out.into_iter().map(|(_, item)| item).collect()))
