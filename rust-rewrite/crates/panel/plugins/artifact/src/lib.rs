@@ -4,13 +4,15 @@ use icarus_core::PanelItem;
 use icarus_panel_kit::alive::Alive;
 use icarus_panel_kit::chat::Conversation;
 use icarus_panel_kit::{
-    http::{get, post_json},
+    http::{get, post_json, request_json},
     i18n::tr,
     icons::{PencilIcon, XIcon},
     js,
 };
+use leptos::ev;
 use leptos::prelude::*;
 use serde::Deserialize;
+use wasm_bindgen::JsValue;
 
 const DATA: &str = "/api/plugins/artifact/data";
 
@@ -139,11 +141,13 @@ pub fn page() -> impl IntoView {
 /// sidebar because the artifact plugin created it that way.
 pub fn object(item: PanelItem) -> AnyView {
     let id = item.id.clone();
+    let save_id = item.id.clone();
     let page = format!("{DATA}/artifacts/{id}/page");
     let data = RwSignal::new(None::<ArtifactView>);
     let error = RwSignal::new(None::<String>);
     let version = RwSignal::new(0u32);
     let discuss = RwSignal::new(true);
+    let frame = NodeRef::<leptos::html::Iframe>::new();
     let alive = Alive::new();
     {
         let alive = alive.clone();
@@ -174,6 +178,58 @@ pub fn object(item: PanelItem) -> AnyView {
         js::announce_items_changed();
     });
 
+    let notify_editing = Callback::new(move |enabled: bool| {
+        let Some(iframe) = frame.get_untracked() else {
+            return;
+        };
+        let Some(window) = iframe.content_window() else {
+            return;
+        };
+        let message = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(
+            &message,
+            &JsValue::from_str("type"),
+            &JsValue::from_str("icarus:artifact-editing"),
+        );
+        let _ = js_sys::Reflect::set(
+            &message,
+            &JsValue::from_str("enabled"),
+            &JsValue::from_bool(enabled),
+        );
+        let _ = window.post_message(&message.into(), "*");
+    });
+    Effect::new(move |_| notify_editing.run(discuss.get()));
+
+    let message = window_event_listener(ev::message, move |event: web_sys::MessageEvent| {
+        let data = event.data();
+        let kind = js_sys::Reflect::get(&data, &JsValue::from_str("type"))
+            .ok()
+            .and_then(|value| value.as_string());
+        if kind.as_deref() != Some("icarus:artifact-html") {
+            return;
+        }
+        let Some(html) = js_sys::Reflect::get(&data, &JsValue::from_str("html"))
+            .ok()
+            .and_then(|value| value.as_string())
+        else {
+            return;
+        };
+        let id = save_id.clone();
+        leptos::task::spawn_local(async move {
+            let saved = request_json::<ArtifactView, _>(
+                "PATCH",
+                &format!("{DATA}/artifacts/{id}"),
+                &serde_json::json!({ "html": html }),
+            )
+            .await;
+            match saved {
+                Ok(_) => error.set(None),
+                Err(cause) => error.set(Some(cause)),
+            }
+        });
+    });
+    on_cleanup(move || message.remove());
+
     view! {
         <div class="artifact-workspace" id="artifactView">
             <div class="artifact-pane">
@@ -186,6 +242,7 @@ pub fn object(item: PanelItem) -> AnyView {
                 }}
                 <div class="artifact-scroll">
                     <iframe
+                        node_ref=frame
                         class="artifact-frame"
                         title=move || {
                             data.get()
@@ -194,6 +251,7 @@ pub fn object(item: PanelItem) -> AnyView {
                         }
                         sandbox="allow-scripts"
                         src=move || format!("{page}?v={}", version.get())
+                        on:load=move |_| notify_editing.run(discuss.get_untracked())
                     ></iframe>
                 </div>
                 <button
