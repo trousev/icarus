@@ -3862,7 +3862,7 @@ body.mcp-auth-open { overflow: hidden; }
 .edit-fab {
   position: absolute;
   top: 8px;
-  right: 8px;
+  right: 24px;
   z-index: 2;
   display: inline-grid;
   place-items: center;
@@ -3896,7 +3896,7 @@ body.mcp-auth-open { overflow: hidden; }
   flex: none;
   display: flex;
   justify-content: flex-end;
-  padding: 8px 8px 0;
+  padding: 8px 24px 0;
 }
 .discuss-close { width: 30px; height: 30px; }
 .discuss-close svg { width: 16px; height: 16px; }
