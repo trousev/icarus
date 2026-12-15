@@ -247,10 +247,96 @@ const PAGE_BEFORE_STYLE: &str = r#"</title>
 
 const PAGE_BEFORE_HTML: &str = r#"</style>
 </head>
-<body><div class="artifact-html">"#;
+<body><div class="artifact-html" data-icarus-wrapper>"#;
 
-const PAGE_END: &str = r#"</div></body>
+const PAGE_BEFORE_SCRIPT: &str = r#"</div>
+<script data-icarus-injected="inline">"#;
+
+const PAGE_END: &str = r#"</script></body>
 </html>"#;
+
+/// Clicking a block in the open artifact chat turns it into `contenteditable` and saves the
+/// changed document back through the panel, like the design's report does.
+const INLINE_SCRIPT: &str = r#"
+(function () {
+  var WRAPPER = "[data-icarus-wrapper]";
+  var INJECTED = "[data-icarus-injected]";
+  var BLOCK_SELECTOR = "h1, h2, h3, h4, h5, h6, p, li, td, th, blockquote, figcaption, dt, dd, pre, .artifact-kicker, .artifact-meta span, .artifact-swatch, .artifact-facts > div, .artifact-callout";
+  var enabled = false;
+  var editing = null;
+  var before = "";
+
+  function serialize() {
+    var wrapper = document.querySelector(WRAPPER);
+    if (wrapper) return wrapper.innerHTML;
+    var root = document.documentElement.cloneNode(true);
+    var injected = root.querySelectorAll(INJECTED);
+    for (var i = 0; i < injected.length; i += 1) injected[i].remove();
+    return (document.doctype ? "<!DOCTYPE html>\n" : "") + root.outerHTML;
+  }
+
+  function finishEditing() {
+    if (!editing) return;
+    var el = editing;
+    editing = null;
+    el.removeAttribute("contenteditable");
+    el.removeAttribute("spellcheck");
+    var html = serialize();
+    if (html !== before) {
+      before = html;
+      window.parent.postMessage({ type: "icarus:artifact-html", html: html }, "*");
+    }
+  }
+
+  function startEditing(el) {
+    finishEditing();
+    editing = el;
+    before = serialize();
+    el.setAttribute("contenteditable", "true");
+    el.setAttribute("spellcheck", "false");
+    try { el.focus(); } catch (error) {}
+  }
+
+  var style = document.createElement("style");
+  style.setAttribute("data-icarus-injected", "style");
+  style.textContent = '[contenteditable="true"]{outline:2px solid var(--accent, #ff8a00);outline-offset:3px;border-radius:6px;cursor:text;}';
+  (document.head || document.documentElement).appendChild(style);
+
+  document.addEventListener("click", function (event) {
+    if (!enabled) return;
+    var target = event.target;
+    if (!target || !target.closest) return;
+    if (editing && editing.contains(target)) return;
+    if (target.closest("a, button, input, textarea, select")) return;
+    var block = target.closest(BLOCK_SELECTOR);
+    if (!block || block.isContentEditable) return;
+    startEditing(block);
+  }, true);
+
+  document.addEventListener("focusout", function (event) {
+    if (!editing || event.target !== editing) return;
+    window.setTimeout(function () {
+      if (editing && document.activeElement !== editing && !editing.contains(document.activeElement)) {
+        finishEditing();
+      }
+    }, 0);
+  });
+
+  document.addEventListener("keydown", function (event) {
+    if (event.key === "Escape" && editing) {
+      event.preventDefault();
+      finishEditing();
+    }
+  }, true);
+
+  window.addEventListener("message", function (event) {
+    var data = event.data;
+    if (!data || data.type !== "icarus:artifact-editing") return;
+    enabled = !!data.enabled;
+    if (!enabled) finishEditing();
+  });
+})();
+"#;
 
 async fn by_chat(call: &Call, chat: Uuid) -> Result<Option<artifact::Model>> {
     Ok(artifact::Entity::find()
@@ -525,7 +611,10 @@ impl Plugin for Artifact {
         Some(
             Router::new()
                 .route("/artifacts", get(list).post(create))
-                .route("/artifacts/{id}", get(detail).delete(remove))
+                .route(
+                    "/artifacts/{id}",
+                    get(detail).patch(update_html).delete(remove),
+                )
                 .route("/artifacts/{id}/page", get(page))
                 .route("/artifacts/{id}/files/{*path}", get(file)),
         )
@@ -734,6 +823,34 @@ async fn remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+struct UpdatedHtml {
+    html: String,
+}
+
+async fn update_html(
+    State(env): State<RouteHost>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(body): Json<UpdatedHtml>,
+) -> std::result::Result<Json<ArtifactView>, RouteError> {
+    let call = env.call("artifact", &headers).await?;
+    call.require_page(Access::User)?;
+    let owner = call.user_id().map_err(RouteError::from)?;
+    let row = by_item(&call, id, owner)
+        .await
+        .map_err(RouteError::from)?
+        .ok_or_else(|| RouteError::new(StatusCode::NOT_FOUND, "artifact not found"))?;
+    let mut active: artifact::ActiveModel = row.into();
+    active.html = Set(body.html);
+    active.updated_at = Set(Utc::now());
+    let row = active
+        .update(call.db.conn())
+        .await
+        .map_err(RouteError::from)?;
+    Ok(Json(view(&call, &row).await.map_err(RouteError::from)?))
+}
+
 /// The published document as a page of its own, mounted in the panel's iframe. Relative file
 /// references resolve against `files/`, where the bundle's other files are served.
 async fn page(
@@ -761,22 +878,28 @@ async fn page(
 }
 
 /// A complete document is served as it is, with a base for its files; a fragment is wrapped in
-/// the artifact page that styles the document classes.
+/// the artifact page that styles the document classes. Both get the inline editing script, which
+/// the client strips back out before saving.
 fn page_body(item: Uuid, row: &artifact::Model) -> String {
     let base = format!("/api/plugins/artifact/data/artifacts/{item}/files/");
     let html = row.html.trim_start();
     let lower = html.to_ascii_lowercase();
     if lower.starts_with("<!doctype") || lower.starts_with("<html") {
-        if let Some(position) = lower.find("<head")
+        let base_tag = format!("<base data-icarus-injected=\"base\" href=\"{base}\">");
+        let with_base = if let Some(position) = lower.find("<head")
             && let Some(end) = html[position..].find('>')
         {
             let at = position + end + 1;
-            return format!("{}<base href=\"{base}\">{}", &html[..at], &html[at..]);
-        }
-        return format!("<base href=\"{base}\">{html}");
+            format!("{}{base_tag}{}", &html[..at], &html[at..])
+        } else {
+            format!("{base_tag}{html}")
+        };
+        return format!(
+            "{with_base}\n<script data-icarus-injected=\"inline\">{INLINE_SCRIPT}</script>"
+        );
     }
     format!(
-        "{PAGE_START}{base}{PAGE_BEFORE_TITLE}{}{PAGE_BEFORE_STYLE}{PAGE_STYLE}{PAGE_BEFORE_HTML}{}{PAGE_END}",
+        "{PAGE_START}{base}{PAGE_BEFORE_TITLE}{}{PAGE_BEFORE_STYLE}{PAGE_STYLE}{PAGE_BEFORE_HTML}{}{PAGE_BEFORE_SCRIPT}{INLINE_SCRIPT}{PAGE_END}",
         escape_html(&row.title),
         html,
     )
