@@ -938,6 +938,11 @@ export function userPaths(config: IcarusConfig, user: UserConfig) {
      * of the previous run to the archive.
      */
     scheduledTasks: path.join(root, 'scheduled-tasks.json'),
+    /**
+     * The person's private chat with the bot: what the bot needs to start a conversation
+     * itself, without waiting for them to write first (see telegram/destination.ts).
+     */
+    telegramChat: path.join(root, 'telegram.json'),
     /** Conversation map for the agent — next to the registry, also read-only. */
     sessionsMap: path.join(icarus, 'sessions.json'),
     piAgent: path.join(root, 'pi-agent'),

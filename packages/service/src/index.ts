@@ -78,6 +78,9 @@ scheduled.start();
 // the topic is deleted together with the messages, so the panel needs a live bot (see archiveChat).
 const server = createServer(config, registry, {
   ...(telegram ? { archiveTelegram: (user, chat) => telegram.removeTopic(user, chat) } : {}),
+  // A task may decide to say about itself in Telegram: then the bot creates a topic and writes
+  // there itself. Without a bot the tool honestly refuses (see telegram/notify.ts).
+  ...(telegram ? { telegramSay: (user, input) => telegram.notify(user, input) } : {}),
 });
 
 server.listen(config.port, config.host, () => {

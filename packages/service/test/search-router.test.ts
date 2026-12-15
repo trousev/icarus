@@ -21,7 +21,7 @@ import {
   routeSearch,
 } from '../src/search/router.ts';
 import { mutateRouterState, readRouterState, stateFile } from '../src/search/state.ts';
-import { isInternalAddress } from '../src/search/http.ts';
+import { isInternalAddress } from '../src/http/internal.ts';
 import { checkProvider, searchStatus } from '../src/search/panel.ts';
 import { SearchFailure, classifyFailure, type ProviderId } from '../src/search/types.ts';
 

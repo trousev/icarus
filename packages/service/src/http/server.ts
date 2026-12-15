@@ -13,6 +13,7 @@ import { planReconciliation } from '../docker/reconcile.ts';
 import { handleMcpProxy } from '../mcp/proxy.ts';
 import { handlePublicArtifact } from '../control/artifacts.ts';
 import { handleFetch, handleSearch, type SearchHttpOptions } from '../search/http.ts';
+import { handleTelegramSay, type TelegramNotifier } from '../telegram/notify.ts';
 
 export const PUBLIC_MODEL_ID = 'icarus';
 
@@ -35,6 +36,12 @@ export type ServerOptions = {
    * in the registry.
    */
   archiveTelegram?: (user: UserConfig, chat: ChatRecord) => Promise<void>;
+  /**
+   * The agent's decision to move a conversation to Telegram: the tools in the container ask
+   * the service for a topic and a first message (see telegram/notify.ts). Not passed —
+   * the panel is up without a bot, and the tool honestly says there's nowhere to write.
+   */
+  telegramSay?: TelegramNotifier;
 };
 
 export function createServer(
@@ -184,6 +191,26 @@ export function createServer(
         if (!res.headersSent) {
           res.writeHead(500, { 'content-type': 'application/json' });
           res.end(JSON.stringify(errorBody('извлечение сломалось', 'server_error')));
+        } else {
+          res.end();
+        }
+      }
+      return;
+    }
+
+    // A proactive message to Telegram: the agent decided in the container that the conversation
+    // must live in Telegram, and the bot — the topic and the first message — are made here.
+    if (url.pathname === '/telegram/say') {
+      try {
+        await handleTelegramSay(req, res, {
+          config,
+          ...(options.telegramSay ? { say: options.telegramSay } : {}),
+        });
+      } catch (error) {
+        log.error('телеграм-запись упала', { error: redact(String(error)) });
+        if (!res.headersSent) {
+          res.writeHead(500, { 'content-type': 'application/json' });
+          res.end(JSON.stringify(errorBody('телеграм-запись сломалась', 'server_error')));
         } else {
           res.end();
         }

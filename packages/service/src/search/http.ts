@@ -6,6 +6,7 @@
 // different formats.
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { IcarusConfig } from '../config.ts';
+import { authorizeInternal, isInternalAddress } from '../http/internal.ts';
 import { errorBody } from '../http/sse.ts';
 import { readJsonBody } from '../http/openai.ts';
 import { log } from '../log.ts';
@@ -27,43 +28,6 @@ function json(res: ServerResponse, status: number, payload: unknown): void {
   res.end(JSON.stringify(payload));
 }
 
-function bearer(req: IncomingMessage): string {
-  const header = req.headers.authorization;
-  if (typeof header !== 'string') return '';
-  // No ambiguity between the two repetitions: a header of many spaces cannot make the
-  // matcher backtrack (the old (.+) could match them as well as \s+ did).
-  const match = /^Bearer\s+(\S+)$/i.exec(header.trim());
-  return match?.[1] ?? '';
-}
-
-/**
- * A private address: loopback, docker network, or home LAN.
- *
- * The token for /search is not needed while the request comes from inside — the pi container goes to
- * the service over the docker network. But the service port may accidentally end up exposed,
- * so from a public address we still ask for the token: then a port leak
- * doesn't turn into free access to the search engines' quotas.
- */
-export function isInternalAddress(address: string | undefined): boolean {
-  if (address === undefined || address === '') return false;
-  // Node serves IPv4 over IPv6 as ::ffff:172.18.0.2 — we strip the prefix.
-  const value = address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address;
-  const lower = value.toLowerCase();
-  if (lower === '::1') return true;
-  // fc00::/7 (unique local) and fe80::/10 (link-local).
-  if (/^f[cd][0-9a-f]{2}:/.test(lower)) return true;
-  if (/^fe[89ab][0-9a-f]:/.test(lower)) return true;
-
-  const octets = value.split('.').map((part) => Number(part));
-  if (octets.length !== 4 || octets.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return false;
-  const [first, second] = octets as [number, number, number, number];
-  if (first === 127 || first === 10) return true;
-  if (first === 192 && second === 168) return true;
-  if (first === 172 && second >= 16 && second <= 31) return true;
-  if (first === 169 && second === 254) return true;
-  return false;
-}
-
 function clampLimit(raw: unknown): number {
   const value = Number(raw ?? 5);
   if (!Number.isFinite(value)) return 5;
@@ -76,12 +40,6 @@ function clampChars(raw: unknown): number {
   return Math.min(Math.max(Math.trunc(value), 1_000), MAX_FETCH_CHARS);
 }
 
-/** Result: empty — allow, a string — reason for denial. */
-function authorize(req: IncomingMessage, config: IcarusConfig): string | null {
-  const token = bearer(req);
-  if (token !== '') return token === config.apiKey ? null : 'неверный токен';
-  return isInternalAddress(req.socket.remoteAddress) ? null : 'нужен токен: запрос пришёл не из внутренней сети';
-}
 
 /**
  * An address that must not be given to a provider: loopback, LAN, cloud metadata.
@@ -150,7 +108,7 @@ export async function handleSearch(
   }
 
   // The token is sent from outside; from inside the network it's not needed at all (see isInternalAddress).
-  const denied = authorize(req, config);
+  const denied = authorizeInternal(req, config);
   if (denied !== null) {
     json(res, 401, errorBody(denied, 'authentication_error'));
     return;
@@ -236,7 +194,7 @@ export async function handleFetch(
     return;
   }
 
-  const denied = authorize(req, config);
+  const denied = authorizeInternal(req, config);
   if (denied !== null) {
     json(res, 401, errorBody(denied, 'authentication_error'));
     return;
