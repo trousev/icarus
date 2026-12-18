@@ -393,7 +393,11 @@ impl Surface {
                 case.language.as_deref().unwrap_or("en"),
             ));
         }
-        prompt.tools = self.catalog();
+        prompt.tools = if case.tools {
+            self.catalog()
+        } else {
+            Vec::new()
+        };
 
         let mut blocks = Vec::new();
         let base = base.trim();
