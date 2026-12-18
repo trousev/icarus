@@ -19,3 +19,4 @@ icarus-plugin-personas = { path = "../plugins/personas" }
 icarus-plugin-websearch = { path = "../plugins/websearch" }
 icarus-plugin-mcp = { path = "../plugins/mcp" }
 icarus-plugin-skills = { path = "../plugins/skills" }
+icarus-plugin-subagents = { path = "../plugins/subagents" }

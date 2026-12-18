@@ -297,6 +297,9 @@ pub struct ChatTool {
     pub status: String,
     pub result: Option<String>,
     pub error: Option<String>,
+    /// Tool-specific details from pi's result (for example a subagent trace snapshot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
 }
 
 /// A person in the admin panel.

@@ -505,7 +505,12 @@ impl Surface {
                     .runner
                     .as_ref()
                     .context("the plugin has no extension runner")?;
-                let env = extension_env(self.plugin.manifest(), &self.plugin.settings(), settings);
+                let mut env =
+                    extension_env(self.plugin.manifest(), &self.plugin.settings(), settings);
+                env.push((
+                    "EVAL_CWD".to_owned(),
+                    world.workspace().to_string_lossy().into_owned(),
+                ));
                 runner.call(file, name, &args, &env).await
             }
             ToolKind::Builtin(builtin) => builtin.call(name, &args, world),

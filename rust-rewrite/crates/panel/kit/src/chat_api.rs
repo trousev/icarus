@@ -26,10 +26,18 @@ pub enum StreamEvent {
         name: String,
         arg: String,
     },
+    ToolUpdate {
+        id: String,
+        result: Option<String>,
+        #[serde(default)]
+        details: Option<serde_json::Value>,
+    },
     ToolEnd {
         id: String,
         result: String,
         is_error: bool,
+        #[serde(default)]
+        details: Option<serde_json::Value>,
     },
     Done,
     Error {
