@@ -294,12 +294,13 @@ pub async fn delete_provider(slug: &str) -> Result<(), String> {
     send("DELETE", &format!("/api/providers/{slug}")).await
 }
 
-
 /// The installation-wide settings an administrator edits on the service settings screen.
 pub async fn get_service_settings() -> Result<ServiceSettings, String> {
     get("/api/settings/service").await
 }
 
-pub async fn update_service_settings(settings: &ServiceSettings) -> Result<ServiceSettings, String> {
+pub async fn update_service_settings(
+    settings: &ServiceSettings,
+) -> Result<ServiceSettings, String> {
     request_json("PATCH", "/api/settings/service", settings).await
 }
