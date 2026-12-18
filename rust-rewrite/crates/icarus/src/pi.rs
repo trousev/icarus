@@ -259,6 +259,13 @@ impl Pi {
         turn
     }
 
+    /// Ask pi to abort the turn running in this chat. A no-op when nothing is running.
+    pub async fn abort_chat(&self, chat_id: Uuid) {
+        if let Some(session) = self.live(chat_id).await {
+            let _ = session.request(json!({"type": "abort"})).await;
+        }
+    }
+
     /// The turn running in this chat, if a reloaded panel can still join it.
     pub async fn live_turn(&self, chat_id: Uuid) -> Option<Arc<LiveTurn>> {
         self.live.lock().await.get(&chat_id).cloned()

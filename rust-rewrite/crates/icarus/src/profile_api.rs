@@ -30,7 +30,10 @@ const AVATAR_LIMIT: usize = 2 * 1024 * 1024;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateProfile {
-    pub ui_language: String,
+    pub ui_language: Option<String>,
+    /// `Some("")` clears the linked Telegram username.
+    pub telegram: Option<String>,
+    pub bot_language: Option<String>,
 }
 
 pub async fn get(
@@ -50,14 +53,42 @@ pub async fn update(
     Json(update): Json<UpdateProfile>,
 ) -> Result<Json<Profile>, ApiError> {
     let user = access::member(&state, &headers).await?;
-    if !is_locale(&update.ui_language) {
+    if let Some(language) = update.ui_language.as_deref()
+        && !is_locale(language)
+    {
         return Err(ApiError::bad_request(
             "the interface language must be ru or en",
         ));
     }
-    let user = repo::set_user_ui_language(&state.db, user.id, &update.ui_language)
-        .await
-        .map_err(ApiError::db)?;
+    if let Some(language) = update.bot_language.as_deref()
+        && !is_locale(language)
+    {
+        return Err(ApiError::bad_request("the bot language must be ru or en"));
+    }
+    if let Some(telegram) = update.telegram.as_deref() {
+        let cleaned = telegram.trim().trim_start_matches('@');
+        if !cleaned.is_empty()
+            && !cleaned
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '_')
+        {
+            return Err(ApiError::bad_request(
+                "a Telegram username may contain only letters, digits and underscores",
+            ));
+        }
+    }
+    let user = repo::update_profile_fields(
+        &state.db,
+        user.id,
+        update.telegram.as_deref().map(Some),
+        update.bot_language.as_deref(),
+        update.ui_language.as_deref(),
+    )
+    .await
+    .map_err(|error| match error {
+        sea_orm::DbErr::Custom(message) => ApiError::bad_request(message),
+        other => ApiError::db(other),
+    })?;
     Ok(Json(profile(&user, session.impersonating.as_ref())))
 }
 

@@ -328,9 +328,9 @@ pub fn App() -> impl IntoView {
         async move { api::upload_avatar(&file).await }
     });
     let avatar_clear = Action::new_local(|_: &()| async move { api::clear_avatar().await });
-    let ui_language = Action::new_local(|language: &String| {
-        let language = language.clone();
-        async move { api::update_ui_language(&language).await }
+    let profile_change = Action::new_local(|changes: &api::ProfileChanges| {
+        let changes = changes.clone();
+        async move { api::update_profile(&changes).await }
     });
     Effect::new(move |_| {
         if let Some(Ok(next)) = avatar_change.value().get() {
@@ -343,7 +343,7 @@ pub fn App() -> impl IntoView {
         }
     });
     Effect::new(move |_| {
-        if let Some(Ok(next)) = ui_language.value().get() {
+        if let Some(Ok(next)) = profile_change.value().get() {
             if is_locale(&next.ui_language) {
                 set_locale(&next.ui_language);
             }
@@ -1388,7 +1388,7 @@ pub fn App() -> impl IntoView {
                                                     section=section
                                                     on_avatar_change=avatar_change
                                                     on_avatar_clear=avatar_clear
-                                                    on_ui_language_change=ui_language
+                                                    on_profile_change=profile_change
                                                 />
                                             }
                                         }}

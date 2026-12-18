@@ -5,6 +5,7 @@ pub mod ai_provider_model;
 pub mod api_key;
 pub mod app_group;
 pub mod app_user;
+pub mod channel_place;
 pub mod chat;
 pub mod chat_attachment;
 pub mod chat_folder;

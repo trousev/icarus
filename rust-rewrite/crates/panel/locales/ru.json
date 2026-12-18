@@ -86,7 +86,6 @@
   "Copied": "Скопировано",
   "Copy link": "Скопировать ссылку",
   "Could not change the avatar: {message}": "Не удалось изменить аватар: {message}",
-  "Could not change the language: {message}": "Не удалось изменить язык: {message}",
   "Create": "Создать",
   "Create a new one…": "Создать новую…",
   "Created": "Создана",
@@ -470,5 +469,6 @@
   "{count}s": "{count} с",
   "{name} is typing": "{name} печатает",
   "{role}: model": "{role}: модель",
-  "{role}: thinking effort": "{role}: уровень размышлений"
+  "{role}: thinking effort": "{role}: уровень размышлений",
+  "Could not save settings: {message}": "Не удалось сохранить настройки: {message}"
 }

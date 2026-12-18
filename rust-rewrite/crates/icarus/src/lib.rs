@@ -11,6 +11,7 @@ pub mod access;
 pub mod access_api;
 pub mod admin_api;
 pub mod api_error;
+pub mod channel;
 pub mod chat_api;
 pub mod config;
 pub mod container;
@@ -32,6 +33,7 @@ pub mod providers;
 pub mod providers_api;
 pub mod repo;
 pub mod secrets;
+pub mod telegram;
 
 /// Everything the server needs to live: settings, the database and the key vault.
 pub struct App {
@@ -111,6 +113,7 @@ impl App {
         };
         // A provider saved before its catalog was stored gets one refresh at boot.
         providers_api::spawn_refresh(state.clone());
+        telegram::spawn(state.clone());
         if let Some(path) = state.config.bridge_socket.clone() {
             let bridge = state.clone();
             tokio::spawn(async move {

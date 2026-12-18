@@ -231,6 +231,8 @@ pub struct PanelItem {
     pub pinned: bool,
     /// The item's folder; `None` means "Recent".
     pub folder_id: Option<String>,
+    /// The channel of the last turn of a chat (`web`, `telegram`, `api`).
+    pub channel: Option<String>,
 }
 
 /// The old name of [`PanelItem`], kept for the chat-only callers.

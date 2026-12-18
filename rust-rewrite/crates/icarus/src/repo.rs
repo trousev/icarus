@@ -12,8 +12,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::entity::{
-    ai_provider, ai_provider_model, app_group, app_user, chat, chat_attachment, chat_folder,
-    chat_message, group_member, model_role, panel_item, pi_instance, service_setting,
+    ai_provider, ai_provider_model, app_group, app_user, channel_place, chat, chat_attachment,
+    chat_folder, chat_message, group_member, model_role, panel_item, pi_instance, service_setting,
 };
 use crate::providers::CatalogModel;
 use crate::{permissions, permissions::CHAT};
@@ -102,6 +102,79 @@ pub async fn set_user_ui_language(
     user.update(db).await
 }
 
+/// Save the Telegram username, bot language and/or interface language in one update. The
+/// Telegram username is stored without `@` and in lower case: Telegram usernames are
+/// case-insensitive, and a database unique index keeps one username to one person.
+pub async fn update_profile_fields(
+    db: &DatabaseConnection,
+    user_id: Uuid,
+    telegram: Option<Option<&str>>,
+    bot_language: Option<&str>,
+    ui_language: Option<&str>,
+) -> Result<app_user::Model, DbErr> {
+    let mut user: app_user::ActiveModel = app_user::Entity::find_by_id(user_id)
+        .one(db)
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("app_user".to_owned()))?
+        .into();
+    if let Some(telegram) = telegram {
+        let cleaned = telegram
+            .map(|value| value.trim().trim_start_matches('@').to_lowercase())
+            .filter(|value| !value.is_empty());
+        user.telegram = Set(cleaned);
+    }
+    if let Some(language) = bot_language {
+        user.bot_language = Set(language.to_owned());
+    }
+    if let Some(language) = ui_language {
+        user.ui_language = Set(language.to_owned());
+    }
+    user.update(db).await.map_err(|error| {
+        if error.to_string().contains("app_user_telegram_unique") {
+            DbErr::Custom("this Telegram username is already linked to another person".into())
+        } else {
+            error
+        }
+    })
+}
+
+/// Compatibility wrapper for callers that only touch Telegram/bot language.
+pub async fn update_user_profile(
+    db: &DatabaseConnection,
+    user_id: Uuid,
+    telegram: Option<Option<&str>>,
+    bot_language: Option<&str>,
+) -> Result<app_user::Model, DbErr> {
+    update_profile_fields(db, user_id, telegram, bot_language, None).await
+}
+
+/// Find the person who linked this Telegram username. Case-insensitive, `@` ignored.
+pub async fn find_user_by_telegram(
+    db: &DatabaseConnection,
+    username: &str,
+) -> Result<Option<app_user::Model>, DbErr> {
+    let wanted = username.trim().trim_start_matches('@').to_lowercase();
+    if wanted.is_empty() {
+        return Ok(None);
+    }
+    let matches: Vec<app_user::Model> = app_user::Entity::find()
+        .filter(app_user::Column::Telegram.is_not_null())
+        .all(db)
+        .await?
+        .into_iter()
+        .filter(|user| {
+            user.telegram
+                .as_deref()
+                .is_some_and(|value| value.trim().trim_start_matches('@').to_lowercase() == wanted)
+        })
+        .collect();
+    if matches.len() > 1 {
+        tracing::warn!(username = %wanted, count = matches.len(), "ambiguous Telegram username mapping");
+        return Ok(None);
+    }
+    Ok(matches.into_iter().next())
+}
+
 /// Create a conversation. Messages are not written here — only the link between the owner and the pi session.
 pub async fn create_chat(
     db: &DatabaseConnection,
@@ -136,6 +209,72 @@ pub async fn find_chat_by_conversation_id(
 
 pub async fn find_chat(db: &DatabaseConnection, id: Uuid) -> Result<Option<chat::Model>, DbErr> {
     chat::Entity::find_by_id(id).one(db).await
+}
+
+pub async fn set_chat_last_channel(
+    db: &DatabaseConnection,
+    chat_id: Uuid,
+    channel: &str,
+) -> Result<(), DbErr> {
+    chat::Entity::update_many()
+        .set(chat::ActiveModel {
+            last_channel: Set(channel.to_owned()),
+            ..Default::default()
+        })
+        .filter(chat::Column::Id.eq(chat_id))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+/// The chat bound to an external channel place, if any.
+pub async fn find_channel_place(
+    db: &DatabaseConnection,
+    channel: &str,
+    external_chat: &str,
+    external_thread: &str,
+    external_user: &str,
+) -> Result<Option<channel_place::Model>, DbErr> {
+    channel_place::Entity::find()
+        .filter(channel_place::Column::Channel.eq(channel))
+        .filter(channel_place::Column::ExternalChat.eq(external_chat))
+        .filter(channel_place::Column::ExternalThread.eq(external_thread))
+        .filter(channel_place::Column::ExternalUser.eq(external_user))
+        .one(db)
+        .await
+}
+
+pub async fn create_channel_place(
+    db: &DatabaseConnection,
+    channel: &str,
+    external_chat: &str,
+    external_thread: &str,
+    external_user: &str,
+    chat_id: Uuid,
+    metadata: Value,
+) -> Result<channel_place::Model, DbErr> {
+    channel_place::Entity::insert(channel_place::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        channel: Set(channel.to_owned()),
+        external_chat: Set(external_chat.to_owned()),
+        external_thread: Set(external_thread.to_owned()),
+        external_user: Set(external_user.to_owned()),
+        chat_id: Set(chat_id),
+        metadata: Set(metadata),
+        ..Default::default()
+    })
+    .exec_with_returning(db)
+    .await
+}
+
+pub async fn channel_places_for_chat(
+    db: &DatabaseConnection,
+    chat_id: Uuid,
+) -> Result<Vec<channel_place::Model>, DbErr> {
+    channel_place::Entity::find()
+        .filter(channel_place::Column::ChatId.eq(chat_id))
+        .all(db)
+        .await
 }
 
 /// Create a chat folder.

@@ -185,6 +185,8 @@ impl Fixture {
             panel_dev_role: Some("admin".to_owned()),
             // Off by default: a test that checks the bridge turns it on through `with_config`.
             bridge_socket: None,
+            telegram_token: None,
+            telegram_api_base: "http://127.0.0.1:1".to_owned(),
         };
         configure(&mut config);
 

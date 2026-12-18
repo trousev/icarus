@@ -146,12 +146,44 @@ Config besides `DATABASE_URL` and `ICARUS_ADDR`:
 | `ICARUS_PI_ORPHANS` | `all` | `own` removes at start only this installation's pi containers, not every `icarus-pi-*` (`./script/server` sets it) |
 | `ICARUS_API_KEY` | not set | when set, `/v1` requires `Authorization: Bearer` |
 | `ICARUS_CONFIG` | `config.yaml` | the YAML config of the service; `./script/server` substitutes `config.development.yaml` |
+| `TELEGRAM_BOT_TOKEN` | not set | Telegram bot token; without it the Telegram channel stays off |
+| `ICARUS_TELEGRAM_API_BASE` | `https://api.telegram.org` | Bot API base, overridable for tests and a local stand |
 
 Stored keys (providers, search, MCP) live in the database, sealed with the installation master key
 `<data>/.secrets`. The service generates that file on the first run, mode 600, and has no environment
 override for it: a broken file stops the service instead of silently making every stored key
 unreadable. **Back up `.secrets` together with the database** — without it the keys are lost, and
 replacing it means re-entering every key.
+
+### Channels and Telegram
+
+There is one engine path for a turn, shared by the web panel, the OpenAI-compatible `/v1`
+entry and Telegram. A channel adapter normalizes its own input, resolves the person and calls
+the shared turn service; the reply goes only to the channel that started the turn. The web
+panel observes every turn of a chat through its live log (SSE), so Telegram turns and their
+pictures appear there in real time. An answer written in the panel is **not** sent to
+Telegram, but the next Telegram message continues the same chat with that context.
+
+There is no mapping in `config.yaml`: a person links their Telegram account in **Settings**
+(`app_user.telegram`, compared case-insensitively and without `@`; one username can belong to
+one person). The bot refuses unknown usernames and guests; `user` and `admin` work.
+
+Telegram lives in `crates/icarus/src/telegram/`:
+
+- long polling with `getUpdates` and `sendMessage`/`editMessageText` throttled at 1.2 s;
+- Markdown entities become canonical Markdown on input; Markdown becomes Telegram HTML on
+  output (bold, italic, strike, spoiler, code/pre, quotes, links, lists, tables rendered as
+  aligned monospace), with a plain-text fallback when Telegram rejects markup;
+- photos, image documents and other documents become ordinary `chat_attachment` files and
+  reach the model (images natively, other files by path);
+- voice messages are transcribed with the `transcription` model role;
+- private chats and forum topics are separate chats; a topic maps by `(chat id, thread id,
+  user id)` in `channel_place`.
+
+Screenshots from a live run against a local Bot API stand:
+[panel](docs/screenshots/telegram/01-telegram-chat-in-panel.png),
+[panel continuing the chat](docs/screenshots/telegram/02-panel-continues-chat.png),
+[Telegram stand](docs/screenshots/telegram/03-telegram-stand.png).
 
 ### Providers and model roles
 

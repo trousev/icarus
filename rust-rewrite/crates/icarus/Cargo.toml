@@ -20,7 +20,7 @@ icarus-plugin-host = { path = "../icarus-plugin-host" }
 icarus-pluginset = { path = "../pluginset" }
 mime_guess = "2"
 pglite-rs = { version = "0.2.7", features = ["pgvector", "multiple-process"] }
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "multipart"] }
 rust-embed = "8.14"
 sea-orm = { version = "2.0.4", default-features = false, features = ["macros", "runtime-tokio", "sqlx-postgres", "with-chrono", "with-json", "with-uuid"] }
 sea-orm-migration = { version = "2.0.4", default-features = false, features = ["runtime-tokio", "sqlx-postgres"] }
