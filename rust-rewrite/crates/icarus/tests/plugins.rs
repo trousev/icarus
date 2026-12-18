@@ -2000,6 +2000,144 @@ async fn memory_scopes_are_isolated(pool: sqlx::PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn memory_panel_search_finds_accessible_entries_across_scopes(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("unused").await;
+    mock_provider(&fixture, &mock).await;
+    fixture.enable("memory").await;
+    user_with_role(&fixture, "alice", "user").await;
+    user_with_role(&fixture, "bob", "user").await;
+    let alice = caller(&fixture, "alice").await;
+    let bob = caller(&fixture, "bob").await;
+    let team = repo::create_group(&fixture.db, "Team").await.unwrap();
+    repo::add_group_member(&fixture.db, team.id, alice.id)
+        .await
+        .unwrap();
+    let other = repo::create_group(&fixture.db, "Other").await.unwrap();
+    repo::add_group_member(&fixture.db, other.id, bob.id)
+        .await
+        .unwrap();
+
+    for (text, section, scope, group) in [
+        ("Alice prefers dark mode.", "preferences", None, None),
+        ("Alice likes tea.", "identity", None, None),
+        (
+            "The Team ships dark releases on Friday.",
+            "projects",
+            Some("group"),
+            Some("Team"),
+        ),
+        ("Bob prefers dark mode too.", "preferences", None, None),
+        (
+            "Other has a dark secret.",
+            "general",
+            Some("group"),
+            Some("Other"),
+        ),
+    ] {
+        let mut args = json!({"text": text, "section": section});
+        if let Some(scope) = scope {
+            args["scope"] = json!(scope);
+        }
+        if let Some(group) = group {
+            args["group"] = json!(group);
+        }
+        let owner = if text.starts_with("Bob") || text.starts_with("Other") {
+            bob.clone()
+        } else {
+            alice.clone()
+        };
+        let out = fixture
+            .state
+            .plugins
+            .call_tool("add_memory", args, Some(owner), Access::User, None)
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{out:?}");
+    }
+
+    // Alice sees her personal entries and her group's entry, case-insensitively, but not Bob's.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "GET",
+        "/api/plugins/memory/data/search?q=DARK",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let found = body(response).await;
+    let results = found["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "{found}");
+    let texts = results
+        .iter()
+        .map(|result| result["text"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(texts.contains(&"Alice prefers dark mode."), "{found}");
+    assert!(
+        texts.contains(&"The Team ships dark releases on Friday."),
+        "{found}"
+    );
+    let group = results
+        .iter()
+        .find(|result| result["scope"]["kind"] == "group")
+        .unwrap();
+    assert_eq!(group["scope"]["name"], "Team");
+    assert_eq!(group["scope"]["key"], team.id.to_string());
+    assert_eq!(group["section"], "projects");
+    let personal = results
+        .iter()
+        .find(|result| result["scope"]["kind"] == "personal")
+        .unwrap();
+    assert_eq!(personal["scope"]["key"], "personal");
+    assert_eq!(personal["section"], "preferences");
+
+    // Bob cannot see Alice's personal entry or the Team entry either.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "GET",
+        "/api/plugins/memory/data/search?q=Alice",
+        None,
+    )
+    .await;
+    let found = body(response).await;
+    assert!(found["results"].as_array().unwrap().is_empty(), "{found}");
+
+    // Blank and unmatched queries answer with an empty list instead of every entry.
+    for uri in [
+        "/api/plugins/memory/data/search?q=",
+        "/api/plugins/memory/data/search?q=%20%20",
+        "/api/plugins/memory/data/search?q=coffee",
+    ] {
+        let response = call_as(fixture.state.clone(), Some("alice"), "GET", uri, None).await;
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let found = body(response).await;
+        assert!(
+            found["results"].as_array().unwrap().is_empty(),
+            "{uri}: {found}"
+        );
+    }
+
+    // A guest cannot use the panel search at all.
+    let guest = repo::find_or_create_user(&fixture.db, "guest-search", "guest-search")
+        .await
+        .unwrap();
+    repo::set_user_role(&fixture.db, guest.id, "guest")
+        .await
+        .unwrap();
+    let response = call_as(
+        fixture.state.clone(),
+        Some("guest-search"),
+        "GET",
+        "/api/plugins/memory/data/search?q=Alice",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[sqlx::test(migrations = false)]
 async fn memory_search_ignores_vectors_from_another_embedding_model(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     let mock = mock_model("unused").await;

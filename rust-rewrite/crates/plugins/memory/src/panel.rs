@@ -33,6 +33,7 @@ const SECTIONS: [(&str, &str); 5] = [
 pub fn router() -> Router<RouteHost> {
     Router::new()
         .route("/overview", get(overview))
+        .route("/search", get(search))
         .route("/delete", post(delete))
         .route("/history", get(history))
         .route("/history/restore", post(restore))
@@ -105,6 +106,82 @@ async fn overview(
         }));
     }
     Ok(Json(json!({ "scopes": scopes })))
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    q: String,
+}
+
+/// Find entries containing the query text in every scope the person may read. The manager
+/// searches across files rather than inside one, so each result carries its scope and section.
+async fn search(
+    State(env): State<RouteHost>,
+    headers: HeaderMap,
+    Query(query): Query<SearchQuery>,
+) -> std::result::Result<Json<JsonValue>, RouteError> {
+    let call = env.call("memory", &headers).await?;
+    call.require_page(Access::User)?;
+    let needle = query.q.trim();
+    if needle.is_empty() {
+        return Ok(Json(json!({ "results": [] })));
+    }
+    let user = call.user_id().map_err(RouteError::from)?;
+    let groups = call.objects.groups().await.map_err(RouteError::from)?;
+    let ids = groups.iter().map(|group| group.id).collect::<Vec<_>>();
+    let rows = call
+        .db
+        .conn()
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "select id, scope, group_id, section, text, created_at, last_used_at
+             from plugin_memory.memory_entry
+             where ((scope = 'personal' and owner_id = $1)
+                 or (scope = 'group' and group_id = any($2::uuid[])))
+               and strpos(lower(text), lower($3)) > 0
+             order by created_at desc
+             limit 200",
+            [
+                Value::Uuid(Some(user)),
+                group_array(&ids),
+                needle.to_owned().into(),
+            ],
+        ))
+        .await?;
+
+    let mut results = Vec::new();
+    for row in rows {
+        let scope: String = row.try_get("", "scope")?;
+        let group: Option<Uuid> = row.try_get("", "group_id")?;
+        let name = group.and_then(|id| {
+            groups
+                .iter()
+                .find(|group| group.id == id)
+                .map(|group| group.name.clone())
+        });
+        let key = if scope == "personal" {
+            "personal".to_owned()
+        } else {
+            group.map(|id| id.to_string()).unwrap_or_default()
+        };
+        results.push(json!({
+            "id": row.try_get::<Uuid>("", "id")?.to_string(),
+            "text": row.try_get::<String>("", "text")?,
+            "createdAt": date(row.try_get::<DateTime<Utc>>("", "created_at")?),
+            "usedAt": row
+                .try_get::<Option<DateTime<Utc>>>("", "last_used_at")?
+                .map(date),
+            "scope": {
+                "key": key,
+                "kind": scope,
+                "name": name,
+                "groupId": group.map(|id| id.to_string()),
+            },
+            "section": row.try_get::<String>("", "section")?,
+        }));
+    }
+    Ok(Json(json!({ "results": results })))
 }
 
 #[derive(Deserialize)]
