@@ -63,7 +63,9 @@ in an iframe, isolated from the panel's own styles and scripts.
 
 Every publish, inline edit and restore is snapshotted in the plugin's `artifact_version` table.
 The history tab lists the versions newest first, marks the current one, and lets the person
-restore an older snapshot; a restore never rewrites history, it adds a new current version. Each
+select an older snapshot to preview it in the document pane with inline editing off. Restoring
+happens from that preview and asks for confirmation first; a restore never rewrites history, it
+adds a new current version. Each
 version carries a title and a one-sentence description written by one cheap model call over a diff
 between the previous and the new bundle. The prompt asks for JSON, sent as a strict
 `response_format` when the provider supports it, with a prompt-only retry and a deterministic

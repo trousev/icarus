@@ -3883,6 +3883,55 @@ body.mcp-auth-open { overflow: hidden; }
 .edit-fab:hover { background: var(--bg); border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); }
 .edit-fab:active { transform: translateY(1px); }
 .edit-fab svg { width: 16px; height: 16px; }
+.artifact-preview-bar {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface));
+}
+.artifact-preview-bar[hidden] { display: none; }
+.artifact-preview-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.artifact-preview-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 3px 9px;
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+.artifact-preview-version {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: .04em;
+  color: var(--accent);
+}
+.artifact-preview-label { font-weight: 600; color: var(--ink); }
+.artifact-preview-title {
+  min-width: 0;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.artifact-preview-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+.artifact-preview-bar .history-restore-btn { margin-top: 0; }
+.artifact-preview-confirm { margin-top: 0; }
 
 /* ---------- the artifact chat ---------- */
 .discuss {
@@ -4008,6 +4057,27 @@ body.mcp-auth-open { overflow: hidden; }
   border-color: var(--border);
 }
 .history-item.is-current:hover { background: var(--bg); }
+.history-item.is-viewing {
+  background: var(--bg);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+}
+.history-item.is-viewing .history-item-title { color: var(--accent); }
+.history-item-select {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.history-item-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+}
 .history-item-top {
   display: flex;
   align-items: flex-start;
@@ -4046,6 +4116,7 @@ body.mcp-auth-open { overflow: hidden; }
   white-space: nowrap;
 }
 .history-desc {
+  display: block;
   margin: 6px 0 8px;
   font-family: var(--font-body);
   font-size: 14.5px;
