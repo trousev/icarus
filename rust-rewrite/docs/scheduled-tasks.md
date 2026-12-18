@@ -9,7 +9,8 @@
 A scheduled task is not a new object type in the panel. It is an **HTML artifact with a saved
 prompt and a schedule**:
 
-- one row in the left panel, like every artifact;
+- one row in the left panel, like every artifact, with its own clock icon so a recurring task is
+  distinct from a static document;
 - the row opens the artifact itself;
 - the right-hand panel keeps the existing Artifact chat and History and adds **Schedule** (the
   prompt and repeat rule) and **Runs** (chats started by the schedule);
@@ -40,10 +41,13 @@ opens the right panel on **Chat**. The tab pill in the panel header has four mod
 - **Chat** — the existing hidden edit chat, unchanged (streaming, attachments, personas).
 - **History** — the existing artifact versions and restore flow, unchanged.
 - **Schedule** — the prompt editor and repeat rule. For an ordinary artifact the same tab turns
-  it into a scheduled task. A scheduled artifact gets the fourth tab.
-- **Runs** — chats started by scheduled runs, newest first. A row shows the run time, status
-  (running / done / failed) and error text if any. Clicking a row opens that chat read-only; a
-  back action returns to the run list.
+  it into a scheduled task and switches its sidebar icon to the clock. A scheduled artifact gets
+  the fourth tab.
+- **Runs** — chats started by scheduled runs, newest first. A row is titled with the change note
+  of the version the run published (the same title History shows), with its description, run
+  time, status (running / done / failed) and error text if any. A run that changed nothing says
+  so instead of leaving the time and status as an orphaned heading. Clicking a row opens that
+  chat read-only; a back action returns to the run list.
 
 The tab controls are 30×30 round icon buttons in one pill, matching the existing chat/history
 pill. Tabs support arrow keys, Home and End.
@@ -101,14 +105,20 @@ controls. (Artifact deletion remains the owner-only action.)
 
 ```
 ┌─────────────────────────────────┐
-│ 15 Feb, 09:00      done         │
-│ 14 Feb, 09:00      failed       │
+│ Parcels refreshed         done  │
+│ Two parcels are in transit.     │
+│ 15 Feb, 09:00                   │
+│ Run failed              failed  │
 │ Could not reach the provider…   │
-│ 13 Feb, 09:00      done         │
+│ 14 Feb, 09:00                   │
+│ No changes                done  │
+│ 13 Feb, 09:00                   │
 └─────────────────────────────────┘
 ```
 
-- The list is newest first; dates are in the person's local time.
+- The list is newest first; dates are in the person's local time. The heading is the change
+  note of the last artifact version the run published, so the run list and History read the
+  same summary; running, failed and no-change runs fall back to their status wording.
 - Opening a run shows the ordinary chat feed with `read_only` set: the composer and upload
   controls are hidden. The server also refuses `POST /api/chats/{id}/messages` and uploads to a
   read-only chat.
@@ -137,7 +147,8 @@ The artifact plugin owns the schedule fields on `artifact` and an `artifact_run`
 
 - `artifact`: `schedule_prompt`, `schedule` (jsonb repeat rule), `schedule_timezone`,
   `schedule_enabled`, `next_run_at`, `last_run_at`, `last_run_status`, `last_run_error`.
-- `artifact_run`: id, artifact id, chat id, started/finished timestamps, status, error.
+- `artifact_run`: id, artifact id, chat id, started/finished timestamps, status, error, and the
+  last `version_id` the run published (the change note that titles the run in the Runs list).
 - `chat` gets an engine-owned `read_only` boolean, so the read-only rule lives in the engine
   and is enforced by the chat API, not only hidden in the UI.
 

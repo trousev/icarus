@@ -15,6 +15,8 @@ pub struct Model {
     /// `running`, `succeeded` or `failed`.
     pub status: String,
     pub error: Option<String>,
+    /// The last artifact version this run published, when it changed the document.
+    pub version_id: Option<Uuid>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
