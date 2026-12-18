@@ -541,7 +541,6 @@
   "{name} is typing": "{name} печатает",
   "{role}: model": "{role}: модель",
   "{role}: thinking effort": "{role}: уровень размышлений",
-  "Actions: {total}": "Действия: {total}",
   "Actions: {total} · last {shown}": "Действия: {total} · последние {shown}",
   "Finished": "Готово",
   "agent": "агент",

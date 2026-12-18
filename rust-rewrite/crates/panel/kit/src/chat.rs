@@ -943,8 +943,25 @@ fn subagent_summary(children: &[SubagentInfo]) -> String {
     parts.join(" · ")
 }
 
+fn action_tool(action: &str, id: String, status: &str) -> ChatTool {
+    let trimmed = action.trim();
+    let (name, arg) = match trimmed.split_once(": ") {
+        Some((name, arg)) => (name.trim(), arg.trim()),
+        None => (trimmed, ""),
+    };
+    ChatTool {
+        id,
+        name: name.to_owned(),
+        arg: arg.to_owned(),
+        status: status.to_owned(),
+        result: None,
+        error: None,
+        details: None,
+    }
+}
+
 #[component]
-fn SubagentRow(child: SubagentInfo) -> impl IntoView {
+fn SubagentRow(child: SubagentInfo) -> AnyView {
     let status = if child.status.is_empty() {
         "queued".to_owned()
     } else {
@@ -953,7 +970,13 @@ fn SubagentRow(child: SubagentInfo) -> impl IntoView {
     let running = status == "running";
     let failed = status == "error" || status == "aborted";
     let has_detail = !child.actions.is_empty() || child.output.is_some() || child.error.is_some();
-    let class = format!("subagent-row is-{status}");
+    let class = if failed {
+        "tool-call is-error is-agent"
+    } else if running {
+        "tool-call is-agent"
+    } else {
+        "tool-call is-ok is-agent"
+    };
     let agent = if child.agent.is_empty() {
         tr("agent")
     } else {
@@ -980,7 +1003,7 @@ fn SubagentRow(child: SubagentInfo) -> impl IntoView {
     let actions = child.actions.clone();
     let actions_len = actions.len();
     let actions_total = child.actions_total.unwrap_or(actions_len);
-    let actions_head = if actions_total > actions_len {
+    let actions_head = (actions_total > actions_len).then(|| {
         trp(
             "Actions: {total} · last {shown}",
             &[
@@ -988,9 +1011,19 @@ fn SubagentRow(child: SubagentInfo) -> impl IntoView {
                 ("shown", &actions_len.to_string()),
             ],
         )
-    } else {
-        trp("Actions: {total}", &[("total", &actions_total.to_string())])
-    };
+    });
+    let action_rows = actions
+        .iter()
+        .enumerate()
+        .map(|(index, action)| {
+            let action_status = if running && index + 1 == actions_len {
+                "running"
+            } else {
+                "ok"
+            };
+            action_tool(action, format!("subagent-action-{index}"), action_status)
+        })
+        .collect::<Vec<_>>();
     let error = child.error.clone();
     let output = child.output.clone();
     let status_label = subagent_status_word(&status);
@@ -998,20 +1031,24 @@ fn SubagentRow(child: SubagentInfo) -> impl IntoView {
         <details class=class>
             <summary>
                 <span
-                    class=if running {
-                        "subagent-state-ic is-running"
-                    } else if failed {
-                        "subagent-state-ic is-error"
+                    class=if failed {
+                        "tool-call-ic is-agent is-error"
+                    } else if running {
+                        "tool-call-ic is-agent is-running"
                     } else {
-                        "subagent-state-ic"
+                        "tool-call-ic is-agent"
                     }
                     aria-label=status_label
                 >
-                    {running.then(|| view! { <SpinnerIcon /> })}
-                    {failed.then(|| view! { <XIcon /> })}
+                    {failed
+                        .then(|| view! { <XIcon /> })}
+                    {running
+                        .then(|| view! { <SpinnerIcon /> })}
+                    {(!failed && !running)
+                        .then(|| view! { <AgentIcon /> })}
                 </span>
-                <span class="subagent-name">{agent}</span>
-                <span class="subagent-task">{task}</span>
+                <span class="tool-call-name">{agent}</span>
+                <span class="tool-call-arg">{task}</span>
                 <span class="subagent-state">{meta}</span>
                 {has_detail
                     .then(|| {
@@ -1025,44 +1062,46 @@ fn SubagentRow(child: SubagentInfo) -> impl IntoView {
             {has_detail
                 .then(|| {
                     view! {
-                        <div class="subagent-row-body">
-                            {(!actions.is_empty())
-                                .then(|| {
-                                    view! {
-                                        <div class="subagent-actions-head">{actions_head.clone()}</div>
-                                        <div class="subagent-actions">
-                                            {actions
-                                                .iter()
-                                                .map(|action| {
-                                                    view! {
-                                                        <div class="subagent-action">
-                                                            <span>{action.clone()}</span>
-                                                        </div>
-                                                    }
-                                                })
-                                                .collect_view()}
-                                        </div>
-                                    }
-                                })}
+                        <div class="tool-call-agent-body">
                             {error
                                 .clone()
                                 .map(|text| {
-                                    view! { <div class="subagent-output is-error">{text}</div> }
+                                    view! {
+                                        <div class="tool-call-agent-text subagent-error">{text}</div>
+                                    }
                                 })}
                             {output
                                 .clone()
                                 .map(|text| {
-                                    view! { <div class="subagent-output">{text}</div> }
+                                    view! { <div class="tool-call-agent-text">{text}</div> }
+                                })}
+                            {actions_head
+                                .clone()
+                                .map(|text| {
+                                    view! { <div class="subagent-actions-head">{text}</div> }
+                                })}
+                            {(!action_rows.is_empty())
+                                .then(|| {
+                                    view! {
+                                        <div class="tool-sub">
+                                            {action_rows
+                                                .iter()
+                                                .cloned()
+                                                .map(|action| view! { <ToolRow tool=action /> })
+                                                .collect_view()}
+                                        </div>
+                                    }
                                 })}
                         </div>
                     }
                 })}
         </details>
     }
+    .into_any()
 }
 
 #[component]
-pub fn ToolRow(tool: ChatTool) -> impl IntoView {
+pub fn ToolRow(tool: ChatTool) -> AnyView {
     let subagents = subagent_details(&tool);
     let is_subagent = tool.name == "subagent" || subagents.is_some();
     let children = subagents
@@ -1122,13 +1161,20 @@ pub fn ToolRow(tool: ChatTool) -> impl IntoView {
         .and_then(|details| details.error.clone())
         .or_else(|| tool.error.clone());
     let show_subagent = is_subagent;
-    // A generic tool body is omitted for a subagent that already knows how to explain itself;
-    // a refused subagent call still shows its error text.
-    let generic_detail = if is_subagent && !children.is_empty() {
-        None
-    } else {
-        Some(detail.clone()).filter(|text| !text.trim().is_empty())
-    };
+    let subagent_text = show_subagent
+        .then(|| {
+            subagent_error.or_else(|| {
+                if children.is_empty() {
+                    Some(detail.clone()).filter(|text| !text.trim().is_empty())
+                } else {
+                    None
+                }
+            })
+        })
+        .flatten();
+    let generic_detail = (!show_subagent)
+        .then(|| Some(detail.clone()).filter(|text| !text.trim().is_empty()))
+        .flatten();
     let subagent_children = children.clone();
     view! {
         <details class=class>
@@ -1187,15 +1233,16 @@ pub fn ToolRow(tool: ChatTool) -> impl IntoView {
             {show_subagent
                 .then(|| {
                     view! {
-                        <div class="subagent-body">
-                            {subagent_error
+                        <div class="tool-call-agent-body">
+                            {subagent_text
                                 .clone()
-                                .filter(|_| subagent_children.is_empty())
-                                .map(|text| view! { <div class="subagent-error">{text}</div> })}
+                                .map(|text| {
+                                    view! { <div class="tool-call-agent-text">{text}</div> }
+                                })}
                             {(!subagent_children.is_empty())
                                 .then(|| {
                                     view! {
-                                        <div class="subagent-list">
+                                        <div class="tool-sub">
                                             {subagent_children
                                                 .iter()
                                                 .cloned()
@@ -1207,14 +1254,11 @@ pub fn ToolRow(tool: ChatTool) -> impl IntoView {
                         </div>
                     }
                 })}
-            {(!show_subagent || subagent_children.is_empty())
-                .then(|| {
-                    generic_detail
-                        .map(|text| view! { <div class="tool-call-body">{text}</div> })
-                })
-                .flatten()}
+            {generic_detail
+                .map(|text| view! { <div class="tool-call-body">{text}</div> })}
         </details>
     }
+    .into_any()
 }
 
 /// The voice a new chat speaks with: shown only when there is a choice.
