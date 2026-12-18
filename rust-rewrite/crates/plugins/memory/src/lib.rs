@@ -12,6 +12,7 @@
 
 use chrono::{DateTime, Utc};
 use std::sync::{Arc, OnceLock, Weak};
+use std::time::Duration;
 
 use icarus_plugin_api::{
     ABI, Access, Call, Capability, Event, GroupRef, HostApi, Job, JobLog, JsonSchema, Manifest,
@@ -25,6 +26,7 @@ use sea_orm::{
 use serde::Deserialize;
 use uuid::Uuid;
 
+mod consolidate;
 pub mod panel;
 
 pub struct Memory {
@@ -50,7 +52,7 @@ impl Default for Memory {
 static MANIFEST: Manifest = Manifest {
     id: "memory",
     name: "Memory",
-    version: "0.3.0",
+    version: "0.4.0",
     description: "Keeps durable facts in sections, personal or group, and finds them by meaning.",
     abi: ABI,
     requires: &[],
@@ -67,11 +69,14 @@ static MANIFEST: Manifest = Manifest {
     ],
 };
 
-const TEXT_LIMIT: usize = 2_000;
 /// The search defaults. Personal settings are deliberately not exposed: these are the values.
 const RESULTS: usize = 5;
 const CANDIDATES: i64 = 30;
 const RECENCY_WEIGHT: f64 = 0.1;
+/// Cosine distance at or below which `add_memory` stops and shows the model a similar entry.
+const NEAR_DUPLICATE_DISTANCE: f64 = 0.22;
+/// The longest a memory may be, in characters.
+const TEXT_LIMIT: usize = 2_000;
 
 const CREATE: &str = "
 create extension if not exists vector with schema public;
@@ -119,6 +124,34 @@ create index if not exists memory_version_group
 
 const EMBEDDING_MODEL: &str =
     "alter table memory_entry add column if not exists embedding_model text";
+
+/// Exact duplicates that differ only by case or surrounding whitespace become one row, then the
+/// database refuses them from then on. The newest copy survives, so its date stays meaningful.
+const NORMALIZED_UNIQUE: &str = "
+delete from memory_entry a
+using memory_entry b
+where a.id <> b.id
+  and a.scope = b.scope
+  and ((a.scope = 'personal' and a.owner_id = b.owner_id)
+    or (a.scope = 'group' and a.group_id = b.group_id))
+  and lower(btrim(a.text)) = lower(btrim(b.text))
+  and (a.updated_at, a.id) < (b.updated_at, b.id);
+
+create unique index if not exists memory_entry_personal_normalized
+    on memory_entry (owner_id, lower(btrim(text))) where scope = 'personal';
+create unique index if not exists memory_entry_group_normalized
+    on memory_entry (group_id, lower(btrim(text))) where scope = 'group';
+";
+
+/// The consolidation job's state marker: one row, rewritten after every run.
+const CONSOLIDATION_STATE: &str = "
+create table if not exists memory_consolidation_state (
+    id integer primary key check (id = 1),
+    last_run_at timestamptz not null default now(),
+    last_summary text not null default ''
+);
+insert into memory_consolidation_state (id) values (1) on conflict do nothing;
+";
 
 /// Where a memory lives. `group` wins when a group name is present: a model that passes the
 /// name but forgets `scope` still writes the fact it meant.
@@ -200,6 +233,10 @@ struct AddArgs {
     /// person when they did not name the group.
     #[serde(default)]
     group: Option<String>,
+    /// Set to true only when the similar memory returned by an earlier call is a genuinely
+    /// different fact. Leave it unset for the first attempt.
+    #[serde(default)]
+    distinct: bool,
 }
 
 #[derive(JsonSchema, Deserialize)]
@@ -383,15 +420,14 @@ impl Memory {
             Err(error) => return Ok(ToolOut::error(error)),
         };
         let embedding_model = call.model()?.embedding_model().await?;
-        let vector = Self::vector(call, &text).await?;
-        let dim = vector.as_slice().len() as i32;
         let existing = call
             .db
             .conn()
             .query_one_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 format!(
-                    "select id, section from plugin_memory.memory_entry where {} and text = $2 limit 1",
+                    "select id, section from plugin_memory.memory_entry
+                     where {} and lower(btrim(text)) = lower(btrim($2)) limit 1",
                     target_sql(&target, "memory_entry")
                 ),
                 [target_value(&target), text.clone().into()],
@@ -400,6 +436,8 @@ impl Memory {
         if let Some(row) = existing {
             let id: Uuid = row.try_get("", "id")?;
             let old_section: String = row.try_get("", "section")?;
+            let vector = Self::vector(call, &text).await?;
+            let dim = vector.as_slice().len() as i32;
             Self::record_version(call, &target, &old_section, "update").await?;
             if old_section != args.section.as_str() {
                 Self::record_version(call, &target, args.section.as_str(), "update").await?;
@@ -409,11 +447,12 @@ impl Memory {
                 .execute_raw(Statement::from_sql_and_values(
                     DatabaseBackend::Postgres,
                     "update plugin_memory.memory_entry
-                     set section = $2, embedding = $3, embedding_dim = $4,
-                         embedding_model = $5, updated_at = now()
+                     set text = $2, section = $3, embedding = $4, embedding_dim = $5,
+                         embedding_model = $6, updated_at = now()
                      where id = $1",
                     [
                         Value::Uuid(Some(id)),
+                        text.clone().into(),
                         args.section.as_str().to_owned().into(),
                         Value::Vector(Some(vector)),
                         Value::Int(Some(dim)),
@@ -425,6 +464,58 @@ impl Memory {
                 "Already remembered in {}; I refreshed its date and shelf.",
                 target.label()
             )));
+        }
+        let vector = Self::vector(call, &text).await?;
+        let dim = vector.as_slice().len() as i32;
+        if !args.distinct {
+            let similar = call
+                .db
+                .conn()
+                .query_all_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    format!(
+                        "select text, section, updated_at, (embedding <=> $2)::float8 as distance
+                         from plugin_memory.memory_entry
+                         where {} and embedding is not null
+                           and embedding_dim = $3 and embedding_model = $4
+                         order by embedding <=> $2
+                         limit 3",
+                        target_sql(&target, "memory_entry")
+                    ),
+                    [
+                        target_value(&target),
+                        Value::Vector(Some(PgVector::from(vector.as_slice().to_vec()))),
+                        Value::Int(Some(dim)),
+                        embedding_model.clone().into(),
+                    ],
+                ))
+                .await?;
+            let mut matches = Vec::new();
+            for row in similar {
+                let distance: f64 = row.try_get("", "distance")?;
+                if distance > NEAR_DUPLICATE_DISTANCE {
+                    continue;
+                }
+                let section: String = row.try_get("", "section")?;
+                let updated: DateTime<Utc> = row.try_get("", "updated_at")?;
+                let existing_text: String = row.try_get("", "text")?;
+                matches.push(format!(
+                    "- [{} · updated {}] {}",
+                    section,
+                    updated.format("%Y-%m-%d"),
+                    existing_text
+                ));
+            }
+            if !matches.is_empty() {
+                return Ok(ToolOut::error(format!(
+                    "Not saved: a similar memory already exists in {}.\n{}\nIf it is the same \
+                     fact or a correction, call update_memory with old_text copied verbatim (or \
+                     remove_memory if it should go). If it is genuinely a different fact, call \
+                     add_memory again with \"distinct\": true.",
+                    target.label(),
+                    matches.join("\n")
+                )));
+            }
         }
         Self::record_version(call, &target, args.section.as_str(), "add").await?;
         call.db
@@ -636,7 +727,8 @@ impl Memory {
             .query_one_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 format!(
-                    "select id from plugin_memory.memory_entry where {} and text = $2 and id <> $3 limit 1",
+                    "select id from plugin_memory.memory_entry
+                     where {} and lower(btrim(text)) = lower(btrim($2)) and id <> $3 limit 1",
                     target_sql(&target, "memory_entry")
                 ),
                 [
@@ -758,34 +850,55 @@ impl Memory {
             .collect::<Vec<_>>();
         // A file that was empty before a first add (or a move into an empty section) has no
         // interesting previous state; the current version already shows the new entry.
-        if texts.is_empty() && matches!(kind, "add" | "update") {
+        if texts.is_empty() && matches!(kind, "add" | "update" | "consolidate") {
             return Ok(());
         }
-        let items = serde_json::json!(texts);
         let author = call.user_id()?;
         let owner = match target {
             Target::Personal(user) => *user,
             Target::Group { .. } => author,
         };
-        call.db
-            .conn()
-            .execute_raw(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "insert into plugin_memory.memory_version
-                 (id, owner_id, group_id, scope, section, kind, items, author_id)
-                 values ($1, $2, $3, $4, $5, $6, $7, $8)",
-                [
-                    Value::Uuid(Some(Uuid::new_v4())),
-                    Value::Uuid(Some(owner)),
-                    Value::Uuid(target.group_id()),
-                    target.scope().to_owned().into(),
-                    section.to_owned().into(),
-                    kind.to_owned().into(),
-                    Value::Json(Some(Box::new(items))),
-                    Value::Uuid(Some(author)),
-                ],
-            ))
-            .await?;
+        Self::write_version(
+            call.db.conn(),
+            target,
+            section,
+            kind,
+            texts,
+            owner,
+            Some(author),
+        )
+        .await
+    }
+
+    /// Insert one persisted snapshot. Split from the lookup so a job can write it inside the same
+    /// transaction as the change it protects.
+    pub(crate) async fn write_version<C: ConnectionTrait>(
+        conn: &C,
+        target: &Target,
+        section: &str,
+        kind: &str,
+        texts: Vec<String>,
+        owner: Uuid,
+        author: Option<Uuid>,
+    ) -> Result<()> {
+        let items = serde_json::json!(texts);
+        conn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "insert into plugin_memory.memory_version
+             (id, owner_id, group_id, scope, section, kind, items, author_id)
+             values ($1, $2, $3, $4, $5, $6, $7, $8)",
+            [
+                Value::Uuid(Some(Uuid::new_v4())),
+                Value::Uuid(Some(owner)),
+                Value::Uuid(target.group_id()),
+                target.scope().to_owned().into(),
+                section.to_owned().into(),
+                kind.to_owned().into(),
+                Value::Json(Some(Box::new(items))),
+                Value::Uuid(author),
+            ],
+        ))
+        .await?;
         Ok(())
     }
 
@@ -1006,6 +1119,8 @@ impl Plugin for Memory {
             Migration::new("0003_create_memory_entry", CREATE),
             Migration::new("0004_create_memory_version", HISTORY),
             Migration::new("0005_add_embedding_model", EMBEDDING_MODEL),
+            Migration::new("0006_normalized_unique", NORMALIZED_UNIQUE),
+            Migration::new("0007_consolidation_state", CONSOLIDATION_STATE),
         ]
     }
 
@@ -1019,12 +1134,21 @@ impl Plugin for Memory {
     }
 
     fn jobs(&self) -> Vec<Job> {
-        vec![Job::on_demand(
-            "reindex",
-            "Reindex Knowledge",
-            "Re-embed every memory with the current embedding model.",
-            |call: Call, log: JobLog| async move { Memory::reindex(call, log).await },
-        )]
+        vec![
+            Job::on_demand(
+                "reindex",
+                "Reindex Knowledge",
+                "Re-embed every memory with the current embedding model.",
+                |call: Call, log: JobLog| async move { Memory::reindex(call, log).await },
+            ),
+            Job::every(
+                "consolidate",
+                "Consolidate Memory",
+                "Merge duplicate memories and clean up stale contradictions.",
+                Duration::from_secs(24 * 60 * 60),
+                |call: Call, log: JobLog| async move { consolidate::run(call, log).await },
+            ),
+        ]
     }
 
     async fn event(&self, event: &Event, _call: &Call) -> Result<()> {
