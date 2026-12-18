@@ -1426,6 +1426,7 @@ dependencies = [
  "chrono",
  "icarus-core",
  "icarus-plugin-api",
+ "icarus-plugin-host",
  "icarus-pluginset",
  "pglite-rs",
  "reqwest 0.13.5",

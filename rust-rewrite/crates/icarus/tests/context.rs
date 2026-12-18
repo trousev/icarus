@@ -827,7 +827,15 @@ async fn context_report_handles_empty_shapes(pool: sqlx::PgPool) {
         "{joined:?}"
     );
     let rules = source(&report, "rules", "shapes").unwrap();
-    assert_eq!(rules["blocks"][0]["text"], "\n", "{rules}");
+    assert_eq!(rules["blocks"][0]["text"], "## Rules\n", "{rules}");
+    let engine = source(&report, "rules", "engine").unwrap();
+    assert!(
+        engine["blocks"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("\n### Language\nLANGUAGE CONTRACT"),
+        "{engine}"
+    );
 }
 
 #[sqlx::test(migrations = false)]

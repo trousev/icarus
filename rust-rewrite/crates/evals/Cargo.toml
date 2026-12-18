@@ -15,6 +15,7 @@ anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 icarus-core = { path = "../icarus-core" }
 icarus-plugin-api = { path = "../icarus-plugin-api" }
+icarus-plugin-host = { path = "../icarus-plugin-host" }
 icarus-pluginset = { path = "../pluginset" }
 pglite-rs = { version = "0.2.7", features = ["pgvector"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
