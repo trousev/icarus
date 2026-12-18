@@ -3,14 +3,14 @@
 //! `requires = ["memory"]` (D9 closure): switching recall on switches memory on first, and
 //! `host.api("memory")` hands over the typed API — a Rust call, not a wire protocol.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use icarus_plugin_api::{ABI, Call, Capability, HostApi, Manifest, Plugin, Result, Section};
 
 pub struct Recall {
     /// The host, kept from `start`: the memory API is asked per call, so switching memory on or
-    /// off takes effect without a restart.
-    host: OnceLock<Arc<dyn HostApi>>,
+    /// off takes effect without a restart. Weak, so the plugin does not keep the host alive.
+    host: OnceLock<Weak<dyn HostApi>>,
 }
 
 impl Recall {
@@ -44,12 +44,12 @@ impl Plugin for Recall {
     }
 
     async fn start(&self, host: Arc<dyn HostApi>) -> Result<()> {
-        let _ = self.host.set(host);
+        let _ = self.host.set(Arc::downgrade(&host));
         Ok(())
     }
 
     async fn prompt(&self, call: &Call) -> Vec<Section> {
-        let Some(host) = self.host.get() else {
+        let Some(host) = self.host.get().and_then(Weak::upgrade) else {
             return Vec::new();
         };
         let Some(memory) = host
