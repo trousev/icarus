@@ -308,3 +308,13 @@ say what the harness does not cover.
 - [ ] `./script/evals --plugin <id>` is green (or every failure is fixed, not hidden).
 - [ ] Result path and summary are in the change description.
 - [ ] `results/` and `.env` are not committed.
+
+## Engine-owned datasets
+
+Most datasets test a plugin, so `plugin` matches an installed plugin id. The profile reply
+language is owned by the host rather than a plugin: `evals/language/dataset.json` names the
+subject `language`, and `./script/evals --plugin language` builds a tool-free surface with the
+host's current language rule. Cases in an engine dataset may set `language` (`ru` or `en`, the
+profile's reply-language setting) and a case-level `system` override, which is how the language
+dataset checks asymmetric prompts and conflicting instructions. All other dataset rules stay the
+same.

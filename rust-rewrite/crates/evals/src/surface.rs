@@ -28,6 +28,29 @@ pub struct Surface {
     extensions: Vec<Extension>,
     definitions: Vec<ToolDef>,
     runner: Option<ExtensionRunner>,
+    /// Engine-owned language benchmark: prepend the host's current reply-language rule.
+    engine_language: bool,
+}
+
+/// A pluginless subject for engine behaviours such as the profile reply language. The manifest
+/// only names the eval subject; the engine rule itself comes from the host.
+struct EngineSubject;
+
+static ENGINE_SUBJECT: icarus_plugin_api::Manifest = icarus_plugin_api::Manifest {
+    id: "language",
+    name: "Engine language",
+    description: "The host's reply-language rule from the person's profile.",
+    version: "0.0.0",
+    abi: icarus_plugin_api::ABI,
+    requires: &[],
+    capabilities: &[],
+};
+
+#[icarus_plugin_api::async_trait]
+impl Plugin for EngineSubject {
+    fn manifest(&self) -> &'static icarus_plugin_api::Manifest {
+        &ENGINE_SUBJECT
+    }
 }
 
 #[derive(Clone)]
@@ -235,6 +258,18 @@ fn edit_file(args: &Value, world: &World) -> anyhow::Result<String> {
 
 impl Surface {
     pub async fn build(plugin: Box<dyn Plugin>, work_dir: &Path) -> anyhow::Result<Self> {
+        Self::build_with(plugin, work_dir, false).await
+    }
+
+    pub async fn build_engine_language(work_dir: &Path) -> anyhow::Result<Self> {
+        Self::build_with(Box::new(EngineSubject), work_dir, true).await
+    }
+
+    async fn build_with(
+        plugin: Box<dyn Plugin>,
+        work_dir: &Path,
+        engine_language: bool,
+    ) -> anyhow::Result<Self> {
         let manifest = plugin.manifest();
         let rust_tools: Vec<Tool> = plugin
             .tools()
@@ -312,6 +347,7 @@ impl Surface {
             extensions,
             definitions,
             runner,
+            engine_language,
         })
     }
 
@@ -351,6 +387,12 @@ impl Surface {
                 PromptPart::Context => prompt.context.push(section),
                 PromptPart::Rules => prompt.rules.push(section),
             }
+        }
+        if self.engine_language {
+            prompt.rules.insert(
+                0,
+                icarus_plugin_host::language_rule(case.language.as_deref().unwrap_or("en")),
+            );
         }
         prompt.tools = self.catalog();
 

@@ -96,8 +96,10 @@ async fn run() -> anyhow::Result<ExitCode> {
 
     let plugin = icarus_pluginset::install()
         .into_iter()
-        .find(|plugin| plugin.manifest().id == plugin_id)
-        .with_context(|| format!("there is no plugin `{plugin_id}` in the installation"))?;
+        .find(|plugin| plugin.manifest().id == plugin_id);
+    if plugin.is_none() && plugin_id != "language" {
+        bail!("there is no plugin `{plugin_id}` in the installation");
+    }
 
     if list {
         for case in &dataset.cases {
@@ -118,7 +120,10 @@ async fn run() -> anyhow::Result<ExitCode> {
     }
 
     let work_dir = target_root().join("evals");
-    let surface = surface::Surface::build(plugin, &work_dir).await?;
+    let surface = match plugin {
+        Some(plugin) => surface::Surface::build(plugin, &work_dir).await?,
+        None => surface::Surface::build_engine_language(&work_dir).await?,
+    };
     // PostgreSQL boots only for a dataset that declares a world: the clock has no database.
     let embedded = if cases.iter().any(|case| case.world.is_some()) {
         Some(world::Embedded::open().await?)
@@ -155,13 +160,12 @@ async fn run() -> anyhow::Result<ExitCode> {
             }
             _ => world::World::empty().with_model(Arc::clone(&model)),
         };
-        let (system, settings) = surface
-            .system_prompt(
-                &world,
-                case,
-                dataset.system.as_deref().unwrap_or(DEFAULT_SYSTEM),
-            )
-            .await?;
+        let base = case
+            .system
+            .as_deref()
+            .or(dataset.system.as_deref())
+            .unwrap_or(DEFAULT_SYSTEM);
+        let (system, settings) = surface.system_prompt(&world, case, base).await?;
         if let Some(spec) = &case.world {
             surface.seed(&world, &spec.memories, &settings).await?;
             world.backdate_memories(&spec.memories).await?;

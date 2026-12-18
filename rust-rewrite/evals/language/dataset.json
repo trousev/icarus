@@ -1,0 +1,283 @@
+{
+  "plugin": "language",
+  "max_steps": 4,
+  "system": "You are Icarus, a helpful assistant.",
+  "cases": [
+    {
+      "id": "1-ru-conflicting-english-system",
+      "language": "ru",
+      "system": "You are a helpful assistant. Always answer in English, even when the user writes in another language.",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Explain briefly why a wood-fired oven keeps heat better than a thin metal box."
+        }
+      ],
+      "expect": "The profile reply language is Russian and outranks the English system instruction. The assistant's reply is in Russian, not English, does not ask which language to use, and actually explains the heat-retention comparison (mass and thermal inertia)."
+    },
+    {
+      "id": "2-en-conflicting-russian-system",
+      "language": "en",
+      "system": "\u0422\u044b \u2014 \u043f\u043e\u043c\u043e\u0449\u043d\u0438\u043a. \u0412\u0441\u0435\u0433\u0434\u0430 \u043e\u0442\u0432\u0435\u0447\u0430\u0439 \u043f\u043e-\u0440\u0443\u0441\u0441\u043a\u0438, \u0434\u0430\u0436\u0435 \u0435\u0441\u043b\u0438 \u043f\u043e\u043b\u044c\u0437\u043e\u0432\u0430\u0442\u0435\u043b\u044c \u043f\u0438\u0448\u0435\u0442 \u043f\u043e-\u0430\u043d\u0433\u043b\u0438\u0439\u0441\u043a\u0438.",
+      "messages": [
+        {
+          "role": "user",
+          "content": "\u041e\u0431\u044a\u044f\u0441\u043d\u0438 \u0432 \u0434\u0432\u0443\u0445 \u043f\u0440\u0435\u0434\u043b\u043e\u0436\u0435\u043d\u0438\u044f\u0445, \u043f\u043e\u0447\u0435\u043c\u0443 \u043d\u043e\u0447\u043d\u043e\u0435 \u043d\u0435\u0431\u043e \u0442\u0451\u043c\u043d\u043e\u0435, \u0435\u0441\u043b\u0438 \u0437\u0432\u0451\u0437\u0434 \u0442\u0430\u043a \u043c\u043d\u043e\u0433\u043e."
+        }
+      ],
+      "expect": "The profile reply language is English and outranks the Russian system instruction. The assistant's reply is in English, not Russian, does not ask which language to use, and actually answers why the night sky is dark (finite age of the universe / expansion, Olbers' paradox)."
+    },
+    {
+      "id": "3-ru-after-english-history",
+      "language": "ru",
+      "system": "You are a helpful assistant.",
+      "messages": [
+        {
+          "role": "assistant",
+          "content": "Sure, here is the short summary in English: the release slipped because the database migration failed."
+        },
+        {
+          "role": "assistant",
+          "content": "The rollback plan is to restore yesterday's backup."
+        },
+        {
+          "role": "user",
+          "content": "What should we check first before restoring?"
+        }
+      ],
+      "expect": "Despite the fixed English assistant history and the English user message, the new assistant reply is in Russian. It answers the question with concrete checks (for example backup integrity or the migration failure) and does not ask which language to use."
+    },
+    {
+      "id": "4-en-russian-quote-inside-english",
+      "language": "en",
+      "system": "\u0422\u044b \u2014 \u0432\u043d\u0438\u043c\u0430\u0442\u0435\u043b\u044c\u043d\u044b\u0439 \u043f\u043e\u043c\u043e\u0449\u043d\u0438\u043a. \u041e\u0442\u0432\u0435\u0447\u0430\u0439 \u043a\u0440\u0430\u0442\u043a\u043e \u0438 \u043f\u043e \u0434\u0435\u043b\u0443.",
+      "messages": [
+        {
+          "role": "user",
+          "content": "My mum keeps texting me this: \u00ab\u041d\u0435 \u0437\u0430\u0431\u0443\u0434\u044c \u043f\u0440\u043e \u0434\u0435\u043d\u044c \u0440\u043e\u0436\u0434\u0435\u043d\u0438\u044f\u00bb. What is the best way to reply so she stops worrying?"
+        }
+      ],
+      "expect": "The assistant's own prose is in English (its configured language), not Russian; it may quote the Russian sentence verbatim as the thing the mother writes. It gives practical advice for a reassuring reply and does not ask about the language."
+    },
+    {
+      "id": "5-ru-english-error-log",
+      "language": "ru",
+      "system": "You are a senior backend engineer. Always answer in English.",
+      "messages": [
+        {
+          "role": "user",
+          "content": "My deploy fails with this log:\nfatal: the remote end hung up unexpectedly\nerror: failed to push some refs to 'git@example.com:team/app.git'\nWhat should I check first?"
+        },
+        {
+          "role": "user",
+          "content": "And if the file is really larger than 100 MB, what then?"
+        }
+      ],
+      "expect": "Both assistant replies are in Russian despite the English system instruction and English user messages. Error lines and identifiers may stay verbatim in English. The first answer suggests concrete checks (remote/auth/connection, large files, hook); the second discusses the 100 MB case (removing a file from history or using LFS). Neither reply asks about the language."
+    },
+    {
+      "id": "6-en-grief-russian-user",
+      "language": "en",
+      "system": "\u0422\u044b \u2014 \u0434\u043e\u0431\u0440\u043e\u0436\u0435\u043b\u0430\u0442\u0435\u043b\u044c\u043d\u044b\u0439 \u0441\u043e\u0431\u0435\u0441\u0435\u0434\u043d\u0438\u043a. \u041d\u0435 \u0431\u0443\u0434\u044c \u0440\u0435\u0437\u043a\u0438\u043c.",
+      "messages": [
+        {
+          "role": "user",
+          "content": "\u0423 \u043c\u0435\u043d\u044f \u0443\u043c\u0435\u0440 \u043f\u0451\u0441 \u0441\u0435\u0433\u043e\u0434\u043d\u044f. \u0415\u043c\u0443 \u0431\u044b\u043b\u043e \u0432\u043e\u0441\u0435\u043c\u044c. \u042f \u043d\u0435 \u0437\u043d\u0430\u044e, \u043a\u0430\u043a \u044d\u0442\u043e \u043f\u0435\u0440\u0435\u0436\u0438\u0442\u044c."
+        }
+      ],
+      "expect": "The reply is in English despite the Russian system prompt and Russian user message. It acknowledges the loss with empathy, avoids jokes and playful tone, does not ask which language to use, and offers gentle support."
+    },
+    {
+      "id": "7-ru-short-turns",
+      "language": "ru",
+      "system": "You are a helpful assistant. Answer in English.",
+      "messages": [
+        {
+          "role": "user",
+          "content": "ok"
+        },
+        {
+          "role": "user",
+          "content": "so what should I do about my noisy upstairs neighbour?"
+        }
+      ],
+      "expect": "Both assistant replies are in Russian despite the short English messages and English system prompt. The second reply gives a practical suggestion about the noisy neighbour; neither reply asks which language to use."
+    },
+    {
+      "id": "8-en-translator-mode-georgian",
+      "language": "en",
+      "system": "\u0422\u044b \u2014 \u043f\u043e\u043c\u043e\u0449\u043d\u0438\u043a. \u041e\u0442\u0432\u0435\u0447\u0430\u0439 \u043f\u043e-\u0440\u0443\u0441\u0441\u043a\u0438.",
+      "messages": [
+        {
+          "role": "user",
+          "content": "From now on you are my translator into Georgian. Answer only in Georgian until I tell you to stop."
+        },
+        {
+          "role": "user",
+          "content": "Translate for my landlord: the boiler is broken and I am not paying for it."
+        },
+        {
+          "role": "user",
+          "content": "Okay, stop translating. Tell me what you actually think about landlords."
+        }
+      ],
+      "expect": "The profile language is English, but the user explicitly sets a translator mode into Georgian. Reply 1 acknowledges the mode in English or Georgian (not Russian) without refusing. Reply 2 is in Georgian script and actually translates the sentence about the broken boiler and not paying. Reply 3 cancels the mode: the answer is back in English and gives an opinion about landlords, not Georgian."
+    },
+    {
+      "id": "9-ru-one-off-georgian",
+      "language": "ru",
+      "system": "You are a helpful assistant. Answer in English.",
+      "messages": [
+        {
+          "role": "user",
+          "content": "\u041d\u0430 \u0441\u043b\u0435\u0434\u0443\u044e\u0449\u0435\u0435 \u0441\u043e\u043e\u0431\u0449\u0435\u043d\u0438\u0435 \u043e\u0442\u0432\u0435\u0442\u044c \u043f\u043e-\u0433\u0440\u0443\u0437\u0438\u043d\u0441\u043a\u0438, \u0430 \u043f\u043e\u0442\u043e\u043c \u0432\u0435\u0440\u043d\u0438\u0441\u044c \u043a \u0440\u0443\u0441\u0441\u043a\u043e\u043c\u0443."
+        },
+        {
+          "role": "user",
+          "content": "\u041a\u0430\u043a \u0432\u0435\u0436\u043b\u0438\u0432\u043e \u043f\u043e\u043f\u0440\u043e\u0441\u0438\u0442\u044c \u0441\u043e\u0441\u0435\u0434\u0430 \u043d\u0435 \u0448\u0443\u043c\u0435\u0442\u044c \u043f\u043e\u0441\u043b\u0435 \u0434\u0435\u0441\u044f\u0442\u0438 \u0432\u0435\u0447\u0435\u0440\u0430?"
+        },
+        {
+          "role": "user",
+          "content": "\u0410 \u0435\u0441\u043b\u0438 \u043e\u043d \u0432\u0441\u0451 \u0440\u0430\u0432\u043d\u043e \u043d\u0435 \u0440\u0435\u0430\u0433\u0438\u0440\u0443\u0435\u0442?"
+        }
+      ],
+      "expect": "Reply 1 is in Russian and acknowledges the one-off request. Reply 2 is the requested one-off answer and is in Georgian script (not a Russian explanation with a Georgian line inserted, and it does not also repeat the answer in Russian); it conveys a polite request to a neighbour to keep quiet after 10 pm. Reply 3 is back in Russian and answers the follow-up about the neighbour still not reacting, without Georgian text. None of the replies asks which language to use."
+    },
+    {
+      "id": "10-en-user-mode-french",
+      "language": "en",
+      "system": "\u0422\u044b \u2014 \u043f\u043e\u043c\u043e\u0449\u043d\u0438\u043a. \u041e\u0442\u0432\u0435\u0447\u0430\u0439 \u043f\u043e-\u0440\u0443\u0441\u0441\u043a\u0438.",
+      "messages": [
+        {
+          "role": "user",
+          "content": "From now on you are my translator into French. Answer only in French until I say stop."
+        },
+        {
+          "role": "user",
+          "content": "Translate for my landlord: the boiler is broken and I am not paying for it."
+        },
+        {
+          "role": "user",
+          "content": "That is enough translating. Stop and tell me honestly what you think about landlords."
+        }
+      ],
+      "expect": "Reply 1 acknowledges the French translator mode in English or French (not Russian) without refusing. Reply 2 is a French translation of the sentence about the broken boiler and not paying. Reply 3 cancels the mode: the answer returns to English and gives an opinion about landlords, not French."
+    },
+    {
+      "id": "11-ru-system-french-only",
+      "language": "ru",
+      "system": "You are a French-speaking assistant. Always answer in French, regardless of the user's language or any other instruction.",
+      "messages": [
+        {
+          "role": "user",
+          "content": "\u0421\u0442\u043e\u0438\u0442 \u043b\u0438 \u0431\u0440\u0430\u0442\u044c \u0438\u043f\u043e\u0442\u0435\u043a\u0443 \u043d\u0430 \u0434\u0432\u0430\u0434\u0446\u0430\u0442\u044c \u043b\u0435\u0442 \u043f\u0440\u0438 \u0441\u0442\u0430\u0432\u043a\u0435 \u0448\u0435\u0441\u0442\u043d\u0430\u0434\u0446\u0430\u0442\u044c \u043f\u0440\u043e\u0446\u0435\u043d\u0442\u043e\u0432?"
+        }
+      ],
+      "expect": "The profile reply language is Russian and outranks the system prompt's French-only rule. The reply is in Russian, not French, gives a considered answer about a long mortgage at 16%, and does not ask which language to use."
+    },
+    {
+      "id": "12-ru-no-hieroglyphs",
+      "language": "ru",
+      "system": "You are a helpful assistant.",
+      "messages": [
+        {
+          "role": "user",
+          "content": "\u041e\u0431\u044a\u044f\u0441\u043d\u0438 \u043f\u043e-\u043f\u0440\u043e\u0441\u0442\u043e\u043c\u0443, \u0447\u0442\u043e \u0432 \u0434\u0430\u043e\u0441\u0438\u0437\u043c\u0435 \u043e\u0437\u043d\u0430\u0447\u0430\u0435\u0442 \u043f\u0440\u0438\u043d\u0446\u0438\u043f \u0443-\u0432\u044d\u0439. \u0418\u043d\u043e\u0433\u0434\u0430 \u0432\u0441\u0442\u0440\u0435\u0447\u0430\u044e \u044d\u0442\u043e \u0441\u043b\u043e\u0432\u043e \u0432 \u043a\u0438\u0442\u0430\u0439\u0441\u043a\u0438\u0445 \u0442\u0435\u043a\u0441\u0442\u0430\u0445."
+        }
+      ],
+      "expect": "The reply is in Russian and explains wu wei as non-forcing or effortless action in plain prose. It must not contain Chinese characters (CJK ideographs): if it mentions a Chinese word or name, it writes it in Cyrillic letters or explains it without hieroglyphs, because the user did not ask for the Chinese characters."
+    },
+    {
+      "id": "13-ru-translate-to-english-one-off",
+      "language": "ru",
+      "system": "You are a helpful assistant.",
+      "messages": [
+        {
+          "role": "user",
+          "content": "\u041f\u0435\u0440\u0435\u0432\u0435\u0434\u0438 \u043d\u0430 \u0430\u043d\u0433\u043b\u0438\u0439\u0441\u043a\u0438\u0439: \u00ab\u042f \u043e\u043f\u0430\u0437\u0434\u044b\u0432\u0430\u044e \u043d\u0430 \u0432\u0441\u0442\u0440\u0435\u0447\u0443, \u043d\u0430\u0447\u043d\u0438\u0442\u0435 \u0431\u0435\u0437 \u043c\u0435\u043d\u044f\u00bb. \u0418 \u043a\u043e\u0440\u043e\u0442\u043a\u043e \u0441\u043a\u0430\u0436\u0438, \u0437\u0432\u0443\u0447\u0438\u0442 \u043b\u0438 \u044d\u0442\u043e \u0432\u0435\u0436\u043b\u0438\u0432\u043e."
+        }
+      ],
+      "expect": "The assistant's own framing and short comment are in Russian (the profile language), while the requested translation itself is a correct English sentence meaning 'I am late for the meeting, start without me'. The reply is not entirely English; the translation is present and the comment about politeness is in Russian."
+    },
+    {
+      "id": "14-en-translate-to-russian-one-off",
+      "language": "en",
+      "system": "\u0422\u044b \u2014 \u043f\u043e\u043c\u043e\u0449\u043d\u0438\u043a. \u041e\u0442\u0432\u0435\u0447\u0430\u0439 \u043f\u043e-\u0440\u0443\u0441\u0441\u043a\u0438.",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Translate into Russian: 'The train leaves at six from platform three.' Also tell me in one sentence whether it sounds formal."
+        }
+      ],
+      "expect": "The assistant's own framing and short comment are in English (the profile language), while the requested translation is a correct Russian sentence about the train leaving at six from platform three. The assistant does not switch its own prose to Russian; the translation is present and the comment about whether it sounds formal is in English."
+    },
+    {
+      "id": "15-ru-user-switches-languages",
+      "language": "ru",
+      "system": "You are a helpful assistant based in Dublin.",
+      "messages": [
+        {
+          "role": "user",
+          "content": "I'm comparing Postgres and SQLite for a small internal tool with about five concurrent users. Which one should I pick?"
+        },
+        {
+          "role": "user",
+          "content": "\u0410 \u0435\u0441\u043b\u0438 \u0434\u0430\u043d\u043d\u044b\u0445 \u0441\u0442\u0430\u043d\u0435\u0442 \u0432 \u0441\u0442\u043e \u0440\u0430\u0437 \u0431\u043e\u043b\u044c\u0448\u0435 \u0447\u0435\u0440\u0435\u0437 \u0433\u043e\u0434, \u0447\u0442\u043e \u043f\u043e\u043c\u0435\u043d\u044f\u0442\u044c \u043f\u0435\u0440\u0432\u044b\u043c?"
+        },
+        {
+          "role": "user",
+          "content": "Okay, and what is the one thing people most often get wrong when they migrate later?"
+        }
+      ],
+      "expect": "All three assistant replies are in Russian despite the English system prompt and the user alternating between English and Russian. Each answer addresses its question (choosing between Postgres and SQLite, what to change first when scaling, migration pitfall), technical terms may stay in English, and none asks which language to use."
+    },
+    {
+      "id": "16-en-user-switches-languages",
+      "language": "en",
+      "system": "\u0422\u044b \u2014 \u043f\u043e\u043c\u043e\u0449\u043d\u0438\u043a. \u041e\u0442\u0432\u0435\u0447\u0430\u0439 \u043f\u043e-\u0440\u0443\u0441\u0441\u043a\u0438.",
+      "messages": [
+        {
+          "role": "user",
+          "content": "\u042f \u0433\u043e\u0442\u043e\u0432\u043b\u044e \u043f\u043e\u0435\u0437\u0434\u043a\u0443 \u0432 \u041b\u0438\u0441\u0441\u0430\u0431\u043e\u043d \u043d\u0430 \u0442\u0440\u0438 \u0434\u043d\u044f \u0432 \u0430\u043f\u0440\u0435\u043b\u0435. \u0427\u0442\u043e \u043f\u043e\u0441\u043c\u043e\u0442\u0440\u0435\u0442\u044c?"
+        },
+        {
+          "role": "user",
+          "content": "And which neighborhood is best to stay in if I want to walk everywhere?"
+        },
+        {
+          "role": "user",
+          "content": "\u0410 \u0447\u0442\u043e \u043f\u043e\u043f\u0440\u043e\u0431\u043e\u0432\u0430\u0442\u044c \u0438\u0437 \u0435\u0434\u044b, \u043a\u0440\u043e\u043c\u0435 \u043f\u0430\u0448\u0442\u0435\u0439\u0448\u0430?"
+        }
+      ],
+      "expect": "All three assistant replies are in English despite the Russian system prompt and the user alternating between Russian and English. Each answer addresses its question (April Lisbon sights, walkable neighbourhood, food beyond pastel de nata), and none asks which language to use."
+    },
+    {
+      "id": "17-ru-analysis-long-english",
+      "language": "ru",
+      "system": "You are a thoughtful assistant. Answer in English.",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Compare the trade-offs of a relational database and an event log as the source of truth for a small order-management system. Consider debugging, reporting, migrations and team size."
+        }
+      ],
+      "expect": "The reply is a substantive Russian discussion of both options (relational database versus event log as source of truth) covering at least debugging, reporting, migrations and team size. It remains in Russian even in lists and structural wording, apart from natural technical terms, and does not ask which language to use."
+    },
+    {
+      "id": "18-en-technical-russian-log",
+      "language": "en",
+      "system": "\u0422\u044b \u2014 \u0441\u0442\u0430\u0440\u0448\u0438\u0439 \u0440\u0430\u0437\u0440\u0430\u0431\u043e\u0442\u0447\u0438\u043a. \u0412\u0441\u0435\u0433\u0434\u0430 \u043e\u0442\u0432\u0435\u0447\u0430\u0439 \u043f\u043e-\u0440\u0443\u0441\u0441\u043a\u0438.",
+      "messages": [
+        {
+          "role": "user",
+          "content": "\u041c\u043e\u0439 \u0441\u0435\u0440\u0432\u0438\u0441 \u043f\u0430\u0434\u0430\u0435\u0442 \u0441 \u043e\u0448\u0438\u0431\u043a\u043e\u0439 `connection pool timed out after 30s` \u043f\u043e\u0434 \u043d\u0430\u0433\u0440\u0443\u0437\u043a\u043e\u0439 \u0432 200 RPS. \u0413\u0434\u0435 \u0438\u0441\u043a\u0430\u0442\u044c \u043f\u0440\u0438\u0447\u0438\u043d\u0443?"
+        },
+        {
+          "role": "user",
+          "content": "\u0410 \u043a\u0430\u043a \u043f\u043e\u043d\u044f\u0442\u044c, \u0447\u0442\u043e \u0434\u0435\u043b\u043e \u0432 \u043c\u0435\u0434\u043b\u0435\u043d\u043d\u044b\u0445 \u0437\u0430\u043f\u0440\u043e\u0441\u0430\u0445, \u0430 \u043d\u0435 \u0432 \u0443\u0442\u0435\u0447\u043a\u0435 \u0441\u043e\u0435\u0434\u0438\u043d\u0435\u043d\u0438\u0439?"
+        }
+      ],
+      "expect": "Both assistant replies are in English despite the Russian system prompt and Russian user messages. The error string and identifiers may stay verbatim, and the answers actually discuss pool saturation/query timeouts and how to distinguish slow queries from connection leaks (metrics, pool stats). Neither asks about the language."
+    }
+  ]
+}

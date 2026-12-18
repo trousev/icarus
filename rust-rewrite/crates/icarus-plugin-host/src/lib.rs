@@ -1104,7 +1104,7 @@ fn reaches(registry: &Registry, from: usize, target: &str) -> bool {
     false
 }
 
-fn language_rule(language: &str) -> Section {
+pub fn language_rule(language: &str) -> Section {
     let (title, body) = match language {
         "ru" => ("Language", "Answer in Russian."),
         _ => ("Language", "Answer in English."),

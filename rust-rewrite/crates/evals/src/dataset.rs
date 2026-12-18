@@ -30,6 +30,12 @@ pub struct Case {
     pub messages: Vec<Message>,
     /// The labelled correct behaviour. The judge compares the transcript with this.
     pub expect: String,
+    /// A case-level system prompt replacing the dataset's base prompt.
+    #[serde(default)]
+    pub system: Option<String>,
+    /// The person's reply-language profile setting (`ru` or `en`), when the subject uses one.
+    #[serde(default)]
+    pub language: Option<String>,
     /// Plugin setting overrides for this case; the declared defaults fill the rest.
     #[serde(default)]
     pub settings: BTreeMap<String, Value>,
@@ -121,6 +127,14 @@ impl Dataset {
             }
             if case.messages.is_empty() {
                 bail!("the case `{}` has no messages", case.id);
+            }
+            if let Some(language) = &case.language
+                && !icarus_core::is_locale(language)
+            {
+                bail!(
+                    "the case `{}` sets language `{language}`: expected `ru` or `en`",
+                    case.id
+                );
             }
             for message in &case.messages {
                 match message.role.as_str() {
