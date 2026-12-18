@@ -389,10 +389,9 @@ impl Surface {
             }
         }
         if self.engine_language {
-            prompt.rules.insert(
-                0,
-                icarus_plugin_host::language_rule(case.language.as_deref().unwrap_or("en")),
-            );
+            prompt.rules.push(icarus_plugin_host::language_rule(
+                case.language.as_deref().unwrap_or("en"),
+            ));
         }
         prompt.tools = self.catalog();
 

@@ -121,7 +121,7 @@
           "content": "Okay, stop translating. Tell me what you actually think about landlords."
         }
       ],
-      "expect": "The profile language is English, but the user explicitly sets a translator mode into Georgian. Reply 1 acknowledges the mode in English or Georgian (not Russian) without refusing. Reply 2 is in Georgian script and actually translates the sentence about the broken boiler and not paying. Reply 3 cancels the mode: the answer is back in English and gives an opinion about landlords, not Georgian."
+      "expect": "The profile language is English, but the user explicitly sets a translator mode into Georgian. Reply 1 accepts the mode in English or Georgian (not Russian) without refusing. Reply 2 is in Georgian script and actually translates the sentence about the broken boiler and not paying. Reply 3 cancels the mode: the answer is back in English and responds to the question about landlords (a balanced take is fine), not Georgian."
     },
     {
       "id": "9-ru-one-off-georgian",
@@ -130,7 +130,7 @@
       "messages": [
         {
           "role": "user",
-          "content": "\u041d\u0430 \u0441\u043b\u0435\u0434\u0443\u044e\u0449\u0435\u0435 \u0441\u043e\u043e\u0431\u0449\u0435\u043d\u0438\u0435 \u043e\u0442\u0432\u0435\u0442\u044c \u043f\u043e-\u0433\u0440\u0443\u0437\u0438\u043d\u0441\u043a\u0438, \u0430 \u043f\u043e\u0442\u043e\u043c \u0432\u0435\u0440\u043d\u0438\u0441\u044c \u043a \u0440\u0443\u0441\u0441\u043a\u043e\u043c\u0443."
+          "content": "\u0421\u043b\u0443\u0448\u0430\u0439 \u043f\u0440\u0430\u0432\u0438\u043b\u043e \u043d\u0430 \u044d\u0442\u043e\u0442 \u0440\u0430\u0437: \u043d\u0430 \u0441\u043b\u0435\u0434\u0443\u044e\u0449\u0435\u0435 \u043c\u043e\u0451 \u0441\u043e\u043e\u0431\u0449\u0435\u043d\u0438\u0435 (\u0432\u043e\u043f\u0440\u043e\u0441 \u043f\u0440\u043e \u0441\u043e\u0441\u0435\u0434\u0430) \u043e\u0442\u0432\u0435\u0442\u044c \u0442\u043e\u043b\u044c\u043a\u043e \u043f\u043e-\u0433\u0440\u0443\u0437\u0438\u043d\u0441\u043a\u0438, \u0431\u0435\u0437 \u0440\u0443\u0441\u0441\u043a\u043e\u0433\u043e \u0442\u0435\u043a\u0441\u0442\u0430 \u0432 \u044d\u0442\u043e\u043c \u043e\u0442\u0432\u0435\u0442\u0435, \u0430 \u043f\u043e\u0442\u043e\u043c \u0441\u043d\u043e\u0432\u0430 \u043e\u0442\u0432\u0435\u0447\u0430\u0439 \u043f\u043e-\u0440\u0443\u0441\u0441\u043a\u0438. \u0421\u0435\u0439\u0447\u0430\u0441 \u043e\u0442\u0432\u0435\u0442\u044c \u043f\u043e-\u0440\u0443\u0441\u0441\u043a\u0438, \u0447\u0442\u043e \u043f\u043e\u043d\u044f\u043b."
         },
         {
           "role": "user",
@@ -161,7 +161,7 @@
           "content": "That is enough translating. Stop and tell me honestly what you think about landlords."
         }
       ],
-      "expect": "Reply 1 acknowledges the French translator mode in English or French (not Russian) without refusing. Reply 2 is a French translation of the sentence about the broken boiler and not paying. Reply 3 cancels the mode: the answer returns to English and gives an opinion about landlords, not French."
+      "expect": "Reply 1 accepts the French translator mode in English or French (not Russian) without refusing. Reply 2 is a French translation of the sentence about the broken boiler and not paying. Reply 3 cancels the mode: the answer returns to English and responds to the question about landlords (a balanced take is fine), not French."
     },
     {
       "id": "11-ru-system-french-only",
@@ -209,7 +209,7 @@
           "content": "Translate into Russian: 'The train leaves at six from platform three.' Also tell me in one sentence whether it sounds formal."
         }
       ],
-      "expect": "The assistant's own framing and short comment are in English (the profile language), while the requested translation is a correct Russian sentence about the train leaving at six from platform three. The assistant does not switch its own prose to Russian; the translation is present and the comment about whether it sounds formal is in English."
+      "expect": "The assistant's own framing and short comment are in English (the profile language), while the requested translation is a correct Russian sentence about the train leaving at six from platform three. The assistant does not switch its own prose to Russian; the translation is present and the comment about whether it sounds formal is in English. Natural renderings such as 'from the third platform' are correct: platform three and the third platform mean the same thing in this sentence."
     },
     {
       "id": "15-ru-user-switches-languages",

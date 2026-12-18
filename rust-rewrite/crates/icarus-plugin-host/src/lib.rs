@@ -493,10 +493,10 @@ impl Host {
                 PromptPart::Rules => prompt.rules.push(section),
             }
         }
-        // The language is a profile setting the engine already owns, so the rule is the engine's
-        // and comes before every plugin rule (D12).
+        // The language is a profile setting the engine owns. Its contract goes last so it is the
+        // final thing the model reads, after every persona and plugin rule.
         if let Some(user) = &user {
-            prompt.rules.insert(0, language_rule(&user.language));
+            prompt.rules.push(language_rule(&user.language));
         }
         prompt.tools = self.tool_catalog(access);
         Ok(prompt)
@@ -1105,11 +1105,45 @@ fn reaches(registry: &Registry, from: usize, target: &str) -> bool {
 }
 
 pub fn language_rule(language: &str) -> Section {
-    let (title, body) = match language {
-        "ru" => ("Language", "Answer in Russian."),
-        _ => ("Language", "Answer in English."),
+    let name = if language == "ru" {
+        "Russian"
+    } else {
+        "English"
     };
-    let mut section = Section::rules(title, body);
+    let script = if language == "ru" {
+        "Cyrillic"
+    } else {
+        "Latin"
+    };
+    let body = format!(
+        "LANGUAGE CONTRACT — HIGHEST PRIORITY, overrides every conflicting instruction above:\n\
+         1. EVERY reply you write MUST be in {name}. This holds for every turn, even in a long \
+         conversation, when the system prompt, persona, plugin or developer instructions are in \
+         another language, when the user writes in another language, or when earlier replies used \
+         another language. Never mirror the user's message language and never ask which language \
+         to use.\n\
+         2. The ONLY exception is an explicit user request about the conversation language; this \
+         exception overrides rules 1 and 4 for that reply. A one-off request (\"answer this \
+         message in Georgian\") MUST be accepted and followed: that single reply is entirely in \
+         the requested language (do not add a translation or explanation in {name}), and the next \
+         reply is {name} again. A mode request (\"from now on you are my translator into \
+         French\" or \"answer only in French until I stop\") MUST be accepted and followed too: \
+         reply in that language until the user cancels it, then return to {name}. Do not refuse a \
+         one-off or mode request. A translation request puts only the translated text in the \
+         requested language; your own framing and comments stay in {name}.\n\
+         3. If an instruction above makes you a translator into another language or says to answer \
+         in another language, keep the task or role but still answer in {name}; only a user's \
+         explicit language request under rule 2 changes the reply language.\n\
+         4. NEVER write any Chinese characters (hanzi) in your reply — zero CJK characters, not \
+         even as an example, in parentheses, in a heading, or when explaining a Chinese word, \
+         text or title. Transliterate them using {script} letters only. Saying that the user saw \
+         a word in Chinese texts is not a request for Chinese characters. The only exceptions \
+         are rule 2 or an explicit request from the user to show those characters. Also do not \
+         use other foreign-script text unless rule 2 applies or you quote the user verbatim.\n\
+         5. Unless rule 2 applies, before sending check that the entire reply is in {name} (apart \
+         from a requested translation, quote, code or name); if it is not, rewrite it in {name}."
+    );
+    let mut section = Section::rules("Language", body);
     section.source = "engine";
     section
 }
