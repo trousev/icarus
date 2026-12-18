@@ -9,7 +9,7 @@ use icarus_panel_kit::chat::Conversation;
 use icarus_panel_kit::{
     http::{get, post_json, request_json},
     i18n::{current as current_language, format_time, tr, trn},
-    icons::{PencilIcon, ShareIcon, XIcon},
+    icons::{MaximizeIcon, PencilIcon, ShareIcon, XIcon},
     js,
 };
 use leptos::ev;
@@ -294,6 +294,8 @@ pub fn object(item: PanelItem) -> AnyView {
     let restore_id = item.id.clone();
     let view_id = item.id.clone();
     let page = format!("{DATA}/artifacts/{id}/page");
+    let fullscreen_page = page.clone();
+    let fullscreen_id = item.id.clone();
     let data = RwSignal::new(None::<ArtifactView>);
     let error = RwSignal::new(None::<String>);
     let version = RwSignal::new(0u32);
@@ -688,22 +690,46 @@ pub fn object(item: PanelItem) -> AnyView {
                         }
                     ></iframe>
                 </div>
-                <button
-                    class="edit-fab"
-                    type="button"
-                    aria-label=move || tr("Edit with chat")
-                    title=move || tr("Edit with chat")
-                    hidden=move || discuss.get() || !can_write.get() || viewing.get().is_some()
-                    on:click=move |_| {
-                        viewing.set(None);
-                        tab.set("chat");
-                        discuss.set(true)
-                    }
-                >
-                    <span class="edit-fab-icon" aria-hidden="true">
-                        <PencilIcon />
-                    </span>
-                </button>
+                <div class="artifact-fabs">
+                    <a
+                        class="edit-fab artifact-fullscreen"
+                        href=move || {
+                            match viewing.get() {
+                                Some(selected) => {
+                                    format!(
+                                        "{DATA}/artifacts/{fullscreen_id}/history/{}/page",
+                                        selected.id
+                                    )
+                                }
+                                None => format!("{fullscreen_page}?v={}", version.get()),
+                            }
+                        }
+                        target="_blank"
+                        rel="noopener"
+                        aria-label=move || tr("Open in full screen")
+                        title=move || tr("Open in full screen")
+                    >
+                        <span class="edit-fab-icon" aria-hidden="true">
+                            <MaximizeIcon />
+                        </span>
+                    </a>
+                    <button
+                        class="edit-fab"
+                        type="button"
+                        aria-label=move || tr("Edit with chat")
+                        title=move || tr("Edit with chat")
+                        hidden=move || discuss.get() || !can_write.get() || viewing.get().is_some()
+                        on:click=move |_| {
+                            viewing.set(None);
+                            tab.set("chat");
+                            discuss.set(true)
+                        }
+                    >
+                        <span class="edit-fab-icon" aria-hidden="true">
+                            <PencilIcon />
+                        </span>
+                    </button>
+                </div>
             </div>
             {move || {
                 discuss

@@ -1,9 +1,9 @@
 //! Object access: roles on one object and the subjects they are granted to.
 //!
 //! Every object (`chat`, `artifact`, a future plugin's panel object) has an owner grant and
-//! optional grants to users, groups, every registered person and anonymous visitors. The most
-//! specific matching grant wins only in so far as roles are compared by rank: the highest role
-//! among all matching grants is the caller's role.
+//! optional grants to users, groups and every registered person. Public links are disabled for
+//! now, so anonymous grants neither get created nor grant access. The highest role among all
+//! matching grants is the caller's role.
 
 use std::collections::HashMap;
 
@@ -61,7 +61,8 @@ impl std::error::Error for PermissionError {}
 
 fn applies(row: &object_access::Model, viewer: Viewer, groups: &[Uuid]) -> bool {
     match viewer {
-        Viewer::Anonymous => row.subject_kind == "anonymous",
+        // Public links are off: an anonymous caller never gets an object role.
+        Viewer::Anonymous => false,
         Viewer::User(id) => match row.subject_kind.as_str() {
             "user" => row.subject_id == id,
             "group" => groups.contains(&row.subject_id),
@@ -304,6 +305,11 @@ pub async fn grant(
             "the owner role cannot be granted".into(),
         ));
     }
+    if subject_kind == SubjectKind::Anonymous {
+        return Err(PermissionError::BadRequest(
+            "public links are disabled; share with people, groups or all registered people".into(),
+        ));
+    }
     let subject_id = concrete_subject_id(subject_kind, subject_id)?;
     validate_subject(db, subject_kind, subject_id).await?;
     let existing = object_access::Entity::find()
@@ -379,7 +385,8 @@ pub async fn revoke(
     Ok(())
 }
 
-/// Set who may open the object in general: restricted, every registered person or anyone.
+/// Set who may open the object in general: restricted or every registered person. Public links
+/// are disabled until static public pages exist.
 pub async fn set_general(
     db: &DatabaseConnection,
     kind: &str,
@@ -392,6 +399,11 @@ pub async fn set_general(
     if role == ObjectRole::Owner {
         return Err(PermissionError::BadRequest(
             "the general access cannot be owner".into(),
+        ));
+    }
+    if scope == GeneralScope::Public {
+        return Err(PermissionError::BadRequest(
+            "public links are disabled; the widest general access is all registered people".into(),
         ));
     }
     let txn = db.begin().await?;
@@ -448,17 +460,13 @@ pub async fn access_view(
         .collect();
 
     let mut entries = Vec::new();
-    let mut public_role = None;
     let mut registered_role = None;
     for row in rows {
         let Some(role) = ObjectRole::parse(&row.role) else {
             continue;
         };
         match row.subject_kind.as_str() {
-            "anonymous" => {
-                public_role =
-                    Some(public_role.map_or(role, |current: ObjectRole| current.max(role)))
-            }
+            "anonymous" => {}
             "registered" => {
                 registered_role =
                     Some(registered_role.map_or(role, |current: ObjectRole| current.max(role)))
@@ -498,9 +506,7 @@ pub async fn access_view(
             .cmp(&left.role)
             .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
     });
-    let (scope, general_role) = if let Some(role) = public_role {
-        (GeneralScope::Public, role)
-    } else if let Some(role) = registered_role {
+    let (scope, general_role) = if let Some(role) = registered_role {
         (GeneralScope::Members, role)
     } else {
         (GeneralScope::Restricted, ObjectRole::Viewer)
