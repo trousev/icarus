@@ -636,6 +636,7 @@ dependencies = [
 name = "icarus-panel-plugin-memory"
 version = "0.1.0"
 dependencies = [
+ "gloo-timers",
  "icarus-panel-kit",
  "leptos",
  "serde",
