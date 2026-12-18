@@ -414,23 +414,26 @@ fn api(&self) -> Option<&dyn std::any::Any> {
 }
 ```
 
-A dependent declares `requires: &["memory"]` and keeps the host from `start`:
+A dependent declares `requires: &["memory"]` and keeps a `Weak` reference to the host from
+`start`. Do not store a strong `Arc`: the host owns the plugin, so that would form a Host↔plugin
+cycle and keep both alive.
 
 ```rust
 pub struct Recall {
-    host: OnceLock<Arc<dyn HostApi>>,
+    host: OnceLock<Weak<dyn HostApi>>,
 }
 
 async fn start(&self, host: Arc<dyn HostApi>) -> Result<()> {
-    let _ = self.host.set(host);
+    let _ = self.host.set(Arc::downgrade(&host));
     Ok(())
 }
 
 async fn prompt(&self, call: &Call) -> Vec<Section> {
-    let Some(memory) = self
-        .host
-        .get()
-        .and_then(|host| host.api("memory"))
+    let Some(host) = self.host.get().and_then(Weak::upgrade) else {
+        return Vec::new();
+    };
+    let Some(memory) = host
+        .api("memory")
         .and_then(|api| api.downcast_ref::<icarus_plugin_memory::Memory>())
     else {
         return Vec::new();
