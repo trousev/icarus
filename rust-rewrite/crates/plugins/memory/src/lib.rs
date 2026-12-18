@@ -575,7 +575,7 @@ impl Memory {
     }
 
     async fn touch_ids(call: &Call, ids: &[Uuid]) -> Result<()> {
-        if ids.is_empty() {
+        if ids.is_empty() || call.read_only {
             return Ok(());
         }
         let ids: Vec<Value> = ids.iter().map(|id| Value::Uuid(Some(*id))).collect();
@@ -875,7 +875,9 @@ impl Memory {
             .await?;
         let id_of = |row: &sea_orm::QueryResult| row.try_get::<Uuid>("", "id").ok();
         let ids = rows.iter().filter_map(id_of).collect::<Vec<_>>();
-        Self::touch_ids(call, &ids).await?;
+        if !call.read_only {
+            Self::touch_ids(call, &ids).await?;
+        }
         Ok(rows
             .into_iter()
             .filter_map(|row| row.try_get::<String>("", "text").ok())

@@ -11,6 +11,7 @@ pub fn install() -> Vec<Box<dyn Plugin>> {
     vec![
         Box::new(icarus_plugin_artifact::Artifact),
         Box::new(icarus_plugin_clock::Clock),
+        Box::new(icarus_plugin_context::Context),
         Box::new(icarus_plugin_titles::Titles),
         Box::new(icarus_plugin_personas::Personas),
         Box::new(icarus_plugin_websearch::WebSearch),

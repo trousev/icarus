@@ -30,6 +30,14 @@ pub trait Engine: Send + Sync {
         user: Option<Uuid>,
     ) -> anyhow::Result<Option<String>>;
 
+    /// The same secret for read-only inspection: no last-use update and no journal entry.
+    async fn secret_readonly(
+        &self,
+        plugin: &'static str,
+        name: &str,
+        user: Option<Uuid>,
+    ) -> anyhow::Result<Option<String>>;
+
     async fn put_secret(
         &self,
         plugin: &'static str,
@@ -83,12 +91,19 @@ pub struct SecretsDoor {
     pub engine: Arc<dyn Engine>,
     pub plugin: &'static str,
     pub user: Option<Uuid>,
+    pub read_only: bool,
 }
 
 #[async_trait]
 impl icarus_plugin_api::Secrets for SecretsDoor {
     async fn get(&self, name: &str) -> anyhow::Result<Option<String>> {
-        self.engine.secret(self.plugin, name, self.user).await
+        if self.read_only {
+            self.engine
+                .secret_readonly(self.plugin, name, self.user)
+                .await
+        } else {
+            self.engine.secret(self.plugin, name, self.user).await
+        }
     }
 
     async fn put(&self, name: &str, value: &str) -> anyhow::Result<()> {

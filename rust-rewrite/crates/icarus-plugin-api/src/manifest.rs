@@ -29,6 +29,8 @@ pub enum Capability {
     Jobs,
     /// Pages in "AI capabilities", and their routes.
     Ui,
+    /// Reading the assembled prompt report for the panel, without side effects.
+    PromptInspect,
     /// A typed API other plugins may call.
     PluginApi,
     /// A TypeScript pi extension shipped into the container.

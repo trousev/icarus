@@ -15,6 +15,7 @@ pub mod model;
 pub mod objects;
 pub mod plugin;
 pub mod prompt;
+pub mod report;
 pub mod route;
 pub mod settings;
 pub mod tool;
@@ -36,6 +37,10 @@ pub use model::{Model, ModelRequest, Role};
 pub use objects::{ChatRef, FolderRef, GroupRef, ItemRef, MessageRef, Objects, Secrets, UserRef};
 pub use plugin::{Extension, HostApi, Job, JobLog, JobSchedule, PageDef, Plugin, SessionFile};
 pub use prompt::{Prompt, Section, ToolInfo};
+pub use report::{
+    BlockReport, PartReport, PromptReport, RenderedBlock, SourceReport, ToolSchemaCost,
+    ToolSchemaReport,
+};
 pub use route::{RouteEnv, RouteError, RouteHost};
 pub use settings::{ScopeKind, SettingDef, SettingKind, Settings};
 pub use tool::{Tool, ToolOut, schema_of};
@@ -43,6 +48,6 @@ pub use tool::{Tool, ToolOut, schema_of};
 /// The version of this contract. A plugin that declares another one is refused at startup:
 /// a compiled-in crate cannot be linked against a different API, but a stale `abi` in a manifest
 /// is still a mistake worth reporting.
-pub const ABI: u32 = 1;
+pub const ABI: u32 = 2;
 
 pub type Result<T, E = anyhow::Error> = std::result::Result<T, E>;

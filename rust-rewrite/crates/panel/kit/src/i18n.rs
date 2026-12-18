@@ -83,25 +83,54 @@ pub fn trp(source: &str, params: &[(&str, &str)]) -> String {
 
 /// A plural message: `trn("{count} member", "{count} members", count)`.
 pub fn trn(one: &str, other: &str, count: usize) -> String {
-    let language = current();
-    let template = catalog_entry(one)
-        .and_then(|value| {
-            value.as_object().and_then(|forms| {
-                let key = plural_form(&language, count);
-                forms
-                    .get(key)
-                    .and_then(|form| form.as_str())
-                    .map(str::to_owned)
+    trn_for(&current(), one, other, count)
+}
+
+/// A plural message in an explicit language. English always uses the source templates, even
+/// when a catalog is loaded; `{count}` is grouped for the language (a non-breaking space in
+/// Russian, a comma in English).
+fn trn_for(language: &str, one: &str, other: &str, count: usize) -> String {
+    let fallback = || {
+        if count == 1 {
+            one.to_owned()
+        } else {
+            other.to_owned()
+        }
+    };
+    let template = if language == "en" {
+        fallback()
+    } else {
+        catalog_entry(one)
+            .and_then(|value| {
+                value.as_object().and_then(|forms| {
+                    let key = plural_form(language, count);
+                    forms
+                        .get(key)
+                        .and_then(|form| form.as_str())
+                        .map(str::to_owned)
+                })
             })
-        })
-        .unwrap_or_else(|| {
-            if count == 1 {
-                one.to_owned()
-            } else {
-                other.to_owned()
-            }
-        });
-    interpolate(&template, &[("count", &count.to_string())])
+            .unwrap_or_else(fallback)
+    };
+    let count_text = format_count(count, language);
+    interpolate(&template, &[("count", &count_text)])
+}
+
+/// Group an integer's thousands for the interface language.
+fn format_count(value: usize, language: &str) -> String {
+    group_digits(&value.to_string(), language)
+}
+
+fn group_digits(integer: &str, language: &str) -> String {
+    let mut grouped = String::new();
+    let digits_only: Vec<char> = integer.chars().filter(|c| c.is_ascii_digit()).collect();
+    for (index, digit) in digits_only.iter().enumerate() {
+        if index > 0 && (digits_only.len() - index).is_multiple_of(3) {
+            grouped.push(if language == "ru" { '\u{a0}' } else { ',' });
+        }
+        grouped.push(*digit);
+    }
+    grouped
 }
 
 fn translate(language: &str, source: &str) -> Option<String> {
@@ -186,19 +215,15 @@ pub fn format_bytes(bytes: i64) -> String {
 }
 
 fn number_format(value: f64, digits: u32) -> String {
-    let language = current();
+    number_format_for(&current(), value, digits)
+}
+
+fn number_format_for(language: &str, value: f64, digits: u32) -> String {
     let factor = 10f64.powi(digits as i32);
     let rounded = (value * factor).round() / factor;
     let text = format!("{:.*}", digits as usize, rounded);
     let (integer, fraction) = text.split_once('.').unwrap_or((&text, ""));
-    let mut grouped = String::new();
-    let digits_only: Vec<char> = integer.chars().filter(|c| c.is_ascii_digit()).collect();
-    for (index, digit) in digits_only.iter().enumerate() {
-        if index > 0 && (digits_only.len() - index).is_multiple_of(3) {
-            grouped.push(if language == "ru" { '\u{a0}' } else { ',' });
-        }
-        grouped.push(*digit);
-    }
+    let grouped = group_digits(integer, language);
     if fraction.is_empty() {
         grouped
     } else if language == "ru" {
@@ -231,12 +256,18 @@ fn query_param(name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{interpolate, load, plural_form, tr, trn};
+    use super::{interpolate, load, plural_form, tr, trn, trn_for};
 
     /// The panel hands the real catalog over at startup; the tests bring their own.
     const TEST_CATALOG: &str = r#"{
         "New chat": "[new chat]",
         "{count} tool": {"one": "{count} tool/one", "few": "{count} tool/few", "many": "{count} tool/many"},
+        "{count} character": {
+            "one": "{count} \u0441\u0438\u043c\u0432\u043e\u043b",
+            "few": "{count} \u0441\u0438\u043c\u0432\u043e\u043b\u0430",
+            "many": "{count} \u0441\u0438\u043c\u0432\u043e\u043b\u043e\u0432",
+            "other": "{count} \u0441\u0438\u043c\u0432\u043e\u043b\u0430"
+        },
         "Icarus — chat": "[icarus chat]"
     }"#;
 
@@ -281,5 +312,30 @@ mod tests {
             );
             assert_eq!(trn("{count} tool", "{count} tools", count), expected);
         }
+    }
+
+    #[test]
+    fn english_plurals_bypass_the_catalog_and_group_counts() {
+        catalog();
+        assert_eq!(
+            trn_for("en", "{count} character", "{count} characters", 1),
+            "1 character"
+        );
+        assert_eq!(
+            trn_for("en", "{count} character", "{count} characters", 12480),
+            "12,480 characters"
+        );
+        assert_eq!(
+            trn_for("ru", "{count} character", "{count} characters", 1),
+            "1 \u{0441}\u{0438}\u{043c}\u{0432}\u{043e}\u{043b}"
+        );
+        assert_eq!(
+            trn_for("ru", "{count} character", "{count} characters", 12480),
+            "12\u{a0}480 \u{0441}\u{0438}\u{043c}\u{0432}\u{043e}\u{043b}\u{043e}\u{0432}"
+        );
+        assert_eq!(
+            trn_for("ru", "{count} character", "{count} characters", 21),
+            "21 \u{0441}\u{0438}\u{043c}\u{0432}\u{043e}\u{043b}"
+        );
     }
 }

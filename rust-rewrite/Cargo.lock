@@ -1477,6 +1477,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "icarus-plugin-context"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "icarus-plugin-api",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "icarus-plugin-host"
 version = "0.1.0"
 dependencies = [
@@ -1604,6 +1615,7 @@ dependencies = [
  "icarus-plugin-api",
  "icarus-plugin-artifact",
  "icarus-plugin-clock",
+ "icarus-plugin-context",
  "icarus-plugin-host",
  "icarus-plugin-mcp",
  "icarus-plugin-memory",

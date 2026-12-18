@@ -102,6 +102,23 @@ impl Engine for Service {
         }
     }
 
+    async fn secret_readonly(
+        &self,
+        plugin: &'static str,
+        name: &str,
+        _user: Option<Uuid>,
+    ) -> anyhow::Result<Option<String>> {
+        match self
+            .keys
+            .peek(Actor::Service, Feature::plugin(plugin), name, Owner::System)
+            .await
+        {
+            Ok(secret) => Ok(Some(secret.expose().to_owned())),
+            Err(crate::keys::Error::NotFound) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     async fn put_secret(
         &self,
         plugin: &'static str,
