@@ -1402,6 +1402,7 @@ pub fn App() -> impl IntoView {
                                 >
                                     <Conversation
                                         chat_id=Signal::derive(move || active_id.get())
+                                        visible=Signal::derive(move || is_chat.get())
                                         on_changed=Callback::new(move |_| {
                                             items_version.update(|value| *value += 1)
                                         })

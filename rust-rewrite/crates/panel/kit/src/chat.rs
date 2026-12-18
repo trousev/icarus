@@ -1156,8 +1156,13 @@ pub fn Conversation(
     /// A viewer reads the history but cannot write: the composer is hidden.
     #[prop(optional)]
     read_only: Option<Signal<bool>>,
+    /// Whether the conversation is currently shown; a hidden composer has no layout to
+    /// measure, so its height is computed again once it becomes visible.
+    #[prop(optional)]
+    visible: Option<Signal<bool>>,
 ) -> impl IntoView {
     let read_only = read_only.unwrap_or_else(|| Signal::derive(|| false));
+    let visible = visible.unwrap_or_else(|| Signal::derive(|| true));
     let messages = RwSignal::new(Vec::<ChatMessage>::new());
     let draft = RwSignal::new(String::new());
     let drafts = RwSignal::new(Vec::<DraftAttachment>::new());
@@ -1319,7 +1324,11 @@ pub fn Conversation(
     Effect::new(move |_| {
         let _ = draft.get();
         let _ = chat_id.get();
+        let _ = visible.get();
         if let Some(textarea) = textarea_ref.get() {
+            if textarea.client_width() == 0 {
+                return;
+            }
             let style = web_sys::HtmlElement::style(&textarea);
             let _ = style.set_property("height", "auto");
             let height = textarea.scroll_height().min(168);
