@@ -1,0 +1,629 @@
+//! Object access: chats and artifacts shared with users, groups, registered people and
+//! anonymous visitors.
+
+mod common;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use axum::response::Response;
+use http_body_util::BodyExt;
+use icarus::http::{AppState, router};
+use icarus::repo;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use common::Fixture;
+
+async fn call(
+    state: AppState,
+    method: &str,
+    uri: &str,
+    user: Option<&str>,
+    body: Option<Value>,
+) -> Response {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(user) = user {
+        builder = builder.header("Remote-User", user);
+    }
+    let body = match body {
+        Some(value) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(value.to_string())
+        }
+        None => Body::empty(),
+    };
+    router(state)
+        .oneshot(builder.body(body).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn body(response: Response) -> Value {
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+}
+
+async fn signed_in(fixture: &Fixture, login: &str, role: &str) -> Uuid {
+    let user = repo::find_or_create_user(&fixture.db, login, login)
+        .await
+        .unwrap();
+    repo::set_user_role(&fixture.db, user.id, role)
+        .await
+        .unwrap();
+    user.id
+}
+
+async fn create_chat(state: &AppState, user: &str) -> Uuid {
+    let response = call(
+        state.clone(),
+        "POST",
+        "/api/chats",
+        Some(user),
+        Some(json!({ "title": "Shared chat" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    body(response).await["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+async fn grant(
+    state: &AppState,
+    kind: &str,
+    id: Uuid,
+    owner: &str,
+    subject_kind: &str,
+    subject_id: Option<Uuid>,
+    role: &str,
+) -> Response {
+    call(
+        state.clone(),
+        "POST",
+        &format!("/api/access/{kind}/{id}/grants"),
+        Some(owner),
+        Some(json!({
+            "subjectKind": subject_kind,
+            "subjectId": subject_id.map(|id| id.to_string()),
+            "role": role,
+        })),
+    )
+    .await
+}
+
+#[sqlx::test(migrations = false)]
+async fn chats_have_owners_editors_viewers_and_general_access(pool: sqlx::PgPool) {
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.panel_dev_user = None;
+        config.panel_dev_role = None;
+    })
+    .await;
+    let state = fixture.state.clone();
+    signed_in(&fixture, "alice", "user").await;
+    let bob = signed_in(&fixture, "bob", "user").await;
+    let id = create_chat(&state, "alice").await;
+
+    // The creator is the owner; a stranger cannot even see the chat.
+    let access = call(
+        state.clone(),
+        "GET",
+        &format!("/api/access/chat/{id}"),
+        Some("alice"),
+        None,
+    )
+    .await;
+    assert_eq!(access.status(), StatusCode::OK);
+    let view = body(access).await;
+    assert_eq!(view["scope"], "restricted");
+    assert_eq!(view["generalRole"], "viewer");
+    assert_eq!(view["entries"][0]["role"], "owner");
+    assert_eq!(view["entries"][0]["isSelf"], true);
+    assert_eq!(
+        call(
+            state.clone(),
+            "GET",
+            &format!("/api/chats/{id}"),
+            Some("bob"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        grant(&state, "chat", id, "bob", "user", Some(bob), "viewer")
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // A viewer reads and sees the chat in the list, but cannot write or pin it.
+    let response = grant(&state, "chat", id, "alice", "user", Some(bob), "viewer").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let view = body(response).await;
+    assert_eq!(view["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        call(
+            state.clone(),
+            "GET",
+            &format!("/api/chats/{id}"),
+            Some("bob"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let listed = call(state.clone(), "GET", "/api/chats", Some("bob"), None).await;
+    assert_eq!(body(listed).await.as_array().unwrap().len(), 1);
+    let send = call(
+        state.clone(),
+        "POST",
+        &format!("/api/chats/{id}/messages"),
+        Some("bob"),
+        Some(json!({ "text": "nope" })),
+    )
+    .await;
+    assert_eq!(send.status(), StatusCode::FORBIDDEN);
+    let rename = call(
+        state.clone(),
+        "PATCH",
+        &format!("/api/panel/items/{id}"),
+        Some("bob"),
+        Some(json!({ "title": "Nope" })),
+    )
+    .await;
+    assert_eq!(rename.status(), StatusCode::FORBIDDEN);
+
+    // An editor writes, including a message and a title change.
+    assert_eq!(
+        grant(&state, "chat", id, "alice", "user", Some(bob), "editor")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let rename = call(
+        state.clone(),
+        "PATCH",
+        &format!("/api/panel/items/{id}"),
+        Some("bob"),
+        Some(json!({ "title": "Edited title" })),
+    )
+    .await;
+    assert_eq!(rename.status(), StatusCode::OK);
+    assert_eq!(body(rename).await["title"], "Edited title");
+    let send = call(
+        state.clone(),
+        "POST",
+        &format!("/api/chats/{id}/messages"),
+        Some("bob"),
+        Some(json!({ "text": "hello" })),
+    )
+    .await;
+    assert_eq!(send.status(), StatusCode::OK);
+
+    // Revoking removes access.
+    let revoked = call(
+        state.clone(),
+        "DELETE",
+        &format!("/api/access/chat/{id}/grants/user/{bob}"),
+        Some("alice"),
+        None,
+    )
+    .await;
+    assert_eq!(revoked.status(), StatusCode::OK);
+    assert_eq!(
+        call(
+            state.clone(),
+            "GET",
+            &format!("/api/chats/{id}"),
+            Some("bob"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // A group grant follows membership.
+    let group = repo::create_group(&fixture.db, "Design").await.unwrap();
+    repo::add_group_member(&fixture.db, group.id, bob)
+        .await
+        .unwrap();
+    assert_eq!(
+        grant(
+            &state,
+            "chat",
+            id,
+            "alice",
+            "group",
+            Some(group.id),
+            "viewer"
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            state.clone(),
+            "GET",
+            &format!("/api/chats/{id}"),
+            Some("bob"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    repo::remove_group_member(&fixture.db, group.id, bob)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(
+            state.clone(),
+            "GET",
+            &format!("/api/chats/{id}"),
+            Some("bob"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // General access: registered people, then anonymous visitors.
+    let members = call(
+        state.clone(),
+        "PUT",
+        &format!("/api/access/chat/{id}/general"),
+        Some("alice"),
+        Some(json!({ "scope": "members", "role": "viewer" })),
+    )
+    .await;
+    assert_eq!(members.status(), StatusCode::OK);
+    assert_eq!(body(members).await["scope"], "members");
+    assert_eq!(
+        call(
+            state.clone(),
+            "GET",
+            &format!("/api/chats/{id}"),
+            Some("bob"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_ne!(
+        call(
+            state.clone(),
+            "GET",
+            &format!("/api/chats/{id}"),
+            None,
+            None
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let public = call(
+        state.clone(),
+        "PUT",
+        &format!("/api/access/chat/{id}/general"),
+        Some("alice"),
+        Some(json!({ "scope": "public", "role": "viewer" })),
+    )
+    .await;
+    assert_eq!(public.status(), StatusCode::OK);
+    let anonymous = call(
+        state.clone(),
+        "GET",
+        &format!("/api/chats/{id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(anonymous.status(), StatusCode::OK);
+
+    // The owner cannot be removed or demoted through a grant.
+    let remove_owner = call(
+        state.clone(),
+        "DELETE",
+        &format!(
+            "/api/access/chat/{id}/grants/user/{}",
+            body(call(state.clone(), "GET", "/api/profile", Some("alice"), None).await).await["id"]
+                .as_str()
+                .unwrap()
+        ),
+        Some("alice"),
+        None,
+    )
+    .await;
+    assert_eq!(remove_owner.status(), StatusCode::BAD_REQUEST);
+    let demote_owner = grant(&state, "chat", id, "alice", "user", Some(bob), "owner").await;
+    assert_eq!(demote_owner.status(), StatusCode::BAD_REQUEST);
+}
+
+#[sqlx::test(migrations = false)]
+async fn artifacts_share_their_document_and_chat(pool: sqlx::PgPool) {
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.panel_dev_user = None;
+        config.panel_dev_role = None;
+    })
+    .await;
+    let state = fixture.state.clone();
+    fixture.enable("artifact").await;
+    signed_in(&fixture, "alice", "user").await;
+    signed_in(&fixture, "bob", "user").await;
+
+    let created = call(
+        state.clone(),
+        "POST",
+        "/api/plugins/artifact/data/artifacts",
+        Some("alice"),
+        Some(json!({ "title": "Report" })),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = body(created).await;
+    assert_eq!(created["role"], "owner");
+    let item_id: Uuid = created["itemId"].as_str().unwrap().parse().unwrap();
+    let chat_id: Uuid = created["chatId"].as_str().unwrap().parse().unwrap();
+    let base = format!("/api/plugins/artifact/data/artifacts/{item_id}");
+
+    // Bob sees neither the artifact nor its hidden chat until he is invited.
+    let listed = call(
+        state.clone(),
+        "GET",
+        "/api/plugins/artifact/data/artifacts",
+        Some("bob"),
+        None,
+    )
+    .await;
+    assert_eq!(body(listed).await["artifacts"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        call(state.clone(), "GET", &base, Some("bob"), None)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            state.clone(),
+            "GET",
+            &format!("/api/chats/{chat_id}"),
+            Some("bob"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let access = call(
+        state.clone(),
+        "GET",
+        &format!("{base}/access"),
+        Some("alice"),
+        None,
+    )
+    .await;
+    assert_eq!(access.status(), StatusCode::OK);
+    let view = body(access).await;
+    assert_eq!(view["entries"][0]["role"], "owner");
+
+    // A viewer reads the artifact and its chat but cannot edit either.
+    let granted = call(
+        state.clone(),
+        "POST",
+        &format!("{base}/access/grants"),
+        Some("alice"),
+        Some(json!({ "subjectKind": "user", "subjectId": repo::find_or_create_user(&fixture.db, "bob", "bob").await.unwrap().id, "role": "viewer" })),
+    )
+    .await;
+    assert_eq!(granted.status(), StatusCode::OK);
+    assert_eq!(body(granted).await["entries"].as_array().unwrap().len(), 2);
+    let detail = call(state.clone(), "GET", &base, Some("bob"), None).await;
+    assert_eq!(detail.status(), StatusCode::OK);
+    assert_eq!(body(detail).await["role"], "viewer");
+    let listed = call(
+        state.clone(),
+        "GET",
+        "/api/plugins/artifact/data/artifacts",
+        Some("bob"),
+        None,
+    )
+    .await;
+    assert_eq!(body(listed).await["artifacts"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        call(
+            state.clone(),
+            "GET",
+            &format!("/api/chats/{chat_id}"),
+            Some("bob"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            state.clone(),
+            "PATCH",
+            &base,
+            Some("bob"),
+            Some(json!({ "html": "<p>nope</p>" })),
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            state.clone(),
+            "POST",
+            &format!("/api/chats/{chat_id}/messages"),
+            Some("bob"),
+            Some(json!({ "text": "nope" })),
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // An editor edits the document and writes in the hidden chat.
+    let bob_id = repo::find_or_create_user(&fixture.db, "bob", "bob")
+        .await
+        .unwrap()
+        .id;
+    assert_eq!(
+        call(
+            state.clone(),
+            "POST",
+            &format!("{base}/access/grants"),
+            Some("alice"),
+            Some(json!({ "subjectKind": "user", "subjectId": bob_id, "role": "editor" })),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let edited = call(
+        state.clone(),
+        "PATCH",
+        &base,
+        Some("bob"),
+        Some(json!({ "html": "<p>edited</p>" })),
+    )
+    .await;
+    assert_eq!(edited.status(), StatusCode::OK);
+    assert_eq!(body(edited).await["role"], "editor");
+    assert_eq!(
+        call(
+            state.clone(),
+            "POST",
+            &format!("/api/chats/{chat_id}/messages"),
+            Some("bob"),
+            Some(json!({ "text": "hello" })),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    // Public access serves the published page to an anonymous visitor.
+    let public = call(
+        state.clone(),
+        "PUT",
+        &format!("{base}/access/general"),
+        Some("alice"),
+        Some(json!({ "scope": "public", "role": "viewer" })),
+    )
+    .await;
+    assert_eq!(public.status(), StatusCode::OK);
+    let page_url = format!("{base}/page");
+    let page = call(state.clone(), "GET", &page_url, None, None).await;
+    assert_eq!(page.status(), StatusCode::OK);
+    assert_eq!(
+        call(
+            state.clone(),
+            "PATCH",
+            &base,
+            None,
+            Some(json!({ "html": "<p>x</p>" }))
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    let editor = call(
+        state.clone(),
+        "PUT",
+        &format!("{base}/access/general"),
+        Some("alice"),
+        Some(json!({ "scope": "public", "role": "editor" })),
+    )
+    .await;
+    assert_eq!(editor.status(), StatusCode::OK);
+    assert_eq!(
+        call(
+            state.clone(),
+            "PATCH",
+            &base,
+            None,
+            Some(json!({ "html": "<p>public edit</p>" }))
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    // Revoking Bob also removes his access to the hidden chat.
+    assert_eq!(
+        call(
+            state.clone(),
+            "PUT",
+            &format!("{base}/access/general"),
+            Some("alice"),
+            Some(json!({ "scope": "restricted", "role": "viewer" })),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(state.clone(), "GET", &page_url, None, None)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            state.clone(),
+            "DELETE",
+            &format!("{base}/access/grants/user/{bob_id}"),
+            Some("alice"),
+            None,
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            state.clone(),
+            "GET",
+            &format!("/api/chats/{chat_id}"),
+            Some("bob"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(state.clone(), "GET", &base, Some("bob"), None)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // Only the owner deletes the artifact.
+    assert_eq!(
+        call(state.clone(), "DELETE", &base, Some("bob"), None)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(state.clone(), "DELETE", &base, Some("alice"), None)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+}

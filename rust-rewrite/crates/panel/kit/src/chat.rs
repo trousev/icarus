@@ -1137,7 +1137,11 @@ pub fn Conversation(
     /// A narrow column beside an object instead of the main screen.
     #[prop(optional)]
     side: bool,
+    /// A viewer reads the history but cannot write: the composer is hidden.
+    #[prop(optional)]
+    read_only: Option<Signal<bool>>,
 ) -> impl IntoView {
+    let read_only = read_only.unwrap_or_else(|| Signal::derive(|| false));
     let messages = RwSignal::new(Vec::<ChatMessage>::new());
     let draft = RwSignal::new(String::new());
     let drafts = RwSignal::new(Vec::<DraftAttachment>::new());
@@ -1377,6 +1381,9 @@ pub fn Conversation(
         });
     };
     let handle_drag_over = move |event: web_sys::DragEvent| {
+        if read_only.get_untracked() {
+            return;
+        }
         if let Some(transfer) = event.data_transfer() {
             if crate::js::types_include(&transfer, "Files") {
                 event.prevent_default();
@@ -1391,6 +1398,9 @@ pub fn Conversation(
         dragging.set(false);
     };
     let handle_drop = move |event: web_sys::DragEvent| {
+        if read_only.get_untracked() {
+            return;
+        }
         let Some(transfer) = event.data_transfer() else {
             return;
         };
@@ -1442,6 +1452,9 @@ pub fn Conversation(
 
     let alive_send = alive.clone();
     let send = Callback::new(move |raw: Option<String>| {
+        if read_only.get_untracked() {
+            return;
+        }
         let text = raw.unwrap_or_else(|| draft.get()).trim().to_owned();
         let initial_drafts = drafts.get();
         if (text.is_empty() && initial_drafts.is_empty()) || busy.get() {
@@ -1659,50 +1672,57 @@ pub fn Conversation(
                                         <IcarusMark />
                                     </div>
                                     <h2>{move || tr("How can I help today?")}</h2>
-                                    <div class="hero-composer" id="heroComposer">
-                                        <Composer
-                                            value=Signal::derive(move || draft.get())
-                                            disabled=Signal::derive(move || busy.get())
-                                            attachments=Signal::derive(move || drafts.get())
-                                            textarea_ref=textarea_ref
-                                            on_change=Callback::new(move |value| draft.set(value))
-                                            on_files=Callback::new(add_files)
-                                            on_remove_attachment=Callback::new(remove_draft)
-                                            on_send=Callback::new(move |_| send_hero.run(None))
-                                            hero=true
-                                        />
-                                    </div>
-                                    <div class="suggestions" id="suggestions">
-                                        {suggestions()
-                                            .into_iter()
-                                            .enumerate()
-                                            .map(|(index, (title, sub))| {
-                                                let send = send_hero;
+                                    {move || {
+                                        (!read_only.get())
+                                            .then(|| {
                                                 view! {
-                                                    <button
-                                                        class="suggestion"
-                                                        type="button"
-                                                        on:click=move |_| {
-                                                            send.run(Some(title()));
-                                                        }
-                                                    >
-                                                        <span class="sug-num">
-                                                            {format!("{:02}", index + 1)}
-                                                        </span>
-                                                        <span class="sug-title">{move || title()}</span>
-                                                        <span class="sug-sub">{move || sub()}</span>
-                                                    </button>
+                                                    <div class="hero-composer" id="heroComposer">
+                                                        <Composer
+                                                            value=Signal::derive(move || draft.get())
+                                                            disabled=Signal::derive(move || busy.get())
+                                                            attachments=Signal::derive(move || drafts.get())
+                                                            textarea_ref=textarea_ref
+                                                            on_change=Callback::new(move |value| draft.set(value))
+                                                            on_files=Callback::new(add_files)
+                                                            on_remove_attachment=Callback::new(remove_draft)
+                                                            on_send=Callback::new(move |_| send_hero.run(None))
+                                                            hero=true
+                                                        />
+                                                    </div>
+                                                    <div class="suggestions" id="suggestions">
+                                                        {suggestions()
+                                                            .into_iter()
+                                                            .enumerate()
+                                                            .map(|(index, (title, sub))| {
+                                                                let send = send_hero;
+                                                                view! {
+                                                                    <button
+                                                                        class="suggestion"
+                                                                        type="button"
+                                                                        on:click=move |_| {
+                                                                            send.run(Some(title()));
+                                                                        }
+                                                                    >
+                                                                        <span class="sug-num">
+                                                                            {format!("{:02}", index + 1)}
+                                                                        </span>
+                                                                        <span class="sug-title">{move || title()}</span>
+                                                                        <span class="sug-sub">{move || sub()}</span>
+                                                                    </button>
+                                                                }
+                                                            })
+                                                            .collect_view()}
+                                                    </div>
+                                                    <PersonaPicker
+                                                        choices=Signal::derive(move || persona_choices.get())
+                                                        active=Signal::derive(move || {
+                                                            active_persona.get().map(|persona| persona.id)
+                                                        })
+                                                        on_select=Callback::new(move |id| select_persona.run(id))
+                                                    />
                                                 }
                                             })
-                                            .collect_view()}
-                                    </div>
-                                    <PersonaPicker
-                                        choices=Signal::derive(move || persona_choices.get())
-                                        active=Signal::derive(move || {
-                                            active_persona.get().map(|persona| persona.id)
-                                        })
-                                        on_select=Callback::new(move |id| select_persona.run(id))
-                                    />
+                                    }}
                                 </div>
                             }
                                 .into_any()
@@ -1767,7 +1787,7 @@ pub fn Conversation(
             </section>
 
             {move || {
-                (!welcome.get())
+                (!welcome.get() && !read_only.get())
                     .then(|| {
                         view! {
                             <Composer

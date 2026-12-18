@@ -1280,6 +1280,40 @@ impl icarus_plugin_api::RouteEnv for Host {
             .map_err(RouteError::from)
     }
 
+    async fn call_optional(
+        &self,
+        plugin: &'static str,
+        headers: &HeaderMap,
+    ) -> Result<Call, RouteError> {
+        if !self.enabled(plugin) {
+            return Err(RouteError::not_found(format!(
+                "the plugin `{plugin}` is switched off"
+            )));
+        }
+        let user = self
+            .engine
+            .user_for_headers_optional(headers)
+            .await
+            .map_err(|error| RouteError::new(error.status, error.message))?;
+        match user {
+            Some(user) => {
+                let access = user.access;
+                if access < Access::User {
+                    return Err(RouteError::forbidden(
+                        "no access yet: an administrator has to grant it",
+                    ));
+                }
+                self.call(plugin, Some(user), access, None)
+                    .await
+                    .map_err(RouteError::from)
+            }
+            None => self
+                .call(plugin, None, Access::Guest, None)
+                .await
+                .map_err(RouteError::from),
+        }
+    }
+
     async fn setting_at(
         &self,
         plugin: &'static str,

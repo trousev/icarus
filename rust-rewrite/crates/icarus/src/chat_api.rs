@@ -20,7 +20,8 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use icarus_core::{
-    Access, ChatAttachment, ChatDetail, ChatFolder, ChatMessage, ChatSummary, ChatTool, title_of,
+    Access, ChatAttachment, ChatDetail, ChatFolder, ChatMessage, ChatSummary, ChatTool, ObjectRole,
+    title_of,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::{OwnedMutexGuard, broadcast, mpsc};
@@ -34,6 +35,7 @@ use crate::{
     api_error::ApiError,
     entity::{app_user, chat, chat_attachment, chat_folder, chat_message, panel_item},
     http::AppState,
+    permissions::{self, Viewer},
     pi::{ImageInput, LiveEvent, LiveTurn, PiSession, TurnEvent, content_text, shorten, tool_arg},
     plugin_engine, repo,
 };
@@ -124,17 +126,23 @@ async fn collect(
 ) -> Result<Json<Vec<ChatSummary>>, ApiError> {
     let user = access::member(&state, &headers).await?;
     let needle = normalize_search(query);
-    let items = repo::list_panel_items(&state.db, user.id)
+    let items = repo::list_all_panel_items(&state.db)
         .await
         .map_err(ApiError::db)?;
-    let chats = repo::list_chats(&state.db, user.id)
+    let roles = permissions::all_roles(&state.db, Viewer::User(user.id))
         .await
         .map_err(ApiError::db)?;
-    let by_id: HashMap<Uuid, &chat::Model> = chats.iter().map(|chat| (chat.id, chat)).collect();
+    let visible: Vec<&panel_item::Model> = items
+        .iter()
+        .filter(|item| {
+            let (kind, object_id) = permissions::item_object(item);
+            roles.contains_key(&(kind, object_id))
+        })
+        .collect();
 
     let mut matched_chats = HashSet::new();
     if !needle.is_empty() {
-        let chat_ids: Vec<Uuid> = items
+        let chat_ids: Vec<Uuid> = visible
             .iter()
             .filter(|item| item.kind == "chat")
             .filter_map(|item| item.chat_id)
@@ -156,17 +164,27 @@ async fn collect(
         }
     }
 
-    let mut out = Vec::with_capacity(items.len());
-    for item in &items {
+    let mut out = Vec::with_capacity(visible.len());
+    for item in visible {
         if only_chats && item.kind != "chat" {
             continue;
         }
-        let chat = item.chat_id.and_then(|id| by_id.get(&id).copied());
+        let chat = match item.chat_id {
+            Some(id) => repo::find_chat(&state.db, id).await.map_err(ApiError::db)?,
+            None => None,
+        };
+        let chat = chat.as_ref();
         let working = match item.chat_id {
             Some(id) => state.pi.is_busy(id).await,
             None => false,
         };
-        let view = item_view(item, chat, working);
+        // Folder and pin belong to the person whose sidebar it is, not to a shared object's owner.
+        let mut shown = item.clone();
+        if shown.owner_id != user.id {
+            shown.folder_id = None;
+            shown.pinned = false;
+        }
+        let view = item_view(&shown, chat, working);
         let title_matches = normalize_search(&view.title).contains(&needle);
         let message_matches =
             item.kind == "chat" && item.chat_id.is_some_and(|id| matched_chats.contains(&id));
@@ -187,9 +205,15 @@ pub async fn item(
     Path(id): Path<Uuid>,
 ) -> Result<Json<ChatSummary>, ApiError> {
     let user = access::member(&state, &headers).await?;
-    let item = item_or_404(&state, id, user.id).await?;
+    let mut item = item_for(&state, id, Viewer::User(user.id), ObjectRole::Viewer).await?;
+    if item.owner_id != user.id {
+        item.folder_id = None;
+        item.pinned = false;
+    }
     let chat = match item.chat_id {
-        Some(chat_id) => Some(chat_or_404(&state, chat_id, user.id).await?),
+        Some(chat_id) => repo::find_chat(&state.db, chat_id)
+            .await
+            .map_err(ApiError::db)?,
         None => None,
     };
     let working = match chat.as_ref() {
@@ -221,9 +245,11 @@ pub async fn create_folder(
     }
     let user = access::member(&state, &headers).await?;
     let item = match (request.item_id, request.chat_id) {
-        (Some(id), _) => Some(item_or_404(&state, id, user.id).await?),
+        (Some(id), _) => {
+            Some(item_for(&state, id, Viewer::User(user.id), ObjectRole::Owner).await?)
+        }
         (None, Some(id)) => {
-            let chat = chat_or_404(&state, id, user.id).await?;
+            let chat = chat_for(&state, id, &Caller::User(user.id), ObjectRole::Owner).await?;
             Some(
                 repo::panel_item_for_chat(&state.db, chat.id)
                     .await
@@ -252,7 +278,26 @@ pub async fn update(
     Json(request): Json<UpdateChatRequest>,
 ) -> Result<Json<ChatSummary>, ApiError> {
     let user = access::member(&state, &headers).await?;
-    let mut item = item_or_404(&state, id, user.id).await?;
+    let item = repo::find_panel_item(&state.db, id)
+        .await
+        .map_err(ApiError::db)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "panel item not found"))?;
+    let (kind, object_id) = permissions::item_object(&item);
+    let role = permissions::role_for(&state.db, &kind, object_id, Viewer::User(user.id))
+        .await
+        .map_err(ApiError::db)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "panel item not found"))?;
+    if (request.title.is_some() || request.folder_id.is_some() || request.pinned.is_some())
+        && !role.can_write()
+    {
+        return Err(ApiError::forbidden("this item is read-only for you"));
+    }
+    if (request.folder_id.is_some() || request.pinned.is_some()) && !role.can_share() {
+        return Err(ApiError::forbidden(
+            "only the owner can change the sidebar item",
+        ));
+    }
+    let mut item = item;
 
     if let Some(title) = request.title {
         let title = title.trim();
@@ -264,8 +309,7 @@ pub async fn update(
         if item.kind == "chat"
             && let Some(chat_id) = item.chat_id
         {
-            let chat = chat_or_404(&state, chat_id, user.id).await?;
-            repo::update_chat_title(&state.db, chat.id, Some(title))
+            repo::update_chat_title(&state.db, chat_id, Some(title))
                 .await
                 .map_err(ApiError::db)?;
         } else {
@@ -293,7 +337,9 @@ pub async fn update(
     }
 
     let chat = match item.chat_id {
-        Some(chat_id) => Some(chat_or_404(&state, chat_id, user.id).await?),
+        Some(chat_id) => repo::find_chat(&state.db, chat_id)
+            .await
+            .map_err(ApiError::db)?,
         None => None,
     };
     let working = match chat.as_ref() {
@@ -365,8 +411,8 @@ pub async fn detail(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ChatDetail>, ApiError> {
-    let user = access::member(&state, &headers).await?;
-    let chat = chat_or_404(&state, id, user.id).await?;
+    let caller = optional_caller(&state, &headers).await?;
+    let chat = chat_for(&state, id, &caller, ObjectRole::Viewer).await?;
     // Before the history: a turn that ends between the two calls has already saved its answer,
     // and a turn that runs gets joined through its live event log.
     let working = state.pi.is_busy(chat.id).await;
@@ -391,8 +437,8 @@ pub async fn events(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
-    let user = access::member(&state, &headers).await?;
-    let chat = chat_or_404(&state, id, user.id).await?;
+    let caller = optional_caller(&state, &headers).await?;
+    let chat = chat_for(&state, id, &caller, ObjectRole::Viewer).await?;
     let Some(live) = state.pi.live_turn(chat.id).await else {
         return Ok(StatusCode::NO_CONTENT.into_response());
     };
@@ -413,8 +459,8 @@ pub async fn send(
     if text.is_empty() && request.attachment_ids.is_empty() {
         return Err(ApiError::bad_request("empty message"));
     }
-    let user = access::member(&state, &headers).await?;
-    let chat = chat_or_404(&state, id, user.id).await?;
+    let caller = optional_caller(&state, &headers).await?;
+    let chat = chat_for(&state, id, &caller, ObjectRole::Editor).await?;
     let attachments = repo::attachments_by_ids(&state.db, chat.id, &request.attachment_ids)
         .await
         .map_err(ApiError::db)?;
@@ -946,8 +992,8 @@ pub async fn upload(
     Path(id): Path<Uuid>,
     mut multipart: Multipart,
 ) -> Result<Json<Vec<ChatAttachment>>, ApiError> {
-    let user = access::member(&state, &headers).await?;
-    let chat = chat_or_404(&state, id, user.id).await?;
+    let caller = optional_caller(&state, &headers).await?;
+    let chat = chat_for(&state, id, &caller, ObjectRole::Editor).await?;
     let dir = attachment_dir(&state, chat.id);
     tokio::fs::create_dir_all(&dir).await.map_err(|error| {
         ApiError::new(
@@ -1014,16 +1060,14 @@ pub async fn download(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
-    let user = access::member(&state, &headers).await?;
+    let caller = optional_caller(&state, &headers).await?;
     let attachment = repo::find_attachment(&state.db, id)
         .await
         .map_err(ApiError::db)?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "attachment not found"))?;
-    repo::find_chat(&state.db, attachment.chat_id)
+    chat_for(&state, attachment.chat_id, &caller, ObjectRole::Viewer)
         .await
-        .map_err(ApiError::db)?
-        .filter(|chat| chat.owner_id == user.id)
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "attachment not found"))?;
+        .map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "attachment not found"))?;
     let bytes = tokio::fs::read(attachment_path(&state, attachment.chat_id, attachment.id))
         .await
         .map_err(|error| {
@@ -1060,8 +1104,8 @@ pub async fn mark_read(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
-    let user = access::member(&state, &headers).await?;
-    let chat = chat_or_404(&state, id, user.id).await?;
+    let caller = optional_caller(&state, &headers).await?;
+    let chat = chat_for(&state, id, &caller, ObjectRole::Viewer).await?;
     repo::mark_chat_read(&state.db, chat.id)
         .await
         .map_err(ApiError::db)?;
@@ -1117,24 +1161,81 @@ pub(crate) async fn current_user(
     access::person(&state.db, &state.config, headers).await
 }
 
-async fn item_or_404(
-    state: &AppState,
-    id: Uuid,
-    owner_id: Uuid,
-) -> Result<panel_item::Model, ApiError> {
-    repo::find_panel_item(&state.db, id)
-        .await
-        .map_err(ApiError::db)?
-        .filter(|item| item.owner_id == owner_id)
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "panel item not found"))
+/// Who a chat request acts as: a signed-in person with panel access, or an anonymous visitor
+/// on a public link. Guests are still refused before reaching an object.
+enum Caller {
+    Anonymous,
+    User(Uuid),
 }
 
-async fn chat_or_404(state: &AppState, id: Uuid, owner_id: Uuid) -> Result<chat::Model, ApiError> {
-    repo::find_chat(&state.db, id)
+impl Caller {
+    fn viewer(&self) -> Viewer {
+        match self {
+            Self::Anonymous => Viewer::Anonymous,
+            Self::User(id) => Viewer::User(*id),
+        }
+    }
+}
+
+async fn optional_caller(state: &AppState, headers: &HeaderMap) -> Result<Caller, ApiError> {
+    match access::person_optional(&state.db, &state.config, headers).await? {
+        Some(user) => {
+            if access::level(&user) < Access::User {
+                return Err(ApiError::forbidden(
+                    "no access yet: an administrator has to grant it",
+                ));
+            }
+            Ok(Caller::User(user.id))
+        }
+        None => Ok(Caller::Anonymous),
+    }
+}
+
+async fn item_for(
+    state: &AppState,
+    id: Uuid,
+    viewer: Viewer,
+    needed: ObjectRole,
+) -> Result<panel_item::Model, ApiError> {
+    let item = repo::find_panel_item(&state.db, id)
         .await
         .map_err(ApiError::db)?
-        .filter(|chat| chat.owner_id == owner_id)
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "chat not found"))
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "panel item not found"))?;
+    let (kind, object_id) = permissions::item_object(&item);
+    let role = permissions::role_for(&state.db, &kind, object_id, viewer)
+        .await
+        .map_err(ApiError::db)?;
+    match role {
+        Some(role) if role >= needed => Ok(item),
+        Some(_) => Err(ApiError::forbidden(format!(
+            "this item needs the `{}` access",
+            needed.slug()
+        ))),
+        None => Err(ApiError::new(StatusCode::NOT_FOUND, "panel item not found")),
+    }
+}
+
+async fn chat_for(
+    state: &AppState,
+    id: Uuid,
+    caller: &Caller,
+    needed: ObjectRole,
+) -> Result<chat::Model, ApiError> {
+    let chat = repo::find_chat(&state.db, id)
+        .await
+        .map_err(ApiError::db)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "chat not found"))?;
+    let role = permissions::role_for(&state.db, permissions::CHAT, chat.id, caller.viewer())
+        .await
+        .map_err(ApiError::db)?;
+    match role {
+        Some(role) if role >= needed => Ok(chat),
+        Some(_) => Err(ApiError::forbidden(format!(
+            "this chat needs the `{}` access",
+            needed.slug()
+        ))),
+        None => Err(ApiError::new(StatusCode::NOT_FOUND, "chat not found")),
+    }
 }
 
 #[derive(Serialize)]

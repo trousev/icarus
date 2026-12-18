@@ -21,6 +21,14 @@ pub trait RouteEnv: Send + Sync {
     /// The caller's `Call` for this plugin. A guest is refused here, once, for every route.
     async fn call(&self, plugin: &'static str, headers: &HeaderMap) -> Result<Call, RouteError>;
 
+    /// The same, for a route that may answer an anonymous visitor too: no identity gives a call
+    /// with `user: None` and `Access::Guest`, which can only read objects shared with anonymous.
+    async fn call_optional(
+        &self,
+        plugin: &'static str,
+        headers: &HeaderMap,
+    ) -> Result<Call, RouteError>;
+
     /// One setting at one scope, for a page that shows what a group resolves to.
     async fn setting_at(
         &self,

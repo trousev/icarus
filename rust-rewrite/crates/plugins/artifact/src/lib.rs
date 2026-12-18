@@ -16,12 +16,13 @@ use axum::{
     extract::{Path as AxumPath, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use chrono::Utc;
 use icarus_plugin_api::{
-    ABI, Access, Call, Capability, JsonSchema, Manifest, Migration, PageDef, Plugin, PromptPart,
-    Result, RouteError, RouteHost, Section, Tool, ToolOut, schema_of,
+    ABI, Access, AccessGrantInput, Call, Capability, GeneralAccessInput, JsonSchema, Manifest,
+    Migration, ObjectAccess, ObjectRole, PageDef, Plugin, PromptPart, Result, RouteError,
+    RouteHost, Section, SubjectKind, Tool, ToolOut, schema_of,
 };
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use serde::{Deserialize, Serialize};
@@ -80,6 +81,9 @@ alter table artifact drop column if exists file";
 const ARTIFACT_ICON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2.5H7a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7.5z"></path><path d="M14 2.5v5h5"></path><path d="M8.5 13h7"></path><path d="M8.5 17h5"></path></svg>"#;
 
 const DIRECTORY: &str = "artifacts";
+
+/// The ACL object kind for an artifact: its panel item id is the object id.
+const OBJECT_KIND: &str = "artifact";
 
 /// The document a new artifact starts from. The published page styles the classes it uses.
 const STARTER: &str = r#"<article class="artifact-doc">
@@ -345,21 +349,61 @@ async fn by_chat(call: &Call, chat: Uuid) -> Result<Option<artifact::Model>> {
         .await?)
 }
 
-async fn by_item(call: &Call, item: Uuid, owner: Uuid) -> Result<Option<artifact::Model>> {
+async fn by_item(call: &Call, item: Uuid) -> Result<Option<artifact::Model>> {
     Ok(artifact::Entity::find()
         .filter(artifact::Column::ItemId.eq(item))
-        .filter(artifact::Column::OwnerId.eq(owner))
         .one(call.db.conn())
         .await?)
 }
 
-async fn owned(call: &Call, id: Uuid) -> Result<artifact::Model> {
-    let owner = call.user_id()?;
-    artifact::Entity::find_by_id(id)
-        .filter(artifact::Column::OwnerId.eq(owner))
-        .one(call.db.conn())
+async fn by_id(call: &Call, id: Uuid) -> Result<Option<artifact::Model>> {
+    Ok(artifact::Entity::find_by_id(id).one(call.db.conn()).await?)
+}
+
+async fn role_of(call: &Call, row: &artifact::Model) -> Result<Option<ObjectRole>> {
+    call.objects.role(OBJECT_KIND, row.item_id).await
+}
+
+async fn writable(call: &Call, id: Uuid) -> Result<artifact::Model> {
+    let row = by_id(call, id)
         .await?
-        .ok_or_else(|| anyhow::anyhow!("there is no artifact `{id}` of this person"))
+        .ok_or_else(|| anyhow::anyhow!("there is no artifact `{id}`"))?;
+    match role_of(call, &row).await? {
+        Some(role) if role.can_write() => Ok(row),
+        Some(_) => anyhow::bail!("artifact `{id}` is read-only for this person"),
+        None => anyhow::bail!("there is no artifact `{id}`"),
+    }
+}
+
+async fn readable_by_id(call: &Call, id: Uuid) -> Result<artifact::Model> {
+    let row = by_id(call, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("there is no artifact `{id}`"))?;
+    if role_of(call, &row).await?.is_none() {
+        anyhow::bail!("there is no artifact `{id}`");
+    }
+    Ok(row)
+}
+
+/// Check a route's caller against the artifact's ACL: missing access looks like a missing
+/// artifact, while a reader asking to write gets 403.
+async fn route_artifact(
+    call: &Call,
+    item: Uuid,
+    needed: ObjectRole,
+) -> std::result::Result<(artifact::Model, ObjectRole), RouteError> {
+    let row = by_item(call, item)
+        .await
+        .map_err(RouteError::from)?
+        .ok_or_else(|| RouteError::not_found("artifact not found"))?;
+    match role_of(call, &row).await.map_err(RouteError::from)? {
+        Some(role) if role >= needed => Ok((row, role)),
+        Some(_) => Err(RouteError::forbidden(format!(
+            "this artifact needs the `{}` access",
+            needed.slug()
+        ))),
+        None => Err(RouteError::not_found("artifact not found")),
+    }
 }
 
 /// A workspace path as the model writes it (`/workspace/drafts/a.html` or `drafts/a.html`) and the
@@ -510,6 +554,7 @@ async fn publish(call: &Call, args: PublishArgs) -> Result<ToolOut> {
     }
     .insert(call.db.conn())
     .await?;
+    call.objects.own(OBJECT_KIND, row.item_id).await?;
     materialize(call, &row).await?;
     Ok(ToolOut::text(format!(
         "Published artifact `{}` \"{}\" ({}). Its working copy is `{}/`; change it with `read`/`edit` and publish again with `update_artifact`.",
@@ -521,7 +566,7 @@ async fn publish(call: &Call, args: PublishArgs) -> Result<ToolOut> {
 }
 
 async fn update(call: &Call, args: UpdateArgs) -> Result<ToolOut> {
-    let row = owned(call, artifact_id(&args.artifact_id)?).await?;
+    let row = writable(call, artifact_id(&args.artifact_id)?).await?;
     let bundle = read_bundle(call, &args.local_html, &args.additional_files).await?;
     let title = args
         .title
@@ -550,7 +595,7 @@ async fn update(call: &Call, args: UpdateArgs) -> Result<ToolOut> {
 }
 
 async fn fetch(call: &Call, args: FetchArgs) -> Result<ToolOut> {
-    let row = owned(call, artifact_id(&args.artifact_id)?).await?;
+    let row = readable_by_id(call, artifact_id(&args.artifact_id)?).await?;
     let names = file_names(&row);
     materialize(call, &row).await?;
     Ok(ToolOut::text(format!(
@@ -616,7 +661,17 @@ impl Plugin for Artifact {
                     get(detail).patch(update_html).delete(remove),
                 )
                 .route("/artifacts/{id}/page", get(page))
-                .route("/artifacts/{id}/files/{*path}", get(file)),
+                .route("/artifacts/{id}/files/{*path}", get(file))
+                .route("/artifacts/{id}/access", get(access))
+                .route("/artifacts/{id}/access/grants", post(grant_access))
+                .route(
+                    "/artifacts/{id}/access/grants/{subject_kind}/{subject_id}",
+                    axum::routing::delete(revoke_access),
+                )
+                .route(
+                    "/artifacts/{id}/access/general",
+                    axum::routing::put(set_general_access),
+                ),
         )
     }
 
@@ -654,32 +709,37 @@ impl Plugin for Artifact {
                 )
                 .order(5),
             );
-        } else if let Ok(owner) = call.user_id()
-            && let Ok(rows) = artifact::Entity::find()
-                .filter(artifact::Column::OwnerId.eq(owner))
-                .order_by_desc(artifact::Column::UpdatedAt)
-                .all(call.db.conn())
-                .await
-            && !rows.is_empty()
+        } else if let Ok(rows) = artifact::Entity::find()
+            .order_by_desc(artifact::Column::UpdatedAt)
+            .all(call.db.conn())
+            .await
         {
             let mut list = Vec::new();
-            for row in rows.iter().take(20) {
+            for row in rows.iter() {
+                if role_of(call, row).await.ok().flatten().is_none() {
+                    continue;
+                }
                 let title = match call.objects.item(row.item_id).await {
                     Ok(Some(item)) => item.title.unwrap_or_else(|| row.title.clone()),
                     _ => row.title.clone(),
                 };
                 list.push(format!("- `{}` — {title}", row.id));
+                if list.len() == 20 {
+                    break;
+                }
             }
-            sections.push(
-                Section::context(
-                    "The person's artifacts",
-                    format!(
-                        "Call `fetch_artifact` before changing one of these from this chat:\n{}",
-                        list.join("\n")
-                    ),
-                )
-                .order(20),
-            );
+            if !list.is_empty() {
+                sections.push(
+                    Section::context(
+                        "The person's artifacts",
+                        format!(
+                            "Call `fetch_artifact` before changing one of these from this chat:\n{}",
+                            list.join("\n")
+                        ),
+                    )
+                    .order(20),
+                );
+            }
         }
         sections.push(Section::rules("Artifacts", RULES));
         sections
@@ -701,19 +761,21 @@ struct ArtifactView {
     item_id: Uuid,
     chat_id: Uuid,
     title: String,
+    role: ObjectRole,
 }
 
-async fn view(call: &Call, row: &artifact::Model) -> Result<ArtifactView> {
+async fn view_with_role(call: &Call, row: &artifact::Model, role: ObjectRole) -> ArtifactView {
     let title = match call.objects.item(row.item_id).await {
         Ok(Some(item)) => item.title.unwrap_or_else(|| row.title.clone()),
         _ => row.title.clone(),
     };
-    Ok(ArtifactView {
+    ArtifactView {
         artifact_id: row.id,
         item_id: row.item_id,
         chat_id: row.chat_id,
         title,
-    })
+        role,
+    }
 }
 
 async fn insert_artifact(call: &Call, title: &str, html: &str) -> Result<ArtifactView> {
@@ -736,12 +798,8 @@ async fn insert_artifact(call: &Call, title: &str, html: &str) -> Result<Artifac
     }
     .insert(call.db.conn())
     .await?;
-    Ok(ArtifactView {
-        artifact_id: row.id,
-        item_id: row.item_id,
-        chat_id: row.chat_id,
-        title,
-    })
+    call.objects.own(OBJECT_KIND, row.item_id).await?;
+    Ok(view_with_role(call, &row, ObjectRole::Owner).await)
 }
 
 async fn list(
@@ -750,16 +808,17 @@ async fn list(
 ) -> std::result::Result<Json<Value>, RouteError> {
     let call = env.call("artifact", &headers).await?;
     call.require_page(Access::User)?;
-    let owner = call.user_id().map_err(RouteError::from)?;
     let rows = artifact::Entity::find()
-        .filter(artifact::Column::OwnerId.eq(owner))
         .order_by_desc(artifact::Column::UpdatedAt)
         .all(call.db.conn())
         .await
         .map_err(RouteError::from)?;
-    let mut out = Vec::with_capacity(rows.len());
+    let mut out = Vec::new();
     for row in &rows {
-        out.push(view(&call, row).await.map_err(RouteError::from)?);
+        let Some(role) = role_of(&call, row).await.map_err(RouteError::from)? else {
+            continue;
+        };
+        out.push(view_with_role(&call, row, role).await);
     }
     Ok(Json(json!({ "artifacts": out })))
 }
@@ -787,14 +846,9 @@ async fn detail(
     headers: HeaderMap,
     AxumPath(id): AxumPath<Uuid>,
 ) -> std::result::Result<Json<ArtifactView>, RouteError> {
-    let call = env.call("artifact", &headers).await?;
-    call.require_page(Access::User)?;
-    let owner = call.user_id().map_err(RouteError::from)?;
-    let row = by_item(&call, id, owner)
-        .await
-        .map_err(RouteError::from)?
-        .ok_or_else(|| RouteError::new(StatusCode::NOT_FOUND, "artifact not found"))?;
-    Ok(Json(view(&call, &row).await.map_err(RouteError::from)?))
+    let call = env.call_optional("artifact", &headers).await?;
+    let (row, role) = route_artifact(&call, id, ObjectRole::Viewer).await?;
+    Ok(Json(view_with_role(&call, &row, role).await))
 }
 
 async fn remove(
@@ -804,11 +858,7 @@ async fn remove(
 ) -> std::result::Result<StatusCode, RouteError> {
     let call = env.call("artifact", &headers).await?;
     call.require_page(Access::User)?;
-    let owner = call.user_id().map_err(RouteError::from)?;
-    let row = by_item(&call, id, owner)
-        .await
-        .map_err(RouteError::from)?
-        .ok_or_else(|| RouteError::new(StatusCode::NOT_FOUND, "artifact not found"))?;
+    let (row, _) = route_artifact(&call, id, ObjectRole::Owner).await?;
     if let Some(workspace) = &call.workspace {
         let _ = tokio::fs::remove_dir_all(workspace.join(DIRECTORY).join(row.id.to_string())).await;
     }
@@ -834,13 +884,8 @@ async fn update_html(
     AxumPath(id): AxumPath<Uuid>,
     Json(body): Json<UpdatedHtml>,
 ) -> std::result::Result<Json<ArtifactView>, RouteError> {
-    let call = env.call("artifact", &headers).await?;
-    call.require_page(Access::User)?;
-    let owner = call.user_id().map_err(RouteError::from)?;
-    let row = by_item(&call, id, owner)
-        .await
-        .map_err(RouteError::from)?
-        .ok_or_else(|| RouteError::new(StatusCode::NOT_FOUND, "artifact not found"))?;
+    let call = env.call_optional("artifact", &headers).await?;
+    let (row, _) = route_artifact(&call, id, ObjectRole::Editor).await?;
     let mut active: artifact::ActiveModel = row.into();
     active.html = Set(body.html);
     active.updated_at = Set(Utc::now());
@@ -848,7 +893,11 @@ async fn update_html(
         .update(call.db.conn())
         .await
         .map_err(RouteError::from)?;
-    Ok(Json(view(&call, &row).await.map_err(RouteError::from)?))
+    let role = role_of(&call, &row)
+        .await
+        .map_err(RouteError::from)?
+        .ok_or_else(|| RouteError::not_found("artifact not found"))?;
+    Ok(Json(view_with_role(&call, &row, role).await))
 }
 
 /// The published document as a page of its own, mounted in the panel's iframe. Relative file
@@ -858,13 +907,8 @@ async fn page(
     headers: HeaderMap,
     AxumPath(id): AxumPath<Uuid>,
 ) -> std::result::Result<Response, RouteError> {
-    let call = env.call("artifact", &headers).await?;
-    call.require_page(Access::User)?;
-    let owner = call.user_id().map_err(RouteError::from)?;
-    let row = by_item(&call, id, owner)
-        .await
-        .map_err(RouteError::from)?
-        .ok_or_else(|| RouteError::new(StatusCode::NOT_FOUND, "artifact not found"))?;
+    let call = env.call_optional("artifact", &headers).await?;
+    let (row, _) = route_artifact(&call, id, ObjectRole::Viewer).await?;
     let body = page_body(id, &row);
     Ok((
         [
@@ -910,13 +954,8 @@ async fn file(
     headers: HeaderMap,
     AxumPath((id, path)): AxumPath<(Uuid, String)>,
 ) -> std::result::Result<Response, RouteError> {
-    let call = env.call("artifact", &headers).await?;
-    call.require_page(Access::User)?;
-    let owner = call.user_id().map_err(RouteError::from)?;
-    let row = by_item(&call, id, owner)
-        .await
-        .map_err(RouteError::from)?
-        .ok_or_else(|| RouteError::new(StatusCode::NOT_FOUND, "artifact not found"))?;
+    let call = env.call_optional("artifact", &headers).await?;
+    let (row, _) = route_artifact(&call, id, ObjectRole::Viewer).await?;
     let content = row
         .files
         .get(path.as_str())
@@ -933,6 +972,110 @@ async fn file(
         content.to_owned(),
     )
         .into_response())
+}
+
+fn parse_subject(
+    subject_kind: SubjectKind,
+    subject_id: Option<&str>,
+) -> std::result::Result<Option<Uuid>, RouteError> {
+    match subject_kind {
+        SubjectKind::User | SubjectKind::Group => subject_id
+            .ok_or_else(|| RouteError::new(StatusCode::BAD_REQUEST, "a subject id is required"))
+            .and_then(|id| {
+                id.parse()
+                    .map(Some)
+                    .map_err(|_| RouteError::new(StatusCode::BAD_REQUEST, "invalid subject id"))
+            }),
+        SubjectKind::Registered | SubjectKind::Anonymous => Ok(None),
+    }
+}
+
+fn share_error(error: anyhow::Error) -> RouteError {
+    RouteError::new(StatusCode::BAD_REQUEST, format!("{error:#}"))
+}
+
+async fn access(
+    State(env): State<RouteHost>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<Uuid>,
+) -> std::result::Result<Json<ObjectAccess>, RouteError> {
+    let call = env.call("artifact", &headers).await?;
+    let (row, _) = route_artifact(&call, id, ObjectRole::Owner).await?;
+    let view = call
+        .objects
+        .access(OBJECT_KIND, row.item_id)
+        .await
+        .map_err(RouteError::from)?;
+    Ok(Json(view))
+}
+
+async fn grant_access(
+    State(env): State<RouteHost>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(input): Json<AccessGrantInput>,
+) -> std::result::Result<Json<ObjectAccess>, RouteError> {
+    let call = env.call("artifact", &headers).await?;
+    let (row, _) = route_artifact(&call, id, ObjectRole::Owner).await?;
+    let subject_id = parse_subject(input.subject_kind, input.subject_id.as_deref())?;
+    for (kind, object) in [(OBJECT_KIND, row.item_id), ("chat", row.chat_id)] {
+        call.objects
+            .grant(kind, object, input.subject_kind, subject_id, input.role)
+            .await
+            .map_err(share_error)?;
+    }
+    let view = call
+        .objects
+        .access(OBJECT_KIND, row.item_id)
+        .await
+        .map_err(RouteError::from)?;
+    Ok(Json(view))
+}
+
+async fn revoke_access(
+    State(env): State<RouteHost>,
+    headers: HeaderMap,
+    AxumPath((id, subject_kind, subject_id)): AxumPath<(Uuid, String, String)>,
+) -> std::result::Result<Json<ObjectAccess>, RouteError> {
+    let call = env.call("artifact", &headers).await?;
+    let (row, _) = route_artifact(&call, id, ObjectRole::Owner).await?;
+    let subject_kind = SubjectKind::parse(&subject_kind)
+        .ok_or_else(|| RouteError::new(StatusCode::BAD_REQUEST, "unknown subject kind"))?;
+    let subject_id = parse_subject(subject_kind, Some(&subject_id))?;
+    for (kind, object) in [(OBJECT_KIND, row.item_id), ("chat", row.chat_id)] {
+        call.objects
+            .revoke(kind, object, subject_kind, subject_id)
+            .await
+            .map_err(share_error)?;
+    }
+    let view = call
+        .objects
+        .access(OBJECT_KIND, row.item_id)
+        .await
+        .map_err(RouteError::from)?;
+    Ok(Json(view))
+}
+
+async fn set_general_access(
+    State(env): State<RouteHost>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(input): Json<GeneralAccessInput>,
+) -> std::result::Result<Json<ObjectAccess>, RouteError> {
+    let call = env.call("artifact", &headers).await?;
+    let (row, _) = route_artifact(&call, id, ObjectRole::Owner).await?;
+    for (kind, object) in [(OBJECT_KIND, row.item_id), ("chat", row.chat_id)] {
+        call.objects
+            .set_general(kind, object, input.scope, input.role)
+            .await
+            .map_err(share_error)?;
+    }
+    let view = call
+        .objects
+        .access(OBJECT_KIND, row.item_id)
+        .await
+        .map_err(RouteError::from)?;
+    Ok(Json(view))
 }
 
 fn escape_html(text: &str) -> String {

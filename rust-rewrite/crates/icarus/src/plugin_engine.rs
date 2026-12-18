@@ -9,11 +9,11 @@ use std::{path::PathBuf, sync::Arc};
 use axum::http::HeaderMap;
 use icarus_core::Access;
 use icarus_plugin_api::{
-    ChatRef, FolderRef, GroupRef, ItemRef, MessageRef, ModelRequest, Objects, Role, RouteError,
-    UserRef,
+    ChatRef, FolderRef, GeneralScope, GroupRef, ItemRef, MessageRef, ModelRequest, ObjectAccess,
+    ObjectRole, Objects, Role, RouteError, SubjectKind, UserRef,
 };
 use icarus_plugin_host::engine::Engine;
-use sea_orm::DatabaseConnection;
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
 use uuid::Uuid;
 
 use crate::{
@@ -22,6 +22,7 @@ use crate::{
     entity::{app_user, chat, panel_item},
     keys::{Actor, Feature, Module, Owner, Vault},
     model_client::ModelClient,
+    permissions::{self, PermissionError},
     pi::content_text,
     repo,
 };
@@ -187,6 +188,25 @@ impl Engine for Service {
         }
         Ok(user)
     }
+
+    async fn user_for_headers_optional(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<Option<UserRef>, RouteError> {
+        let Some(user) = access::person_optional(&self.db, &self.config, headers)
+            .await
+            .map_err(|error| RouteError::new(error.status(), error.message().to_owned()))?
+        else {
+            return Ok(None);
+        };
+        let user = Service::user_ref(&user);
+        if user.access < Access::User {
+            return Err(RouteError::forbidden(
+                "no access yet: an administrator has to grant it",
+            ));
+        }
+        Ok(Some(user))
+    }
 }
 
 /// Chats, folders, people and groups with the caller's level applied, exactly like the panel.
@@ -204,12 +224,20 @@ impl ObjectsImpl {
             .ok_or_else(|| anyhow::anyhow!("this plugin acts as the installation, not as a person"))
     }
 
-    fn may_edit(&self, chat: &chat::Model) -> bool {
-        self.access >= Access::Admin
-            || self
-                .user
-                .as_ref()
-                .is_some_and(|user| user.id == chat.owner_id)
+    fn viewer(&self) -> permissions::Viewer {
+        match &self.user {
+            Some(user) => permissions::Viewer::User(user.id),
+            None => permissions::Viewer::Anonymous,
+        }
+    }
+
+    async fn chat_role(&self, chat_id: Uuid) -> anyhow::Result<Option<ObjectRole>> {
+        Ok(permissions::role_for(&self.db, permissions::CHAT, chat_id, self.viewer()).await?)
+    }
+
+    async fn item_role(&self, item: &panel_item::Model) -> anyhow::Result<Option<ObjectRole>> {
+        let (kind, id) = permissions::item_object(item);
+        Ok(permissions::role_for(&self.db, &kind, id, self.viewer()).await?)
     }
 
     fn item_ref(item: &panel_item::Model) -> ItemRef {
@@ -284,6 +312,7 @@ impl Objects for ObjectsImpl {
             icon,
         )
         .await?;
+        permissions::own(&self.db, self.plugin, item.id, user.id).await?;
         Ok(Self::item_ref(&item))
     }
 
@@ -291,21 +320,23 @@ impl Objects for ObjectsImpl {
         let Some(item) = repo::find_panel_item(&self.db, id).await? else {
             return Ok(None);
         };
-        let mine = self.access >= Access::Admin
-            || self
-                .user
-                .as_ref()
-                .is_some_and(|user| user.id == item.owner_id);
-        Ok(mine.then(|| Self::item_ref(&item)))
+        let role = self.item_role(&item).await?;
+        Ok(role.is_some().then(|| Self::item_ref(&item)))
     }
 
     async fn rename_item(&self, id: Uuid, title: &str) -> anyhow::Result<()> {
-        let item = self
-            .item(id)
+        let item = repo::find_panel_item(&self.db, id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("this item is not yours"))?;
         if item.plugin.as_deref() != Some(self.plugin) {
             anyhow::bail!("this item belongs to another plugin");
+        }
+        if !self
+            .item_role(&item)
+            .await?
+            .is_some_and(ObjectRole::can_write)
+        {
+            anyhow::bail!("this item is read-only for you");
         }
         let title = title.trim();
         if title.is_empty() {
@@ -316,12 +347,18 @@ impl Objects for ObjectsImpl {
     }
 
     async fn delete_item(&self, id: Uuid) -> anyhow::Result<()> {
-        let item = self
-            .item(id)
+        let item = repo::find_panel_item(&self.db, id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("this item is not yours"))?;
         if item.plugin.as_deref() != Some(self.plugin) {
             anyhow::bail!("this item belongs to another plugin");
+        }
+        if !self
+            .item_role(&item)
+            .await?
+            .is_some_and(ObjectRole::can_share)
+        {
+            anyhow::bail!("only the owner can delete this item");
         }
         repo::delete_panel_item(&self.db, item.id).await?;
         Ok(())
@@ -331,7 +368,11 @@ impl Objects for ObjectsImpl {
         let Some(chat) = repo::find_chat(&self.db, id).await? else {
             return Ok(None);
         };
-        if !self.may_edit(&chat) {
+        if !self
+            .chat_role(chat.id)
+            .await?
+            .is_some_and(ObjectRole::can_write)
+        {
             return Ok(None);
         }
         Ok(Some(ChatRef {
@@ -342,8 +383,15 @@ impl Objects for ObjectsImpl {
     }
 
     async fn chats(&self, limit: u32) -> anyhow::Result<Vec<ChatRef>> {
-        let user = self.myself()?;
-        let chats = repo::list_chats(&self.db, user.id).await?;
+        let roles = permissions::roles_for(&self.db, permissions::CHAT, self.viewer()).await?;
+        if roles.is_empty() {
+            return Ok(Vec::new());
+        }
+        let chats = chat::Entity::find()
+            .filter(chat::Column::Id.is_in(roles.keys().copied().collect::<Vec<_>>()))
+            .order_by_desc(chat::Column::UpdatedAt)
+            .all(&self.db)
+            .await?;
         Ok(chats
             .into_iter()
             .take(limit as usize)
@@ -356,10 +404,10 @@ impl Objects for ObjectsImpl {
     }
 
     async fn history(&self, chat_id: Uuid) -> anyhow::Result<Vec<MessageRef>> {
-        let Some(chat) = repo::find_chat(&self.db, chat_id).await? else {
+        if repo::find_chat(&self.db, chat_id).await?.is_none() {
             anyhow::bail!("there is no chat {chat_id}");
-        };
-        if !self.may_edit(&chat) {
+        }
+        if self.chat_role(chat_id).await?.is_none() {
             anyhow::bail!("this chat is not yours");
         }
         Ok(repo::chat_history(&self.db, chat_id)
@@ -456,4 +504,65 @@ impl Objects for ObjectsImpl {
         let members: Vec<app_user::Model> = repo::group_members(&self.db, group).await?;
         Ok(members.iter().map(Service::user_ref).collect())
     }
+
+    async fn own(&self, kind: &str, id: Uuid) -> anyhow::Result<()> {
+        let user = self.myself()?;
+        permissions::own(&self.db, kind, id, user.id).await?;
+        Ok(())
+    }
+
+    async fn role(&self, kind: &str, id: Uuid) -> anyhow::Result<Option<ObjectRole>> {
+        Ok(permissions::role_for(&self.db, kind, id, self.viewer()).await?)
+    }
+
+    async fn access(&self, kind: &str, id: Uuid) -> anyhow::Result<ObjectAccess> {
+        let user = self.myself()?;
+        permissions::access_view(&self.db, kind, id, user.id)
+            .await
+            .map_err(permission_error)
+    }
+
+    async fn grant(
+        &self,
+        kind: &str,
+        id: Uuid,
+        subject_kind: SubjectKind,
+        subject_id: Option<Uuid>,
+        role: ObjectRole,
+    ) -> anyhow::Result<()> {
+        let user = self.myself()?;
+        permissions::grant(&self.db, kind, id, subject_kind, subject_id, role, user.id)
+            .await
+            .map_err(permission_error)
+    }
+
+    async fn revoke(
+        &self,
+        kind: &str,
+        id: Uuid,
+        subject_kind: SubjectKind,
+        subject_id: Option<Uuid>,
+    ) -> anyhow::Result<()> {
+        let user = self.myself()?;
+        permissions::revoke(&self.db, kind, id, subject_kind, subject_id, user.id)
+            .await
+            .map_err(permission_error)
+    }
+
+    async fn set_general(
+        &self,
+        kind: &str,
+        id: Uuid,
+        scope: GeneralScope,
+        role: ObjectRole,
+    ) -> anyhow::Result<()> {
+        let user = self.myself()?;
+        permissions::set_general(&self.db, kind, id, scope, role, user.id)
+            .await
+            .map_err(permission_error)
+    }
+}
+
+fn permission_error(error: PermissionError) -> anyhow::Error {
+    anyhow::anyhow!(error.message())
 }

@@ -16,6 +16,7 @@ use crate::entity::{
     chat_message, group_member, model_role, panel_item, pi_instance, service_setting,
 };
 use crate::providers::CatalogModel;
+use crate::{permissions, permissions::CHAT};
 
 /// Setting keys. The same defaults were seeded by migration `000003`.
 pub const MAX_INSTANCES_KEY: &str = "pi.max_instances";
@@ -109,7 +110,7 @@ pub async fn create_chat(
     pi_session_id: &str,
     title: Option<&str>,
 ) -> Result<chat::Model, DbErr> {
-    chat::ActiveModel {
+    let chat = chat::ActiveModel {
         id: Set(Uuid::new_v4()),
         owner_id: Set(owner_id),
         conversation_id: Set(conversation_id.to_owned()),
@@ -118,7 +119,9 @@ pub async fn create_chat(
         ..Default::default()
     }
     .insert(db)
-    .await
+    .await?;
+    permissions::own(db, CHAT, chat.id, owner_id).await?;
+    Ok(chat)
 }
 
 pub async fn find_chat_by_conversation_id(
@@ -268,6 +271,7 @@ pub async fn rename_group(
 }
 
 pub async fn delete_group(db: &DatabaseConnection, id: Uuid) -> Result<(), DbErr> {
+    permissions::forget_group(db, id).await?;
     app_group::Entity::delete_by_id(id).exec(db).await?;
     Ok(())
 }
@@ -460,6 +464,17 @@ pub async fn list_panel_items(
         .filter(panel_item::Column::OwnerId.eq(owner_id))
         .order_by_desc(panel_item::Column::UpdatedAt)
         .limit(200)
+        .all(db)
+        .await
+}
+
+/// Every panel item, before the per-viewer access filter.
+pub async fn list_all_panel_items(
+    db: &DatabaseConnection,
+) -> Result<Vec<panel_item::Model>, DbErr> {
+    panel_item::Entity::find()
+        .order_by_desc(panel_item::Column::UpdatedAt)
+        .limit(500)
         .all(db)
         .await
 }

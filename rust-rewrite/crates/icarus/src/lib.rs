@@ -8,6 +8,7 @@ use std::sync::Arc;
 use sea_orm::DatabaseConnection;
 
 pub mod access;
+pub mod access_api;
 pub mod admin_api;
 pub mod api_error;
 pub mod chat_api;
@@ -22,6 +23,7 @@ pub mod maintenance_api;
 pub mod migration;
 pub mod model_client;
 pub mod openai;
+pub mod permissions;
 pub mod pi;
 pub mod plugin_engine;
 pub mod plugins_api;

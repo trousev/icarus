@@ -17,8 +17,8 @@ use tower_http::compression::CompressionLayer;
 use icarus_plugin_host::Host;
 
 use crate::{
-    admin_api, chat_api, config::Config, impersonation, keys::Vault, maintenance_api, openai,
-    pi::Pi, plugins_api, profile_api, providers_api,
+    access_api, admin_api, chat_api, config::Config, impersonation, keys::Vault, maintenance_api,
+    openai, pi::Pi, plugins_api, profile_api, providers_api,
 };
 
 #[derive(Clone)]
@@ -81,6 +81,16 @@ fn api(state: AppState) -> Router {
         .route("/api/chats/{id}/messages", post(chat_api::send))
         .route("/api/chats/{id}/events", get(chat_api::events))
         .route("/api/attachments/{id}", get(chat_api::download))
+        .route("/api/access/{kind}/{id}", get(access_api::get))
+        .route("/api/access/{kind}/{id}/grants", post(access_api::grant))
+        .route(
+            "/api/access/{kind}/{id}/grants/{subject_kind}/{subject_id}",
+            delete(access_api::revoke),
+        )
+        .route(
+            "/api/access/{kind}/{id}/general",
+            put(access_api::set_general),
+        )
         .route("/api/users", get(admin_api::users))
         .route("/api/users/{id}", patch(admin_api::update_user))
         .route(
