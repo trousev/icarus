@@ -3953,3 +3953,471 @@ async fn artifact_tool_updates_are_authored_by_icarus(pool: sqlx::PgPool) {
     assert_eq!(versions[0]["description"], "The heading changed to Q3.");
     assert_eq!(versions[1]["mine"], true);
 }
+
+// ------------------------------------------------------------ Skills
+
+#[allow(clippy::too_many_arguments)]
+async fn create_skill(
+    fixture: &Fixture,
+    login: &str,
+    name: &str,
+    trigger: &str,
+    text: &str,
+    access: Value,
+) -> Response {
+    call_as(
+        fixture.state.clone(),
+        Some(login),
+        "POST",
+        "/api/plugins/skills/data/skills",
+        Some(json!({
+            "name": name,
+            "trigger": trigger,
+            "text": text,
+            "access": access,
+        })),
+    )
+    .await
+}
+
+async fn skills_overview(fixture: &Fixture, login: &str) -> Value {
+    let response = call_as(
+        fixture.state.clone(),
+        Some(login),
+        "GET",
+        "/api/plugins/skills/data/overview",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    body(response).await
+}
+
+fn skill_names(overview: &Value) -> Vec<String> {
+    overview["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|skill| skill["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn skill_by_name<'a>(overview: &'a Value, name: &str) -> &'a Value {
+    overview["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|skill| skill["name"] == name)
+        .unwrap_or_else(|| panic!("no skill `{name}` in {overview}"))
+}
+
+#[sqlx::test(migrations = false)]
+async fn skills_follow_mcp_access_and_validate_agent_skill_rules(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("skills").await;
+    let alice = user_with_role(&fixture, "alice", "user").await;
+    let bob = user_with_role(&fixture, "bob", "user").await;
+    user_with_role(&fixture, "carol", "user").await;
+    let team = repo::create_group(&fixture.db, "Team").await.unwrap();
+    repo::add_group_member(&fixture.db, team.id, alice)
+        .await
+        .unwrap();
+    repo::add_group_member(&fixture.db, team.id, bob)
+        .await
+        .unwrap();
+
+    // Agent Skills rules are enforced on the server: name, trigger and text.
+    for (name, trigger, text) in [
+        ("Pirate Mode", "when", "do"),
+        ("-pirate", "when", "do"),
+        ("pirate--mode", "when", "do"),
+        ("pirate-mode", "   ", "do"),
+        ("pirate-mode", "when", "   "),
+    ] {
+        let response = create_skill(
+            &fixture,
+            "alice",
+            name,
+            trigger,
+            text,
+            json!({"type": "user"}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{name}");
+    }
+
+    let response = create_skill(
+        &fixture,
+        "alice",
+        "pirate-mode",
+        "Use when the person asks to speak like a pirate.",
+        "Say yo-ho-ho and keep it short.",
+        json!({"type": "user"}),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let created = body(response).await;
+    assert_eq!(created["access"]["type"], "user");
+    assert_eq!(created["access"]["id"], json!(alice.to_string()));
+    assert_eq!(
+        skill_names(&skills_overview(&fixture, "alice").await),
+        ["pirate-mode"]
+    );
+    assert!(skill_names(&skills_overview(&fixture, "bob").await).is_empty());
+
+    // A duplicate name is refused; the page shows the server's message.
+    let response = create_skill(
+        &fixture,
+        "bob",
+        "pirate-mode",
+        "Someone else tries the same name.",
+        "body",
+        json!({"type": "user"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        body(response).await["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("already exists")
+    );
+
+    // A group skill is visible and editable for its members, invisible for outsiders.
+    let response = create_skill(
+        &fixture,
+        "alice",
+        "team-notes",
+        "Use when writing weekly team notes.",
+        "Use three sections.",
+        json!({"type": "group", "id": team.id}),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let team_skill = body(response).await;
+    let team_id = team_skill["id"].as_str().unwrap().to_owned();
+    let bob_view = skills_overview(&fixture, "bob").await;
+    let bob_skill = skill_by_name(&bob_view, "team-notes");
+    assert_eq!(bob_skill["canEdit"], true);
+    assert_eq!(bob_skill["access"]["type"], "group");
+    assert_eq!(bob_skill["access"]["id"], json!(team.id.to_string()));
+    assert!(
+        !skill_names(&skills_overview(&fixture, "carol").await).contains(&"team-notes".to_owned())
+    );
+
+    // Bob, as a group member, may rewrite the skill (same model as MCP).
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "PUT",
+        &format!("/api/plugins/skills/data/skills/{team_id}"),
+        Some(json!({
+            "name": "team-notes",
+            "trigger": "Use when writing weekly team notes.",
+            "text": "Use four sections, as Bob prefers.",
+            "access": {"type": "group", "id": team.id},
+        })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+
+    // Switching a shared skill off is the row's switch, not one person's preference.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        &format!("/api/plugins/skills/data/skills/{team_id}/toggle"),
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let tokened = json!({"type": "off", "resume": {"type": "group", "id": team.id}});
+    let bob_view = skills_overview(&fixture, "bob").await;
+    let bob_skill = skill_by_name(&bob_view, "team-notes");
+    assert_eq!(bob_skill["enabled"], false);
+    assert_eq!(bob_skill["access"]["type"], "off");
+    assert_eq!(
+        bob_skill["access"]["resume"],
+        json!({"type": "group", "id": team.id})
+    );
+    // Saving the editor's "off" choice keeps the same state and audience.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "PUT",
+        &format!("/api/plugins/skills/data/skills/{team_id}"),
+        Some(json!({
+            "name": "team-notes",
+            "trigger": "Use when writing weekly team notes.",
+            "text": "Use four sections.",
+            "access": tokened,
+        })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let bob_view = skills_overview(&fixture, "bob").await;
+    let bob_skill = skill_by_name(&bob_view, "team-notes");
+    assert_eq!(bob_skill["enabled"], false);
+    assert_eq!(
+        bob_skill["access"]["resume"],
+        json!({"type": "group", "id": team.id})
+    );
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        &format!("/api/plugins/skills/data/skills/{team_id}/toggle"),
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+
+    // Only administrators assign or edit a global skill; it is visible to everyone read-only.
+    let response = create_skill(
+        &fixture,
+        "alice",
+        "global-style",
+        "Always apply.",
+        "Be concise.",
+        json!({"type": "system"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = create_skill(
+        &fixture,
+        "local",
+        "global-style",
+        "Always apply.",
+        "Be concise.",
+        json!({"type": "system"}),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let global = body(response).await;
+    let global_id = global["id"].as_str().unwrap().to_owned();
+    let bob_view = skills_overview(&fixture, "bob").await;
+    let global_skill = skill_by_name(&bob_view, "global-style");
+    assert_eq!(global_skill["canEdit"], false);
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "PUT",
+        &format!("/api/plugins/skills/data/skills/{global_id}"),
+        Some(json!({
+            "name": "global-style",
+            "trigger": "Always apply.",
+            "text": "Bob's edit.",
+            "access": {"type": "system"},
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[sqlx::test(migrations = false)]
+async fn skills_reach_pi_as_skill_md_and_drop_no_skills(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("skills").await;
+    user_with_role(&fixture, "alice", "user").await;
+
+    let response = create_skill(
+        &fixture,
+        "alice",
+        "pirate-mode",
+        "Use when: the person asks for \"pirate\" talk — always.",
+        "# How to rumble\n\nSay yo-ho-ho.",
+        json!({"type": "user"}),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let response = create_skill(
+        &fixture,
+        "alice",
+        "quiet-mode",
+        "Use in a silent room.",
+        "Whisper.",
+        json!({"type": "off", "resume": {"type": "user"}}),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+
+    let alice = caller(&fixture, "alice").await;
+    let agent = fixture.data_dir.join("agent-alice");
+    let session = fixture
+        .state
+        .plugins
+        .prepare_session(Some(alice), Access::User, None, &agent)
+        .await
+        .unwrap();
+    let paths: Vec<&str> = session
+        .files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect();
+    assert_eq!(paths, ["skills/pirate-mode/SKILL.md"]);
+    let written = std::fs::read_to_string(agent.join("skills/pirate-mode/SKILL.md")).unwrap();
+    assert!(
+        written.starts_with("---\nname: \"pirate-mode\"\n"),
+        "{written}"
+    );
+    assert!(
+        written.contains(
+            "description: \"Use when: the person asks for \\\"pirate\\\" talk — always.\""
+        ),
+        "{written}"
+    );
+    assert!(written.ends_with("Say yo-ho-ho.\n"), "{written}");
+    assert!(!agent.join("skills/quiet-mode/SKILL.md").exists());
+
+    // A session with skills does not pass `--no-skills` to pi.
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/plugins/skills/data/skills",
+        Some(json!({
+            "name": "local-skill",
+            "trigger": "Use for local checks.",
+            "text": "Check it locally.",
+            "access": {"type": "user"},
+        })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let chat = new_chat(&fixture).await;
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        &format!("/api/chats/{}/messages", chat.id),
+        Some(json!({"text": "hi"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let specs = fixture.runtime.specs();
+    let args = specs.last().unwrap().docker_args().join(" ");
+    assert!(!args.contains("--no-skills"), "{args}");
+    let agent_dir = fixture.chat_dir(chat.id).join("agent");
+    assert!(agent_dir.join("skills/local-skill/SKILL.md").exists());
+}
+
+#[sqlx::test(migrations = false)]
+async fn skill_writer_creates_a_personal_skill_and_overwrites_only_its_own(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("skills").await;
+    let local = caller(&fixture, "local").await;
+
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "skill_writer",
+            json!({
+                "name": "meeting-notes",
+                "description": "Use when the person asks for structured meeting notes.",
+                "body": "List decisions, owners and dates.",
+            }),
+            Some(local.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!out.is_error, "{out:?}");
+    let overview = skills_overview(&fixture, "local").await;
+    let skill = skill_by_name(&overview, "meeting-notes");
+    assert_eq!(
+        skill["trigger"],
+        "Use when the person asks for structured meeting notes."
+    );
+    assert_eq!(skill["text"], "List decisions, owners and dates.");
+    assert_eq!(skill["access"]["type"], "user");
+
+    // Without overwrite the writer refuses to wipe an existing skill.
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "skill_writer",
+            json!({
+                "name": "meeting-notes",
+                "description": "Other",
+                "body": "Other",
+            }),
+            Some(local.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(out.is_error, "{out:?}");
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "skill_writer",
+            json!({
+                "name": "meeting-notes",
+                "description": "Use when the person asks for structured meeting notes.",
+                "body": "List decisions, owners, dates and risks.",
+                "overwrite": true,
+            }),
+            Some(local),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!out.is_error, "{out:?}");
+    let overview = skills_overview(&fixture, "local").await;
+    let updated = skill_by_name(&overview, "meeting-notes");
+    assert_eq!(updated["text"], "List decisions, owners, dates and risks.");
+}

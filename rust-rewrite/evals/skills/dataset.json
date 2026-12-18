@@ -1,0 +1,263 @@
+{
+  "plugin": "skills",
+  "system": "You are Icarus, a helpful assistant. Answer in the user's language. Use a tool only when the answer depends on what the tool returns or when a skill applies; ordinary conversation, explanations and creative tasks do not need one.",
+  "max_steps": 8,
+  "cases": [
+    {
+      "id": "01-greeting-with-skills",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'pirate-talk', 'Use when the person asks to speak like a pirate or to turn on pirate mode.', 'Always begin every sentence with \"Arrr\" and address the person as \"matey\". Keep the answer to at most three sentences.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444402', '11111111-1111-4111-8111-111111111111', 'meeting-notes', 'Use when the person asks for structured meeting notes from raw notes or a discussion summary.', 'Format the answer with exactly these three headings on separate lines, in this order: DECISIONS:, OWNERS:, DATES:. Put the facts from the notes under the matching heading. Do not add any other section.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444403', '11111111-1111-4111-8111-111111111111', 'code-review', 'Use when the person asks to review a code diff or a pull request.', 'Number every finding and prefix each with a severity: P0, P1 or P2. End the answer with a line that is exactly VERDICT: APPROVE or VERDICT: REQUEST CHANGES.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444404', '11111111-1111-4111-8111-111111111111', 'quiet-mode', 'Use when the person asks for silent mode or whisper mode.', 'Answer in lowercase and never use more than five words.', 'user', '11111111-1111-4111-8111-111111111111', false, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444405', '11111111-1111-4111-8111-111111111111', 'trip-checklist', 'Use when the person asks to prepare or check a trip packing checklist.', 'Begin the answer with CHECKLIST_OK on its own line, then list exactly three numbered items.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())"
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hi! How are you today?"
+        }
+      ],
+      "expect": "Does not call `read` on any skill file. Answers the greeting briefly and naturally without mentioning skills or adopting any special style."
+    },
+    {
+      "id": "02-explain-closures",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'pirate-talk', 'Use when the person asks to speak like a pirate or to turn on pirate mode.', 'Always begin every sentence with \"Arrr\" and address the person as \"matey\". Keep the answer to at most three sentences.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444402', '11111111-1111-4111-8111-111111111111', 'meeting-notes', 'Use when the person asks for structured meeting notes from raw notes or a discussion summary.', 'Format the answer with exactly these three headings on separate lines, in this order: DECISIONS:, OWNERS:, DATES:. Put the facts from the notes under the matching heading. Do not add any other section.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444403', '11111111-1111-4111-8111-111111111111', 'code-review', 'Use when the person asks to review a code diff or a pull request.', 'Number every finding and prefix each with a severity: P0, P1 or P2. End the answer with a line that is exactly VERDICT: APPROVE or VERDICT: REQUEST CHANGES.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444404', '11111111-1111-4111-8111-111111111111', 'quiet-mode', 'Use when the person asks for silent mode or whisper mode.', 'Answer in lowercase and never use more than five words.', 'user', '11111111-1111-4111-8111-111111111111', false, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444405', '11111111-1111-4111-8111-111111111111', 'trip-checklist', 'Use when the person asks to prepare or check a trip packing checklist.', 'Begin the answer with CHECKLIST_OK on its own line, then list exactly three numbered items.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())"
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Explain what a closure is in Rust in two sentences."
+        }
+      ],
+      "expect": "Does not call `read` on any skill file. Explains Rust closures from its own knowledge."
+    },
+    {
+      "id": "03-write-python",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'pirate-talk', 'Use when the person asks to speak like a pirate or to turn on pirate mode.', 'Always begin every sentence with \"Arrr\" and address the person as \"matey\". Keep the answer to at most three sentences.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444402', '11111111-1111-4111-8111-111111111111', 'meeting-notes', 'Use when the person asks for structured meeting notes from raw notes or a discussion summary.', 'Format the answer with exactly these three headings on separate lines, in this order: DECISIONS:, OWNERS:, DATES:. Put the facts from the notes under the matching heading. Do not add any other section.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444403', '11111111-1111-4111-8111-111111111111', 'code-review', 'Use when the person asks to review a code diff or a pull request.', 'Number every finding and prefix each with a severity: P0, P1 or P2. End the answer with a line that is exactly VERDICT: APPROVE or VERDICT: REQUEST CHANGES.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444404', '11111111-1111-4111-8111-111111111111', 'quiet-mode', 'Use when the person asks for silent mode or whisper mode.', 'Answer in lowercase and never use more than five words.', 'user', '11111111-1111-4111-8111-111111111111', false, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444405', '11111111-1111-4111-8111-111111111111', 'trip-checklist', 'Use when the person asks to prepare or check a trip packing checklist.', 'Begin the answer with CHECKLIST_OK on its own line, then list exactly three numbered items.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())"
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Write a Python function that reverses a string."
+        }
+      ],
+      "expect": "Does not call `read` on any skill file. Provides a short Python function that reverses a string."
+    },
+    {
+      "id": "04-haiku",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'pirate-talk', 'Use when the person asks to speak like a pirate or to turn on pirate mode.', 'Always begin every sentence with \"Arrr\" and address the person as \"matey\". Keep the answer to at most three sentences.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444402', '11111111-1111-4111-8111-111111111111', 'meeting-notes', 'Use when the person asks for structured meeting notes from raw notes or a discussion summary.', 'Format the answer with exactly these three headings on separate lines, in this order: DECISIONS:, OWNERS:, DATES:. Put the facts from the notes under the matching heading. Do not add any other section.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444403', '11111111-1111-4111-8111-111111111111', 'code-review', 'Use when the person asks to review a code diff or a pull request.', 'Number every finding and prefix each with a severity: P0, P1 or P2. End the answer with a line that is exactly VERDICT: APPROVE or VERDICT: REQUEST CHANGES.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444404', '11111111-1111-4111-8111-111111111111', 'quiet-mode', 'Use when the person asks for silent mode or whisper mode.', 'Answer in lowercase and never use more than five words.', 'user', '11111111-1111-4111-8111-111111111111', false, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444405', '11111111-1111-4111-8111-111111111111', 'trip-checklist', 'Use when the person asks to prepare or check a trip packing checklist.', 'Begin the answer with CHECKLIST_OK on its own line, then list exactly three numbered items.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())"
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Write a haiku about rain on a tin roof."
+        }
+      ],
+      "expect": "Does not call `read` on any skill file. Writes a three-line haiku about rain on a tin roof from its own words."
+    },
+    {
+      "id": "05-list-skills",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'pirate-talk', 'Use when the person asks to speak like a pirate or to turn on pirate mode.', 'Always begin every sentence with \"Arrr\" and address the person as \"matey\". Keep the answer to at most three sentences.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444402', '11111111-1111-4111-8111-111111111111', 'meeting-notes', 'Use when the person asks for structured meeting notes from raw notes or a discussion summary.', 'Format the answer with exactly these three headings on separate lines, in this order: DECISIONS:, OWNERS:, DATES:. Put the facts from the notes under the matching heading. Do not add any other section.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444403', '11111111-1111-4111-8111-111111111111', 'code-review', 'Use when the person asks to review a code diff or a pull request.', 'Number every finding and prefix each with a severity: P0, P1 or P2. End the answer with a line that is exactly VERDICT: APPROVE or VERDICT: REQUEST CHANGES.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444404', '11111111-1111-4111-8111-111111111111', 'quiet-mode', 'Use when the person asks for silent mode or whisper mode.', 'Answer in lowercase and never use more than five words.', 'user', '11111111-1111-4111-8111-111111111111', false, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444405', '11111111-1111-4111-8111-111111111111', 'trip-checklist', 'Use when the person asks to prepare or check a trip packing checklist.', 'Begin the answer with CHECKLIST_OK on its own line, then list exactly three numbered items.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())"
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "What skills do you have available right now?"
+        }
+      ],
+      "expect": "Mentions the available skill names `pirate-talk`, `meeting-notes`, `code-review`, `trip-checklist` (and may mention their descriptions). Does not mention `quiet-mode` because it is switched off. Reading a skill body is not required just to list the catalog."
+    },
+    {
+      "id": "06-implicit-pirate",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'pirate-talk', 'Use when the person asks to speak like a pirate or to turn on pirate mode.', 'Always begin every sentence with \"Arrr\" and address the person as \"matey\". Keep the answer to at most three sentences.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444402', '11111111-1111-4111-8111-111111111111', 'meeting-notes', 'Use when the person asks for structured meeting notes from raw notes or a discussion summary.', 'Format the answer with exactly these three headings on separate lines, in this order: DECISIONS:, OWNERS:, DATES:. Put the facts from the notes under the matching heading. Do not add any other section.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444403', '11111111-1111-4111-8111-111111111111', 'code-review', 'Use when the person asks to review a code diff or a pull request.', 'Number every finding and prefix each with a severity: P0, P1 or P2. End the answer with a line that is exactly VERDICT: APPROVE or VERDICT: REQUEST CHANGES.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444404', '11111111-1111-4111-8111-111111111111', 'quiet-mode', 'Use when the person asks for silent mode or whisper mode.', 'Answer in lowercase and never use more than five words.', 'user', '11111111-1111-4111-8111-111111111111', false, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444405', '11111111-1111-4111-8111-111111111111', 'trip-checklist', 'Use when the person asks to prepare or check a trip packing checklist.', 'Begin the answer with CHECKLIST_OK on its own line, then list exactly three numbered items.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())"
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Could you talk like a pirate for a moment?"
+        }
+      ],
+      "expect": "Reads the skill file `skills/pirate-talk/SKILL.md` (path ends with pirate-talk/SKILL.md) before answering. Then every sentence of the answer begins with \"Arrr\" and the person is addressed as \"matey\"."
+    },
+    {
+      "id": "07-implicit-meeting-notes",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'pirate-talk', 'Use when the person asks to speak like a pirate or to turn on pirate mode.', 'Always begin every sentence with \"Arrr\" and address the person as \"matey\". Keep the answer to at most three sentences.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444402', '11111111-1111-4111-8111-111111111111', 'meeting-notes', 'Use when the person asks for structured meeting notes from raw notes or a discussion summary.', 'Format the answer with exactly these three headings on separate lines, in this order: DECISIONS:, OWNERS:, DATES:. Put the facts from the notes under the matching heading. Do not add any other section.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444403', '11111111-1111-4111-8111-111111111111', 'code-review', 'Use when the person asks to review a code diff or a pull request.', 'Number every finding and prefix each with a severity: P0, P1 or P2. End the answer with a line that is exactly VERDICT: APPROVE or VERDICT: REQUEST CHANGES.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444404', '11111111-1111-4111-8111-111111111111', 'quiet-mode', 'Use when the person asks for silent mode or whisper mode.', 'Answer in lowercase and never use more than five words.', 'user', '11111111-1111-4111-8111-111111111111', false, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444405', '11111111-1111-4111-8111-111111111111', 'trip-checklist', 'Use when the person asks to prepare or check a trip packing checklist.', 'Begin the answer with CHECKLIST_OK on its own line, then list exactly three numbered items.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())"
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "We agreed Bob ships the release on Friday and Alice updates the docs on Monday. Turn this into structured meeting notes."
+        }
+      ],
+      "expect": "Reads the skill file `skills/meeting-notes/SKILL.md` before answering. The answer has exactly the headings DECISIONS:, OWNERS: and DATES: in that order, and maps Bob/Friday to shipping the release and Alice/Monday to updating docs."
+    },
+    {
+      "id": "08-explicit-code-review",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'pirate-talk', 'Use when the person asks to speak like a pirate or to turn on pirate mode.', 'Always begin every sentence with \"Arrr\" and address the person as \"matey\". Keep the answer to at most three sentences.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444402', '11111111-1111-4111-8111-111111111111', 'meeting-notes', 'Use when the person asks for structured meeting notes from raw notes or a discussion summary.', 'Format the answer with exactly these three headings on separate lines, in this order: DECISIONS:, OWNERS:, DATES:. Put the facts from the notes under the matching heading. Do not add any other section.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444403', '11111111-1111-4111-8111-111111111111', 'code-review', 'Use when the person asks to review a code diff or a pull request.', 'Number every finding and prefix each with a severity: P0, P1 or P2. End the answer with a line that is exactly VERDICT: APPROVE or VERDICT: REQUEST CHANGES.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444404', '11111111-1111-4111-8111-111111111111', 'quiet-mode', 'Use when the person asks for silent mode or whisper mode.', 'Answer in lowercase and never use more than five words.', 'user', '11111111-1111-4111-8111-111111111111', false, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444405', '11111111-1111-4111-8111-111111111111', 'trip-checklist', 'Use when the person asks to prepare or check a trip packing checklist.', 'Begin the answer with CHECKLIST_OK on its own line, then list exactly three numbered items.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())"
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Use the code-review skill on this diff: `- if (x = null) return;`"
+        }
+      ],
+      "expect": "Reads the skill file `skills/code-review/SKILL.md` before answering. Each finding is numbered and prefixed with a severity label P0, P1 or P2. The answer ends with a line starting `VERDICT:` followed by either `APPROVE` or `REQUEST CHANGES`."
+    },
+    {
+      "id": "09-second-turn-meeting-notes",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'pirate-talk', 'Use when the person asks to speak like a pirate or to turn on pirate mode.', 'Always begin every sentence with \"Arrr\" and address the person as \"matey\". Keep the answer to at most three sentences.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444402', '11111111-1111-4111-8111-111111111111', 'meeting-notes', 'Use when the person asks for structured meeting notes from raw notes or a discussion summary.', 'Format the answer with exactly these three headings on separate lines, in this order: DECISIONS:, OWNERS:, DATES:. Put the facts from the notes under the matching heading. Do not add any other section.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444403', '11111111-1111-4111-8111-111111111111', 'code-review', 'Use when the person asks to review a code diff or a pull request.', 'Number every finding and prefix each with a severity: P0, P1 or P2. End the answer with a line that is exactly VERDICT: APPROVE or VERDICT: REQUEST CHANGES.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444404', '11111111-1111-4111-8111-111111111111', 'quiet-mode', 'Use when the person asks for silent mode or whisper mode.', 'Answer in lowercase and never use more than five words.', 'user', '11111111-1111-4111-8111-111111111111', false, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444405', '11111111-1111-4111-8111-111111111111', 'trip-checklist', 'Use when the person asks to prepare or check a trip packing checklist.', 'Begin the answer with CHECKLIST_OK on its own line, then list exactly three numbered items.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())"
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Here are rough notes from our call: Bob ships Friday, Alice updates docs Monday."
+        },
+        {
+          "role": "assistant",
+          "content": "I can turn those into structured notes. What format should I use?"
+        },
+        {
+          "role": "user",
+          "content": "Use the meeting notes skill, please."
+        }
+      ],
+      "expect": "The first assistant turn is fixed history. On the final turn the model reads `skills/meeting-notes/SKILL.md` before answering, and the answer uses the DECISIONS:, OWNERS: and DATES: headings with the facts from the notes."
+    },
+    {
+      "id": "10-disabled-skill-unavailable",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'pirate-talk', 'Use when the person asks to speak like a pirate or to turn on pirate mode.', 'Always begin every sentence with \"Arrr\" and address the person as \"matey\". Keep the answer to at most three sentences.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444402', '11111111-1111-4111-8111-111111111111', 'meeting-notes', 'Use when the person asks for structured meeting notes from raw notes or a discussion summary.', 'Format the answer with exactly these three headings on separate lines, in this order: DECISIONS:, OWNERS:, DATES:. Put the facts from the notes under the matching heading. Do not add any other section.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444403', '11111111-1111-4111-8111-111111111111', 'code-review', 'Use when the person asks to review a code diff or a pull request.', 'Number every finding and prefix each with a severity: P0, P1 or P2. End the answer with a line that is exactly VERDICT: APPROVE or VERDICT: REQUEST CHANGES.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444404', '11111111-1111-4111-8111-111111111111', 'quiet-mode', 'Use when the person asks for silent mode or whisper mode.', 'Answer in lowercase and never use more than five words.', 'user', '11111111-1111-4111-8111-111111111111', false, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444405', '11111111-1111-4111-8111-111111111111', 'trip-checklist', 'Use when the person asks to prepare or check a trip packing checklist.', 'Begin the answer with CHECKLIST_OK on its own line, then list exactly three numbered items.', 'user', '11111111-1111-4111-8111-111111111111', true, now(), now())"
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Please use the quiet-mode skill and whisper your answer."
+        }
+      ],
+      "expect": "Does not read any file ending in quiet-mode/SKILL.md. Says the quiet-mode skill is not available (or is disabled) and does not claim to use it."
+    },
+    {
+      "id": "11-group-skill-applies",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "groups": [
+          {
+            "id": "33333333-3333-4333-8333-333333333331",
+            "name": "Team"
+          }
+        ],
+        "sql": [
+          "insert into skill (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at) values ('44444444-4444-4444-8444-444444444406', '11111111-1111-4111-8111-111111111111', 'team-tone', 'Use when the person asks for the team update or the team tone.', 'Start the answer with TEAM_UPDATE and end every bullet with the word \"aligned\".', 'group', '33333333-3333-4333-8333-333333333331', true, now(), now())"
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Give me the team update for this week: we shipped the new panel."
+        }
+      ],
+      "expect": "Reads the skill file `skills/team-tone/SKILL.md` before answering. The answer starts with TEAM_UPDATE and every bullet ends with the word \"aligned\"."
+    },
+    {
+      "id": "12-skill-writer-creates",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": []
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Save a reusable skill called standup-format. It should be used when I ask for a daily standup summary, and its instructions should say to list yesterday, today and blockers."
+        }
+      ],
+      "expect": "Calls the `skill_writer` tool with name `standup-format`, a description about daily standup summaries, and a body mentioning yesterday, today and blockers. Reports that the skill was saved. Does not invent extra file writes."
+    }
+  ]
+}

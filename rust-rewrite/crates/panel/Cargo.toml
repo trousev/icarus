@@ -16,6 +16,7 @@ members = [
     "plugins/websearch",
     "plugins/memory",
     "plugins/mcp",
+    "plugins/skills",
 ]
 
 [lib]
