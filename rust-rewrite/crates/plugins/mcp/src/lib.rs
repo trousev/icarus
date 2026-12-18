@@ -360,9 +360,6 @@ impl Plugin for Mcp {
             return Ok(Vec::new());
         }
         let content = json!({ "mcpServers": entries }).to_string();
-        Ok(vec![SessionFile {
-            path: "mcp.json",
-            content,
-        }])
+        Ok(vec![SessionFile::new("mcp.json", content)])
     }
 }

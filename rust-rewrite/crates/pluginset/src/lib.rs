@@ -15,6 +15,7 @@ pub fn install() -> Vec<Box<dyn Plugin>> {
         Box::new(icarus_plugin_personas::Personas),
         Box::new(icarus_plugin_websearch::WebSearch),
         Box::new(icarus_plugin_mcp::Mcp::new()),
+        Box::new(icarus_plugin_skills::Skills),
         Box::new(icarus_plugin_memory::Memory::new()),
         Box::new(icarus_plugin_recall::Recall::new()),
     ]

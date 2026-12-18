@@ -640,6 +640,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "icarus-panel-plugin-skills"
+version = "0.1.0"
+dependencies = [
+ "icarus-panel-kit",
+ "leptos",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "icarus-panel-plugin-websearch"
 version = "0.1.0"
 dependencies = [
@@ -662,6 +672,7 @@ dependencies = [
  "icarus-panel-plugin-mcp",
  "icarus-panel-plugin-memory",
  "icarus-panel-plugin-personas",
+ "icarus-panel-plugin-skills",
  "icarus-panel-plugin-websearch",
  "leptos",
 ]

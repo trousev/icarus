@@ -584,7 +584,7 @@ impl Host {
                         file.path
                     );
                 }
-                let path = agent_dir.join(file.path);
+                let path = agent_dir.join(&file.path);
                 if let Some(parent) = path.parent() {
                     tokio::fs::create_dir_all(parent).await?;
                 }

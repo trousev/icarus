@@ -1557,6 +1557,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "icarus-plugin-skills"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "icarus-plugin-api",
+ "schemars",
+ "sea-orm",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "icarus-plugin-titles"
 version = "0.1.0"
 dependencies = [
@@ -1594,6 +1609,7 @@ dependencies = [
  "icarus-plugin-memory",
  "icarus-plugin-personas",
  "icarus-plugin-recall",
+ "icarus-plugin-skills",
  "icarus-plugin-titles",
  "icarus-plugin-websearch",
 ]
