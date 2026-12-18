@@ -405,15 +405,14 @@ impersonation does not apply there (the middleware only touches `/api`).
 
 `GET /api/profile` returns the signed-in person: login (`external_id`), display name, role,
 Telegram, the bot and interface languages, and `avatarUrl` (`null` until an avatar is set).
-`PATCH /api/profile` with `{uiLanguage}` saves the interface language (`ru` or `en`); the panel
-applies it at load and after the change, and `?lang=` overrides the saved profile.
-`PUT /api/profile/avatar` takes the image itself with its `Content-Type` (png, jpeg, gif, webp
-or avif, up to 2 MB), `DELETE /api/profile/avatar` clears it, `GET /api/profile/avatar` serves
-it. The URL carries a version, so the panel caches it for good.
-
-The settings screen is still partly a prototype: the avatar and the interface language work,
-while Telegram and the bot language are editable in the panel and reset on reload. The profile
-columns for them are already there for the next PR.
+`PATCH /api/profile` saves any combination of `telegram`, `botLanguage` and `uiLanguage`
+(`ru` or `en`; both languages default to `ru`). The Telegram username is stored without `@`
+and in lower case, validated and unique across people; an empty string clears it. The panel
+applies the interface language at load and after the change, and `?lang=` overrides the saved
+profile. `PUT /api/profile/avatar` takes the image itself with its `Content-Type` (png, jpeg,
+gif, webp or avif, up to 2 MB), `DELETE /api/profile/avatar` clears it,
+`GET /api/profile/avatar` serves it. The URL carries a version, so the panel caches it for
+good.
 
 ## The Docker jail
 
@@ -596,7 +595,11 @@ the production run does not come from it but from the Docker image — and in bo
 `MAJOR.MINOR` lives in `Cargo.toml`; the patch is the number of commits in history. `./script/version`
 prints `0.1.<commits>`, so a release needs no version bump commit: releases are cut from main, where the
 count only grows. The value is compiled in (`build.rs` sets `ICARUS_VERSION`) and returned by
-`/api/health`; `./script/release` tags the current main commit as `v<version>`.
+`/api/health`; `./script/release` tags the current main commit as `v<version>`. `build.rs` also
+records the short source revision (`revision`, from `ICARUS_REVISION` or git). `/api/health` stays
+the fast public minimum (service, DB, version, revision); the admin-only `GET /api/diagnostics` and
+Settings → Service status show Docker, the pi image, containers, discrepancies, users and the last
+startup cleanup and watchdog tick.
 
 The pi image is tagged with the same product version (`icarus-pi:<version>`); `pi.version` is only the
 upstream pin inside it and is recorded in the image label `pro.trousev.icarus.pi.version`. Production

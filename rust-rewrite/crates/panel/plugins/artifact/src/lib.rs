@@ -6,10 +6,11 @@ use gloo_timers::future::TimeoutFuture;
 use icarus_core::{ObjectRole, PanelItem};
 use icarus_panel_kit::alive::Alive;
 use icarus_panel_kit::chat::Conversation;
+use icarus_panel_kit::chat_api::{update_item, ItemChangesOwned};
 use icarus_panel_kit::{
     http::{get, post_json, request_json},
     i18n::{current as current_language, format_time, tr, trn},
-    icons::{PencilIcon, ShareIcon, XIcon},
+    icons::{ArchiveIcon, MaximizeIcon, PencilIcon, ShareIcon, XIcon},
     js,
 };
 use leptos::ev;
@@ -26,6 +27,7 @@ struct ArtifactView {
     chat_id: String,
     title: String,
     role: ObjectRole,
+    archived: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -35,6 +37,71 @@ struct ArtifactList {
 
 fn open_object(item_id: &str) {
     js::go(&format!("/objects/{item_id}"), false);
+}
+
+fn artifact_card(
+    artifact: ArtifactView,
+    error: RwSignal<Option<String>>,
+    version: RwSignal<u32>,
+    alive: Alive,
+) -> AnyView {
+    let open_id = artifact.item_id.clone();
+    let action_id = artifact.item_id.clone();
+    let archived = artifact.archived;
+    let alive_action = alive.clone();
+    let action_label = if archived {
+        tr("Restore from archive")
+    } else {
+        tr("Move to archive")
+    };
+    view! {
+        <div class="artifact-card-row">
+            <button
+                class="artifact-card"
+                type="button"
+                on:click=move |_| open_object(&open_id)
+            >
+                <span class="artifact-card-kicker">{move || tr("HTML artifact")}</span>
+                <span class="artifact-card-title">{artifact.title.clone()}</span>
+            </button>
+            <button
+                class="artifact-card-action"
+                type="button"
+                title=action_label.clone()
+                aria-label=action_label.clone()
+                on:click=move |_| {
+                    let id = action_id.clone();
+                    let alive = alive_action.clone();
+                    leptos::task::spawn_local(async move {
+                        let changes = ItemChangesOwned {
+                            archived: Some(!archived),
+                            ..Default::default()
+                        };
+                        let result = update_item(&id, &changes).await;
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        match result {
+                            Ok(_) => {
+                                error.set(None);
+                                version.update(|value| *value += 1);
+                                js::announce_items_changed();
+                            }
+                            Err(cause) => error.set(Some(cause)),
+                        }
+                    });
+                }
+            >
+                {if archived {
+                    view! { <RestoreIcon /> }.into_any()
+                } else {
+                    view! { <ArchiveIcon /> }.into_any()
+                }}
+                <span>{action_label.clone()}</span>
+            </button>
+        </div>
+    }
+    .into_any()
 }
 
 pub fn page() -> impl IntoView {
@@ -83,6 +150,7 @@ pub fn page() -> impl IntoView {
         });
     };
 
+    let alive_cards = alive.clone();
     view! {
         <div class="cap-head">
             <h2 class="cap-title">{move || tr("Artifacts")}</h2>
@@ -105,36 +173,54 @@ pub fn page() -> impl IntoView {
         {move || {
             data.get()
                 .map(|list| {
-                    if list.artifacts.is_empty() {
-                        return view! {
+                    let (archived, active): (Vec<_>, Vec<_>) = list
+                        .artifacts
+                        .into_iter()
+                        .partition(|artifact| artifact.archived);
+                    let active_view = if active.is_empty() {
+                        view! {
                             <div class="empty-note">{move || tr("No artifacts yet.")}</div>
                         }
-                            .into_any();
-                    }
-                    view! {
-                        <div class="artifact-cards">
-                            {list
-                                .artifacts
-                                .into_iter()
-                                .map(|artifact| {
-                                    let item_id = artifact.item_id.clone();
-                                    view! {
-                                        <button
-                                            class="artifact-card"
-                                            type="button"
-                                            on:click=move |_| open_object(&item_id)
-                                        >
-                                            <span class="artifact-card-kicker">
-                                                {move || tr("HTML artifact")}
-                                            </span>
-                                            <span class="artifact-card-title">{artifact.title.clone()}</span>
-                                        </button>
-                                    }
-                                })
-                                .collect_view()}
-                        </div>
-                    }
-                        .into_any()
+                            .into_any()
+                    } else {
+                        view! {
+                            <div class="artifact-cards">
+                                {active
+                                    .into_iter()
+                                    .map(|artifact| {
+                                        artifact_card(
+                                            artifact,
+                                            error,
+                                            version,
+                                            alive_cards.clone(),
+                                        )
+                                    })
+                                    .collect_view()}
+                            </div>
+                        }
+                            .into_any()
+                    };
+                    let archive_view = (!archived.is_empty()).then(|| {
+                        view! {
+                            <section class="artifact-archive">
+                                <h3 class="chat-group-label">{move || tr("Archive")}</h3>
+                                <div class="artifact-cards">
+                                    {archived
+                                        .into_iter()
+                                        .map(|artifact| {
+                                            artifact_card(
+                                                artifact,
+                                                error,
+                                                version,
+                                                alive_cards.clone(),
+                                            )
+                                        })
+                                        .collect_view()}
+                                </div>
+                            </section>
+                        }
+                    });
+                    view! { {active_view} {archive_view} }.into_any()
                 })
         }}
     }
@@ -294,6 +380,8 @@ pub fn object(item: PanelItem) -> AnyView {
     let restore_id = item.id.clone();
     let view_id = item.id.clone();
     let page = format!("{DATA}/artifacts/{id}/page");
+    let fullscreen_page = page.clone();
+    let fullscreen_id = item.id.clone();
     let data = RwSignal::new(None::<ArtifactView>);
     let error = RwSignal::new(None::<String>);
     let version = RwSignal::new(0u32);
@@ -688,22 +776,46 @@ pub fn object(item: PanelItem) -> AnyView {
                         }
                     ></iframe>
                 </div>
-                <button
-                    class="edit-fab"
-                    type="button"
-                    aria-label=move || tr("Edit with chat")
-                    title=move || tr("Edit with chat")
-                    hidden=move || discuss.get() || !can_write.get() || viewing.get().is_some()
-                    on:click=move |_| {
-                        viewing.set(None);
-                        tab.set("chat");
-                        discuss.set(true)
-                    }
-                >
-                    <span class="edit-fab-icon" aria-hidden="true">
-                        <PencilIcon />
-                    </span>
-                </button>
+                <div class="artifact-fabs">
+                    <a
+                        class="edit-fab artifact-fullscreen"
+                        href=move || {
+                            match viewing.get() {
+                                Some(selected) => {
+                                    format!(
+                                        "{DATA}/artifacts/{fullscreen_id}/history/{}/page",
+                                        selected.id
+                                    )
+                                }
+                                None => format!("{fullscreen_page}?v={}", version.get()),
+                            }
+                        }
+                        target="_blank"
+                        rel="noopener"
+                        aria-label=move || tr("Open in full screen")
+                        title=move || tr("Open in full screen")
+                    >
+                        <span class="edit-fab-icon" aria-hidden="true">
+                            <MaximizeIcon />
+                        </span>
+                    </a>
+                    <button
+                        class="edit-fab"
+                        type="button"
+                        aria-label=move || tr("Edit with chat")
+                        title=move || tr("Edit with chat")
+                        hidden=move || discuss.get() || !can_write.get() || viewing.get().is_some()
+                        on:click=move |_| {
+                            viewing.set(None);
+                            tab.set("chat");
+                            discuss.set(true)
+                        }
+                    >
+                        <span class="edit-fab-icon" aria-hidden="true">
+                            <PencilIcon />
+                        </span>
+                    </button>
+                </div>
             </div>
             {move || {
                 discuss

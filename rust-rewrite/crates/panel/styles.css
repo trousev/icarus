@@ -3919,7 +3919,14 @@ body.mcp-auth-open { overflow: hidden; }
 .cap-lede { max-width: 66ch; margin: -10px 0 22px; color: var(--muted); font-size: 15px; line-height: 1.6; }
 .empty-note { padding: 26px 2px; color: var(--muted); font-size: 14px; }
 .artifact-cards { display: grid; gap: 10px; max-width: 620px; }
+.artifact-card-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
 .artifact-card {
+  flex: 1;
+  min-width: 0;
   display: grid;
   gap: 5px;
   padding: 16px 18px;
@@ -3940,18 +3947,42 @@ body.mcp-auth-open { overflow: hidden; }
   color: var(--muted);
 }
 .artifact-card-title { font-family: var(--font-display); font-size: 19px; font-weight: 600; }
+.artifact-card-action {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--muted);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color .16s var(--ease), color .16s var(--ease);
+}
+.artifact-card-action:hover { border-color: var(--accent); color: var(--ink); }
+.artifact-card-action svg { width: 15px; height: 15px; flex: none; }
+.artifact-archive { margin-top: 26px; }
 
 /* ---------- the artifact screen ---------- */
 .artifact-workspace { flex: 1; min-width: 0; min-height: 0; display: flex; align-items: stretch; }
 .artifact-pane { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .artifact-scroll { flex: 1; min-height: 0; }
 .artifact-frame { display: block; width: 100%; height: 100%; border: 0; background: var(--bg); }
-/* The floating way into the artifact chat: it sits where the chat's close X will be. */
-.edit-fab {
+/* The floating actions: full screen, and the way into the artifact chat where its close X will be. */
+.artifact-fabs {
   position: absolute;
   top: 8px;
   right: 24px;
   z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.edit-fab {
   display: inline-grid;
   place-items: center;
   width: 30px;
@@ -3962,6 +3993,7 @@ body.mcp-auth-open { overflow: hidden; }
   background: var(--surface);
   color: var(--ink);
   cursor: pointer;
+  text-decoration: none;
   box-shadow: var(--shadow-soft);
   transition: background .16s var(--ease), border-color .16s var(--ease), transform .12s var(--ease);
 }
@@ -5363,4 +5395,147 @@ body.mcp-auth-open { overflow: hidden; }
 }
 @media (prefers-reduced-motion: reduce) {
   .context-skeleton-line { animation: none; }
+}
+
+/* ---------- service status ---------- */
+.service-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin: 0 0 26px;
+}
+.service-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-weight: 500;
+  font-size: clamp(26px, 3.4vw, 34px);
+  line-height: 1.05;
+  letter-spacing: -.02em;
+}
+.service-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+}
+.service-overall {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 11px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.service-overall::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.service-overall.is-ok { color: #2f7d4f; border-color: color-mix(in srgb, #2f7d4f 35%, var(--border)); }
+.service-overall.is-bad { color: #b3261e; border-color: color-mix(in srgb, #b3261e 35%, var(--border)); }
+.service-refresh {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--muted);
+  cursor: pointer;
+  transition: color .16s var(--ease), background .16s var(--ease);
+}
+.service-refresh:hover:not(:disabled) { color: var(--ink); background: var(--hover); }
+.service-refresh:disabled { opacity: .55; cursor: default; }
+.service-refresh .od-icon { --od-icon-size: 16px; }
+.service-section { margin: 0 0 30px; }
+.service-section .admin-label { margin: 0 0 10px; }
+.service-list {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  overflow: hidden;
+}
+.service-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 12px 16px;
+}
+.service-row + .service-row { border-top: 1px solid var(--border); }
+.service-label {
+  font-family: var(--font-ui);
+  font-size: 13.5px;
+  line-height: 1.35;
+}
+.service-value {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.service-value.is-ok { color: #2f7d4f; }
+.service-value.is-bad { color: #b3261e; }
+.service-value.is-muted { color: var(--muted); }
+.service-meta {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.service-meta-line { margin: 7px 16px 10px; }
+.service-meta-line + .service-row,
+.service-error + .service-row { border-top: 1px solid var(--border); }
+.service-error {
+  margin: 0 16px 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.service-empty {
+  margin: 0;
+  font-family: var(--font-body);
+  font-size: 13.5px;
+  color: var(--muted);
+}
+.service-user-row { align-items: center; }
+.service-user { display: grid; gap: 2px; min-width: 0; }
+.service-discrepancy-row { align-items: center; flex-wrap: wrap; }
+.service-tag {
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-family: var(--font-ui);
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.service-tag.is-warn { color: #9a6700; border-color: color-mix(in srgb, #9a6700 35%, var(--border)); }
+.service-tag.is-bad { color: #b3261e; border-color: color-mix(in srgb, #b3261e 35%, var(--border)); }
+
+@media (max-width: 860px) {
+  .service-head { margin-top: 30px; }
+}
+
+@media (max-width: 640px) {
+  .service-head { align-items: flex-start; flex-direction: column; gap: 12px; }
+  .service-row { align-items: flex-start; flex-direction: column; gap: 4px; }
+  .service-value { text-align: left; }
 }

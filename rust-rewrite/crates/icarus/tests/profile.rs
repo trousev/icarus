@@ -59,12 +59,18 @@ async fn delete_avatar(state: AppState) -> Response {
 }
 
 async fn patch_profile(state: AppState, body: &str) -> Response {
-    let request = Request::builder()
+    patch_profile_as(state, None, body).await
+}
+
+async fn patch_profile_as(state: AppState, user: Option<&str>, body: &str) -> Response {
+    let mut builder = Request::builder()
         .method("PATCH")
         .uri("/api/profile")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body.to_owned()))
-        .unwrap();
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(user) = user {
+        builder = builder.header("Remote-User", user);
+    }
+    let request = builder.body(Body::from(body.to_owned())).unwrap();
     call(state, request).await
 }
 
@@ -196,6 +202,20 @@ async fn the_old_config_timezone_is_the_fallback_until_a_profile_sets_one(pool: 
 }
 
 #[sqlx::test(migrations = false)]
+async fn bot_language_is_saved_and_validated(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+
+    let response = patch_profile(fixture.state.clone(), r#"{"botLanguage":"en"}"#).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body(response).await["botLanguage"], "en");
+    assert_eq!(profile(fixture.state.clone()).await["botLanguage"], "en");
+
+    let response = patch_profile(fixture.state.clone(), r#"{"botLanguage":"de"}"#).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(profile(fixture.state.clone()).await["botLanguage"], "en");
+}
+
+#[sqlx::test(migrations = false)]
 async fn telegram_username_is_saved_and_cannot_be_shared(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
 
@@ -212,13 +232,19 @@ async fn telegram_username_is_saved_and_cannot_be_shared(pool: sqlx::PgPool) {
     let other = icarus::repo::find_or_create_user(&fixture.db, "bob", "Bob")
         .await
         .unwrap();
-    let duplicate =
-        icarus::repo::update_user_profile(&fixture.db, other.id, Some(Some("@alice_tg")), None)
-            .await;
-    assert!(
-        duplicate.is_err(),
-        "the same username cannot belong to two people"
-    );
+    icarus::repo::set_user_role(&fixture.db, other.id, "user")
+        .await
+        .unwrap();
+    let response = patch_profile_as(
+        fixture.state.clone(),
+        Some("bob"),
+        r#"{"telegram":"@ALICE_TG"}"#,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = patch_profile(fixture.state.clone(), r#"{"telegram":"@bad name"}"#).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
     let response = patch_profile(fixture.state.clone(), r#"{"telegram":""}"#).await;
     assert_eq!(response.status(), StatusCode::OK);

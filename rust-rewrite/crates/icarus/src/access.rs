@@ -31,8 +31,8 @@ pub async fn person(
     })
 }
 
-/// The signed-in person, or `None` when the request carries no identity at all. A public link
-/// uses this to reach an object shared with anonymous visitors.
+/// The signed-in person, or `None` when the request carries no identity at all. Plugins use
+/// this for routes that also refuse anonymous callers themselves while public links are off.
 pub async fn person_optional(
     db: &sea_orm::DatabaseConnection,
     config: &Config,

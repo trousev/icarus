@@ -20,11 +20,11 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, bail};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use sea_orm::DatabaseConnection;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -41,8 +41,8 @@ use icarus_plugin_host::Host;
 use crate::{
     config::Config,
     container::{
-        BRIDGE_PATH, BRIDGE_SOCKET_PATH, CONTAINER_PREFIX, ContainerRuntime, ContainerSpec,
-        EXTENSION_PATH, volume_mountpoint,
+        BRIDGE_PATH, BRIDGE_SOCKET_PATH, CONTAINER_PREFIX, ContainerInfo, ContainerRuntime,
+        ContainerSpec, EXTENSION_PATH, volume_mountpoint,
     },
     entity::{ai_provider, ai_provider_model, chat, pi_instance},
     keys::{Actor, Feature, Module, Owner, Vault},
@@ -52,6 +52,8 @@ use crate::{
 pub struct Pi {
     runtime: Arc<dyn ContainerRuntime>,
     image: String,
+    started_at: DateTime<Utc>,
+    diagnostics: std::sync::Mutex<DiagnosticsState>,
     /// `icarus-pi-<tag>-`: the names of this installation's containers. The tag keeps the cleanup
     /// of a crashed run away from another installation on the same docker daemon — another data
     /// directory, and a chat id alone does not tell them apart (a copy of the database keeps them).
@@ -78,6 +80,12 @@ pub struct Pi {
     sessions: Mutex<HashMap<Uuid, Arc<PiSession>>>,
     /// Lifecycle lock: limits and start/stop must not overtake each other.
     lifecycle: Mutex<()>,
+}
+
+/// The last results of the service's own periodic work, for the admin page.
+struct DiagnosticsState {
+    startup: icarus_core::StartupStatus,
+    watchdog: icarus_core::RunStatus,
 }
 
 /// Token usage of a turn — from `get_session_stats`; zeros when pi does not report it.
@@ -188,6 +196,7 @@ struct Shared {
 pub struct PiSession {
     chat_id: Uuid,
     instance_id: Uuid,
+    container_name: String,
     history_path: PathBuf,
     shared: Arc<Shared>,
     stdin: Mutex<ChildStdin>,
@@ -221,6 +230,23 @@ impl Pi {
         Ok(Self {
             runtime,
             image: config.pi_image.clone(),
+            started_at: Utc::now(),
+            diagnostics: std::sync::Mutex::new(DiagnosticsState {
+                startup: icarus_core::StartupStatus {
+                    at: None,
+                    ok: None,
+                    orphans_removed: 0,
+                    instances_stopped: 0,
+                    image_available: None,
+                    error: None,
+                },
+                watchdog: icarus_core::RunStatus {
+                    last_run_at: None,
+                    last_ok: None,
+                    last_duration_ms: None,
+                    last_error: None,
+                },
+            }),
             container_prefix: format!(
                 "{CONTAINER_PREFIX}{}-",
                 container_tag(&config.data_dir, config.data_volume.as_deref())
@@ -312,35 +338,96 @@ impl Pi {
         Ok(session)
     }
 
-    /// Remove the containers of the previous run and mark its rows as stopped. An installation
-    /// says whether it removes every `icarus-pi-*` (an update leaves no garbage) or only its own
-    /// (two instances on one daemon, each with a copy of the database).
-    pub async fn cleanup_stale(&self, db: &DatabaseConnection) -> anyhow::Result<()> {
-        let prefix = if self.orphans_own {
+    fn cleanup_prefix(&self) -> &str {
+        if self.orphans_own {
             &self.container_prefix
         } else {
             CONTAINER_PREFIX
+        }
+    }
+
+    /// Remove the containers of the previous run, close their rows and check the image. An
+    /// installation says whether it removes every `icarus-pi-*` (an update leaves no garbage) or
+    /// only its own (two instances on one daemon, each with a copy of the database). The database
+    /// rows are closed even when Docker is down: a previous process cannot own them anyway.
+    pub async fn cleanup_stale(&self, db: &DatabaseConnection) -> anyhow::Result<()> {
+        let at = Utc::now().to_rfc3339();
+        let mut errors = Vec::new();
+        let removed = match self.runtime.remove_orphans(self.cleanup_prefix()).await {
+            Ok(count) => count,
+            Err(error) => {
+                errors.push(format!("container cleanup: {error:#}"));
+                0
+            }
         };
-        self.runtime.remove_orphans(prefix).await?;
-        let stopped = repo::stop_running(db, "restart").await?;
+        let stopped = match repo::stop_running(db, "restart").await {
+            Ok(count) => count,
+            Err(error) => {
+                errors.push(format!("database cleanup: {error:#}"));
+                0
+            }
+        };
         if stopped > 0 {
             tracing::info!(
                 count = stopped,
                 "pi instances of the previous run marked stopped"
             );
         }
-        Ok(())
+        let image = match self.runtime.image(&self.image).await {
+            Ok(()) => Ok(()),
+            Err(error) => Err(format!("{error:#}")),
+        };
+        if let Err(error) = &image {
+            errors.push(format!("image: {error}"));
+        }
+        let ok = errors.is_empty();
+        let error = (!errors.is_empty()).then(|| errors.join("; "));
+        {
+            let mut diagnostics = self
+                .diagnostics
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            diagnostics.startup = icarus_core::StartupStatus {
+                at: Some(at),
+                ok: Some(ok),
+                orphans_removed: removed,
+                instances_stopped: stopped as usize,
+                image_available: Some(image.is_ok()),
+                error: error.clone(),
+            };
+        }
+        match error {
+            Some(error) => bail!(error),
+            None => Ok(()),
+        }
     }
 
-    /// One watchdog tick: idle-kill, reconcile dead containers, limits.
+    /// One watchdog tick: idle-kill, reconcile dead containers, remove orphaned containers, limits.
     pub async fn watchdog_once(&self, db: &DatabaseConnection) -> anyhow::Result<()> {
+        let started = Instant::now();
+        let result = self.watchdog_tick(db).await;
+        let mut diagnostics = self
+            .diagnostics
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        diagnostics.watchdog = icarus_core::RunStatus {
+            last_run_at: Some(Utc::now().to_rfc3339()),
+            last_ok: Some(result.is_ok()),
+            last_duration_ms: Some(started.elapsed().as_millis() as u64),
+            last_error: result.as_ref().err().map(|error| format!("{error:#}")),
+        };
+        result
+    }
+
+    async fn watchdog_tick(&self, db: &DatabaseConnection) -> anyhow::Result<()> {
         let settings = repo::settings(db).await?;
         let idle_timeout = chrono::Duration::from_std(settings.idle_timeout)?;
         let _lifecycle = self.lifecycle.lock().await;
 
-        for instance in repo::running_instances(db).await? {
+        let open = repo::running_instances(db).await?;
+        for instance in &open {
             if Utc::now() - instance.last_active_at >= idle_timeout {
-                self.stop(db, &instance, "idle").await?;
+                self.stop(db, instance, "idle").await?;
                 continue;
             }
             if self.live(instance.chat_id).await.is_some() {
@@ -348,7 +435,7 @@ impl Pi {
             }
             // No row in the registry: the container could have died on its own or been left by a crash.
             match self.runtime.running(&instance.container_name).await {
-                Ok(true) => self.stop(db, &instance, "exited").await?,
+                Ok(true) => self.stop(db, instance, "exited").await?,
                 Ok(false) => {
                     repo::stop_instance(db, instance.id, "exited").await?;
                     self.sessions.lock().await.remove(&instance.chat_id);
@@ -359,8 +446,99 @@ impl Pi {
             }
         }
 
+        // A container of ours without an open row is garbage: a failed remove, a lost registry or
+        // a crashed start. Live containers always have their row inserted before `docker run`.
+        let open_names: HashSet<String> = open
+            .iter()
+            .map(|instance| instance.container_name.clone())
+            .collect();
+        match self.runtime.list(self.cleanup_prefix()).await {
+            Ok(containers) => {
+                for container in containers {
+                    if !open_names.contains(&container.name) {
+                        if let Err(error) = self.runtime.remove(&container.name).await {
+                            tracing::warn!(
+                                container = %container.name,
+                                error = %error,
+                                "watchdog: could not remove orphan container"
+                            );
+                        } else {
+                            tracing::info!(container = %container.name, "watchdog removed orphan container");
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "watchdog: docker ps -a");
+            }
+        }
+
         // Watchdog: exactly at the limit is fine, we kill only past it.
         self.enforce_caps(db, &settings, None, false).await
+    }
+
+    /// Stop the live containers on a graceful service stop, so nothing is left behind between
+    /// restarts. Rows are closed as `restart`, the same reason the next startup cleanup uses.
+    pub async fn shutdown(&self, db: &DatabaseConnection) -> anyhow::Result<()> {
+        let _lifecycle = self.lifecycle.lock().await;
+        let open = repo::running_instances(db).await?;
+        for instance in open {
+            if let Err(error) = self.runtime.remove(&instance.container_name).await {
+                tracing::warn!(
+                    container = %instance.container_name,
+                    error = %error,
+                    "could not remove the pi container on shutdown"
+                );
+            }
+            self.sessions.lock().await.remove(&instance.chat_id);
+            repo::stop_instance(db, instance.id, "restart").await?;
+        }
+        Ok(())
+    }
+
+    /// The image the installation expects pi to run from.
+    pub fn image_name(&self) -> &str {
+        &self.image
+    }
+
+    pub fn started_at(&self) -> DateTime<Utc> {
+        self.started_at
+    }
+
+    pub fn startup_status(&self) -> icarus_core::StartupStatus {
+        self.diagnostics
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .startup
+            .clone()
+    }
+
+    pub fn watchdog_status(&self) -> icarus_core::RunStatus {
+        self.diagnostics
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .watchdog
+            .clone()
+    }
+
+    /// Live, non-dead sessions with their container names.
+    pub async fn live_sessions(&self) -> Vec<(Uuid, String)> {
+        let sessions = self.sessions.lock().await;
+        sessions
+            .iter()
+            .filter(|(_, session)| !session.is_dead())
+            .map(|(chat_id, session)| (*chat_id, session.container_name.clone()))
+            .collect()
+    }
+
+    /// Every container under this installation's prefix, with its running state.
+    pub async fn list_containers(&self) -> anyhow::Result<Vec<ContainerInfo>> {
+        self.runtime.list(self.cleanup_prefix()).await
+    }
+
+    /// Whether the daemon answers and the image is present.
+    pub async fn image_available(&self) -> anyhow::Result<()> {
+        self.runtime.image(&self.image).await
     }
 
     async fn live(&self, chat_id: Uuid) -> Option<Arc<PiSession>> {
@@ -556,7 +734,7 @@ impl Pi {
         };
         let spec = self.spec(
             chat,
-            name,
+            name.clone(),
             &dirs,
             &default,
             provider_env,
@@ -573,7 +751,7 @@ impl Pi {
                 return Err(error);
             }
         };
-        PiSession::start(chat.id, instance.id, history, child, host, token)
+        PiSession::start(chat.id, instance.id, name, history, child, host, token)
     }
 
     /// Everything that separates pi from the project: the owner's writable workspace, sessions,
@@ -728,6 +906,7 @@ impl PiSession {
     fn start(
         chat_id: Uuid,
         instance_id: Uuid,
+        container_name: String,
         history_path: PathBuf,
         mut child: Child,
         host: Option<Arc<Host>>,
@@ -754,6 +933,7 @@ impl PiSession {
         Ok(Arc::new(Self {
             chat_id,
             instance_id,
+            container_name,
             history_path,
             shared,
             stdin: Mutex::new(stdin),

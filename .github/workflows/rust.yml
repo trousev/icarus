@@ -116,7 +116,9 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: trunk
-      - run: ./script/panel
+      # Release keeps the embedded bundle small and stays inside the build memory cap;
+      # the debug bundle can exceed it while wasm-bindgen runs.
+      - run: ./script/panel --release
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust-rewrite

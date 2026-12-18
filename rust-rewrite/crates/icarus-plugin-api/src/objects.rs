@@ -39,6 +39,7 @@ pub struct ItemRef {
     pub title: Option<String>,
     pub icon: Option<String>,
     pub pinned: bool,
+    pub archived: bool,
     pub folder_id: Option<Uuid>,
 }
 

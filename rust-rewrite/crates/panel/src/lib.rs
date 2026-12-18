@@ -9,6 +9,7 @@ mod plugins;
 mod providers;
 mod route;
 mod section_header;
+mod service;
 mod settings;
 mod shell;
 
