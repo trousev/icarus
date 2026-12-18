@@ -3,7 +3,12 @@
 
 mod common;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -18,7 +23,7 @@ use icarus::{
 };
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use serde_json::json;
-use tokio::process::Child;
+use tokio::process::{Child, Command};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -519,11 +524,22 @@ async fn workspace_belongs_to_the_owner_and_keeps_files(pool: sqlx::PgPool) {
 }
 
 /// Docker is unavailable or the image is not built: an honest 503, without running pi on the host.
-struct BrokenRuntime;
+struct BrokenRuntime {
+    spec: Mutex<Option<ContainerSpec>>,
+}
+
+impl BrokenRuntime {
+    fn new() -> Self {
+        Self {
+            spec: Mutex::new(None),
+        }
+    }
+}
 
 #[async_trait::async_trait]
 impl ContainerRuntime for BrokenRuntime {
-    async fn run(&self, _spec: &ContainerSpec) -> anyhow::Result<Child> {
+    async fn run(&self, spec: &ContainerSpec) -> anyhow::Result<Child> {
+        *self.spec.lock().unwrap() = Some(spec.clone());
         anyhow::bail!("image icarus-pi:test not found")
     }
 
@@ -545,9 +561,13 @@ async fn unavailable_runtime_is_503(pool: sqlx::PgPool) {
     let mut fixture = Fixture::new(pool).await;
     let config = fixture.state.config.clone();
     fixture.state.pi = Arc::new(
-        Pi::new(&config, Arc::new(BrokenRuntime), fixture.state.keys.clone())
-            .await
-            .unwrap(),
+        Pi::new(
+            &config,
+            Arc::new(BrokenRuntime::new()),
+            fixture.state.keys.clone(),
+        )
+        .await
+        .unwrap(),
     );
 
     let response = ask(&fixture, "conv-1", None, "hello").await;
@@ -564,6 +584,165 @@ async fn unavailable_runtime_is_503(pool: sqlx::PgPool) {
     assert!(
         fixture.prompts().is_empty(),
         "there must be no host run of pi"
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn failed_pi_start_revokes_bridge_token(pool: sqlx::PgPool) {
+    let mut fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.bridge_socket = Some(PathBuf::from("/tmp/icarus-test-bridge.sock"));
+    })
+    .await;
+    let runtime = Arc::new(BrokenRuntime::new());
+    let config = fixture.state.config.clone();
+    let host = fixture.state.plugins.clone();
+    let keys = fixture.state.keys.clone();
+    let pi = Arc::new(Pi::new(&config, runtime.clone(), keys).await.unwrap());
+    pi.attach(host.clone()).await;
+    fixture.state.pi = pi;
+
+    let response = ask(&fixture, "conv-1", None, "hello").await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let spec = runtime
+        .spec
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the container spec reached docker run");
+    let token = spec
+        .env
+        .iter()
+        .find(|(key, _)| key == "ICARUS_BRIDGE_TOKEN")
+        .map(|(_, token)| token.clone())
+        .expect("the spec carries a bridge token");
+    assert!(
+        host.chat_of_token(&token).is_none(),
+        "a failed container start must revoke its bridge token"
+    );
+}
+
+/// A runtime that starts a child without the pipes the session needs.
+struct NoStdioRuntime {
+    spec: Mutex<Option<ContainerSpec>>,
+    removed: Mutex<Vec<String>>,
+}
+
+impl NoStdioRuntime {
+    fn new() -> Self {
+        Self {
+            spec: Mutex::new(None),
+            removed: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn removed(&self) -> Vec<String> {
+        self.removed.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl ContainerRuntime for NoStdioRuntime {
+    async fn run(&self, spec: &ContainerSpec) -> anyhow::Result<Child> {
+        *self.spec.lock().unwrap() = Some(spec.clone());
+        let mut command = Command::new("true");
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        Ok(command.spawn()?)
+    }
+
+    async fn remove(&self, name: &str) -> anyhow::Result<()> {
+        self.removed.lock().unwrap().push(name.to_owned());
+        Ok(())
+    }
+
+    async fn running(&self, _name: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    async fn remove_orphans(&self, _prefix: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn failed_session_start_stops_instance_and_revokes_bridge_token(pool: sqlx::PgPool) {
+    let mut fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.bridge_socket = Some(PathBuf::from("/tmp/icarus-test-bridge.sock"));
+    })
+    .await;
+    let runtime = Arc::new(NoStdioRuntime::new());
+    let config = fixture.state.config.clone();
+    let host = fixture.state.plugins.clone();
+    let keys = fixture.state.keys.clone();
+    let pi = Arc::new(Pi::new(&config, runtime.clone(), keys).await.unwrap());
+    pi.attach(host.clone()).await;
+    fixture.state.pi = pi;
+
+    let response = ask(&fixture, "conv-1", None, "hello").await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let spec = runtime
+        .spec
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the container spec reached docker run");
+    let token = spec
+        .env
+        .iter()
+        .find(|(key, _)| key == "ICARUS_BRIDGE_TOKEN")
+        .map(|(_, token)| token.clone())
+        .expect("the spec carries a bridge token");
+    assert!(
+        host.chat_of_token(&token).is_none(),
+        "a failed session start must revoke its bridge token"
+    );
+
+    assert_eq!(
+        runtime.removed(),
+        vec![spec.name.clone()],
+        "a failed session start must remove the started container"
+    );
+
+    let chat = chat(&fixture, "conv-1").await;
+    let instance = latest_instance(&fixture, chat.id).await;
+    assert!(instance.stopped_at.is_some());
+    assert_eq!(instance.stop_reason.as_deref(), Some("exited"));
+}
+
+#[sqlx::test(migrations = false)]
+async fn dropping_a_live_session_revokes_its_bridge_token(pool: sqlx::PgPool) {
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.bridge_socket = Some(PathBuf::from("/tmp/icarus-test-bridge.sock"));
+    })
+    .await;
+    let host = fixture.state.plugins.clone();
+    assert_eq!(
+        ask(&fixture, "conv-1", None, "hello").await.status(),
+        StatusCode::OK
+    );
+
+    let spec = fixture.runtime.specs().pop().expect("the container spec");
+    let token = spec
+        .env
+        .iter()
+        .find(|(key, _)| key == "ICARUS_BRIDGE_TOKEN")
+        .map(|(_, token)| token.clone())
+        .expect("the spec carries a bridge token");
+    assert_eq!(
+        host.chat_of_token(&token),
+        Some(chat(&fixture, "conv-1").await.id),
+        "the running session keeps its bridge token valid"
+    );
+
+    drop(fixture);
+    assert!(
+        host.chat_of_token(&token).is_none(),
+        "dropping the session must revoke its bridge token"
     );
 }
 

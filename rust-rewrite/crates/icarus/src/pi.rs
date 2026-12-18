@@ -185,12 +185,34 @@ pub struct PiSession {
     history_path: PathBuf,
     shared: Arc<Shared>,
     stdin: Mutex<ChildStdin>,
-    /// The plugin host and the bridge token of this conversation: the token dies with the
-    /// container, so a leaked one grants nothing after it stops.
-    host: Option<Arc<Host>>,
-    token: Option<String>,
+    /// The bridge token of this conversation: it dies with the session, so a stopped
+    /// container leaves no valid token behind.
+    _token: Option<BridgeToken>,
     /// Keeps the `docker run` process: `kill_on_drop` kills it with the session.
     _child: Child,
+}
+
+/// A bridge token that revokes itself on drop unless it has been handed to a live session.
+struct BridgeToken {
+    host: Arc<Host>,
+    token: String,
+}
+
+impl BridgeToken {
+    fn issue(host: Arc<Host>, chat_id: Uuid) -> Self {
+        let token = host.issue_token(chat_id);
+        Self { host, token }
+    }
+
+    fn as_str(&self) -> &str {
+        &self.token
+    }
+}
+
+impl Drop for BridgeToken {
+    fn drop(&mut self) {
+        self.host.revoke_token(&self.token);
+    }
 }
 
 /// Removes the chat from the running set when the turn ends.
@@ -557,12 +579,14 @@ impl Pi {
             }
             None => None,
         };
-        let token = host.as_ref().map(|host| host.issue_token(chat.id));
 
         let restart = Uuid::new_v4().simple().to_string();
         let name = format!("{}{}-{}", self.container_prefix, chat.id, &restart[..8]);
         let instance =
             repo::start_instance(db, chat.id, chat.owner_id, &name, &chat.pi_session_id).await?;
+        let token = host
+            .as_ref()
+            .map(|host| BridgeToken::issue(host.clone(), chat.id));
         let host_chat_dir = self.host_data_dir.join("chats").join(chat.id.to_string());
         let dirs = ChatDirs {
             // The workspace belongs to the person, the sessions and the agent to the chat.
@@ -576,24 +600,30 @@ impl Pi {
         };
         let spec = self.spec(
             chat,
-            name,
+            name.clone(),
             &dirs,
             &default,
             provider_env,
             session.as_ref(),
-            token.as_deref(),
+            token.as_ref().map(BridgeToken::as_str),
         );
         let child = match self.runtime.run(&spec).await {
             Ok(child) => child,
             Err(error) => {
                 let _ = repo::stop_instance(db, instance.id, "exited").await;
-                if let (Some(host), Some(token)) = (&host, &token) {
-                    host.revoke_token(token);
-                }
                 return Err(error);
             }
         };
-        PiSession::start(chat.id, instance.id, history, child, host, token)
+        match PiSession::start(chat.id, instance.id, history, child, token) {
+            Ok(session) => Ok(session),
+            Err(error) => {
+                if let Err(remove_error) = self.runtime.remove(&name).await {
+                    tracing::warn!(container = %name, error = %remove_error, "could not remove the pi container");
+                }
+                let _ = repo::stop_instance(db, instance.id, "exited").await;
+                Err(error)
+            }
+        }
     }
 
     /// Everything that separates pi from the project: the owner's writable workspace, sessions,
@@ -736,22 +766,13 @@ pub fn spawn_watchdog(pi: Arc<Pi>, db: DatabaseConnection) {
     });
 }
 
-impl Drop for PiSession {
-    fn drop(&mut self) {
-        if let (Some(host), Some(token)) = (&self.host, &self.token) {
-            host.revoke_token(token);
-        }
-    }
-}
-
 impl PiSession {
     fn start(
         chat_id: Uuid,
         instance_id: Uuid,
         history_path: PathBuf,
         mut child: Child,
-        host: Option<Arc<Host>>,
-        token: Option<String>,
+        token: Option<BridgeToken>,
     ) -> anyhow::Result<Arc<Self>> {
         let stdin = child.stdin.take().context("pi: no stdin")?;
         let stdout = child.stdout.take().context("pi: no stdout")?;
@@ -777,8 +798,7 @@ impl PiSession {
             history_path,
             shared,
             stdin: Mutex::new(stdin),
-            host,
-            token,
+            _token: token,
             _child: child,
         }))
     }
