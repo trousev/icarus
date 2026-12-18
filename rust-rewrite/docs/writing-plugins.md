@@ -15,8 +15,8 @@ Everything AI-shaped is a plugin: personas, memory, titles, search, MCP, tool
 guards, channel rules. Providers, chats, folders, people, groups, keys and the panel itself stay
 the engine (D10 in [`plugins.md`](plugins.md)).
 
-Ceremony follows the need (D12): a plugin may be one struct with a pi extension (the clock), or
-one with a schema, tools, a prompt section, embeddings, a page and an API (memory).
+Ceremony follows the need (D12): a plugin may be a small clock with a per-turn marker, a tool and
+one setting, or one with a schema, tools, a prompt section, embeddings, a page and an API (memory).
 
 ## The shortest plugin
 
@@ -237,8 +237,10 @@ async fn prompt(&self, call: &Call) -> Vec<Section> {
 
 Only **stable** text belongs here: an identical prefix every turn is what keeps the provider cache
 warm. The moment, a fresh recall of a long conversation, attachment notes — those are volatile and
-live in the per-turn block the bridge appends to the last user message, which the engine builds
-today; a plugin that needs per-turn text should say so before adding it to a section.
+live in the per-turn block the bridge appends to the last user message. A plugin that needs
+per-turn text implements `context(&self, call) -> Option<String>` with the `Context` capability;
+the host runs it once per turn, in dependency order, and joins the non-empty results (see the
+clock). It is never part of the system prompt.
 
 The prompt is assembled from plugins in dependency order and delivered by the bridge: once at
 session start from `session.json`, then refreshed per turn only when its hash changed (D5).
@@ -447,12 +449,12 @@ switched on at runtime, not only at boot.
 A plugin may ship TypeScript that pi loads itself: `PiExtension` + one `Extension` per file.
 
 ```rust
-const CLOCK_TS: &str = include_str!("clock.ts");
+const SAMPLE_TS: &str = include_str!("sample.ts");
 
 fn extensions(&self) -> Vec<Extension> {
     vec![
-        Extension::new("clock.ts", CLOCK_TS)
-            .tools(&[("clock_now", "The current date and time in the person's format")]),
+        Extension::new("sample.ts", SAMPLE_TS)
+            .tools(&[("sample_tool", "What the extension's tool does")]),
     ]
 }
 ```
@@ -463,9 +465,10 @@ fn extensions(&self) -> Vec<Extension> {
   the active set, next to pi's own tools, and their descriptions go into the prompt catalog. Do
   **not** also declare them as Rust tools.
 - Settings arrive as environment variables fixed at session start (D14):
-  `ICARUS_PLUGIN_CLOCK_FORMAT` per declared key (secrets excluded) and
-  `ICARUS_PLUGIN_CLOCK_SETTINGS` as one JSON object. A change applies to the next session; there is
-  no hot path.
+  `ICARUS_PLUGIN_SAMPLE_FORMAT` per declared key (secrets excluded) and
+  `ICARUS_PLUGIN_SAMPLE_SETTINGS` as one JSON object. A change applies to the next session; there
+  is no hot path. A tool that must react to profile changes immediately (the clock) is a Rust tool
+  instead, reading `Call.user` and resolved settings on every call.
 
 ## Files for the harness
 
@@ -599,7 +602,7 @@ labelled dataset in `evals/<id>/dataset.json` (10–20 conversations) and a gree
 
 | Plugin | Shows |
 |---|---|
-| `crates/plugins/clock` | a pi extension with settings as env (D14), no Rust handler |
+| `crates/plugins/clock` | a per-turn `Context` marker, a Rust tool, a per-user setting and a stable prompt rule |
 | `crates/plugins/titles` | a tool, an event, `Objects`, the cheap model |
 | `crates/plugins/personas` | a schema, audiences and permissions, the soul and rules, a page and its routes |
 | `crates/plugins/websearch` | provider routing with priorities, vault keys, a schema, tools and a page |

@@ -142,3 +142,107 @@ pub fn locale_compare(left: &str, right: &str, locale: &str) -> std::cmp::Orderi
         None => left.cmp(right),
     }
 }
+
+/// The browser's IANA time zone, when it exposes one (`Intl.DateTimeFormat().resolvedOptions()`).
+pub fn browser_timezone() -> Option<String> {
+    const SCRIPT: &str = r#"(() => {
+        try {
+            const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+            return typeof zone === "string" && zone ? zone : "";
+        } catch (_) {
+            return "";
+        }
+    })()"#;
+    js_sys::eval(SCRIPT)
+        .ok()?
+        .as_string()
+        .filter(|zone| !zone.is_empty())
+}
+
+/// Every IANA zone this browser knows, without duplicates; empty when unsupported.
+pub fn timezone_choices() -> Vec<String> {
+    const SCRIPT: &str = r#"(() => {
+        try {
+            const list = typeof Intl.supportedValuesOf === "function"
+                ? Intl.supportedValuesOf("timeZone")
+                : [];
+            return JSON.stringify(Array.isArray(list) ? list : []);
+        } catch (_) {
+            return "[]";
+        }
+    })()"#;
+    js_sys::eval(SCRIPT)
+        .ok()
+        .and_then(|value| value.as_string())
+        .and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok())
+        .unwrap_or_default()
+}
+
+/// Whether the browser accepts this zone name.
+pub fn timezone_valid(zone: &str) -> bool {
+    let function = js_sys::Function::new_with_args(
+        "zone",
+        r#"try { new Intl.DateTimeFormat("en-US", { timeZone: zone }); return true; }
+           catch (_) { return false; }"#,
+    );
+    function
+        .call1(&JsValue::NULL, &JsValue::from_str(zone))
+        .ok()
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+}
+
+/// `UTC+01:00` for the zone at the current moment; DST is the browser's business.
+pub fn timezone_offset(zone: &str) -> String {
+    let function = js_sys::Function::new_with_args(
+        "zone",
+        r#"try {
+            const parts = new Intl.DateTimeFormat("en-US", {
+                timeZone: zone,
+                timeZoneName: "longOffset",
+            }).formatToParts(new Date());
+            const name = (parts.find((part) => part.type === "timeZoneName") || {}).value || "GMT";
+            const offset = name.replace(/^GMT/, "");
+            return offset === "" ? "+00:00" : offset;
+        } catch (_) {
+            return "+00:00";
+        }"#,
+    );
+    function
+        .call1(&JsValue::NULL, &JsValue::from_str(zone))
+        .ok()
+        .and_then(|value| value.as_string())
+        .map(|offset| format!("UTC{offset}"))
+        .unwrap_or_else(|| "UTC+00:00".to_owned())
+}
+
+/// The current date and time in `zone`, formatted for the panel language.
+pub fn timezone_preview(zone: &str, locale: &str, now_ms: f64) -> String {
+    let function = js_sys::Function::new_with_args(
+        "zone, locale, ms",
+        r#"try {
+            return new Intl.DateTimeFormat(locale, {
+                timeZone: zone,
+                weekday: "long",
+                day: "numeric",
+                month: "long",
+                year: "numeric",
+                hour: "2-digit",
+                minute: "2-digit",
+                hourCycle: "h23",
+            }).format(new Date(ms));
+        } catch (_) {
+            return "";
+        }"#,
+    );
+    function
+        .call3(
+            &JsValue::NULL,
+            &JsValue::from_str(zone),
+            &JsValue::from_str(locale),
+            &JsValue::from_f64(now_ms),
+        )
+        .ok()
+        .and_then(|value| value.as_string())
+        .unwrap_or_default()
+}

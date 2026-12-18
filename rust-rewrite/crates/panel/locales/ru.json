@@ -95,8 +95,9 @@
   "Copy schema": "Скопировать схему",
   "Copy text": "Скопировать текст",
   "Could not change the avatar: {message}": "Не удалось изменить аватар: {message}",
-  "Could not change the language: {message}": "Не удалось изменить язык: {message}",
+  "Could not change the time zone: {message}": "Не удалось изменить часовой пояс: {message}",
   "Could not load the system prompt: {message}": "Не удалось загрузить системный промпт: {message}",
+  "Could not save settings: {message}": "Не удалось сохранить настройки: {message}",
   "Create": "Создать",
   "Create a new one…": "Создать новую…",
   "Created": "Создана",
@@ -261,6 +262,8 @@
   "No providers yet.": "Пока нет ни одного провайдера.",
   "No scopes": "Областей нет",
   "No skills yet.": "Пока нет скиллов.",
+  "No time zone saved — using UTC.": "Часовой пояс не выбран — используется UTC.",
+  "No time zones found": "Часовые пояса не найдены",
   "No users found": "Пользователи не найдены",
   "No users yet": "Пользователей пока нет",
   "No versions yet": "Пока нет версий",
@@ -348,6 +351,8 @@
   "Search a model…": "Поиск модели…",
   "Search chats": "Поиск чатов",
   "Search results": "Результаты поиска",
+  "Search time zones": "Поиск часовых поясов",
+  "Search time zones…": "Поиск часовых поясов…",
   "Search users and groups": "Поиск пользователей и групп",
   "Security": "Безопасность",
   "Security settings will appear here: sign-in, sessions and access control.": "Здесь появятся настройки безопасности: вход, сессии и управление доступом.",
@@ -422,6 +427,8 @@
   "Thinking": "Размышляю",
   "Thinking…": "Размышляю…",
   "This version was empty.": "Эта версия была пустой.",
+  "Time zone": "Часовой пояс",
+  "Time zone saved": "Часовой пояс сохранён",
   "To continue, sign in to the MCP server “{name}” through the browser.": "Чтобы продолжить, войдите в MCP-сервер «{name}» через браузер.",
   "Token": "Токен",
   "Tone, vocabulary and examples": "Тон, лексика и примеры",
@@ -438,6 +445,7 @@
   "Unpin": "Открепить",
   "Untitled chat": "Чат без названия",
   "Used": "Использована",
+  "Used by the clock in chats and tasks.": "Используется часами в чатах и задачах.",
   "User": "Пользователь",
   "User settings": "Настройки пользователя",
   "Users": "Пользователи",
@@ -470,9 +478,9 @@
   "today": "сегодня",
   "yesterday": "вчера",
   "{count} character": {
-    "one": "{count} символ",
     "few": "{count} символа",
     "many": "{count} символов",
+    "one": "{count} символ",
     "other": "{count} символа"
   },
   "{count} entry": {
@@ -512,9 +520,9 @@
     "other": "{count} успеха"
   },
   "{count} token": {
-    "one": "{count} токен",
     "few": "{count} токена",
     "many": "{count} токенов",
+    "one": "{count} токен",
     "other": "{count} токена"
   },
   "{count} tool": {
@@ -532,6 +540,5 @@
   "{count}s": "{count} с",
   "{name} is typing": "{name} печатает",
   "{role}: model": "{role}: модель",
-  "{role}: thinking effort": "{role}: уровень размышлений",
-  "Could not save settings: {message}": "Не удалось сохранить настройки: {message}"
+  "{role}: thinking effort": "{role}: уровень размышлений"
 }

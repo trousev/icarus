@@ -67,6 +67,8 @@ pub struct Pi {
     host: Mutex<Option<Arc<Host>>>,
     /// The unix socket the bridge calls. `None` when the service does not serve one.
     bridge_socket: Option<PathBuf>,
+    /// The old global timezone from `config.yaml`, until a profile saves its own.
+    default_timezone: Option<String>,
     /// Provider keys: a container gets one at start, sealed until that moment.
     keys: Arc<Vault>,
     /// Per-conversation lock: while a turn runs, a second request does not start pi.
@@ -224,6 +226,7 @@ impl Pi {
             gid: config.gid,
             host: Mutex::new(None),
             bridge_socket: config.bridge_socket.clone(),
+            default_timezone: config.default_timezone.clone(),
             keys,
             turns: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
@@ -509,9 +512,9 @@ impl Pi {
         let host = self.host.lock().await.clone();
         let session = match &host {
             Some(host) => {
-                let caller = repo::find_user(db, chat.owner_id)
-                    .await?
-                    .map(|user| plugin_engine::caller(&user));
+                let caller = repo::find_user(db, chat.owner_id).await?.map(|user| {
+                    plugin_engine::caller_with_timezone(&user, self.default_timezone.as_deref())
+                });
                 let access = caller
                     .as_ref()
                     .map(|caller| caller.access)

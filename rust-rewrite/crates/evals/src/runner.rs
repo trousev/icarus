@@ -28,18 +28,22 @@ pub struct Step {
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    /// Per-turn volatile context the plugin added to this user message, as the bridge does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_error: bool,
 }
 
 impl Step {
-    fn user(content: &str) -> Self {
+    fn user(content: &str, context: Option<String>) -> Self {
         Self {
             role: "user".to_owned(),
             content: content.to_owned(),
             tool_calls: Vec::new(),
             tool_call_id: None,
             tool_name: None,
+            context,
             is_error: false,
         }
     }
@@ -51,6 +55,7 @@ impl Step {
             tool_calls,
             tool_call_id: None,
             tool_name: None,
+            context: None,
             is_error: false,
         }
     }
@@ -62,6 +67,7 @@ impl Step {
             tool_calls: Vec::new(),
             tool_call_id: Some(call_id.to_owned()),
             tool_name: Some(name.to_owned()),
+            context: None,
             is_error,
         }
     }
@@ -106,8 +112,16 @@ pub async fn run(
             continue;
         }
 
-        steps.push(Step::user(&message.content));
-        messages.push(json!({"role": "user", "content": message.content}));
+        let context = surface.context(settings, world).await;
+        let sent = match &context {
+            Some(context) => format!(
+                "{}\n\n<icarus-context>\n{context}\n</icarus-context>",
+                message.content
+            ),
+            None => message.content.clone(),
+        };
+        steps.push(Step::user(&message.content, context));
+        messages.push(json!({"role": "user", "content": sent}));
 
         let mut finished = false;
         for _ in 0..max_steps {
@@ -236,6 +250,10 @@ pub fn render(run: &CaseRun) -> String {
             "user" => {
                 lines.push("[user]".to_owned());
                 lines.push(step.content.clone());
+                if let Some(context) = &step.context {
+                    lines.push("[volatile context]".to_owned());
+                    lines.push(context.clone());
+                }
             }
             "assistant" => {
                 lines.push("[assistant]".to_owned());

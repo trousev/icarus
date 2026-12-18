@@ -38,11 +38,13 @@ An eval is three things, and all three are required:
 3. **Judge** — a model that compares the transcript with the label and answers pass/fail with a
    reason. A decision judge, not a string matcher.
 
-The clock is the reference example. A dataset of 15 chats: in the first 5 the conversation is
+The clock is the reference example. A dataset of 19 chats: in the first 5 the conversation is
 ordinary, in the next 5 time comes up (sometimes indirectly: "the cafe works 12–18, is it open
 now?", sometimes directly: "what time is it?"), in the last 5 the human explicitly demands the
-tool. The labels say: no time context in the first five; correct awareness of the current time in
-the next five; the requested tool is used in the last five.
+tool, and in the last 4 the saved time zone changes the per-turn marker or the local output of
+`clock_now` (including an invalid zone falling back to UTC). The labels say: no time context in
+the first five; correct awareness of the current time in the next five; the requested tool is used
+in the next five; the local time and zone are right in the final four.
 
 ## Where things live
 
@@ -261,7 +263,7 @@ When you add a plugin or change its AI surface:
 4. **Re-run** until green. Keep the run honest: do not add `temperature: 1` to shake out a pass,
    do not reword the user until the model gets it, do not weaken the negative cases.
 5. **Report**: put the command, the pass/fail summary and the result path into the change
-   description. "Evals: 15/15, `evals/clock/results/….json`".
+   description. "Evals: 19/19, `evals/clock/results/….json`".
 6. **Never say a plugin is done without a green eval run.**
 
 When a plugin changes later, re-run its dataset and add a case for the new behaviour. The

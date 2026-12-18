@@ -98,6 +98,7 @@ impl Embedded {
             external_id: "eval".to_owned(),
             display_name: "Eval User".to_owned(),
             language: "en".to_owned(),
+            timezone: spec.timezone.clone(),
             access: icarus_plugin_api::Access::User,
         });
         let chat = spec.chat.map(|id| ChatRef {

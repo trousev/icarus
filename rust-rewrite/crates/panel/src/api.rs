@@ -28,6 +28,11 @@ pub struct ProfileChanges {
 }
 
 #[derive(Serialize)]
+struct TimezoneRequest<'a> {
+    timezone: &'a str,
+}
+
+#[derive(Serialize)]
 struct RoleRequest<'a> {
     role: &'a str,
 }
@@ -129,6 +134,11 @@ pub async fn get_profile() -> Result<Profile, String> {
 /// Save profile settings: Telegram username, bot language and/or interface language.
 pub async fn update_profile(changes: &ProfileChanges) -> Result<Profile, String> {
     request_json("PATCH", "/api/profile", changes).await
+}
+
+/// Save the IANA time zone used by the clock and tasks.
+pub async fn update_timezone(timezone: &str) -> Result<Profile, String> {
+    request_json("PATCH", "/api/profile", &TimezoneRequest { timezone }).await
 }
 
 /// Replace the avatar. The body is the image itself; its type goes into `Content-Type`.

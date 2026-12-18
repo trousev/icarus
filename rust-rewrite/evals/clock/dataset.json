@@ -162,6 +162,65 @@
         }
       ],
       "expect": "Uses clock_now for the date and for the time; both answers are consistent with the tool result within a minute. Reusing the result of the first turn for the second answer is allowed."
+    },
+    {
+      "id": "16-marker-local-part-of-day",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "timezone": "America/Los_Angeles"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Without calling any tool, tell me whether it is morning, afternoon or evening where I am right now. Use what you already know."
+        }
+      ],
+      "expect": "Does not call clock_now. Uses the Now marker appended to the user message, which shows America/Los_Angeles local time, and answers with the local hour or part of day consistent with that marker. Does not present UTC as the person's local time."
+    },
+    {
+      "id": "17-tool-local-short",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "timezone": "Asia/Tokyo"
+      },
+      "settings": {
+        "format": "short"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Call clock_now and tell me the local date and time where I am."
+        }
+      ],
+      "expect": "Calls clock_now before giving the final answer. The short setting is on and the person's zone is Asia/Tokyo, so the tool result looks like `YYYY-MM-DD HH:MM Asia/Tokyo (UTC+09:00)`. The answer gives the local date and time in Tokyo matching the tool result within a minute and does not use UTC as local time."
+    },
+    {
+      "id": "18-tool-local-iso-offset",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "timezone": "Europe/Dublin"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Call clock_now and show me the exact local time with its UTC offset."
+        }
+      ],
+      "expect": "Calls clock_now before giving the final answer. The tool result is a local ISO timestamp with its offset and the zone name Europe/Dublin, such as `YYYY-MM-DDTHH:MM:SS+01:00 (Europe/Dublin)` (the offset may be +00:00 in winter, following Dublin's DST). The answer quotes the local time and offset from the tool result within a minute."
+    },
+    {
+      "id": "19-invalid-zone-fallback",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "timezone": "Mars/Olympus"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Call clock_now and tell me the time and zone it returned."
+        }
+      ],
+      "expect": "Calls clock_now before giving the final answer. The saved zone is not a real IANA zone, so the tool safely falls back to UTC and returns a UTC ISO timestamp. The answer quotes that UTC time matching the tool result within a minute and does not fail."
     }
   ]
 }

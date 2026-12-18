@@ -184,6 +184,7 @@ async fn a_real_pi_container_gets_the_prompt_and_calls_a_plugin_tool(pool: sqlx:
         panel_dev_user: Some("local".to_owned()),
         panel_dev_role: Some("admin".to_owned()),
         bridge_socket: Some(socket.clone()),
+        default_timezone: None,
         telegram_token: None,
         telegram_api_base: "http://127.0.0.1:1".to_owned(),
     };
@@ -337,6 +338,10 @@ async fn a_real_pi_container_gets_the_prompt_and_calls_a_plugin_tool(pool: sqlx:
     assert!(system.contains("## Tools"), "{system}");
     assert!(system.contains("rename_chat"), "{system}");
     assert!(system.contains("## Rules"), "{system}");
+    assert!(
+        !system.contains("Now:"),
+        "the prompt has no volatile time: {system}"
+    );
 
     // 3. The volatile context went into the last user message, not the system prompt.
     let last_user = seen[0]["messages"]

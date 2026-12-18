@@ -565,10 +565,10 @@ async fn context_report_matches_session_and_never_mutates(pool: sqlx::PgPool) {
     assert_eq!(clock["blocks"][0]["kind"], "tool");
 
     let prompt = report["prompt"].as_str().unwrap();
-    let rust_at = prompt.find("- `hybrid_rust`").unwrap();
     let clock_at = prompt.find("- `clock_now`").unwrap();
+    let rust_at = prompt.find("- `hybrid_rust`").unwrap();
     let ext_at = prompt.find("- `hybrid_ext`").unwrap();
-    assert!(rust_at < clock_at && clock_at < ext_at, "{prompt}");
+    assert!(clock_at < rust_at && rust_at < ext_at, "{prompt}");
 
     // Context is a pure inspector: it never appears as a prompt source or schema owner.
     for part in report["parts"].as_array().unwrap() {
@@ -589,7 +589,7 @@ async fn context_report_matches_session_and_never_mutates(pool: sqlx::PgPool) {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert!(!names.contains(&"clock_now"), "{names:?}");
+    assert!(names.contains(&"clock_now"), "{names:?}");
     assert!(!names.contains(&"hybrid_ext"), "{names:?}");
     assert!(names.contains(&"hybrid_rust"), "{names:?}");
     assert!(names.contains(&"add_memory"), "{names:?}");
