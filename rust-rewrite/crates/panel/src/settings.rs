@@ -7,6 +7,7 @@ use leptos::prelude::*;
 use leptos::{ev, html};
 use wasm_bindgen::{JsCast, JsValue};
 
+use crate::api::ProfileChanges;
 use crate::format::{initials, role_label};
 use crate::i18n::{tr, trp, LANGUAGES};
 use crate::icons::{CheckIcon, ChevronDownIcon, PencilIcon, ShieldIcon, XIcon};
@@ -19,7 +20,7 @@ pub fn Settings(
     section: SettingsSection,
     on_avatar_change: Action<web_sys::File, Result<Profile, String>>,
     on_avatar_clear: Action<(), Result<Profile, String>>,
-    on_ui_language_change: Action<String, Result<Profile, String>>,
+    on_profile_change: Action<ProfileChanges, Result<Profile, String>>,
 ) -> impl IntoView {
     if section == SettingsSection::Security {
         return view! {
@@ -52,7 +53,7 @@ pub fn Settings(
                                 profile=profile
                                 on_avatar_change=on_avatar_change
                                 on_avatar_clear=on_avatar_clear
-                                on_ui_language_change=on_ui_language_change
+                                on_profile_change=on_profile_change
                             />
                         }
                     })
@@ -70,7 +71,7 @@ fn UserPanel(
     profile: Signal<Option<Profile>>,
     on_avatar_change: Action<web_sys::File, Result<Profile, String>>,
     on_avatar_clear: Action<(), Result<Profile, String>>,
-    on_ui_language_change: Action<String, Result<Profile, String>>,
+    on_profile_change: Action<ProfileChanges, Result<Profile, String>>,
 ) -> impl IntoView {
     let telegram = RwSignal::new(initial.telegram.clone().unwrap_or_default());
     let bot_language = RwSignal::new(initial.bot_language.clone());
@@ -91,8 +92,8 @@ fn UserPanel(
     let avatar_change_value = on_avatar_change.value();
     let avatar_clear_pending = on_avatar_clear.pending();
     let avatar_clear_value = on_avatar_clear.value();
-    let language_pending = on_ui_language_change.pending();
-    let language_value = on_ui_language_change.value();
+    let profile_pending = on_profile_change.pending();
+    let profile_value = on_profile_change.value();
 
     let change_avatar = move |file: web_sys::File| {
         error.set(None);
@@ -107,7 +108,26 @@ fn UserPanel(
     let change_language = move |language: String| {
         ui_language.set(language.clone());
         error.set(None);
-        on_ui_language_change.dispatch(language);
+        on_profile_change.dispatch(ProfileChanges {
+            ui_language: Some(language),
+            ..Default::default()
+        });
+    };
+    let change_bot_language = move |language: String| {
+        bot_language.set(language.clone());
+        error.set(None);
+        on_profile_change.dispatch(ProfileChanges {
+            bot_language: Some(language),
+            ..Default::default()
+        });
+    };
+    let save_telegram = move |value: String| {
+        let cleaned = clean_telegram(&value);
+        error.set(None);
+        on_profile_change.dispatch(ProfileChanges {
+            telegram: Some(cleaned),
+            ..Default::default()
+        });
     };
 
     // A finished request lands in the action's value: a failure becomes the hint the React
@@ -135,14 +155,16 @@ fn UserPanel(
     });
 
     Effect::new(move |_| {
-        if language_pending.get() {
+        if profile_pending.get() {
             error.set(None);
-        } else if let Some(Err(message)) = language_value.get() {
+        } else if let Some(Err(message)) = profile_value.get() {
             if let Some(person) = profile.get_untracked() {
                 ui_language.set(person.ui_language);
+                bot_language.set(person.bot_language.clone());
+                telegram.set(person.telegram.clone().unwrap_or_default());
             }
             error.set(Some(trp(
-                "Could not change the language: {message}",
+                "Could not save settings: {message}",
                 &[("message", message.as_str())],
             )));
         }
@@ -256,6 +278,7 @@ fn UserPanel(
                             on:input=move |event| {
                                 telegram.set(clean_telegram(&event_target_value(&event)));
                             }
+                            on:change=move |event| save_telegram(event_target_value(&event))
                         />
                     </div>
                 </SettingRow>
@@ -267,7 +290,7 @@ fn UserPanel(
                     <LanguageCombo
                         value=bot_language
                         label="Bot reply language"
-                        on_change=Callback::new(move |language: String| bot_language.set(language))
+                        on_change=Callback::new(move |language: String| change_bot_language(language))
                     />
                 </SettingRow>
 

@@ -531,5 +531,6 @@
   "{count}s": "{count} с",
   "{name} is typing": "{name} печатает",
   "{role}: model": "{role}: модель",
-  "{role}: thinking effort": "{role}: уровень размышлений"
+  "{role}: thinking effort": "{role}: уровень размышлений",
+  "Could not save settings: {message}": "Не удалось сохранить настройки: {message}"
 }

@@ -91,6 +91,22 @@ pub fn ChatRow(
                         }
                     })}
                 <span class="chat-name od-truncate">{title.clone()}</span>
+                {chat
+                    .channel
+                    .as_deref()
+                    .filter(|channel| *channel != "web")
+                    .map(|channel| {
+                        let label = match channel {
+                            "telegram" => "TG",
+                            "api" => "API",
+                            other => other,
+                        };
+                        view! {
+                            <span class="chat-channel" title=channel.to_owned()>
+                                {label.to_owned()}
+                            </span>
+                        }
+                    })}
             </button>
             <button
                 class="chat-more"

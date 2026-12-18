@@ -149,3 +149,33 @@ async fn interface_language_is_validated(pool: sqlx::PgPool) {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(profile(fixture.state.clone()).await["uiLanguage"], "ru");
 }
+
+#[sqlx::test(migrations = false)]
+async fn telegram_username_is_saved_and_cannot_be_shared(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+
+    let response = patch_profile(
+        fixture.state.clone(),
+        r#"{"telegram":"@Alice_TG","botLanguage":"en"}"#,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let saved = body(response).await;
+    assert_eq!(saved["telegram"], "alice_tg");
+    assert_eq!(saved["botLanguage"], "en");
+
+    let other = icarus::repo::find_or_create_user(&fixture.db, "bob", "Bob")
+        .await
+        .unwrap();
+    let duplicate =
+        icarus::repo::update_user_profile(&fixture.db, other.id, Some(Some("@alice_tg")), None)
+            .await;
+    assert!(
+        duplicate.is_err(),
+        "the same username cannot belong to two people"
+    );
+
+    let response = patch_profile(fixture.state.clone(), r#"{"telegram":""}"#).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body(response).await["telegram"], Value::Null);
+}

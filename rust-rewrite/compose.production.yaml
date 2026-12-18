@@ -62,6 +62,8 @@ services:
       ICARUS_CONFIG: /etc/icarus/config.yaml
       # Optional: when set, /v1 requires Authorization: Bearer <key>.
       ICARUS_API_KEY: ${ICARUS_API_KEY:-}
+      # Optional: the Telegram bot token. People link themselves by username in Settings.
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
     volumes:
       - icarus-data:/srv/icarus/data
       - icarus-config:/etc/icarus

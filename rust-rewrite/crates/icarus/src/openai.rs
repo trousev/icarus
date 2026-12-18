@@ -3,7 +3,7 @@
 //! A conversation is identified only by the `x-icarus-conversation-id` header. Of `messages`
 //! only the last user message is taken: the history lives in pi, not in the request.
 
-use std::{convert::Infallible, sync::Arc};
+use std::{convert::Infallible, time::Duration};
 
 use axum::{
     Json,
@@ -16,14 +16,15 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{OwnedMutexGuard, mpsc};
+use tokio::sync::{broadcast, mpsc};
 use tokio_stream::{StreamExt, wrappers::UnboundedReceiverStream};
 use uuid::Uuid;
 
 use crate::{
+    channel,
     entity::chat,
     http::AppState,
-    pi::{self, PiSession},
+    pi::{self, LiveEvent, TurnEvent},
     repo,
 };
 
@@ -47,16 +48,6 @@ pub async fn chat_completions(
     authorize(&state, &headers)?;
     let prompt = last_user_message(&request.messages).ok_or_else(ApiError::missing_user_message)?;
     let chat = resolve_chat(&state, &headers, &prompt).await?;
-    let turn = state
-        .pi
-        .try_turn(chat.id)
-        .await
-        .ok_or_else(ApiError::busy)?;
-    let session = state
-        .pi
-        .session(&state.db, &chat)
-        .await
-        .map_err(ApiError::pi_unavailable)?;
     let model = match request.model.clone() {
         Some(model) => model,
         None => repo::model_role(&state.db, repo::MAIN_ROLE)
@@ -65,22 +56,78 @@ pub async fn chat_completions(
             .map(|role| role.model)
             .unwrap_or_default(),
     };
+    let run = channel::start_turn(
+        &state,
+        channel::TurnRequest {
+            chat,
+            channel: channel::API,
+            text: prompt,
+            attachment_ids: Vec::new(),
+        },
+        None,
+    )
+    .await
+    .map_err(|error| match error {
+        channel::TurnError::Busy => ApiError::busy(),
+        channel::TurnError::BadRequest(message) => ApiError::new_bad_request(message),
+        channel::TurnError::Database(error) => ApiError::db(error),
+        channel::TurnError::Pi(error) => ApiError::pi_unavailable(error),
+    })?;
 
     if request.stream {
-        return Ok(stream(state, session, prompt, model, turn));
+        return Ok(stream(state, run, model));
     }
 
+    let (seen, mut later) = run.live.attach();
     let mut content = String::new();
-    let usage = session
-        .run_turn(&state.db, &prompt, &[], |event| {
-            if let pi::TurnEvent::Text(delta) = event {
-                content.push_str(&delta);
+    let mut finished = false;
+    for event in seen {
+        match collect_event(&event, &mut content) {
+            EventOutcome::Done => {
+                finished = true;
+                break;
             }
-        })
-        .await
-        .map_err(ApiError::pi)?;
-    drop(turn);
+            EventOutcome::Error(message) => return Err(ApiError::pi(anyhow::anyhow!(message))),
+            EventOutcome::Continue => {}
+        }
+    }
+    if !finished {
+        loop {
+            match later.recv().await {
+                Ok(event) => match collect_event(&event, &mut content) {
+                    EventOutcome::Done => break,
+                    EventOutcome::Error(message) => {
+                        return Err(ApiError::pi(anyhow::anyhow!(message)));
+                    }
+                    EventOutcome::Continue => {}
+                },
+                Err(broadcast::error::RecvError::Lagged(count)) => {
+                    return Err(ApiError::pi(anyhow::anyhow!("{count} events lost")));
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }
+    let usage = run.usage.await.unwrap_or_default();
     Ok(Json(completion(model, content, usage)).into_response())
+}
+
+enum EventOutcome {
+    Continue,
+    Done,
+    Error(String),
+}
+
+fn collect_event(event: &LiveEvent, content: &mut String) -> EventOutcome {
+    match event {
+        LiveEvent::Turn(TurnEvent::Text(delta)) => {
+            content.push_str(delta);
+            EventOutcome::Continue
+        }
+        LiveEvent::Done => EventOutcome::Done,
+        LiveEvent::Error(message) => EventOutcome::Error(message.clone()),
+        LiveEvent::Turn(_) => EventOutcome::Continue,
+    }
 }
 
 pub async fn models(
@@ -114,16 +161,10 @@ pub async fn models(
 }
 
 /// SSE: the role, `text_delta` deltas from pi, the final chunk with `finish_reason: "stop"` and usage.
-fn stream(
-    state: AppState,
-    session: Arc<PiSession>,
-    prompt: String,
-    model: String,
-    turn: OwnedMutexGuard<()>,
-) -> Response {
+fn stream(state: AppState, run: channel::TurnRun, model: String) -> Response {
     let (tx, rx) = mpsc::unbounded_channel::<String>();
     tokio::spawn(async move {
-        let _turn = turn;
+        let _ = state;
         let id = completion_id();
         let timestamp = created();
         let deltas = tx.clone();
@@ -138,29 +179,52 @@ fn stream(
             .to_string(),
         );
 
-        let result = session
-            .run_turn(&state.db, &prompt, &[], |event| {
-                if let pi::TurnEvent::Text(delta) = event {
-                    let _ = deltas.send(
-                        chunk(&id, timestamp, &model, json!({"content": delta}), None).to_string(),
-                    );
+        let (seen, mut later) = run.live.attach();
+        let mut failure = None;
+        let mut done = false;
+        for event in seen {
+            match process_stream_event(&event, &id, timestamp, &model, &deltas) {
+                EventOutcome::Done => {
+                    done = true;
+                    break;
                 }
-            })
-            .await;
-
-        match result {
-            Ok(usage) => {
+                EventOutcome::Error(message) => {
+                    failure = Some(message);
+                    break;
+                }
+                EventOutcome::Continue => {}
+            }
+        }
+        while !done && failure.is_none() {
+            match later.recv().await {
+                Ok(event) => match process_stream_event(&event, &id, timestamp, &model, &deltas) {
+                    EventOutcome::Done => done = true,
+                    EventOutcome::Error(message) => failure = Some(message),
+                    EventOutcome::Continue => {}
+                },
+                Err(broadcast::error::RecvError::Lagged(count)) => {
+                    failure = Some(format!("{count} events lost"));
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+        match failure {
+            Some(message) => {
+                let _ = tx.send(
+                    json!({"error": {"message": message, "type": "server_error", "param": null, "code": null}})
+                        .to_string(),
+                );
+            }
+            None => {
+                let usage = tokio::time::timeout(Duration::from_secs(5), run.usage)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
                 let mut final_chunk = chunk(&id, timestamp, &model, json!({}), Some("stop"));
                 final_chunk["usage"] = usage_json(usage);
                 let _ = tx.send(final_chunk.to_string());
                 let _ = tx.send("[DONE]".to_owned());
-            }
-            Err(error) => {
-                tracing::error!(error = %error, "pi turn");
-                let _ = tx.send(
-                    json!({"error": {"message": format!("{error:#}"), "type": "server_error", "param": null, "code": null}})
-                        .to_string(),
-                );
             }
         }
     });
@@ -170,6 +234,25 @@ fn stream(
     Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+fn process_stream_event(
+    event: &LiveEvent,
+    id: &str,
+    timestamp: i64,
+    model: &str,
+    deltas: &mpsc::UnboundedSender<String>,
+) -> EventOutcome {
+    match event {
+        LiveEvent::Turn(TurnEvent::Text(delta)) => {
+            let _ = deltas
+                .send(chunk(id, timestamp, model, json!({"content": delta}), None).to_string());
+            EventOutcome::Continue
+        }
+        LiveEvent::Done => EventOutcome::Done,
+        LiveEvent::Error(message) => EventOutcome::Error(message.clone()),
+        LiveEvent::Turn(_) => EventOutcome::Continue,
+    }
 }
 
 fn completion(model: String, content: String, usage: pi::Usage) -> Value {
@@ -322,6 +405,15 @@ impl ApiError {
             kind: "invalid_request_error",
             message: format!("missing the {CONVERSATION_HEADER} header"),
             code: Some("missing_conversation_id"),
+        }
+    }
+
+    fn new_bad_request(message: String) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            kind: "invalid_request_error",
+            message,
+            code: None,
         }
     }
 

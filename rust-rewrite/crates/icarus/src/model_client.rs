@@ -149,6 +149,79 @@ impl ModelClient {
         })
     }
 
+    /// Turn a voice message into text with the `transcription` role (Whisper and the like).
+    pub async fn transcribe(
+        &self,
+        bytes: &[u8],
+        mime: &str,
+        filename: &str,
+        language: Option<&str>,
+    ) -> anyhow::Result<String> {
+        use crate::keys::Module;
+        let role_model = repo::model_role(&self.db, repo::TRANSCRIPTION_ROLE)
+            .await?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "the `transcription` model role is not configured: choose a model on the Providers screen"
+                )
+            })?;
+        let kind = role_model.provider.kind.as_str();
+        if !providers::speaks_openai(kind) {
+            bail!(
+                "the service does not speak the `{kind}` dialect yet, so voice cannot be transcribed"
+            );
+        }
+        let key = self
+            .keys
+            .read(
+                Actor::Service,
+                Feature::AiProvider,
+                &role_model.provider.slug,
+                Owner::System,
+                Module::Chat,
+                "transcribing a Telegram voice message",
+            )
+            .await
+            .with_context(|| format!("the key of provider {}", role_model.provider.slug))?;
+        let part = reqwest::multipart::Part::bytes(bytes.to_vec())
+            .file_name(filename.to_owned())
+            .mime_str(mime)
+            .context("voice mime")?;
+        let mut form = reqwest::multipart::Form::new()
+            .text("model", role_model.model.clone())
+            .part("file", part);
+        if let Some(language) = language.filter(|value| !value.is_empty()) {
+            form = form.text("language", language.to_owned());
+        }
+        let url = format!(
+            "{}/audio/transcriptions",
+            role_model.provider.base_url.trim_end_matches('/')
+        );
+        let response = self
+            .http
+            .post(&url)
+            .bearer_auth(key.expose())
+            .multipart(form)
+            .send()
+            .await
+            .with_context(|| format!("calling {url}"))?;
+        let status = response.status();
+        let raw = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            bail!(
+                "the transcription provider answered {status}: {}",
+                raw.chars().take(400).collect::<String>()
+            );
+        }
+        let answer: serde_json::Value =
+            serde_json::from_str(&raw).context("parsing the transcription answer")?;
+        Ok(answer["text"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_owned())
+    }
+
     /// The identity of the model behind `embed`, as `provider/model`.
     pub async fn embedding_model(&self, _plugin: &'static str) -> anyhow::Result<String> {
         let role = self.role(Role::Embedding).await?;

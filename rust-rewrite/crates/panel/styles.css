@@ -4680,6 +4680,16 @@ body.mcp-auth-open { overflow: hidden; }
   .share-overlay, .share-dialog { animation: none; }
 }
 
+.chat-channel {
+    margin-left: auto;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: rgba(56, 161, 255, 0.18);
+    color: #7cc4ff;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+}
 /* ---------- skills ---------- */
 .skill-tag--user,
 .skill-tag--group {
