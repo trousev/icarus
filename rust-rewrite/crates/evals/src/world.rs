@@ -13,8 +13,8 @@ use std::{
 
 use anyhow::Context;
 use icarus_plugin_api::{
-    ChatRef, Db, FolderRef, GroupRef, ItemRef, MessageRef, Model, ModelRequest, Objects, Plugin,
-    Result, Role, UserRef, async_trait,
+    ChatRef, Db, FolderRef, GeneralScope, GroupRef, ItemRef, MessageRef, Model, ModelRequest,
+    ObjectAccess, ObjectRole, Objects, Plugin, Result, Role, SubjectKind, UserRef, async_trait,
 };
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection,
@@ -384,6 +384,7 @@ impl Model for ModelDoor {
 struct CreatedObjects {
     chats: Vec<ChatRef>,
     items: HashMap<Uuid, ItemRef>,
+    owners: HashMap<(String, Uuid), Uuid>,
 }
 
 /// The empty engine plus the people, chats and groups the world declares.
@@ -564,5 +565,90 @@ impl Objects for WorldObjects {
 
     async fn members(&self, _group: Uuid) -> Result<Vec<UserRef>> {
         Ok(Vec::new())
+    }
+
+    async fn own(&self, kind: &str, id: Uuid) -> Result<()> {
+        let Some(user) = self.user.as_ref() else {
+            anyhow::bail!("the eval world has no person to own an object")
+        };
+        self.created
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .owners
+            .insert((kind.to_owned(), id), user.id);
+        Ok(())
+    }
+
+    async fn role(&self, kind: &str, id: Uuid) -> Result<Option<ObjectRole>> {
+        let Some(user) = self.user.as_ref() else {
+            return Ok(None);
+        };
+        let owner = self
+            .created
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .owners
+            .get(&(kind.to_owned(), id))
+            .copied();
+        Ok((owner == Some(user.id)).then_some(ObjectRole::Owner))
+    }
+
+    async fn access(&self, kind: &str, id: Uuid) -> Result<ObjectAccess> {
+        if self.role(kind, id).await?.is_none() {
+            anyhow::bail!("only the owner can manage access");
+        }
+        let user = self.user.as_ref().expect("a role needs a person");
+        Ok(ObjectAccess {
+            entries: vec![icarus_core::AccessEntry {
+                subject_kind: SubjectKind::User,
+                subject_id: Some(user.id.to_string()),
+                role: ObjectRole::Owner,
+                name: user.display_name.clone(),
+                detail: Some(user.external_id.clone()),
+                is_self: true,
+            }],
+            scope: GeneralScope::Restricted,
+            general_role: ObjectRole::Viewer,
+        })
+    }
+
+    async fn grant(
+        &self,
+        kind: &str,
+        id: Uuid,
+        _subject_kind: SubjectKind,
+        _subject_id: Option<Uuid>,
+        _role: ObjectRole,
+    ) -> Result<()> {
+        if self.role(kind, id).await?.is_none() {
+            anyhow::bail!("only the owner can manage access");
+        }
+        Ok(())
+    }
+
+    async fn revoke(
+        &self,
+        kind: &str,
+        id: Uuid,
+        _subject_kind: SubjectKind,
+        _subject_id: Option<Uuid>,
+    ) -> Result<()> {
+        if self.role(kind, id).await?.is_none() {
+            anyhow::bail!("only the owner can manage access");
+        }
+        Ok(())
+    }
+
+    async fn set_general(
+        &self,
+        kind: &str,
+        id: Uuid,
+        _scope: GeneralScope,
+        _role: ObjectRole,
+    ) -> Result<()> {
+        if self.role(kind, id).await?.is_none() {
+            anyhow::bail!("only the owner can manage access");
+        }
+        Ok(())
     }
 }

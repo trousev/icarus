@@ -1,12 +1,14 @@
 //! Artifacts: the page that lists them and the screen that renders one with its chat.
 
-use icarus_core::PanelItem;
+mod share;
+
+use icarus_core::{ObjectRole, PanelItem};
 use icarus_panel_kit::alive::Alive;
 use icarus_panel_kit::chat::Conversation;
 use icarus_panel_kit::{
     http::{get, post_json, request_json},
     i18n::tr,
-    icons::{PencilIcon, XIcon},
+    icons::{PencilIcon, ShareIcon, XIcon},
     js,
 };
 use leptos::ev;
@@ -22,6 +24,7 @@ struct ArtifactView {
     item_id: String,
     chat_id: String,
     title: String,
+    role: ObjectRole,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -142,11 +145,18 @@ pub fn page() -> impl IntoView {
 pub fn object(item: PanelItem) -> AnyView {
     let id = item.id.clone();
     let save_id = item.id.clone();
+    let share_id = item.id.clone();
     let page = format!("{DATA}/artifacts/{id}/page");
     let data = RwSignal::new(None::<ArtifactView>);
     let error = RwSignal::new(None::<String>);
     let version = RwSignal::new(0u32);
     let discuss = RwSignal::new(true);
+    let share_open = RwSignal::new(false);
+    let can_write =
+        Signal::derive(move || data.get().is_some_and(|artifact| artifact.role.can_write()));
+    let can_share =
+        Signal::derive(move || data.get().is_some_and(|artifact| artifact.role.can_share()));
+    let read_only = Signal::derive(move || !can_write.get());
     let frame = NodeRef::<leptos::html::Iframe>::new();
     let alive = Alive::new();
     {
@@ -198,9 +208,12 @@ pub fn object(item: PanelItem) -> AnyView {
         );
         let _ = window.post_message(&message.into(), "*");
     });
-    Effect::new(move |_| notify_editing.run(discuss.get()));
+    Effect::new(move |_| notify_editing.run(discuss.get() && can_write.get()));
 
     let message = window_event_listener(ev::message, move |event: web_sys::MessageEvent| {
+        if !can_write.get_untracked() {
+            return;
+        }
         let data = event.data();
         let kind = js_sys::Reflect::get(&data, &JsValue::from_str("type"))
             .ok()
@@ -251,7 +264,9 @@ pub fn object(item: PanelItem) -> AnyView {
                         }
                         sandbox="allow-scripts"
                         src=move || format!("{page}?v={}", version.get())
-                        on:load=move |_| notify_editing.run(discuss.get_untracked())
+                        on:load=move |_| {
+                            notify_editing.run(discuss.get_untracked() && can_write.get_untracked())
+                        }
                     ></iframe>
                 </div>
                 <button
@@ -259,7 +274,7 @@ pub fn object(item: PanelItem) -> AnyView {
                     type="button"
                     aria-label=move || tr("Edit with chat")
                     title=move || tr("Edit with chat")
-                    hidden=move || discuss.get()
+                    hidden=move || discuss.get() || !can_write.get()
                     on:click=move |_| discuss.set(true)
                 >
                     <span class="edit-fab-icon" aria-hidden="true">
@@ -275,6 +290,24 @@ pub fn object(item: PanelItem) -> AnyView {
                         view! {
                             <aside class="discuss" aria-label=move || tr("Artifact chat")>
                                 <div class="discuss-head">
+                                    {move || {
+                                        can_share
+                                            .get()
+                                            .then(|| {
+                                                view! {
+                                                    <button
+                                                        class="icon-btn discuss-share"
+                                                        type="button"
+                                                        aria-label=move || tr("Share artifact")
+                                                        title=move || tr("Share")
+                                                        aria-haspopup="dialog"
+                                                        on:click=move |_| share_open.set(true)
+                                                    >
+                                                        <ShareIcon />
+                                                    </button>
+                                                }
+                                            })
+                                    }}
                                     <button
                                         class="icon-btn discuss-close"
                                         type="button"
@@ -284,11 +317,17 @@ pub fn object(item: PanelItem) -> AnyView {
                                         <XIcon />
                                     </button>
                                 </div>
-                                <Conversation chat_id=chat on_changed=refresh side=true/>
+                                <Conversation
+                                    chat_id=chat
+                                    on_changed=refresh
+                                    side=true
+                                    read_only=read_only
+                                />
                             </aside>
                         }
                     })
             }}
+            <share::ShareDialog item_id=share_id open=share_open />
         </div>
     }
     .into_any()

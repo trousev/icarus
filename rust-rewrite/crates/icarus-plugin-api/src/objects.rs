@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use uuid::Uuid;
 
-use crate::{Access, Result};
+use crate::{Access, GeneralScope, ObjectAccess, ObjectRole, Result, SubjectKind};
 
 /// A person as a plugin sees them. No key, no settings of other plugins.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,6 +91,39 @@ pub trait Objects: Send + Sync {
     /// The groups the caller is a member of: a persona may be assigned to one of them.
     async fn groups(&self) -> Result<Vec<GroupRef>>;
     async fn members(&self, group: Uuid) -> Result<Vec<UserRef>>;
+
+    /// The caller becomes the owner of a newly created object (`chat`, `artifact`, ...). The
+    /// object id is the chat id for chats and the panel item id for a plugin object.
+    async fn own(&self, kind: &str, id: Uuid) -> Result<()>;
+    /// The caller's role on an object, `None` when they may not read it at all.
+    async fn role(&self, kind: &str, id: Uuid) -> Result<Option<ObjectRole>>;
+    /// The object's sharing view; only the owner may read it.
+    async fn access(&self, kind: &str, id: Uuid) -> Result<ObjectAccess>;
+    /// Grant a role to a user or group (or to a general subject); only the owner may.
+    async fn grant(
+        &self,
+        kind: &str,
+        id: Uuid,
+        subject_kind: SubjectKind,
+        subject_id: Option<Uuid>,
+        role: ObjectRole,
+    ) -> Result<()>;
+    /// Remove a grant; only the owner may.
+    async fn revoke(
+        &self,
+        kind: &str,
+        id: Uuid,
+        subject_kind: SubjectKind,
+        subject_id: Option<Uuid>,
+    ) -> Result<()>;
+    /// Set who may open the object in general; only the owner may.
+    async fn set_general(
+        &self,
+        kind: &str,
+        id: Uuid,
+        scope: GeneralScope,
+        role: ObjectRole,
+    ) -> Result<()>;
 }
 
 /// The vault: one named door per plugin (`Feature` = the plugin id), read with a reason and

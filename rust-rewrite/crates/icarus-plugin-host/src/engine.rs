@@ -69,6 +69,13 @@ pub trait Engine: Send + Sync {
 
     /// The signed-in person of a panel request. A guest is refused, as everywhere else.
     async fn user_for_headers(&self, headers: &HeaderMap) -> Result<UserRef, RouteError>;
+
+    /// The signed-in person, or `None` when the request carries no identity at all: a public
+    /// object link may still be readable.
+    async fn user_for_headers_optional(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<Option<UserRef>, RouteError>;
 }
 
 /// A `Call`'s secrets door: the plugin id is bound here, so a plugin can only read its own keys.
