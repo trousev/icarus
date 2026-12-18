@@ -3795,8 +3795,51 @@ async fn artifact_history_snapshots_changes_and_restores(pool: sqlx::PgPool) {
     assert_eq!(body(history).await["versions"].as_array().unwrap().len(), 2);
     assert_eq!(mock.requests().len(), 2);
 
-    // Restoring keeps the old versions and adds a new current one.
+    // An older version can be previewed on its own, without inline editing.
     let saved = versions[1]["id"].clone();
+    let saved_id = saved.as_str().unwrap();
+    let preview = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/history/{saved_id}/page"),
+        None,
+    )
+    .await;
+    assert_eq!(preview.status(), StatusCode::OK);
+    let preview = String::from_utf8(
+        preview
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(preview.contains("Icarus palette"), "{preview}");
+    assert!(!preview.contains("Q3 review"), "{preview}");
+    assert!(!preview.contains("icarus:artifact-editing"), "{preview}");
+    let current = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/page"),
+        None,
+    )
+    .await;
+    let current = String::from_utf8(
+        current
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(current.contains("Q3 review"), "{current}");
+    assert!(current.contains("icarus:artifact-editing"), "{current}");
+
+    // Restoring keeps the old versions and adds a new current one.
     let response = call(
         fixture.state.clone(),
         "POST",

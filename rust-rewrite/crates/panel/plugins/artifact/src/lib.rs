@@ -221,13 +221,12 @@ fn format_history_time(ts: i64) -> String {
 
 fn history_entry(
     entry: HistoryVersion,
-    confirm: RwSignal<Option<String>>,
-    restore: Callback<String>,
-    can_write: Signal<bool>,
+    selected_id: Signal<Option<String>>,
+    select: Callback<HistoryVersion>,
 ) -> AnyView {
-    let id = entry.id.clone();
-    let id_confirm = entry.id.clone();
-    let id_restore = entry.id.clone();
+    let id_class = entry.id.clone();
+    let id_pressed = entry.id.clone();
+    let entry_select = entry.clone();
     let is_current = entry.current;
     let version = format!("v{}", entry.version);
     let title = entry.title;
@@ -239,74 +238,46 @@ fn history_entry(
     };
     let time = format_history_time(entry.created_at);
     view! {
-        <li class=if is_current { "history-item is-current" } else { "history-item" }>
-            <div class="history-item-top">
-                <span class="history-version">{version}</span>
-                <h3 class="history-item-title">{title}</h3>
-                {is_current
-                    .then(|| {
-                        view! {
-                            <span class="history-badge">{move || tr("Current")}</span>
-                        }
-                    })}
-            </div>
-            <p class="history-desc">{description}</p>
-            <div class="history-meta">
-                <span>{author}</span>
-                <span>{time}</span>
-            </div>
-            {move || {
-                if is_current || !can_write.get() {
-                    return ().into_any();
-                }
-                if confirm.get().as_deref() == Some(id_confirm.as_str()) {
-                    let id_restore = id_restore.clone();
-                    view! {
-                        <div class="history-confirm">
-                            <p class="history-confirm-text">
-                                {move || {
-                                    tr(
-                                        "Restore this version? The current version will stay in history.",
-                                    )
-                                }}
-                            </p>
-                            <div class="history-confirm-actions">
-                                <button
-                                    class="history-confirm-btn is-primary"
-                                    type="button"
-                                    data-history-action="confirm"
-                                    on:click=move |_| restore.run(id_restore.clone())
-                                >
-                                    {move || tr("Restore")}
-                                </button>
-                                <button
-                                    class="history-confirm-btn"
-                                    type="button"
-                                    data-history-action="cancel"
-                                    on:click=move |_| confirm.set(None)
-                                >
-                                    {move || tr("Cancel")}
-                                </button>
-                            </div>
-                        </div>
-                    }
-                        .into_any()
+        <li class=move || {
+            let viewing = selected_id.get().as_deref() == Some(id_class.as_str());
+            if is_current {
+                if viewing {
+                    "history-item is-current is-viewing"
                 } else {
-                    let id = id.clone();
-                    view! {
-                        <button
-                            class="history-restore-btn"
-                            type="button"
-                            data-history-action="restore"
-                            on:click=move |_| confirm.set(Some(id.clone()))
-                        >
-                            <RestoreIcon />
-                            <span>{move || tr("Restore")}</span>
-                        </button>
-                    }
-                        .into_any()
+                    "history-item is-current"
                 }
-            }}
+            } else if viewing {
+                "history-item is-viewing"
+            } else {
+                "history-item"
+            }
+        }>
+            <button
+                class="history-item-select"
+                type="button"
+                data-history-action="view"
+                aria-pressed=move || {
+                    let viewing = selected_id.get().as_deref() == Some(id_pressed.as_str());
+                    (viewing || (is_current && selected_id.get().is_none())).to_string()
+                }
+                on:click=move |_| select.run(entry_select.clone())
+            >
+                <span class="history-item-top">
+                    <span class="history-version">{version}</span>
+                    <span class="history-item-title">{title}</span>
+                    {is_current
+                        .then(|| {
+                            view! {
+                                <span class="history-badge">{move || tr("Current")}</span>
+                            }
+                        })}
+                </span>
+                <span class="history-desc">{description}</span>
+                <span class="history-meta">
+                    <span>{author}</span>
+                    <span>{time}</span>
+                </span>
+            </button>
         </li>
     }
     .into_any()
@@ -321,6 +292,7 @@ pub fn object(item: PanelItem) -> AnyView {
     let share_id = item.id.clone();
     let history_id = item.id.clone();
     let restore_id = item.id.clone();
+    let view_id = item.id.clone();
     let page = format!("{DATA}/artifacts/{id}/page");
     let data = RwSignal::new(None::<ArtifactView>);
     let error = RwSignal::new(None::<String>);
@@ -336,6 +308,8 @@ pub fn object(item: PanelItem) -> AnyView {
     let history_data = RwSignal::new(None::<History>);
     let history_error = RwSignal::new(None::<String>);
     let history_reload = RwSignal::new(0u32);
+    let viewing = RwSignal::new(None::<HistoryVersion>);
+    let selected_id = Signal::derive(move || viewing.get().map(|version| version.id));
     let confirm = RwSignal::new(None::<String>);
     let restore_pending = RwSignal::new(false);
     let toast = RwSignal::new(None::<String>);
@@ -387,6 +361,13 @@ pub fn object(item: PanelItem) -> AnyView {
             }
             match loaded {
                 Ok(loaded) => {
+                    let stale = viewing.get_untracked().is_some_and(|version| {
+                        !loaded.versions.iter().any(|entry| entry.id == version.id)
+                    });
+                    if stale {
+                        viewing.set(None);
+                        confirm.set(None);
+                    }
                     history_error.set(None);
                     history_data.set(Some(loaded));
                 }
@@ -399,6 +380,15 @@ pub fn object(item: PanelItem) -> AnyView {
         version.update(|value| *value += 1);
         history_reload.update(|value| *value += 1);
         js::announce_items_changed();
+    });
+
+    let select_version = Callback::new(move |entry: HistoryVersion| {
+        confirm.set(None);
+        if entry.current {
+            viewing.set(None);
+        } else {
+            viewing.set(Some(entry));
+        }
     });
 
     let restore = Callback::new(move |version_id: String| {
@@ -421,6 +411,7 @@ pub fn object(item: PanelItem) -> AnyView {
             restore_pending.set(false);
             match restored {
                 Ok(restored) => {
+                    viewing.set(None);
                     confirm.set(None);
                     history_error.set(None);
                     error.set(None);
@@ -447,6 +438,9 @@ pub fn object(item: PanelItem) -> AnyView {
     let set_tab = Callback::new(move |next: &'static str| {
         tab.set(next);
         confirm.set(None);
+        if next == "chat" {
+            viewing.set(None);
+        }
         if next == "history" {
             history_reload.update(|value| *value += 1);
             if let Some(panel) = history_ref.get() {
@@ -500,11 +494,15 @@ pub fn object(item: PanelItem) -> AnyView {
         let _ = window.post_message(&message.into(), "*");
     });
     Effect::new(move |_| {
-        notify_editing.run(discuss.get() && can_write.get() && tab.get() == "chat")
+        notify_editing
+            .run(discuss.get() && can_write.get() && tab.get() == "chat" && viewing.get().is_none())
     });
 
     let message = window_event_listener(ev::message, move |event: web_sys::MessageEvent| {
-        if !can_write.get_untracked() {
+        if !can_write.get_untracked()
+            || tab.get_untracked() != "chat"
+            || viewing.get_untracked().is_some()
+        {
             return;
         }
         let data = event.data();
@@ -549,6 +547,115 @@ pub fn object(item: PanelItem) -> AnyView {
                             view! { <p class="admin-error" role="alert">{message}</p> }
                         })
                 }}
+                <div
+                    class="artifact-preview-bar"
+                    hidden=move || viewing.get().is_none()
+                >
+                    <div class="artifact-preview-row">
+                        <div class="artifact-preview-info">
+                            <span class="artifact-preview-version">
+                                {move || {
+                                    viewing
+                                        .get()
+                                        .map(|version| format!("v{}", version.version))
+                                        .unwrap_or_default()
+                                }}
+                            </span>
+                            <span class="artifact-preview-label">
+                                {move || tr("Viewing an older version")}
+                            </span>
+                            <span class="artifact-preview-title">
+                                {move || {
+                                    viewing
+                                        .get()
+                                        .map(|version| version.title)
+                                        .unwrap_or_default()
+                                }}
+                            </span>
+                        </div>
+                        <div class="artifact-preview-actions">
+                            <button
+                                class="history-restore-btn"
+                                type="button"
+                                data-history-action="back"
+                                on:click=move |_| {
+                                    confirm.set(None);
+                                    viewing.set(None);
+                                }
+                            >
+                                {move || tr("Back to current")}
+                            </button>
+                            {move || {
+                                if !can_write.get() {
+                                    return ().into_any();
+                                }
+                                let Some(selected) = viewing.get() else {
+                                    return ().into_any();
+                                };
+                                if confirm.get().as_deref() == Some(selected.id.as_str()) {
+                                    return ().into_any();
+                                }
+                                let id = selected.id.clone();
+                                view! {
+                                    <button
+                                        class="history-restore-btn"
+                                        type="button"
+                                        data-history-action="restore"
+                                        on:click=move |_| confirm.set(Some(id.clone()))
+                                    >
+                                        <RestoreIcon />
+                                        <span>{move || tr("Restore version")}</span>
+                                    </button>
+                                }
+                                    .into_any()
+                            }}
+                        </div>
+                    </div>
+                    {move || {
+                        if !can_write.get() {
+                            return ().into_any();
+                        }
+                        let Some(selected) = viewing.get() else {
+                            return ().into_any();
+                        };
+                        if confirm.get().as_deref() != Some(selected.id.as_str()) {
+                            return ().into_any();
+                        }
+                        let id = selected.id.clone();
+                        view! {
+                            <div class="history-confirm artifact-preview-confirm">
+                                <p class="history-confirm-text">
+                                    {move || {
+                                        tr(
+                                            "Restore this version? The current version will stay in history.",
+                                        )
+                                    }}
+                                </p>
+                                <div class="history-confirm-actions">
+                                    <button
+                                        class="history-confirm-btn is-primary"
+                                        type="button"
+                                        data-history-action="confirm"
+                                        disabled=move || restore_pending.get()
+                                        on:click=move |_| restore.run(id.clone())
+                                    >
+                                        {move || tr("Restore version")}
+                                    </button>
+                                    <button
+                                        class="history-confirm-btn"
+                                        type="button"
+                                        data-history-action="cancel"
+                                        disabled=move || restore_pending.get()
+                                        on:click=move |_| confirm.set(None)
+                                    >
+                                        {move || tr("Cancel")}
+                                    </button>
+                                </div>
+                            </div>
+                        }
+                            .into_any()
+                    }}
+                </div>
                 <div class="artifact-scroll">
                     <iframe
                         node_ref=frame
@@ -559,12 +666,24 @@ pub fn object(item: PanelItem) -> AnyView {
                                 .unwrap_or_else(|| tr("Artifact"))
                         }
                         sandbox="allow-scripts"
-                        src=move || format!("{page}?v={}", version.get())
+                        src=move || {
+                            match viewing.get() {
+                                Some(selected) => {
+                                    let id = view_id.clone();
+                                    format!(
+                                        "{DATA}/artifacts/{id}/history/{}/page",
+                                        selected.id
+                                    )
+                                }
+                                None => format!("{page}?v={}", version.get()),
+                            }
+                        }
                         on:load=move |_| {
                             notify_editing
                                 .run(
                                     discuss.get_untracked() && can_write.get_untracked()
-                                        && tab.get_untracked() == "chat",
+                                        && tab.get_untracked() == "chat"
+                                        && viewing.get_untracked().is_none(),
                                 )
                         }
                     ></iframe>
@@ -574,8 +693,9 @@ pub fn object(item: PanelItem) -> AnyView {
                     type="button"
                     aria-label=move || tr("Edit with chat")
                     title=move || tr("Edit with chat")
-                    hidden=move || discuss.get() || !can_write.get()
+                    hidden=move || discuss.get() || !can_write.get() || viewing.get().is_some()
                     on:click=move |_| {
+                        viewing.set(None);
                         tab.set("chat");
                         discuss.set(true)
                     }
@@ -681,6 +801,7 @@ pub fn object(item: PanelItem) -> AnyView {
                                             on:click=move |_| {
                                                 tab.set("chat");
                                                 confirm.set(None);
+                                                viewing.set(None);
                                                 discuss.set(false);
                                             }
                                         >
@@ -768,9 +889,8 @@ pub fn object(item: PanelItem) -> AnyView {
                                                     .map(|entry| {
                                                         history_entry(
                                                             entry,
-                                                            confirm,
-                                                            restore,
-                                                            can_write,
+                                                            selected_id,
+                                                            select_version,
                                                         )
                                                     })
                                                     .collect_view()}

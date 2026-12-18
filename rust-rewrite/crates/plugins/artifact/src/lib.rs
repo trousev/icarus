@@ -763,6 +763,14 @@ impl Plugin for Artifact {
                 .route("/artifacts/{id}/page", get(page))
                 .route("/artifacts/{id}/history", get(history))
                 .route("/artifacts/{id}/history/restore", post(restore))
+                .route(
+                    "/artifacts/{id}/history/{version_id}/page",
+                    get(version_page),
+                )
+                .route(
+                    "/artifacts/{id}/history/{version_id}/files/{*path}",
+                    get(version_file),
+                )
                 .route("/artifacts/{id}/files/{*path}", get(file))
                 .route("/artifacts/{id}/access", get(access))
                 .route("/artifacts/{id}/access/grants", post(grant_access))
@@ -1124,8 +1132,36 @@ async fn page(
 ) -> std::result::Result<Response, RouteError> {
     let call = env.call_optional("artifact", &headers).await?;
     let (row, _) = route_artifact(&call, id, ObjectRole::Viewer).await?;
-    let body = page_body(id, &row);
-    Ok((
+    let base = format!("/api/plugins/artifact/data/artifacts/{id}/files/");
+    Ok(page_response(page_body(&row.title, &row.html, &base, true)))
+}
+
+/// An older snapshot as a read-only page for the history preview. It never includes inline
+/// editing, and relative files resolve against that version's own bundle.
+async fn version_page(
+    State(env): State<RouteHost>,
+    headers: HeaderMap,
+    AxumPath((id, version_id)): AxumPath<(Uuid, Uuid)>,
+) -> std::result::Result<Response, RouteError> {
+    let call = env.call_optional("artifact", &headers).await?;
+    let (row, _) = route_artifact(&call, id, ObjectRole::Viewer).await?;
+    let version = artifact_version::Entity::find_by_id(version_id)
+        .filter(artifact_version::Column::ArtifactId.eq(row.id))
+        .one(call.db.conn())
+        .await
+        .map_err(RouteError::from)?
+        .ok_or_else(|| RouteError::new(StatusCode::NOT_FOUND, "version not found"))?;
+    let base = format!("/api/plugins/artifact/data/artifacts/{id}/history/{version_id}/files/");
+    Ok(page_response(page_body(
+        &version.artifact_title,
+        &version.html,
+        &base,
+        false,
+    )))
+}
+
+fn page_response(body: String) -> Response {
+    (
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (header::CONTENT_SECURITY_POLICY, "sandbox allow-scripts"),
@@ -1133,15 +1169,14 @@ async fn page(
         ],
         body,
     )
-        .into_response())
+        .into_response()
 }
 
 /// A complete document is served as it is, with a base for its files; a fragment is wrapped in
-/// the artifact page that styles the document classes. Both get the inline editing script, which
-/// the client strips back out before saving.
-fn page_body(item: Uuid, row: &artifact::Model) -> String {
-    let base = format!("/api/plugins/artifact/data/artifacts/{item}/files/");
-    let html = row.html.trim_start();
+/// the artifact page that styles the document classes. The current page gets the inline editing
+/// script, which the client strips back out before saving; an older version is preview-only.
+fn page_body(title: &str, document: &str, base: &str, editable: bool) -> String {
+    let html = document.trim_start();
     let lower = html.to_ascii_lowercase();
     if lower.starts_with("<!doctype") || lower.starts_with("<html") {
         let base_tag = format!("<base data-icarus-injected=\"base\" href=\"{base}\">");
@@ -1153,14 +1188,21 @@ fn page_body(item: Uuid, row: &artifact::Model) -> String {
         } else {
             format!("{base_tag}{html}")
         };
+        if !editable {
+            return with_base;
+        }
         return format!(
             "{with_base}\n<script data-icarus-injected=\"inline\">{INLINE_SCRIPT}</script>"
         );
     }
+    let tail = if editable {
+        format!("{PAGE_BEFORE_SCRIPT}{INLINE_SCRIPT}{PAGE_END}")
+    } else {
+        "</div>\n</body>\n</html>".to_owned()
+    };
     format!(
-        "{PAGE_START}{base}{PAGE_BEFORE_TITLE}{}{PAGE_BEFORE_STYLE}{PAGE_STYLE}{PAGE_BEFORE_HTML}{}{PAGE_BEFORE_SCRIPT}{INLINE_SCRIPT}{PAGE_END}",
-        escape_html(&row.title),
-        html,
+        "{PAGE_START}{base}{PAGE_BEFORE_TITLE}{}{PAGE_BEFORE_STYLE}{PAGE_STYLE}{PAGE_BEFORE_HTML}{html}{tail}",
+        escape_html(title),
     )
 }
 
@@ -1171,12 +1213,31 @@ async fn file(
 ) -> std::result::Result<Response, RouteError> {
     let call = env.call_optional("artifact", &headers).await?;
     let (row, _) = route_artifact(&call, id, ObjectRole::Viewer).await?;
-    let content = row
-        .files
-        .get(path.as_str())
+    file_response(&row.files, &path)
+}
+
+async fn version_file(
+    State(env): State<RouteHost>,
+    headers: HeaderMap,
+    AxumPath((id, version_id, path)): AxumPath<(Uuid, Uuid, String)>,
+) -> std::result::Result<Response, RouteError> {
+    let call = env.call_optional("artifact", &headers).await?;
+    let (row, _) = route_artifact(&call, id, ObjectRole::Viewer).await?;
+    let version = artifact_version::Entity::find_by_id(version_id)
+        .filter(artifact_version::Column::ArtifactId.eq(row.id))
+        .one(call.db.conn())
+        .await
+        .map_err(RouteError::from)?
+        .ok_or_else(|| RouteError::new(StatusCode::NOT_FOUND, "version not found"))?;
+    file_response(&version.files, &path)
+}
+
+fn file_response(files: &Value, path: &str) -> std::result::Result<Response, RouteError> {
+    let content = files
+        .get(path)
         .and_then(Value::as_str)
         .ok_or_else(|| RouteError::new(StatusCode::NOT_FOUND, "file not found"))?;
-    let mime = mime_guess::from_path(&path)
+    let mime = mime_guess::from_path(path)
         .first_or_octet_stream()
         .to_string();
     Ok((
