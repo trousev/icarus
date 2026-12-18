@@ -4689,3 +4689,55 @@ body.mcp-auth-open { overflow: hidden; }
     font-weight: 600;
     letter-spacing: 0.03em;
 }
+/* ---------- skills ---------- */
+.skill-tag--user,
+.skill-tag--group {
+  color: color-mix(in srgb, var(--ink) 58%, var(--muted));
+  background: color-mix(in srgb, var(--ink) 5%, var(--bg));
+  border-color: var(--border);
+}
+.skill-tag--system {
+  color: color-mix(in srgb, var(--accent) 72%, var(--ink));
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg));
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--border));
+}
+.skill-tag--off {
+  color: var(--muted);
+  background: transparent;
+  border-style: dashed;
+}
+.skill-tag--off::before { opacity: .45; }
+.ext-row.is-disabled .skill-tag--off { color: var(--muted); }
+.skills-editor .persona-textarea {
+  min-height: 72px;
+  font-family: var(--font-body);
+  font-size: 14px;
+}
+.skills-editor .skill-textarea--trigger { min-height: 72px; }
+.skills-editor .skill-textarea--text { min-height: 196px; }
+.skills-inline-editor .skills-editor {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.skill-delete-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--ink) 22%, var(--border));
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+.skill-delete-confirm[hidden] { display: none; }
+.skill-delete-confirm-text {
+  flex: 1 1 220px;
+  font-family: var(--font-body);
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ink);
+}

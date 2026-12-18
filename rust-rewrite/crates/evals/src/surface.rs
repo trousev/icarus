@@ -363,7 +363,51 @@ impl Surface {
         if !rendered.trim().is_empty() {
             blocks.push(rendered);
         }
+        if self
+            .plugin
+            .manifest()
+            .has(icarus_plugin_api::Capability::Session)
+        {
+            let catalog = self.skill_catalog(&call, world).await?;
+            if !catalog.is_empty() {
+                blocks.push(catalog);
+            }
+        }
         Ok((blocks.join("\n\n"), settings))
+    }
+
+    /// Write the plugin's session files into the harness `agent` directory and render the
+    /// skill catalog the way pi does: name, description and the file path the model can read.
+    async fn skill_catalog(&self, call: &Call, world: &World) -> anyhow::Result<String> {
+        let files = self.plugin.session_files(call).await?;
+        let agent = world.workspace().join(".pi").join("agent");
+        let mut entries = Vec::new();
+        for file in files {
+            let path = agent.join(&file.path);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&path, &file.content)?;
+            if !file.path.starts_with("skills/") {
+                continue;
+            }
+            let Some((name, description)) = skill_frontmatter(&file.content) else {
+                continue;
+            };
+            entries.push(format!(
+                "  <skill>\n    <name>{}</name>\n    <description>{}</description>\n    <location>/workspace/.pi/agent/{}</location>\n  </skill>",
+                escape_xml(&name),
+                escape_xml(&description),
+                file.path
+            ));
+        }
+        if entries.is_empty() {
+            return Ok(String::new());
+        }
+        Ok(format!(
+            "<available_skills>\n{}\n</available_skills>",
+            entries.join("\n")
+        ))
     }
 
     /// The tools as an OpenAI-compatible `tools` array.
@@ -573,4 +617,36 @@ fn parameters(schema: Value) -> Value {
     } else {
         json!({ "type": "object", "properties": {} })
     }
+}
+
+fn skill_frontmatter(content: &str) -> Option<(String, String)> {
+    let normalized = content.replace("\r\n", "\n");
+    let rest = normalized.strip_prefix("---\n")?;
+    let end = rest.find("\n---")?;
+    let front = &rest[..end];
+    let mut name = None;
+    let mut description = None;
+    for line in front.lines() {
+        if let Some(value) = line.strip_prefix("name:") {
+            name = Some(yaml_scalar(value));
+        } else if let Some(value) = line.strip_prefix("description:") {
+            description = Some(yaml_scalar(value));
+        }
+    }
+    Some((name?, description?))
+}
+
+fn yaml_scalar(raw: &str) -> String {
+    let value = raw.trim();
+    if value.starts_with('"') {
+        serde_json::from_str::<String>(value).unwrap_or_else(|_| value.trim_matches('"').to_owned())
+    } else {
+        value.to_owned()
+    }
+}
+
+fn escape_xml(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }

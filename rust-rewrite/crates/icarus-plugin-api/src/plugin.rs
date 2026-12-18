@@ -178,8 +178,17 @@ impl Extension {
 /// extension. The path is relative to the agent directory.
 #[derive(Clone, Debug)]
 pub struct SessionFile {
-    pub path: &'static str,
+    pub path: String,
     pub content: String,
+}
+
+impl SessionFile {
+    pub fn new(path: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            content: content.into(),
+        }
+    }
 }
 
 /// The host as a plugin sees it at start: who else is installed, what is enabled, and the typed

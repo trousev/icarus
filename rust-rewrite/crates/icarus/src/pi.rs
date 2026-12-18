@@ -623,7 +623,6 @@ impl Pi {
         args.extend(
             [
                 "--no-extensions",
-                "--no-skills",
                 "--no-prompt-templates",
                 "--no-context-files",
             ]
@@ -636,6 +635,18 @@ impl Pi {
             .unwrap_or(false);
         if !session_mcp {
             args.push("--no-mcp".to_owned());
+        }
+        // Skills are off unless the skills plugin wrote SKILL.md files into the agent directory.
+        let session_skills = session
+            .map(|session| {
+                session
+                    .files
+                    .iter()
+                    .any(|file| file.path.starts_with("skills/"))
+            })
+            .unwrap_or(false);
+        if !session_skills {
+            args.push("--no-skills".to_owned());
         }
         // The stock extensions first, then the plugins' own: dependency order is the host's,
         // not the filesystem's.
