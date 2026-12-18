@@ -100,7 +100,11 @@ pub async fn run(
     settings: &Settings,
     max_steps: usize,
 ) -> CaseRun {
-    let tools = surface.openai_tools();
+    let tools = if case.tools {
+        surface.openai_tools()
+    } else {
+        Vec::new()
+    };
     let mut steps = Vec::new();
     let mut messages = vec![json!({"role": "system", "content": system})];
     let mut error = None;

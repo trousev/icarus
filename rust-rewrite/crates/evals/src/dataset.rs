@@ -39,6 +39,10 @@ pub struct Case {
     /// Plugin setting overrides for this case; the declared defaults fill the rest.
     #[serde(default)]
     pub settings: BTreeMap<String, Value>,
+    /// Whether the main conversation gets the plugin's tools. `false` isolates a post-turn
+    /// behaviour (an event handler such as background extraction) from the assistant's own tools.
+    #[serde(default = "default_true")]
+    pub tools: bool,
     /// The world the conversation happens in; without one the plugin gets an empty engine.
     #[serde(default)]
     pub world: Option<WorldSpec>,
@@ -158,4 +162,8 @@ impl Dataset {
 
 fn default_max_steps() -> usize {
     6
+}
+
+fn default_true() -> bool {
+    true
 }
