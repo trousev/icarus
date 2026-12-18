@@ -270,14 +270,7 @@ pub fn ShareDialog(item_id: String, open: RwSignal<bool>) -> impl IntoView {
     let link = move || {
         let id = item_id.get_value();
         let origin = js::window().location().origin().unwrap_or_default();
-        let public = access
-            .get()
-            .is_some_and(|view| view.scope == GeneralScope::Public);
-        if public {
-            format!("{origin}{DATA}/artifacts/{id}/page")
-        } else {
-            format!("{origin}/objects/{id}")
-        }
+        format!("{origin}/objects/{id}")
     };
 
     let copy_link = move |_| {
@@ -707,9 +700,6 @@ pub fn ShareDialog(item_id: String, open: RwSignal<bool>) -> impl IntoView {
                                                     </option>
                                                     <option value="members">
                                                         {move || tr("All members")}
-                                                    </option>
-                                                    <option value="public">
-                                                        {move || tr("Anyone with the link")}
                                                     </option>
                                                 </select>
                                                 <ChevronDownIcon />

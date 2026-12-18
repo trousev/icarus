@@ -1006,7 +1006,7 @@ pub(crate) async fn current_user(
 }
 
 /// Who a chat request acts as: a signed-in person with panel access, or an anonymous visitor
-/// on a public link. Guests are still refused before reaching an object.
+/// on an optional-auth route. Guests are still refused before reaching an object.
 enum Caller {
     Anonymous,
     User(Uuid),
