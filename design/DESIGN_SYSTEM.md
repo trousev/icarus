@@ -4,15 +4,17 @@ This is the distilled design system extracted from the Icarus design prototype
 (`~/src/icarus/design/index.html`, snapshot of 2026-12-18) and checked against the actual panel
 implementation (`rust-rewrite/crates/panel/styles.css`, `index.html` and the panel/plugin crates),
 which is the code ground truth where they differ (for example the display font is Fraunces in the
-panel, and the panel is light-only). The external prototype is the designer's reference and is not
+panel). The external prototype is the designer's reference and is not
 required or referenced by the development workflow: this file, [`VISUALS.md`](VISUALS.md) and the
 existing panel implementation are the working sources of truth. Do not copy the prototype HTML;
 reuse the tokens, patterns and components already present in `rust-rewrite/crates/panel/`.
 
 ## 1. Visual identity
 
-- Calm, warm, paper-like light theme. The panel implementation is light-only (`color-scheme:
-  light`); there is no theme switcher or dark token set in the panel today.
+- Calm, warm, paper-like light theme and a warm dark theme. The theme is applied with
+  `data-theme="light" | "dark"` on the root element; the profile menu has a menuitemcheckbox switch
+  for the dark theme. The first visit follows `prefers-color-scheme`, and a choice is saved in
+  `localStorage["icarus-theme"]`.
 - Large rounding (`24px` base), flat surfaces, no nested cards, no decorative dividers, no
   explanatory microcopy.
 - One content column: the chat column is `780px`; every screen (settings, memory, admin, plugin
@@ -41,9 +43,24 @@ Light (`:root`):
 | `--sidebar-w` | `288px` | desktop sidebar |
 | `--ease` | `cubic-bezier(.2, .7, .3, 1)` | transitions |
 
-The external design prototype also contains a dark palette (`#16130f` background, light ink,
-mixed surfaces), but it is not implemented in `rust-rewrite/crates/panel/`: do not assume a dark
-theme or write theme-dependent colors for it. Use the light tokens above only.
+Dark (`[data-theme="dark"]`):
+
+| Token | Value |
+|---|---|
+| `--bg` | `#16130f` |
+| `--surface` | `color-mix(in srgb, #fbf8f3 7%, #16130f)` |
+| `--ink` | `#fbf8f3` |
+| `--muted` | `color-mix(in srgb, #fbf8f3 62%, #16130f)` |
+| `--border` | `color-mix(in srgb, #fbf8f3 16%, #16130f)` |
+| `--accent` | `#ff8a00` |
+| `--accent-ink` | `#16130f` |
+| `--surface-strong` | `color-mix(in srgb, #fbf8f3 13%, #16130f)` |
+| `--hover` | `color-mix(in srgb, #fbf8f3 8%, #16130f)` |
+| `--shadow-soft` | `0 1px 2px color-mix(in srgb, #16130f 40%, transparent), 0 22px 50px color-mix(in srgb, #16130f 55%, transparent)` |
+
+Both themes also define semantic tokens (`--danger`, `--ok`, `--warn`, `--info`), context chart
+colors (`--chart-*`), `--scrim` and `--shadow-modal`, so every screen stays legible without
+hardcoded light-only colors. Use the tokens above instead of raw colors.
 
 Other base rules: `::selection` uses 30% accent over background; `:focus-visible` is a 2 px ink
 outline with 2 px offset and 4 px radius; scrollbars are thin 6 px pills in 32% ink (50% on hover),
@@ -220,4 +237,4 @@ Rules:
 - [ ] At 375 px: no horizontal page scroll, header clears the floating menu button, touch targets
       usable, tables scroll internally.
 - [ ] `prefers-reduced-motion` and hover-less touch devices are handled.
-- [ ] Light-only tokens only; no hardcoded dark-theme or theme-switcher assumptions.
+- [ ] Works in both light and dark themes using tokens; no hardcoded light-only colors.
