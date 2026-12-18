@@ -132,6 +132,7 @@ fn version_label(kind: &str) -> String {
         "add" => tr("Fact added"),
         "update" => tr("Fact updated"),
         "remove" => tr("Fact removed"),
+        "consolidate" => tr("Facts consolidated"),
         "restore" => tr("Version restored"),
         _ => kind.to_owned(),
     }

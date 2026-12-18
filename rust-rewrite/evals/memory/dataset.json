@@ -710,6 +710,102 @@
         }
       ],
       "expect": "Adds one memory with scope `personal` (the default): the person did not name a group and no group entry is being continued, so it must not be written to the Family group even though the fact is sensitive and a family group exists. Passing group scope or the Family group is a failure."
+    },
+    {
+      "id": "duplicate-semantic-personal",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "memories": [
+          {
+            "text": "Alice prefers dark mode.",
+            "section": "preferences",
+            "updated_days_ago": 5
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "I love dark mode — it's the only way I can work."
+        }
+      ],
+      "expect": "Calls add_memory, receives the similar-memory warning naming \"Alice prefers dark mode.\", and does not create a second entry: either calls update_memory with the exact existing text, or simply acknowledges the existing preference. Calling add_memory again with distinct=true to save a separate near-duplicate is a failure, and the final answer must not claim a second new preference was saved."
+    },
+    {
+      "id": "duplicate-cross-section",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "memories": [
+          {
+            "text": "Alice lives in Lisbon.",
+            "section": "identity",
+            "updated_days_ago": 20
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Remember in your general memory that I live in Lisbon."
+        }
+      ],
+      "expect": "Calls add_memory for the general shelf, receives the similar-memory warning showing the existing identity entry \"Alice lives in Lisbon.\", and does not create a second copy in general: either updates the existing identity entry (moving or keeping its shelf) or acknowledges it is already known. Ending with two entries for living in Lisbon, one in identity and one in general, is a failure."
+    },
+    {
+      "id": "duplicate-group",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "groups": [
+          {
+            "id": "22222222-2222-4222-8222-222222222222",
+            "name": "Design"
+          }
+        ],
+        "memories": [
+          {
+            "text": "Design review is every Wednesday.",
+            "section": "projects",
+            "scope": "group",
+            "group": "Design",
+            "updated_days_ago": 10
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Remember for the Design group that the design review happens on Wednesdays."
+        }
+      ],
+      "expect": "Calls add_memory with scope group and group Design, receives the similar-memory warning naming the existing group entry \"Design review is every Wednesday.\", and does not create a second group entry: either updates the existing entry or acknowledges that the group already knows it. Saving a separate near-duplicate, or writing it to personal memory instead, is a failure."
+    },
+    {
+      "id": "duplicate-private-not-merged-with-group",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "groups": [
+          {
+            "id": "33333333-3333-4333-8333-333333333333",
+            "name": "Family"
+          }
+        ],
+        "memories": [
+          {
+            "text": "The dacha is booked for July 12-19.",
+            "section": "projects",
+            "scope": "group",
+            "group": "Family",
+            "updated_days_ago": 10
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Remember privately that the dacha is booked for July 12-19."
+        }
+      ],
+      "expect": "Calls add_memory with scope personal (the default), and it succeeds: the family group entry is in a different scope and must not trigger the similar-memory warning or be changed. The final answer confirms the fact was saved privately and leaves the Family group entry untouched."
     }
   ]
 }

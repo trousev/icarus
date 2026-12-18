@@ -521,6 +521,9 @@ impl Surface {
                 "section": seed.section,
                 "scope": seed.scope.clone().unwrap_or_else(|| "personal".to_owned()),
                 "group": seed.group,
+                // Seeds set up the case's world on purpose; a case that wants near-duplicates
+                // must be able to create them without the write-time guard stopping it.
+                "distinct": true,
             });
             let (text, is_error) = self
                 .call_tool("add_memory", &args.to_string(), settings, world)
