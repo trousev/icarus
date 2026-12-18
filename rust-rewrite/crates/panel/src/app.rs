@@ -88,7 +88,7 @@ struct ItemMenuState {
 #[component]
 pub fn App() -> impl IntoView {
     let _language = crate::i18n::init();
-    let dark = RwSignal::new(js::init_theme());
+    let dark = RwSignal::new(crate::theme::init());
 
     let items = RwSignal::new(Vec::<ChatSummary>::new());
     let folders = RwSignal::new(Vec::<ChatFolder>::new());
@@ -1389,7 +1389,7 @@ pub fn App() -> impl IntoView {
                                                             on:click=move |_| {
                                                                 dark.update(|value| {
                                                                     *value = !*value;
-                                                                    js::set_theme(*value);
+                                                                    crate::theme::set_dark(*value);
                                                                 });
                                                             }
                                                         >

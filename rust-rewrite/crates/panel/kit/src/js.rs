@@ -49,40 +49,6 @@ pub fn set_title(title: &str) {
     document().set_title(title);
 }
 
-const THEME_KEY: &str = "icarus-theme";
-
-/// Applies the theme to the root element and remembers an explicit choice.
-pub fn set_theme(dark: bool) {
-    let theme = if dark { "dark" } else { "light" };
-    if let Some(root) = document().document_element() {
-        let _ = root.set_attribute("data-theme", theme);
-    }
-    if let Ok(Some(storage)) = window().local_storage() {
-        let _ = storage.set_item(THEME_KEY, theme);
-    }
-}
-
-/// Restores the saved theme, or follows the system preference on the first visit.
-pub fn init_theme() -> bool {
-    let saved = window()
-        .local_storage()
-        .ok()
-        .flatten()
-        .and_then(|storage| storage.get_item(THEME_KEY).ok().flatten());
-    let dark = match saved.as_deref() {
-        Some("dark") => true,
-        Some("light") => false,
-        _ => window()
-            .match_media("(prefers-color-scheme: dark)")
-            .ok()
-            .flatten()
-            .map(|query| query.matches())
-            .unwrap_or(false),
-    };
-    set_theme(dark);
-    dark
-}
-
 /// `true` while the viewport is the narrow, drawer layout.
 pub fn is_mobile() -> bool {
     window()

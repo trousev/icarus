@@ -18,4 +18,4 @@ linkify = "0.10"
 
 [dependencies.web-sys]
 version = "0.3"
-features = ["Blob", "CssStyleDeclaration", "DataTransfer", "Document", "DragEvent", "Element", "Event", "EventTarget", "File", "FileList", "FormData", "Headers", "History", "HtmlElement", "KeyboardEvent", "MediaQueryList", "MediaQueryListEvent", "MouseEvent", "Navigator", "Node", "ReadableStream", "ReadableStreamDefaultReader", "Request", "RequestInit", "RequestMode", "Response", "Storage", "TextDecoder", "Url", "Window"]
+features = ["Blob", "CssStyleDeclaration", "DataTransfer", "Document", "DragEvent", "Element", "Event", "EventTarget", "File", "FileList", "FormData", "Headers", "History", "HtmlElement", "KeyboardEvent", "MediaQueryList", "MediaQueryListEvent", "MouseEvent", "Navigator", "Node", "ReadableStream", "ReadableStreamDefaultReader", "Request", "RequestInit", "RequestMode", "Response", "TextDecoder", "Url", "Window"]

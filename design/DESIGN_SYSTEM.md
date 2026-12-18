@@ -13,8 +13,8 @@ reuse the tokens, patterns and components already present in `rust-rewrite/crate
 
 - Calm, warm, paper-like light theme and a warm dark theme. The theme is applied with
   `data-theme="light" | "dark"` on the root element; the profile menu has a menuitemcheckbox switch
-  for the dark theme. The first visit follows `prefers-color-scheme`, and a choice is saved in
-  `localStorage["icarus-theme"]`.
+  for the dark theme. The first visit follows `prefers-color-scheme` without storing it; an explicit switch
+  choice is saved in `localStorage["icarus-theme"]`.
 - Large rounding (`24px` base), flat surfaces, no nested cards, no decorative dividers, no
   explanatory microcopy.
 - One content column: the chat column is `780px`; every screen (settings, memory, admin, plugin
