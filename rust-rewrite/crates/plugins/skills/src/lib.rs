@@ -11,14 +11,12 @@ pub mod routes;
 pub mod skills;
 
 use axum::Router;
-use chrono::Utc;
 use icarus_plugin_api::{
     ABI, Access, Call, Capability, JsonSchema, Manifest, Migration, PageDef, Plugin, Result,
     RouteHost, SessionFile, Tool, ToolOut, schema_of,
 };
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde::Deserialize;
-use uuid::Uuid;
 
 use crate::entity::skill::{self, Entity};
 
@@ -27,7 +25,7 @@ pub struct Skills;
 static MANIFEST: Manifest = Manifest {
     id: "skills",
     name: "Skills",
-    version: "0.1.0",
+    version: "0.2.0",
     description: "Agent skills: reusable SKILL.md instructions for one person, a group or everyone.",
     abi: ABI,
     requires: &[],
@@ -55,6 +53,29 @@ const CREATE_SKILL: &str = "create table skill (
 
 const INDEX_SKILL_NAME: &str = "create unique index skill_name on skill (lower(name))";
 const INDEX_SKILL_TARGET: &str = "create index skill_target on skill (target_kind, target_id)";
+
+const SKILL_HISTORY: &str = "create table skill_version (
+    id uuid primary key,
+    skill_id uuid not null references skill(id) on delete cascade,
+    version integer not null,
+    kind text not null,
+    name text not null,
+    description text not null default '',
+    body text not null default '',
+    target_kind text not null,
+    target_id uuid,
+    enabled boolean not null,
+    author_id uuid references app_user(id) on delete set null,
+    created_at timestamptz not null default now(),
+    unique (skill_id, version)
+);
+create index skill_version_skill on skill_version (skill_id, version desc);
+insert into skill_version
+    (id, skill_id, version, kind, name, description, body, target_kind, target_id, enabled,
+     author_id, created_at)
+select gen_random_uuid(), id, 1, 'create', name, description, body, target_kind, target_id,
+       enabled, owner_id, updated_at
+from skill";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct WriteArgs {
@@ -92,12 +113,19 @@ async fn write_skill(args: WriteArgs, call: Call) -> Result<ToolOut> {
         .await?;
     let row = match existing {
         Some(row) if args.overwrite && row.owner_id == user => {
-            let mut active: skill::ActiveModel = row.into();
-            active.description = Set(description);
-            active.body = Set(body);
-            active.enabled = Set(true);
-            active.updated_at = Set(Utc::now());
-            active.update(call.db.conn()).await?
+            skills::update(
+                &call,
+                &row,
+                skills::Normalized {
+                    name: name.clone(),
+                    description,
+                    body,
+                    target_kind: row.target_kind.clone(),
+                    target_id: row.target_id,
+                    enabled: true,
+                },
+            )
+            .await?
         }
         Some(row) if row.owner_id != user => {
             return Ok(ToolOut::error(format!(
@@ -110,20 +138,17 @@ async fn write_skill(args: WriteArgs, call: Call) -> Result<ToolOut> {
             )));
         }
         None => {
-            let now = Utc::now();
-            skill::ActiveModel {
-                id: Set(Uuid::new_v4()),
-                owner_id: Set(user),
-                name: Set(name.clone()),
-                description: Set(description),
-                body: Set(body),
-                target_kind: Set(skills::USER.to_owned()),
-                target_id: Set(Some(user)),
-                enabled: Set(true),
-                created_at: Set(now),
-                updated_at: Set(now),
-            }
-            .insert(call.db.conn())
+            skills::insert(
+                &call,
+                skills::Normalized {
+                    name: name.clone(),
+                    description,
+                    body,
+                    target_kind: skills::USER.to_owned(),
+                    target_id: Some(user),
+                    enabled: true,
+                },
+            )
             .await?
         }
     };
@@ -144,6 +169,7 @@ impl Plugin for Skills {
             Migration::new("0001_create_skill", CREATE_SKILL),
             Migration::new("0002_skill_name_index", INDEX_SKILL_NAME),
             Migration::new("0003_skill_target_index", INDEX_SKILL_TARGET),
+            Migration::new("0004_skill_history", SKILL_HISTORY),
         ]
     }
 
