@@ -83,20 +83,25 @@ async fn internal(state: AppState, uri: &str, payload: Value) -> (StatusCode, Va
 struct MockModel {
     url: String,
     requests: Arc<Mutex<Vec<Value>>>,
+    answer: Arc<Mutex<String>>,
 }
 
 async fn mock_model(answer: &'static str) -> MockModel {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = requests.clone();
+    let reply = Arc::new(Mutex::new(answer.to_owned()));
+    let response = reply.clone();
     let app = Router::new()
         .route(
             "/v1/chat/completions",
             post(move |Json(request): Json<Value>| {
                 let seen = seen.clone();
+                let response = response.clone();
                 async move {
                     seen.lock().unwrap().push(request);
+                    let content = response.lock().unwrap().clone();
                     Json(json!({
-                        "choices": [{"message": {"role": "assistant", "content": answer}}]
+                        "choices": [{"message": {"role": "assistant", "content": content}}]
                     }))
                 }
             }),
@@ -128,12 +133,17 @@ async fn mock_model(answer: &'static str) -> MockModel {
     MockModel {
         url: format!("http://127.0.0.1:{port}/v1"),
         requests,
+        answer: reply,
     }
 }
 
 impl MockModel {
     fn requests(&self) -> Vec<Value> {
         self.requests.lock().unwrap().clone()
+    }
+
+    fn set_answer(&self, answer: impl Into<String>) {
+        *self.answer.lock().unwrap() = answer.into();
     }
 }
 
@@ -415,6 +425,8 @@ async fn migrations_deploy_every_compiled_plugin(pool: sqlx::PgPool) {
             "memory__0003_create_memory_entry".to_owned(),
             "memory__0004_create_memory_version".to_owned(),
             "memory__0005_add_embedding_model".to_owned(),
+            "memory__0006_normalized_unique".to_owned(),
+            "memory__0007_consolidation_state".to_owned(),
         ]
     );
 
@@ -1423,6 +1435,473 @@ async fn memory_stores_searches_updates_and_removes(pool: sqlx::PgPool) {
         .await
         .unwrap();
     assert!(found.text.contains("No matching memory"), "{found:?}");
+}
+
+#[sqlx::test(migrations = false)]
+async fn memory_blocks_near_duplicates_and_normalizes_exact_ones(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("unused").await;
+    mock_provider(&fixture, &mock).await;
+    fixture.enable("memory").await;
+    let admin = caller(&fixture, "local").await;
+    let team = repo::create_group(&fixture.db, "Team").await.unwrap();
+    repo::add_group_member(&fixture.db, team.id, admin.id)
+        .await
+        .unwrap();
+
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "add_memory",
+            json!({"text": "Alice prefers dark mode.", "section": "preferences"}),
+            Some(admin.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!out.is_error, "{out:?}");
+
+    // Case and surrounding whitespace do not make a second fact.
+    let normalized = fixture
+        .state
+        .plugins
+        .call_tool(
+            "add_memory",
+            json!({"text": "  alice PREFERS dark mode.  ", "section": "preferences"}),
+            Some(admin.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!normalized.is_error, "{normalized:?}");
+    assert!(
+        normalized.text.contains("Already remembered"),
+        "{normalized:?}"
+    );
+    let count = fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select id from plugin_memory.memory_entry".to_owned(),
+        ))
+        .await
+        .unwrap()
+        .len();
+    assert_eq!(count, 1, "a normalized duplicate became a second row");
+
+    // A paraphrase with the same words is close enough in vector space to stop and ask the model.
+    let near = fixture
+        .state
+        .plugins
+        .call_tool(
+            "add_memory",
+            json!({"text": "dark mode Alice prefers", "section": "preferences"}),
+            Some(admin.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(near.is_error, "{near:?}");
+    assert!(near.text.contains("similar memory"), "{near:?}");
+    assert!(near.text.contains("update_memory"), "{near:?}");
+    assert!(near.text.contains("distinct"), "{near:?}");
+    let count = fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select id from plugin_memory.memory_entry".to_owned(),
+        ))
+        .await
+        .unwrap()
+        .len();
+    assert_eq!(count, 1, "the near-duplicate guard still inserted a row");
+
+    // The explicit override lets a genuinely different fact through.
+    let distinct = fixture
+        .state
+        .plugins
+        .call_tool(
+            "add_memory",
+            json!({
+                "text": "dark mode Alice prefers",
+                "section": "preferences",
+                "distinct": true,
+            }),
+            Some(admin.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!distinct.is_error, "{distinct:?}");
+    assert!(distinct.text.contains("Saved"), "{distinct:?}");
+    let count = fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select id from plugin_memory.memory_entry".to_owned(),
+        ))
+        .await
+        .unwrap()
+        .len();
+    assert_eq!(count, 2);
+
+    // The same text in a group is a different target and is not blocked by personal memory.
+    let group = fixture
+        .state
+        .plugins
+        .call_tool(
+            "add_memory",
+            json!({
+                "text": "Alice prefers dark mode.",
+                "section": "preferences",
+                "scope": "group",
+                "group": "Team",
+            }),
+            Some(admin),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!group.is_error, "{group:?}");
+}
+
+#[sqlx::test(migrations = false)]
+async fn memory_consolidation_merges_duplicates_and_restores(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("unused").await;
+    mock_provider(&fixture, &mock).await;
+    fixture.enable("memory").await;
+    fixture.state.plugins.spawn_jobs();
+    let admin = caller(&fixture, "local").await;
+
+    for text in ["Alice prefers dark mode.", "dark mode Alice prefers"] {
+        let out = fixture
+            .state
+            .plugins
+            .call_tool(
+                "add_memory",
+                json!({"text": text, "section": "preferences", "distinct": true}),
+                Some(admin.clone()),
+                Access::User,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{out:?}");
+    }
+    let rows = fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select id, text from plugin_memory.memory_entry order by text".to_owned(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    let id_of = |needle: &str| -> String {
+        rows.iter()
+            .find(|row| row.try_get::<String>("", "text").unwrap() == needle)
+            .unwrap()
+            .try_get::<Uuid>("", "id")
+            .unwrap()
+            .to_string()
+    };
+    let keep = id_of("Alice prefers dark mode.");
+    let drop = id_of("dark mode Alice prefers");
+    mock.set_answer(
+        json!({
+            "changes": [
+                {"id": keep, "action": "update", "text": "Alice prefers dark mode.", "section": "preferences"},
+                {"id": drop, "action": "remove"},
+            ]
+        })
+        .to_string(),
+    );
+
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/maintenance/memory/consolidate",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let done = eventually(|| {
+        let state = fixture.state.clone();
+        async move {
+            let views = state.plugins.job_views().await.unwrap_or_default();
+            views
+                .into_iter()
+                .find(|view| view.plugin == "memory" && view.id == "consolidate")
+                .and_then(|view| view.runs.first().map(|run| run.status.clone()))
+                .as_deref()
+                == Some("succeeded")
+        }
+    })
+    .await;
+    assert!(done, "the consolidation job did not finish");
+
+    let views = fixture.state.plugins.job_views().await.unwrap();
+    let job = views
+        .iter()
+        .find(|view| view.plugin == "memory" && view.id == "consolidate")
+        .unwrap();
+    assert_eq!(job.schedule, "every");
+    assert_eq!(job.interval_seconds, Some(86_400));
+    assert!(
+        job.runs[0].log.contains("1 updated, 1 removed"),
+        "{:?}",
+        job.runs[0].log
+    );
+    let state = fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select last_summary from plugin_memory.memory_consolidation_state where id = 1"
+                .to_owned(),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        state[0]
+            .try_get::<String>("", "last_summary")
+            .unwrap()
+            .contains("1 updated, 1 removed")
+    );
+
+    let rows = fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select text from plugin_memory.memory_entry".to_owned(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].try_get::<String>("", "text").unwrap(),
+        "Alice prefers dark mode."
+    );
+
+    // The snapshot written before the merge restores both originals.
+    let history = body(
+        call(
+            fixture.state.clone(),
+            "GET",
+            "/api/plugins/memory/data/history?scope=personal&section=preferences",
+            None,
+        )
+        .await,
+    )
+    .await;
+    let saved = history["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|version| version["kind"] == "consolidate")
+        .expect("the consolidation snapshot is in history");
+    assert_eq!(saved["items"].as_array().unwrap().len(), 2, "{history}");
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/plugins/memory/data/history/restore",
+        Some(json!({"versionId": saved["id"]})),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let rows = fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select text from plugin_memory.memory_entry order by text".to_owned(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2, "restore did not bring the duplicates back");
+}
+
+#[sqlx::test(migrations = false)]
+async fn memory_consolidation_rejects_invalid_plans_atomically(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("unused").await;
+    mock_provider(&fixture, &mock).await;
+    fixture.enable("memory").await;
+    fixture.state.plugins.spawn_jobs();
+    let admin = caller(&fixture, "local").await;
+
+    for text in ["Alice prefers dark mode.", "dark mode Alice prefers"] {
+        fixture
+            .state
+            .plugins
+            .call_tool(
+                "add_memory",
+                json!({"text": text, "section": "preferences", "distinct": true}),
+                Some(admin.clone()),
+                Access::User,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let first_id = fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select id from plugin_memory.memory_entry limit 1".to_owned(),
+        ))
+        .await
+        .unwrap()[0]
+        .try_get::<Uuid>("", "id")
+        .unwrap();
+    mock.set_answer(
+        json!({
+            "changes": [
+                {"id": first_id, "action": "remove"},
+                {"id": "00000000-0000-4000-8000-000000000000", "action": "remove"},
+            ]
+        })
+        .to_string(),
+    );
+
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/maintenance/memory/consolidate",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let done = eventually(|| {
+        let state = fixture.state.clone();
+        async move {
+            let views = state.plugins.job_views().await.unwrap_or_default();
+            views
+                .into_iter()
+                .find(|view| view.plugin == "memory" && view.id == "consolidate")
+                .and_then(|view| view.runs.first().map(|run| run.status.clone()))
+                .as_deref()
+                == Some("succeeded")
+        }
+    })
+    .await;
+    assert!(done, "the consolidation job did not finish");
+    let views = fixture.state.plugins.job_views().await.unwrap();
+    let job = views
+        .iter()
+        .find(|view| view.plugin == "memory" && view.id == "consolidate")
+        .unwrap();
+    assert!(
+        job.runs[0].log.contains("Invalid plan, no changes applied"),
+        "{:?}",
+        job.runs[0].log
+    );
+    let rows = fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select id from plugin_memory.memory_entry".to_owned(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2, "an invalid plan changed memory");
+    let versions = fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select id from plugin_memory.memory_version where kind = 'consolidate'".to_owned(),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        versions.is_empty(),
+        "an invalid plan wrote a history snapshot"
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn memory_consolidation_does_not_merge_across_scopes(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("unused").await;
+    mock_provider(&fixture, &mock).await;
+    fixture.enable("memory").await;
+    fixture.state.plugins.spawn_jobs();
+    let admin = caller(&fixture, "local").await;
+    let team = repo::create_group(&fixture.db, "Team").await.unwrap();
+    repo::add_group_member(&fixture.db, team.id, admin.id)
+        .await
+        .unwrap();
+
+    for args in [
+        json!({"text": "The dacha is booked for July 12-19.", "section": "projects"}),
+        json!({
+            "text": "The dacha is booked for July 12-19.",
+            "section": "projects",
+            "scope": "group",
+            "group": "Team",
+            "distinct": true,
+        }),
+    ] {
+        let out = fixture
+            .state
+            .plugins
+            .call_tool("add_memory", args, Some(admin.clone()), Access::User, None)
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{out:?}");
+    }
+
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/maintenance/memory/consolidate",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let done = eventually(|| {
+        let state = fixture.state.clone();
+        async move {
+            let views = state.plugins.job_views().await.unwrap_or_default();
+            views
+                .into_iter()
+                .find(|view| view.plugin == "memory" && view.id == "consolidate")
+                .and_then(|view| view.runs.first().map(|run| run.status.clone()))
+                .as_deref()
+                == Some("succeeded")
+        }
+    })
+    .await;
+    assert!(done, "the consolidation job did not finish");
+    let views = fixture.state.plugins.job_views().await.unwrap();
+    let job = views
+        .iter()
+        .find(|view| view.plugin == "memory" && view.id == "consolidate")
+        .unwrap();
+    assert!(
+        job.runs[0].log.contains("No duplicate candidates"),
+        "{:?}",
+        job.runs[0].log
+    );
+    let rows = fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select id from plugin_memory.memory_entry".to_owned(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2, "consolidation merged across scopes");
 }
 
 #[sqlx::test(migrations = false)]

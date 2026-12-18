@@ -31,8 +31,10 @@ const AVATAR_LIMIT: usize = 2 * 1024 * 1024;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateProfile {
-    #[serde(default)]
     pub ui_language: Option<String>,
+    /// `Some("")` clears the linked Telegram username.
+    pub telegram: Option<String>,
+    pub bot_language: Option<String>,
     /// An IANA zone; an empty string clears it back to auto/UTC.
     #[serde(default)]
     pub timezone: Option<String>,
@@ -58,33 +60,59 @@ pub async fn update(
     Extension(session): Extension<Session>,
     Json(update): Json<UpdateProfile>,
 ) -> Result<Json<Profile>, ApiError> {
-    let mut user = access::member(&state, &headers).await?;
-    if let Some(language) = &update.ui_language {
-        if !is_locale(language) {
+    let user = access::member(&state, &headers).await?;
+    if let Some(language) = update.ui_language.as_deref()
+        && !is_locale(language)
+    {
+        return Err(ApiError::bad_request(
+            "the interface language must be ru or en",
+        ));
+    }
+    if let Some(language) = update.bot_language.as_deref()
+        && !is_locale(language)
+    {
+        return Err(ApiError::bad_request("the bot language must be ru or en"));
+    }
+    if let Some(telegram) = update.telegram.as_deref() {
+        let cleaned = telegram.trim().trim_start_matches('@');
+        if !cleaned.is_empty()
+            && !cleaned
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '_')
+        {
             return Err(ApiError::bad_request(
-                "the interface language must be ru or en",
+                "a Telegram username may contain only letters, digits and underscores",
             ));
         }
-        user = repo::set_user_ui_language(&state.db, user.id, language)
-            .await
-            .map_err(ApiError::db)?;
     }
-    if let Some(timezone) = &update.timezone {
-        let timezone = timezone.trim();
-        if timezone.is_empty() {
-            user = repo::set_user_timezone(&state.db, user.id, None)
-                .await
-                .map_err(ApiError::db)?;
-        } else if !is_valid_timezone(timezone) {
-            return Err(ApiError::bad_request(format!(
-                "`{timezone}` is not a known time zone"
-            )));
-        } else {
-            user = repo::set_user_timezone(&state.db, user.id, Some(timezone))
-                .await
-                .map_err(ApiError::db)?;
+    let timezone = match update.timezone.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else if !is_valid_timezone(trimmed) {
+                return Err(ApiError::bad_request(format!(
+                    "`{trimmed}` is not a known time zone"
+                )));
+            } else {
+                Some(Some(trimmed))
+            }
         }
-    }
+        None => None,
+    };
+    let user = repo::update_profile_fields(
+        &state.db,
+        user.id,
+        update.telegram.as_deref().map(Some),
+        update.bot_language.as_deref(),
+        update.ui_language.as_deref(),
+        timezone,
+    )
+    .await
+    .map_err(|error| match error {
+        sea_orm::DbErr::Custom(message) => ApiError::bad_request(message),
+        other => ApiError::db(other),
+    })?;
     Ok(Json(profile(
         &user,
         session.impersonating.as_ref(),

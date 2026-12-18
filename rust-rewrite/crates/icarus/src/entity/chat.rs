@@ -12,6 +12,8 @@ pub struct Model {
     pub pi_session_id: String,
     pub title: Option<String>,
     pub unread: bool,
+    /// The channel of the last turn (`web`, `telegram`, `api`).
+    pub last_channel: String,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
 }

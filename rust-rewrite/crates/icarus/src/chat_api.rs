@@ -18,30 +18,24 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
     },
 };
-use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use icarus_core::{
     Access, ChatAttachment, ChatDetail, ChatFolder, ChatMessage, ChatSummary, ChatTool, ObjectRole,
-    title_of,
 };
 use serde::{Deserialize, Deserializer, Serialize};
-use tokio::sync::{OwnedMutexGuard, broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc};
 use tokio_stream::{StreamExt, wrappers::UnboundedReceiverStream};
 use uuid::Uuid;
-
-use icarus_plugin_api::ChatRef;
 
 use crate::{
     access,
     api_error::ApiError,
+    channel::{self, ATTACHMENT_NOTE},
     entity::{app_user, chat, chat_attachment, chat_folder, chat_message, panel_item},
     http::AppState,
     permissions::{self, Viewer},
-    pi::{ImageInput, LiveEvent, LiveTurn, PiSession, TurnEvent, content_text, shorten, tool_arg},
-    plugin_engine, repo,
+    pi::{LiveEvent, TurnEvent, content_text, shorten, tool_arg},
+    repo,
 };
-
-/// Service note appended to the prompt: pi sees file paths, the panel does not.
-const ATTACHMENT_NOTE: &str = "[icarus:attachments]";
 
 #[derive(Deserialize)]
 pub struct CreateChatRequest {
@@ -379,31 +373,8 @@ pub async fn create(
         .into_response())
 }
 
-/// `chat.created`, in a task of its own, like `turn.settled`.
 fn emit_chat_created(state: &AppState, user: &app_user::Model, chat: &chat::Model) {
-    let state = state.clone();
-    let caller = plugin_engine::caller(user);
-    let access = caller.access;
-    let chat_ref = ChatRef {
-        id: chat.id,
-        owner_id: chat.owner_id,
-        title: chat.title.clone(),
-    };
-    let chat_id = chat.id;
-    tokio::spawn(async move {
-        if let Err(error) = state
-            .plugins
-            .emit(
-                &icarus_plugin_api::Event::ChatCreated { chat: chat_id },
-                Some(caller),
-                access,
-                Some(chat_ref),
-            )
-            .await
-        {
-            tracing::error!(error = %error, "chat.created");
-        }
-    });
+    channel::emit_chat_created(state, user, chat);
 }
 
 pub async fn detail(
@@ -461,149 +432,40 @@ pub async fn send(
     }
     let caller = optional_caller(&state, &headers).await?;
     let chat = chat_for(&state, id, &caller, ObjectRole::Editor).await?;
-    let attachments = repo::attachments_by_ids(&state.db, chat.id, &request.attachment_ids)
-        .await
-        .map_err(ApiError::db)?;
-    let attachment_ids: Vec<Uuid> = attachments.iter().map(|attachment| attachment.id).collect();
-
-    if chat
-        .title
-        .as_deref()
-        .is_none_or(|title| title.trim().is_empty())
-    {
-        let title = if text.is_empty() {
-            attachments
-                .first()
-                .map(|attachment| attachment.name.as_str())
-                .unwrap_or("Attachment")
-        } else {
-            &text
-        };
-        repo::update_chat_title(&state.db, chat.id, Some(&title_of(title)))
-            .await
-            .map_err(ApiError::db)?;
-    }
-
-    let mut images = Vec::new();
-    let mut files = Vec::new();
-    for attachment in &attachments {
-        let path = attachment_path(&state, chat.id, attachment.id);
-        if attachment.kind == "image" {
-            let bytes = tokio::fs::read(&path).await.map_err(|error| {
-                ApiError::new(StatusCode::BAD_REQUEST, format!("attachment file: {error}"))
-            })?;
-            images.push(ImageInput {
-                data: BASE64.encode(bytes),
-                mime_type: attachment.mime.clone(),
-            });
-        } else {
-            files.push(format!(
-                "- /sessions/uploads/{} — {}",
-                attachment.id, attachment.name
-            ));
-        }
-    }
-    let mut prompt = text;
-    if !files.is_empty() {
-        if !prompt.is_empty() {
-            prompt.push_str("\n\n");
-        }
-        prompt.push_str(ATTACHMENT_NOTE);
-        prompt.push('\n');
-        prompt.push_str(&files.join("\n"));
-    }
-
-    let turn = state.pi.try_turn(chat.id).await.ok_or_else(|| {
-        ApiError::new(
-            StatusCode::CONFLICT,
-            "a reply is already running in this chat",
-        )
-    })?;
-    // The message is stored before pi answers: a reload during the turn must not lose it.
-    let live = state.pi.open_live_turn(chat.id).await;
-    if let Err(error) = repo::append_user_message(&state.db, chat.id, &prompt).await {
-        state.pi.finish_live_turn(chat.id).await;
-        return Err(ApiError::db(error));
-    }
-    let session = match state.pi.session(&state.db, &chat).await {
-        Ok(session) => session,
-        Err(error) => {
-            state.pi.finish_live_turn(chat.id).await;
-            tracing::error!(error = %error, "starting the pi container");
-            return Err(ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("the pi container did not start: {error:#}"),
-            ));
-        }
-    };
-    Ok(stream(
-        state,
-        session,
-        chat.id,
-        prompt,
-        images,
-        attachment_ids,
-        turn,
-        live,
-    ))
+    let run = channel::start_turn(
+        &state,
+        channel::TurnRequest {
+            chat,
+            channel: channel::WEB,
+            text,
+            attachment_ids: request.attachment_ids,
+        },
+        None,
+    )
+    .await
+    .map_err(turn_error)?;
+    let (tx, rx) = mpsc::unbounded_channel::<ChatEvent>();
+    let (seen, later) = run.live.attach();
+    tokio::spawn(relay(seen, later, tx));
+    Ok(sse(rx))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn stream(
-    state: AppState,
-    session: std::sync::Arc<PiSession>,
-    chat_id: Uuid,
-    prompt: String,
-    images: Vec<ImageInput>,
-    attachment_ids: Vec<Uuid>,
-    turn: OwnedMutexGuard<()>,
-    live: std::sync::Arc<LiveTurn>,
-) -> Response {
-    let (tx, rx) = mpsc::unbounded_channel::<ChatEvent>();
-    let (seen, later) = live.attach();
-    tokio::spawn(relay(seen, later, tx));
-    tokio::spawn(async move {
-        let turn = turn;
-        let events = live.clone();
-        let result = session
-            .run_turn(&state.db, &prompt, &images, |event| {
-                events.publish(LiveEvent::Turn(event));
-            })
-            .await;
-        if result.is_ok() && !attachment_ids.is_empty() {
-            match repo::last_user_seq(&state.db, chat_id).await {
-                Ok(Some(seq)) => {
-                    if let Err(error) =
-                        repo::bind_attachments(&state.db, chat_id, &attachment_ids, seq).await
-                    {
-                        tracing::error!(error = %error, "attaching files to the message");
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::error!(error = %error, "seq of the message with attachments")
-                }
-            }
+fn turn_error(error: channel::TurnError) -> ApiError {
+    match error {
+        channel::TurnError::Busy => ApiError::new(
+            StatusCode::CONFLICT,
+            "a reply is already running in this chat",
+        ),
+        channel::TurnError::BadRequest(message) => ApiError::bad_request(message),
+        channel::TurnError::Database(error) => ApiError::db(error),
+        channel::TurnError::Pi(error) => {
+            tracing::error!(error = %error, "starting the pi container");
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("the pi container did not start: {error:#}"),
+            )
         }
-        let finished = result.is_ok();
-        let event = match result {
-            Ok(_) => LiveEvent::Done,
-            Err(error) => {
-                tracing::error!(error = %error, "pi turn");
-                LiveEvent::Error(format!("{error:#}"))
-            }
-        };
-        live.publish(event);
-        // Remove the log while the turn still holds the chat: the next turn opens its own.
-        state.pi.finish_live_turn(chat_id).await;
-        // Release the turn before `done`: after the answer the panel immediately asks for the
-        // chat list and must not see itself as "busy".
-        drop(turn);
-        if finished {
-            emit_turn_settled(&state, chat_id);
-        }
-    });
-    sse(rx)
+    }
 }
 
 /// Follow a live turn to its SSE stream: first what already happened, then what still arrives.
@@ -670,42 +532,6 @@ fn sse(rx: mpsc::UnboundedReceiver<ChatEvent>) -> Response {
         .into_response()
 }
 
-/// `turn.settled`, in a task of its own: a slow plugin must never hold the answer back.
-fn emit_turn_settled(state: &AppState, chat_id: Uuid) {
-    let state = state.clone();
-    tokio::spawn(async move {
-        let Ok(Some(chat)) = repo::find_chat(&state.db, chat_id).await else {
-            return;
-        };
-        let user = repo::find_user(&state.db, chat.owner_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|user| plugin_engine::caller(&user));
-        let access = user
-            .as_ref()
-            .map(|user| user.access)
-            .unwrap_or(Access::Admin);
-        let chat_ref = ChatRef {
-            id: chat.id,
-            owner_id: chat.owner_id,
-            title: chat.title.clone(),
-        };
-        if let Err(error) = state
-            .plugins
-            .emit(
-                &icarus_plugin_api::Event::TurnSettled { chat: chat_id },
-                user,
-                access,
-                Some(chat_ref),
-            )
-            .await
-        {
-            tracing::error!(error = %error, "turn.settled");
-        }
-    });
-}
-
 /// A panel row from its item and, for a chat item, the conversation behind it.
 fn item_view(item: &panel_item::Model, chat: Option<&chat::Model>, working: bool) -> ChatSummary {
     let from_chat = item.kind == "chat";
@@ -730,6 +556,9 @@ fn item_view(item: &panel_item::Model, chat: Option<&chat::Model>, working: bool
         working: working && from_chat,
         pinned: item.pinned,
         folder_id: item.folder_id.map(|id| id.to_string()),
+        channel: chat
+            .filter(|_| from_chat)
+            .map(|chat| chat.last_channel.clone()),
     }
 }
 
@@ -1112,7 +941,7 @@ pub async fn mark_read(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn attachment_dir(state: &AppState, chat_id: Uuid) -> PathBuf {
+pub(crate) fn attachment_dir(state: &AppState, chat_id: Uuid) -> PathBuf {
     state
         .config
         .data_dir
@@ -1122,7 +951,7 @@ fn attachment_dir(state: &AppState, chat_id: Uuid) -> PathBuf {
         .join("uploads")
 }
 
-fn attachment_path(state: &AppState, chat_id: Uuid, id: Uuid) -> PathBuf {
+pub(crate) fn attachment_path(state: &AppState, chat_id: Uuid, id: Uuid) -> PathBuf {
     attachment_dir(state, chat_id).join(id.to_string())
 }
 

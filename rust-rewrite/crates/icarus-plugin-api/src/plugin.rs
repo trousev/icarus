@@ -93,6 +93,32 @@ impl Job {
         )
     }
 
+    /// A scheduled job with a title, a description and a progress log, started by the host every
+    /// `interval`; the maintenance page shows the same run on demand as well.
+    pub fn every<F, Fut>(
+        name: &'static str,
+        title: &'static str,
+        description: &'static str,
+        interval: Duration,
+        run: F,
+    ) -> Self
+    where
+        F: Fn(Call, JobLog) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        let run = Arc::new(run);
+        Self::with(
+            name,
+            title,
+            description,
+            JobSchedule::Every(interval),
+            move |call, log| {
+                let run = run.clone();
+                Box::pin(async move { run(call, log).await })
+            },
+        )
+    }
+
     /// A long job the maintenance page starts on demand; `title` is what the page shows.
     pub fn on_demand<F, Fut>(
         name: &'static str,

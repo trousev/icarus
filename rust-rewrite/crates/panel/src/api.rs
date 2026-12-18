@@ -15,10 +15,16 @@ pub use icarus_panel_kit::chat_api::{
     create_folder, list_folders, list_items, search_items, update_item, ItemChangesOwned,
 };
 
-#[derive(Serialize)]
+/// A profile edit; missing fields stay unchanged.
+#[derive(Serialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
-struct UiLanguageRequest<'a> {
-    ui_language: &'a str,
+pub struct ProfileChanges {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub telegram: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bot_language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ui_language: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -125,12 +131,9 @@ pub async fn get_profile() -> Result<Profile, String> {
     get("/api/profile").await
 }
 
-/// Save the interface language. Only `ru` and `en` are supported.
-pub async fn update_ui_language(language: &str) -> Result<Profile, String> {
-    let body = UiLanguageRequest {
-        ui_language: language,
-    };
-    request_json("PATCH", "/api/profile", &body).await
+/// Save profile settings: Telegram username, bot language and/or interface language.
+pub async fn update_profile(changes: &ProfileChanges) -> Result<Profile, String> {
+    request_json("PATCH", "/api/profile", changes).await
 }
 
 /// Save the IANA time zone used by the clock and tasks.
