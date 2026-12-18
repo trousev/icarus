@@ -11,6 +11,7 @@ mod schedule;
 mod summary;
 
 use std::{
+    collections::HashMap,
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
@@ -148,7 +149,13 @@ create table artifact_schedule_proposal (
     created_at timestamptz not null default now()
 );";
 
+/// A run links to the last published version it produced, whose change note titles the run.
+const ARTIFACT_RUN_VERSION: &str = "alter table artifact_run add column version_id uuid references artifact_version(id) on delete set null";
+
 const ARTIFACT_ICON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2.5H7a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7.5z"></path><path d="M14 2.5v5h5"></path><path d="M8.5 13h7"></path><path d="M8.5 17h5"></path></svg>"#;
+
+/// Scheduled tasks get their own clock so a recurring task is distinct in the sidebar.
+const TASK_ICON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3.2 2"></path></svg>"#;
 
 const DIRECTORY: &str = "artifacts";
 
@@ -675,7 +682,7 @@ async fn record_version(
         .await?
         .map_or(1, |row| row.version + 1);
     let note = summarize_change(call, previous, next).await;
-    Ok(artifact_version::ActiveModel {
+    let row = artifact_version::ActiveModel {
         id: Set(Uuid::new_v4()),
         artifact_id: Set(artifact_id),
         version: Set(version),
@@ -688,7 +695,21 @@ async fn record_version(
         ..Default::default()
     }
     .insert(call.db.conn())
-    .await?)
+    .await?;
+    // A scheduled run publishes through its own hidden chat; remember the last version it made
+    // so the Runs list can title the run with the same change note History shows.
+    if let Some(chat) = call.chat.as_ref() {
+        artifact_run::Entity::update_many()
+            .set(artifact_run::ActiveModel {
+                version_id: Set(Some(row.id)),
+                ..Default::default()
+            })
+            .filter(artifact_run::Column::ArtifactId.eq(artifact_id))
+            .filter(artifact_run::Column::ChatId.eq(chat.id))
+            .exec(call.db.conn())
+            .await?;
+    }
+    Ok(row)
 }
 
 fn version_note(version: Option<&artifact_version::Model>) -> String {
@@ -858,7 +879,7 @@ async fn create_scheduled_artifact(
         .context("creating the scheduled artifact's hidden chat")?;
     let item = call
         .objects
-        .create_item("artifact.html", &title, Some(ARTIFACT_ICON), Some(chat.id))
+        .create_item("artifact.html", &title, Some(TASK_ICON), Some(chat.id))
         .await
         .context("creating the scheduled artifact's panel item")?;
     let row = artifact::ActiveModel {
@@ -1261,6 +1282,19 @@ impl Plugin for Artifact {
             [message.into()],
         ))
         .await?;
+        // Scheduled tasks created before their own icon existed get the clock on startup.
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "update public.panel_item
+             set icon = $1
+             where kind = 'artifact.html'
+               and id in (
+                   select item_id from plugin_artifact.artifact
+                   where schedule_prompt is not null
+               )",
+            [TASK_ICON.into()],
+        ))
+        .await?;
         Ok(())
     }
 
@@ -1272,6 +1306,7 @@ impl Plugin for Artifact {
             Migration::new("0004_artifact_bundle", ARTIFACT_BUNDLE),
             Migration::new("0005_artifact_history", ARTIFACT_HISTORY),
             Migration::new("0006_artifact_schedule", ARTIFACT_SCHEDULE),
+            Migration::new("0007_artifact_run_version", ARTIFACT_RUN_VERSION),
         ]
     }
 
@@ -1614,6 +1649,16 @@ async fn update_schedule(
         .update(call.db.conn())
         .await
         .map_err(RouteError::from)?;
+    // Scheduling an ordinary artifact turns it into a task: give its sidebar row the task icon.
+    call.db
+        .conn()
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "update public.panel_item set icon = $1 where id = $2",
+            [TASK_ICON.into(), row.item_id.into()],
+        ))
+        .await
+        .map_err(RouteError::from)?;
     Ok(Json(
         schedule_view_for(&call, &row)
             .await
@@ -1711,6 +1756,8 @@ struct RunView {
     finished_at: Option<i64>,
     status: String,
     error: Option<String>,
+    title: Option<String>,
+    description: Option<String>,
 }
 
 async fn runs(
@@ -1727,16 +1774,34 @@ async fn runs(
         .all(call.db.conn())
         .await
         .map_err(RouteError::from)?;
+    let version_ids: Vec<Uuid> = rows.iter().filter_map(|run| run.version_id).collect();
+    let versions: HashMap<Uuid, artifact_version::Model> = if version_ids.is_empty() {
+        HashMap::new()
+    } else {
+        artifact_version::Entity::find()
+            .filter(artifact_version::Column::Id.is_in(version_ids))
+            .all(call.db.conn())
+            .await
+            .map_err(RouteError::from)?
+            .into_iter()
+            .map(|version| (version.id, version))
+            .collect()
+    };
     let views = rows
         .into_iter()
-        .map(|run| RunView {
-            id: run.id,
-            chat_id: run.chat_id,
-            scheduled_for: run.scheduled_for.timestamp_millis(),
-            started_at: run.started_at.timestamp_millis(),
-            finished_at: run.finished_at.map(|value| value.timestamp_millis()),
-            status: run.status,
-            error: run.error,
+        .map(|run| {
+            let version = run.version_id.and_then(|id| versions.get(&id));
+            RunView {
+                id: run.id,
+                chat_id: run.chat_id,
+                scheduled_for: run.scheduled_for.timestamp_millis(),
+                started_at: run.started_at.timestamp_millis(),
+                finished_at: run.finished_at.map(|value| value.timestamp_millis()),
+                status: run.status,
+                error: run.error,
+                title: version.map(|version| version.title.clone()),
+                description: version.map(|version| version.description.clone()),
+            }
         })
         .collect::<Vec<_>>();
     Ok(Json(json!({ "runs": views })))

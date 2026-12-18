@@ -5160,6 +5160,18 @@ async fn artifact_schedule_crud_validates_and_computes_the_next_run(pool: sqlx::
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let item_id = created["itemId"].as_str().unwrap().to_owned();
     assert_eq!(created["scheduled"], false);
+    let item_uuid: Uuid = item_id.parse().unwrap();
+    let ordinary_item = repo::find_panel_item(&fixture.db, item_uuid)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        ordinary_item
+            .icon
+            .as_deref()
+            .is_some_and(|icon| icon.contains("M14 2.5")),
+        "an ordinary artifact keeps the document icon"
+    );
 
     // An ordinary artifact starts unconfigured; the default is a daily rule.
     let initial = call(
@@ -5195,6 +5207,17 @@ async fn artifact_schedule_crud_validates_and_computes_the_next_run(pool: sqlx::
     assert_eq!(saved["timezone"], "Europe/Dublin");
     assert_eq!(saved["enabled"], true);
     assert!(saved["nextRunAt"].as_i64().unwrap() > 0);
+    let task_item = repo::find_panel_item(&fixture.db, item_uuid)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        task_item
+            .icon
+            .as_deref()
+            .is_some_and(|icon| icon.contains(r#"<circle cx="12" cy="12" r="9">"#)),
+        "scheduling an artifact gives it the task clock icon"
+    );
     let detail = call(
         fixture.state.clone(),
         "GET",
@@ -5392,6 +5415,60 @@ async fn scheduled_artifact_runs_in_a_read_only_chat_and_records_failures(pool: 
     let chat_id = run["chatId"].as_str().unwrap().to_owned();
     let run_chat: Uuid = chat_id.parse().unwrap();
     assert_ne!(run_chat, edit_chat);
+    assert_eq!(run["title"], Value::Null, "no version changed yet: {run}");
+    assert_eq!(run["description"], Value::Null, "{run}");
+
+    // A version published by the run's chat gives the run History's change-note title and
+    // description instead of leaving the row with only a time and status.
+    mock.set_answer(r#"{"title":"Parcels refreshed","description":"Two parcels are in transit."}"#);
+    let owner = repo::find_or_create_user(&fixture.db, "local", "local")
+        .await
+        .unwrap()
+        .id;
+    let dir = fixture
+        .user_workspace(owner)
+        .join("artifacts")
+        .join(&artifact_id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("index.html"),
+        "<h1>Parcels</h1><p>Two in transit.</p>",
+    )
+    .unwrap();
+    let token = fixture.state.plugins.issue_token(run_chat);
+    let (status, out) = internal(
+        fixture.state.clone(),
+        "/internal/tools/update_artifact",
+        json!({
+            "token": token,
+            "arguments": {
+                "artifact_id": artifact_id,
+                "local_html": format!("/workspace/artifacts/{artifact_id}/index.html"),
+            },
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(out["isError"], false, "{out}");
+    let response = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/runs"),
+        None,
+    )
+    .await;
+    let runs = body(response).await;
+    let titled = runs["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|run| run["chatId"] == chat_id.as_str())
+        .expect("the finished run");
+    assert_eq!(titled["title"], "Parcels refreshed", "{titled}");
+    assert_eq!(
+        titled["description"], "Two parcels are in transit.",
+        "{titled}"
+    );
 
     // The scheduled prompt reached pi and the existing working copy was materialized.
     assert!(

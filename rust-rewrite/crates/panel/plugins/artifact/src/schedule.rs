@@ -41,6 +41,8 @@ pub struct RunView {
     started_at: i64,
     status: String,
     error: Option<String>,
+    title: Option<String>,
+    description: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -660,6 +662,24 @@ fn next_or_preview(signal: RwSignal<Option<i64>>, value: Option<i64>) {
     signal.set(value);
 }
 
+/// The change-note title History gives the version this run published; a run that changed
+/// nothing (or failed before publishing) still needs a plain-language title of its own.
+fn run_title(run: &RunView) -> String {
+    if let Some(title) = run
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+    {
+        return title.to_owned();
+    }
+    match run.status.as_str() {
+        "running" => tr("Run in progress"),
+        "failed" => tr("Run failed"),
+        _ => tr("No changes"),
+    }
+}
+
 #[component]
 pub fn RunsPanel(
     item_id: String,
@@ -761,6 +781,11 @@ pub fn RunsPanel(
                                     let chat = run.chat_id.clone();
                                     let status_class = format!("run-status is-{}", run.status);
                                     let label = status_label(&run);
+                                    let title = run_title(&run);
+                                    let description = run
+                                        .description
+                                        .clone()
+                                        .filter(|text| !text.trim().is_empty());
                                     let when = format_stamp(run.started_at);
                                     let error = run.error.clone();
                                     view! {
@@ -781,9 +806,16 @@ pub fn RunsPanel(
                                                 </span>
                                                 <span class="run-item-main">
                                                     <span class="run-item-top">
-                                                        <span class="run-item-date">{when}</span>
+                                                        <span class="run-item-title">{title}</span>
                                                         <span class="run-item-state">{label}</span>
                                                     </span>
+                                                    {description
+                                                        .map(|text| {
+                                                            view! {
+                                                                <span class="run-item-desc">{text}</span>
+                                                            }
+                                                        })}
+                                                    <span class="run-item-date">{when}</span>
                                                     {error
                                                         .map(|message| {
                                                             view! {
@@ -847,6 +879,26 @@ fn RunsTabIcon() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_title_prefers_the_change_note_and_falls_back_by_status() {
+        let mut run = RunView {
+            chat_id: "chat".to_owned(),
+            started_at: 0,
+            status: "succeeded".to_owned(),
+            error: None,
+            title: Some("Parcels refreshed".to_owned()),
+            description: Some("Two parcels are in transit.".to_owned()),
+        };
+        assert_eq!(run_title(&run), "Parcels refreshed");
+        run.title = Some("  ".to_owned());
+        run.status = "running".to_owned();
+        assert_eq!(run_title(&run), "Run in progress");
+        run.status = "failed".to_owned();
+        assert_eq!(run_title(&run), "Run failed");
+        run.status = "succeeded".to_owned();
+        assert_eq!(run_title(&run), "No changes");
+    }
 
     #[test]
     fn schedule_fields_build_the_wire_rule() {
