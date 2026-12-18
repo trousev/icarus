@@ -11,6 +11,7 @@ icarus-plugin-artifact = { path = "../plugins/artifact" }
 icarus-plugin-api = { path = "../icarus-plugin-api" }
 icarus-plugin-host = { path = "../icarus-plugin-host" }
 icarus-plugin-clock = { path = "../plugins/clock" }
+icarus-plugin-context = { path = "../plugins/context" }
 icarus-plugin-titles = { path = "../plugins/titles" }
 icarus-plugin-memory = { path = "../plugins/memory" }
 icarus-plugin-recall = { path = "../plugins/recall" }

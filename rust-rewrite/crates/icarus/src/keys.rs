@@ -296,6 +296,27 @@ impl Vault {
         Ok(Secret::new(plain))
     }
 
+    /// Decrypt a key without updating its last-use columns or writing a journal row, for
+    /// read-only inspection. The access check is the same as [`Vault::read`]: the service may
+    /// peek the installation's own door, and a person may peek what they could read.
+    pub async fn peek(
+        &self,
+        actor: Actor<'_>,
+        feature: Feature,
+        object: &str,
+        owner: Owner,
+    ) -> Result<Secret, Error> {
+        self.allow_read(actor, owner).await?;
+        let row = find(&self.db, feature, object, owner)
+            .await?
+            .ok_or(Error::NotFound)?;
+        let plain = self
+            .secrets
+            .open(&door(feature, object), &row.secret)
+            .ok_or(Error::Unreadable)?;
+        Ok(Secret::new(plain))
+    }
+
     /// Delete a key. Its journal goes with it.
     pub async fn revoke(
         &self,

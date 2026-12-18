@@ -10,7 +10,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use crate::Call;
+use crate::{Call, ChatRef, PromptReport};
 
 /// The state of a plugin's router: the host, as a plugin may use it. A handler asks for its own
 /// [`Call`] and the host answers with the caller, their settings and the declared doors.
@@ -37,6 +37,23 @@ pub trait RouteEnv: Send + Sync {
         scope: crate::ScopeKind,
         scope_id: Option<uuid::Uuid>,
     ) -> Result<serde_json::Value, RouteError>;
+
+    /// The assembled prompt report for inspection. Requires the calling plugin to declare
+    /// `PromptInspect`; never mutates the database or workspace. An unknown or forbidden chat is
+    /// the same `chat not found` refusal.
+    async fn prompt_report(
+        &self,
+        call: &Call,
+        chat_id: Option<uuid::Uuid>,
+    ) -> Result<PromptReport, RouteError>;
+
+    /// The selected chat's metadata for the same inspection, after the same permission check as
+    /// [`RouteEnv::prompt_report`]. Returns `None` when no chat was selected.
+    async fn prompt_chat(
+        &self,
+        call: &Call,
+        chat_id: Option<uuid::Uuid>,
+    ) -> Result<Option<ChatRef>, RouteError>;
 }
 
 /// What a plugin route answers with when it refuses: an HTTP status and one message.

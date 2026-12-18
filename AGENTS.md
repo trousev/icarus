@@ -44,8 +44,11 @@ providers and the panel shell.
 - **No plugin without evals**: `rust-rewrite/docs/evals.md` — a labelled dataset in
   `rust-rewrite/evals/<id>/` (10–20 conversations) and a green
   `./script/evals --plugin <id>`. Evals are local, not CI; a plugin is not ready until they pass.
+  Non-AI read-only inspector plugins (no prompt, tools, extension, model or settings; e.g.
+  `context`) are exempt and verified by exact-fidelity integration tests instead.
 - The design and its decisions (D1–D17): `rust-rewrite/docs/plugins.md`.
-- The examples: `rust-rewrite/crates/plugins/*` (clock, titles, personas, websearch, memory, recall).
+- The examples: `rust-rewrite/crates/plugins/*` (clock, titles, personas, websearch, memory, recall,
+  artifact, context).
 
 Tests that must stay green when the host or a plugin changes: `cargo test -p icarus --test plugins`
 (needs `DATABASE_URL`, or `./script/test`), and `ICARUS_DOCKER_TESTS=1 cargo test -p icarus --test

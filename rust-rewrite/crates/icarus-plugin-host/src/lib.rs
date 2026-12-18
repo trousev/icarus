@@ -24,8 +24,8 @@ use chrono::{DateTime, Utc};
 use icarus_core::Access;
 use icarus_plugin_api::{
     Call, Capability, ChatRef, Db, Event, Extension, Job, JobLog, JobSchedule, Manifest, Model,
-    Prompt, PromptPart, Result, RouteError, RouteHost, Secrets, Section, SessionFile, SettingDef,
-    Settings, Tool, ToolInfo, ToolOut, UserRef,
+    Prompt, PromptPart, PromptReport, Result, RouteError, RouteHost, Secrets, Section, SessionFile,
+    SettingDef, Settings, Tool, ToolInfo, ToolOut, UserRef,
 };
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 use serde_json::{Value, json};
@@ -303,7 +303,7 @@ impl Host {
             .registry
             .index_of(plugin)
             .ok_or_else(|| anyhow::anyhow!("there is no plugin `{plugin}`"))?;
-        self.call_index(index, user, access, chat).await
+        self.call_index(index, user, access, chat, false).await
     }
 
     pub(crate) async fn call_index(
@@ -312,6 +312,7 @@ impl Host {
         user: Option<UserRef>,
         access: Access,
         chat: Option<ChatRef>,
+        read_only: bool,
     ) -> anyhow::Result<Call> {
         let plugin = &self.registry.plugins[index];
         let manifest = plugin.manifest();
@@ -326,12 +327,15 @@ impl Host {
             user.as_ref().map(|user| user.id),
             &groups,
             self.engine.as_ref(),
+            read_only,
         )
         .await?;
         let files = manifest
             .has(Capability::Files)
             .then(|| self.plugin_dir(manifest));
-        if let Some(dir) = &files {
+        if let Some(dir) = &files
+            && !read_only
+        {
             tokio::fs::create_dir_all(dir).await?;
         }
         let secrets: Option<Arc<dyn Secrets>> = manifest.has(Capability::Secrets).then(|| {
@@ -339,6 +343,7 @@ impl Host {
                 engine: self.engine.clone(),
                 plugin: manifest.id,
                 user: user.as_ref().map(|user| user.id),
+                read_only,
             }) as Arc<dyn Secrets>
         });
         let model: Option<Arc<dyn Model>> = manifest.has(Capability::Model).then(|| {
@@ -371,6 +376,7 @@ impl Host {
             workspace,
             secrets,
             model,
+            read_only,
         })
     }
 
@@ -400,6 +406,7 @@ impl Host {
             user.map(|user| user.id),
             &groups,
             self.engine.as_ref(),
+            false,
         )
         .await
     }
@@ -443,6 +450,17 @@ impl Host {
         access: Access,
         chat: Option<ChatRef>,
     ) -> anyhow::Result<Prompt> {
+        self.base_prompt(user, access, chat, false).await
+    }
+
+    /// The base prompt without extension tools, optionally assembled read-only for inspection.
+    async fn base_prompt(
+        &self,
+        user: Option<UserRef>,
+        access: Access,
+        chat: Option<ChatRef>,
+        read_only: bool,
+    ) -> anyhow::Result<Prompt> {
         let mut sections: Vec<(usize, Section)> = Vec::new();
         for position in 0..self.registry.order.len() {
             let index = self.registry.order[position];
@@ -451,9 +469,9 @@ impl Host {
                 continue;
             }
             let call = self
-                .call_index(index, user.clone(), access, chat.clone())
+                .call_index(index, user.clone(), access, chat.clone(), read_only)
                 .await?;
-            for section in plugin.plugin.prompt(&call).await {
+            for mut section in plugin.plugin.prompt(&call).await {
                 if !plugin.manifest().has(Capability::Prompt(section.part)) {
                     tracing::warn!(
                         plugin = plugin.id(),
@@ -461,6 +479,7 @@ impl Host {
                     );
                     continue;
                 }
+                section.source = plugin.id();
                 sections.push((position, section));
             }
         }
@@ -480,6 +499,39 @@ impl Host {
             prompt.rules.insert(0, language_rule(&user.language));
         }
         prompt.tools = self.tool_catalog(access);
+        Ok(prompt)
+    }
+
+    /// The complete prompt pi receives: the base prompt plus pi-extension tools, with the same
+    /// order and dedupe rules whether the session is real or inspected read-only.
+    async fn complete_prompt(
+        &self,
+        user: Option<UserRef>,
+        access: Access,
+        chat: Option<ChatRef>,
+        read_only: bool,
+    ) -> anyhow::Result<Prompt> {
+        let mut prompt = self.base_prompt(user, access, chat, read_only).await?;
+        let mut tools = prompt.tool_names();
+        for plugin in &self.registry.plugins {
+            if !self.enabled(plugin.id()) {
+                continue;
+            }
+            for extension in &plugin.extensions {
+                for (name, description) in extension.tools {
+                    if tools.iter().any(|known| known == name) {
+                        continue;
+                    }
+                    tools.push((*name).to_owned());
+                    prompt.tools.push(ToolInfo {
+                        name: (*name).to_owned(),
+                        description: (*description).to_owned(),
+                        schema: Value::Null,
+                        plugin: plugin.id(),
+                    });
+                }
+            }
+        }
         Ok(prompt)
     }
 
@@ -539,7 +591,9 @@ impl Host {
                 tool.min_access.role()
             );
         }
-        let call = self.call_index(plugin.index, user, access, chat).await?;
+        let call = self
+            .call_index(plugin.index, user, access, chat, false)
+            .await?;
         tool.call(args, call).await
     }
 
@@ -571,7 +625,7 @@ impl Host {
                 continue;
             }
             let call = self
-                .call_index(index, user.clone(), access, chat.clone())
+                .call_index(index, user.clone(), access, chat.clone(), false)
                 .await?;
             for file in plugin.plugin.session_files(&call).await? {
                 if file.path.is_empty()
@@ -603,7 +657,9 @@ impl Host {
         access: Access,
         chat: Option<ChatRef>,
     ) -> anyhow::Result<Session> {
-        let mut prompt = self.prompt(user.clone(), access, chat).await?;
+        let prompt = self
+            .complete_prompt(user.clone(), access, chat, false)
+            .await?;
         let mut extensions: Vec<(&'static str, Extension)> = Vec::new();
         let mut env = Vec::new();
         for plugin in &self.registry.plugins {
@@ -652,21 +708,7 @@ impl Host {
         // The bridge registers the Rust tools; a TypeScript tool registers itself in its
         // extension, so the host only puts it into the catalog and the active set. A null schema
         // is the marker: nothing to register over the bridge.
-        let mut tools = prompt.tool_names();
-        for (owner, extension) in &extensions {
-            for (name, description) in extension.tools {
-                if tools.iter().any(|known| known == name) {
-                    continue;
-                }
-                tools.push((*name).to_owned());
-                prompt.tools.push(ToolInfo {
-                    name: (*name).to_owned(),
-                    description: (*description).to_owned(),
-                    schema: Value::Null,
-                    plugin: owner,
-                });
-            }
-        }
+        let tools = prompt.tool_names();
         let tool_defs: Vec<ToolInfo> = prompt
             .tools
             .iter()
@@ -725,7 +767,7 @@ impl Host {
                 continue;
             }
             let call = self
-                .call_index(index, user.clone(), access, chat.clone())
+                .call_index(index, user.clone(), access, chat.clone(), false)
                 .await?;
             if let Err(error) = plugin.plugin.event(event, &call).await {
                 tracing::error!(
@@ -910,7 +952,9 @@ impl Host {
         position: usize,
         run: Uuid,
     ) -> anyhow::Result<()> {
-        let call = self.call_index(index, None, Access::Admin, None).await?;
+        let call = self
+            .call_index(index, None, Access::Admin, None, false)
+            .await?;
         let (log, mut lines) = JobLog::new();
         let db = self.db.clone();
         let writer = tokio::spawn(async move {
@@ -1065,7 +1109,9 @@ fn language_rule(language: &str) -> Section {
         "ru" => ("Language", "Answer in Russian."),
         _ => ("Language", "Answer in English."),
     };
-    Section::rules(title, body)
+    let mut section = Section::rules(title, body);
+    section.source = "engine";
+    section
 }
 
 /// Per-turn text, appended to the last user message and never to the system prompt: the same
@@ -1247,6 +1293,7 @@ fn capability_label(capability: Capability) -> String {
             Capability::Events => "events",
             Capability::Jobs => "jobs",
             Capability::Ui => "ui",
+            Capability::PromptInspect => "promptInspect",
             Capability::PluginApi => "pluginApi",
             Capability::PiExtension => "piExtension",
             Capability::Session => "session",
@@ -1331,5 +1378,90 @@ impl icarus_plugin_api::RouteEnv for Host {
             })
             .map(|(_, _, _, value)| value)
             .unwrap_or(Value::Null))
+    }
+
+    async fn prompt_report(
+        &self,
+        call: &Call,
+        chat_id: Option<Uuid>,
+    ) -> Result<PromptReport, RouteError> {
+        self.check_prompt_inspector(call)?;
+        let chat = self.resolve_report_chat(call, chat_id).await?;
+        let prompt = self
+            .complete_prompt(call.user.clone(), call.access, chat, true)
+            .await
+            .map_err(RouteError::from)?;
+        let names: HashMap<&'static str, &'static str> = self
+            .registry
+            .plugins
+            .iter()
+            .map(|plugin| (plugin.id(), plugin.manifest().name))
+            .collect();
+        Ok(PromptReport::from_prompt(&prompt, |id| {
+            names.get(id).map(|name| (*name).to_owned())
+        }))
+    }
+
+    async fn prompt_chat(
+        &self,
+        call: &Call,
+        chat_id: Option<Uuid>,
+    ) -> Result<Option<icarus_plugin_api::ChatRef>, RouteError> {
+        self.check_prompt_inspector(call)?;
+        self.resolve_report_chat(call, chat_id).await
+    }
+}
+
+impl Host {
+    fn check_prompt_inspector(&self, call: &Call) -> Result<(), RouteError> {
+        let Some(plugin) = self.registry.by_id(call.plugin) else {
+            return Err(RouteError::not_found(format!(
+                "there is no plugin `{}`",
+                call.plugin
+            )));
+        };
+        if !self.enabled(call.plugin) {
+            return Err(RouteError::not_found(format!(
+                "the plugin `{}` is switched off",
+                call.plugin
+            )));
+        }
+        if !plugin.manifest().has(Capability::PromptInspect) {
+            return Err(RouteError::forbidden(format!(
+                "the plugin `{}` does not declare PromptInspect",
+                call.plugin
+            )));
+        }
+        if call.user.is_none() || call.access < Access::User {
+            return Err(RouteError::forbidden(
+                "no access yet: an administrator has to grant it",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn resolve_report_chat(
+        &self,
+        call: &Call,
+        chat_id: Option<Uuid>,
+    ) -> Result<Option<ChatRef>, RouteError> {
+        let Some(id) = chat_id else {
+            return Ok(None);
+        };
+        let chat = self
+            .engine
+            .chat(id)
+            .await?
+            .ok_or_else(|| RouteError::not_found("chat not found"))?;
+        let user = call.user.as_ref().ok_or_else(|| {
+            RouteError::forbidden("no access yet: an administrator has to grant it")
+        })?;
+        let allowed = chat.owner_id == user.id
+            || call.access >= Access::Admin
+            || call.objects.role("chat", id).await?.is_some();
+        if !allowed {
+            return Err(RouteError::not_found("chat not found"));
+        }
+        Ok(Some(chat))
     }
 }
