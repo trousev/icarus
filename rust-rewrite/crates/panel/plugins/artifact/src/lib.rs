@@ -818,6 +818,7 @@ pub fn object(item: PanelItem) -> AnyView {
                                         on_changed=refresh
                                         side=true
                                         read_only=read_only
+                                        visible=Signal::derive(move || tab.get() == "chat")
                                     />
                                 </div>
                                 <div
