@@ -4187,6 +4187,54 @@ async fn mcp_oauth_resumes_the_call_after_the_person_signs_in(pool: sqlx::PgPool
 // ------------------------------------------------------------ artifacts
 
 #[sqlx::test(migrations = false)]
+async fn artifact_archives_from_the_sidebar_and_restores(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("artifact").await;
+
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/plugins/artifact/data/artifacts",
+        Some(json!({ "title": "Archive me" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body(response).await;
+    assert_eq!(created["archived"], false);
+    let item_id = created["itemId"].as_str().unwrap().to_owned();
+
+    let archived = call(
+        fixture.state.clone(),
+        "PATCH",
+        &format!("/api/panel/items/{item_id}"),
+        Some(json!({ "archived": true })),
+    )
+    .await;
+    assert_eq!(archived.status(), StatusCode::OK);
+    assert_eq!(body(archived).await["archived"], true);
+
+    let listed = call(
+        fixture.state.clone(),
+        "GET",
+        "/api/plugins/artifact/data/artifacts",
+        None,
+    )
+    .await;
+    let list = body(listed).await;
+    assert_eq!(list["artifacts"][0]["archived"], true, "{list}");
+
+    let restored = call(
+        fixture.state.clone(),
+        "PATCH",
+        &format!("/api/panel/items/{item_id}"),
+        Some(json!({ "archived": false })),
+    )
+    .await;
+    assert_eq!(restored.status(), StatusCode::OK);
+    assert_eq!(body(restored).await["archived"], false);
+}
+
+#[sqlx::test(migrations = false)]
 async fn artifact_history_snapshots_changes_and_restores(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     fixture.enable("artifact").await;

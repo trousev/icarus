@@ -437,6 +437,7 @@ impl Objects for WorldObjects {
                 title: chat.title.clone(),
                 icon: None,
                 pinned: false,
+                archived: false,
                 folder_id: None,
             };
             created.items.insert(item.id, item);
@@ -460,6 +461,7 @@ impl Objects for WorldObjects {
             title: Some(title.to_owned()),
             icon: icon.map(str::to_owned),
             pinned: false,
+            archived: false,
             folder_id: None,
         };
         self.created

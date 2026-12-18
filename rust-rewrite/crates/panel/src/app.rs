@@ -83,6 +83,7 @@ pub fn App() -> impl IntoView {
     let mobile = RwSignal::new(js::is_mobile());
     let menu = RwSignal::new(None::<ItemMenuState>);
     let pinned_collapsed = RwSignal::new(false);
+    let archived_collapsed = RwSignal::new(false);
     let collapsed_folders = RwSignal::new(HashSet::<String>::new());
     let dragged_item_id = RwSignal::new(None::<String>);
     let drop_target = RwSignal::new(None::<String>);
@@ -150,14 +151,21 @@ pub fn App() -> impl IntoView {
         items
             .get()
             .into_iter()
-            .filter(|item| item.pinned)
+            .filter(|item| item.pinned && !item.archived)
             .collect::<Vec<_>>()
     });
     let recent_items = Memo::new(move |_| {
         items
             .get()
             .into_iter()
-            .filter(|item| !item.pinned && item.folder_id.is_none())
+            .filter(|item| !item.pinned && item.folder_id.is_none() && !item.archived)
+            .collect::<Vec<_>>()
+    });
+    let archived_items = Memo::new(move |_| {
+        items
+            .get()
+            .into_iter()
+            .filter(|item| item.archived)
             .collect::<Vec<_>>()
     });
     let sorted_folders = Memo::new(move |_| {
@@ -503,6 +511,14 @@ pub fn App() -> impl IntoView {
         menu.set(None);
         let changes = api::ItemChangesOwned {
             pinned: Some(!item.pinned),
+            ..Default::default()
+        };
+        patch_item(item, changes);
+    };
+    let toggle_archive = move |item: ChatSummary| {
+        menu.set(None);
+        let changes = api::ItemChangesOwned {
+            archived: Some(!item.archived),
             ..Default::default()
         };
         patch_item(item, changes);
@@ -1120,6 +1136,7 @@ pub fn App() -> impl IntoView {
                                                     .into_iter()
                                                     .filter(|item| {
                                                         !item.pinned
+                                                            && !item.archived
                                                             && item.folder_id.as_ref() == Some(&folder.id)
                                                     })
                                                     .collect();
@@ -1220,6 +1237,33 @@ pub fn App() -> impl IntoView {
                                                     </section>
                                                 }
                                             })
+                                    }}
+                                    {move || {
+                                        if searching.get() {
+                                            return None;
+                                        }
+                                        let archived = archived_items.get();
+                                        if archived.is_empty() {
+                                            return None;
+                                        }
+                                        let _ = menu.get();
+                                        let _ = active_id.get();
+                                        let _ = object_id.get();
+                                        let collapsed = archived_collapsed.get();
+                                        let label = format!("{} ({})", tr("Archive"), archived.len());
+                                        Some(view! {
+                                            <section class="chat-section">
+                                                <SectionHeader
+                                                    label=label
+                                                    collapsed=collapsed
+                                                    on_toggle=Callback::new(move |_| {
+                                                        archived_collapsed.update(|value| *value = !*value)
+                                                    })
+                                                />
+                                                {(!collapsed)
+                                                    .then(|| archived.into_iter().map(row).collect_view())}
+                                            </section>
+                                        })
                                     }}
                                     {move || {
                                         if !searching.get() {
@@ -1499,6 +1543,7 @@ pub fn App() -> impl IntoView {
                     let item_for_move = item.clone();
                     let item_for_create = item.clone();
                     let item_for_remove = item.clone();
+                    let item_for_archive = item.clone();
                     view! {
                         <div class="chat-menu-scrim" on:click=move |_| menu.set(None)></div>
                         <ChatMenu
@@ -1515,6 +1560,7 @@ pub fn App() -> impl IntoView {
                                 create_item_folder(item_for_create.clone(), name)
                             })
                             on_remove_from_folder=Callback::new(move |_| remove_from_folder(item_for_remove.clone()))
+                            on_archive=Callback::new(move |_| toggle_archive(item_for_archive.clone()))
                         />
                     }
                         .into_any()

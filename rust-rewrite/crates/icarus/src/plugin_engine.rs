@@ -281,7 +281,7 @@ impl ObjectsImpl {
         Ok(permissions::role_for(&self.db, &kind, id, self.viewer()).await?)
     }
 
-    fn item_ref(item: &panel_item::Model) -> ItemRef {
+    fn item_ref(&self, item: &panel_item::Model) -> ItemRef {
         ItemRef {
             id: item.id,
             kind: item.kind.clone(),
@@ -290,6 +290,12 @@ impl ObjectsImpl {
             title: item.title.clone(),
             icon: item.icon.clone(),
             pinned: item.pinned,
+            // Archive belongs to the owner's sidebar, not to a shared object's other viewers.
+            archived: item.archived
+                && self
+                    .user
+                    .as_ref()
+                    .is_some_and(|user| user.id == item.owner_id),
             folder_id: item.folder_id,
         }
     }
@@ -354,7 +360,7 @@ impl Objects for ObjectsImpl {
         )
         .await?;
         permissions::own(&self.db, self.plugin, item.id, user.id).await?;
-        Ok(Self::item_ref(&item))
+        Ok(self.item_ref(&item))
     }
 
     async fn item(&self, id: Uuid) -> anyhow::Result<Option<ItemRef>> {
@@ -362,7 +368,7 @@ impl Objects for ObjectsImpl {
             return Ok(None);
         };
         let role = self.item_role(&item).await?;
-        Ok(role.is_some().then(|| Self::item_ref(&item)))
+        Ok(role.is_some().then(|| self.item_ref(&item)))
     }
 
     async fn rename_item(&self, id: Uuid, title: &str) -> anyhow::Result<()> {

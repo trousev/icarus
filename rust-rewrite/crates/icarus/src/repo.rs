@@ -681,6 +681,22 @@ pub async fn set_panel_item_pinned(
     item.update(db).await
 }
 
+/// Move an item into or out of the archive. This does not change the "Recent" order.
+pub async fn set_panel_item_archived(
+    db: &DatabaseConnection,
+    id: Uuid,
+    archived: bool,
+) -> Result<panel_item::Model, DbErr> {
+    let mut item: panel_item::ActiveModel = panel_item::Entity::find_by_id(id)
+        .one(db)
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("panel_item".to_owned()))?
+        .into();
+    item.archived = Set(archived);
+    item.updated_at = Set(Utc::now());
+    item.update(db).await
+}
+
 /// Put an item into a folder (or remove it from one). As in the mockup, moving an item
 /// into a folder unpins it: pinned items are shown in a separate section.
 pub async fn set_panel_item_folder(
