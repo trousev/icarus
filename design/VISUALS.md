@@ -102,7 +102,8 @@ when it carries meaning.**
   (`rgba(22,19,15,.82)`), feeling like part of the word. Not dots, not long dashes, not gray.
 - **An icon that is clipped or "does not fit".** The glyph must fit the slot completely, without
   old safety padding that gets in the way.
-- **Ugly/noisy icons.** One family (Feather, thin stroke), one thickness. A terminal icon on a tool
+- **Ugly/noisy icons.** One family of thin-stroke prototype icons (the panel kit's icons, viewBox
+  20/24 with ~1.7–1.8 stroke), one thickness. A terminal icon on a tool
   -> a status icon (spinner/cross). No emoji. Icons next to memory files are unnecessary.
 - **An empty ring dot on an unread chat.** Ugly. A solid dot of the same size as the active one.
 

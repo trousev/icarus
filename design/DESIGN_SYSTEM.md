@@ -1,15 +1,18 @@
 # Icarus design system
 
 This is the distilled design system extracted from the Icarus design prototype
-(`~/src/icarus/design/index.html`, snapshot of 2026-12-18). The external prototype is the
-designer's reference and is not required or referenced by the development workflow: this file,
-[`VISUALS.md`](VISUALS.md) and the existing panel implementation are the working sources of truth.
-Do not copy the prototype HTML; reuse the tokens, patterns and components already present in
-`rust-rewrite/crates/panel/`.
+(`~/src/icarus/design/index.html`, snapshot of 2026-12-18) and checked against the actual panel
+implementation (`rust-rewrite/crates/panel/styles.css`, `index.html` and the panel/plugin crates),
+which is the code ground truth where they differ (for example the display font is Fraunces in the
+panel, and the panel is light-only). The external prototype is the designer's reference and is not
+required or referenced by the development workflow: this file, [`VISUALS.md`](VISUALS.md) and the
+existing panel implementation are the working sources of truth. Do not copy the prototype HTML;
+reuse the tokens, patterns and components already present in `rust-rewrite/crates/panel/`.
 
 ## 1. Visual identity
 
-- Calm, warm, paper-like light theme; a dark variant with the same accent.
+- Calm, warm, paper-like light theme. The panel implementation is light-only (`color-scheme:
+  light`); there is no theme switcher or dark token set in the panel today.
 - Large rounding (`24px` base), flat surfaces, no nested cards, no decorative dividers, no
   explanatory microcopy.
 - One content column: the chat column is `780px`; every screen (settings, memory, admin, plugin
@@ -38,10 +41,9 @@ Light (`:root`):
 | `--sidebar-w` | `288px` | desktop sidebar |
 | `--ease` | `cubic-bezier(.2, .7, .3, 1)` | transitions |
 
-Dark (`[data-theme="dark"]`): `--bg: #16130f`, `--surface` = 7% `#fbf8f3` over `#16130f`,
-`--ink: #fbf8f3`, `--muted` = 62% `#fbf8f3` over `#16130f`, `--border` = 16% `#fbf8f3` over
-`#16130f`, same `--accent: #ff8a00` and `--accent-ink: #16130f`, `--surface-strong` = 13%,
-`--hover` = 8%, darker `--shadow-soft`. `color-scheme` follows the theme.
+The external design prototype also contains a dark palette (`#16130f` background, light ink,
+mixed surfaces), but it is not implemented in `rust-rewrite/crates/panel/`: do not assume a dark
+theme or write theme-dependent colors for it. Use the light tokens above only.
 
 Other base rules: `::selection` uses 30% accent over background; `:focus-visible` is a 2 px ink
 outline with 2 px offset and 4 px radius; scrollbars are thin 6 px pills in 32% ink (50% on hover),
@@ -51,13 +53,14 @@ no arrow buttons, transparent track; `.sr-only` is the standard visually-hidden 
 
 | Token | Value | Use |
 |---|---|---|
-| `--font-display` | `Georgia, "Times New Roman", ui-serif, serif` | screen titles, hero headings |
+| `--font-display` | `"Fraunces", ui-serif, Georgia, "Times New Roman", serif` | screen titles, hero headings |
 | `--font-body` | `"Source Serif 4", ui-serif, Georgia, "Times New Roman", serif` | chat answers, descriptions |
 | `--font-mono` | `"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace` | kickers, metadata, hashes, code |
 | `--font-ui` | `system-ui, -apple-system, "Segoe UI", "Helvetica Neue", Arial, sans-serif` | buttons, rows, fields, labels |
 
 Rules:
-- One heading family (Georgia) and one weight; do not mix serif faces for Cyrillic/Latin.
+- One heading family (`--font-display`, currently Fraunces with Georgia fallback) and one weight;
+  do not mix serif faces for Cyrillic/Latin.
 - Kickers are mono 10.5 px, uppercase, `letter-spacing: .09em`, muted, no explanatory subtitle
   under them unless it is data.
 - Screen titles are display 500 with tight tracking (`letter-spacing: -.02em`), one line where
@@ -116,7 +119,9 @@ Rules:
 - Inputs/selects/comboboxes: 44 px height, 1 px border, `--border`, radius 24, background `--bg` or
   `--surface`, 14 px UI text. Focus/open border becomes `--ink`; focus ring is a soft 3 px ink mix
   or the global focus-visible outline.
-- Custom combobox: search icon at left, input text, rotating chevron at right; menu is absolute
+- Custom combobox: search icon at left, input text, rotating chevron at right (existing exception:
+  the share dialog's compact role/scope controls are `.share-select` native selects styled to
+  match); menu is absolute
   below with 6 px gap, radius 24, `--bg`, soft shadow, max-height `min(264px, 60vh)`, scrollable,
   options 8 px 10 px with 12 px radius, hover `--hover`, selected check in accent. Long lists
   (users, models, timezones, chats) always have search; the search field can be sticky at the top
@@ -167,12 +172,14 @@ Rules:
 
 ### Overlays, menus, dialogs
 
-- Menus/comboboxes/dialogs use `--bg` or `--surface`, 1 px border, radius 24, soft shadow.
+- Menus/comboboxes use `--bg` or `--surface`, 1 px border, radius 24 and `--shadow-soft`;
+  modal dialogs use the same border/radius with a deeper shadow (for example the share dialog's
+  `0 24px 80px` ink mix).
 - Modal overlay: fixed inset, centered panel, backdrop `ink 42%`; dialogs are not nested cards.
-- Share dialog: header with title and round close button; owner/member rows; role control compact
-  custom select/segmented; "general access" block with icon, copy and scope/role controls; link row
-  with copy button and toast; permissions for owner/editor/viewer are reflected in available
-  controls.
+- Share dialog: header with title and round close button; owner/member rows; role/scope controls
+  are compact styled native selects (`.share-select`, 32 px, `appearance: none`, radius 10),
+  not comboboxes; "general access" block with icon, copy and scope/role controls; link row with
+  copy button and toast; permissions for owner/editor/viewer are reflected in available controls.
 - Toasts are short and polite; errors are human-readable without blame or invented facts.
 
 ## 4. Copy and localization
@@ -213,4 +220,4 @@ Rules:
 - [ ] At 375 px: no horizontal page scroll, header clears the floating menu button, touch targets
       usable, tables scroll internally.
 - [ ] `prefers-reduced-motion` and hover-less touch devices are handled.
-- [ ] Dark theme remains legible (tokens only, no hardcoded light colors).
+- [ ] Light-only tokens only; no hardcoded dark-theme or theme-switcher assumptions.

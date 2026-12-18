@@ -46,30 +46,40 @@ the architecture.
   groups, membership and other people's levels).
 - Enforce with `access::member` / `access::admin` (or an explicit `Access` comparison) in the
   handler. Hiding a control in the panel is not a permission.
-- `PATCH /api/users/{id}` and impersonation are administrator-only. Impersonation makes handlers see
-  the target, so the target's level applies; stopping impersonation needs no identity.
+- `PATCH /api/users/{id}` and impersonation are administrator-only. The impersonation middleware
+  rewrites the identity header only for `/api/...` requests (not `/v1` and not static files), so
+  panel API handlers see the target and the target's level applies; starting/stopping
+  impersonation always sees the real person, and stopping needs no identity.
 - Dev config pins the local profile: `panel.devUser` requires `panel.devRole` (`guest`, `user`,
   `admin`), re-applied on every request.
 - Object sharing (chats, artifacts, future objects) uses the shared `object_access` model with
-  roles `owner` / `editor` / `viewer` and subjects `user` / `group` / `registered` / `anonymous`.
-  Owner grants are created with the object; the owner cannot be removed or demoted.
-- The OpenAI-compatible `/v1` entry does not enforce panel levels yet: it has its own identity
-  header and an `anonymous` fallback. Classify it together with its authentication before relying
-  on it.
+  roles `owner` / `editor` / `viewer` and subjects `user` / `group` / `registered`. The type also
+  names `anonymous`, but public links are disabled: an anonymous grant is rejected and an
+  anonymous viewer never gets a role. Owner grants are created with the object; the owner cannot
+  be removed or demoted.
+- The OpenAI-compatible `/v1` entry has its own authentication and does not enforce panel access
+  levels: when `api_key` is configured it requires `Authorization: Bearer <key>` (otherwise it is
+  open), it identifies the caller by `x-icarus-user-id` with an `anonymous` fallback, and it
+  identifies a conversation by `x-icarus-conversation-id`. Classify it together with its
+  authentication before relying on it.
 
 ## Prompt, models, tools, events and jobs
 
 - **The host assembles the prompt in Rust** (D1): Soul (persona/empty), Context, Tools, Rules
-  (engine language rule first). Only deterministic, stable text goes into the system prompt;
-  volatile things (moment, attachments, fresh recall) go into the per-turn block appended to the
-  last user message. Identical prefix across turns preserves provider cache.
+  (engine language rule first). Only deterministic, stable text goes into the system prompt
+  (`Prompt(Soul|Context|Rules)`); volatile things (moment, attachments, fresh recall) go into the
+  per-turn block appended to the last user message, which requires the separate `Context`
+  capability. Identical prefix across turns preserves provider cache.
 - Prompt delivery is snapshotted into `session.json` at start and refreshed per run only when its
   hash changed (D5); the stock pi bridge returns `{systemPrompt}` every run and adds the host's
   tools next to pi's built-in ones.
-- Plugins never talk to providers directly or see keys. They ask the engine for a **model role**:
-  `main`, `cheap`, `embedding`, `transcription` (D6, D11). One-shot requests are `Role::Cheap` when
-  a short/background job; structured output uses `.schema(...)`, with a prompt-only/correction/
-  deterministic fallback where the provider may reject it.
+- Plugins never talk to providers directly or see keys. The installation configures four **model
+  roles** — `main`, `cheap`, `embedding`, `transcription` (D6, D11). The plugin `Model` capability
+  exposes `Role::Main`, `Role::Cheap` and `Role::Embedding` (`complete` / `embed`); transcription
+  is used by the engine for voice messages and is not offered through the plugin `Model` trait
+  today. One-shot requests are `Role::Cheap` when a short/background job; structured output uses
+  `.schema(...)`, with a prompt-only/correction/deterministic fallback where the provider may
+  reject it.
 - Tools are Rust handlers (or pi extensions declared by a plugin) with `min_access`; names are
   globally unique. `ToolOut::error` is returned to the model, not a crash. Long work belongs in
   `Jobs` and `Events`, because pi's tool `execute` blocks the turn (D2, D18).
