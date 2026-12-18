@@ -446,6 +446,9 @@ pub async fn send(
     }
     let caller = optional_caller(&state, &headers).await?;
     let chat = chat_for(&state, id, &caller, ObjectRole::Editor).await?;
+    if chat.read_only {
+        return Err(ApiError::forbidden("this chat is read-only"));
+    }
     let run = channel::start_turn(
         &state,
         channel::TurnRequest {
@@ -855,6 +858,9 @@ pub async fn upload(
 ) -> Result<Json<Vec<ChatAttachment>>, ApiError> {
     let caller = optional_caller(&state, &headers).await?;
     let chat = chat_for(&state, id, &caller, ObjectRole::Editor).await?;
+    if chat.read_only {
+        return Err(ApiError::forbidden("this chat is read-only"));
+    }
     let dir = attachment_dir(&state, chat.id);
     tokio::fs::create_dir_all(&dir).await.map_err(|error| {
         ApiError::new(

@@ -20,8 +20,13 @@ serde_json = "1"
 version = "0.3"
 features = [
   "Clipboard",
+  "CssStyleDeclaration",
+  "Event",
+  "EventTarget",
+  "HtmlElement",
   "HtmlIFrameElement",
   "HtmlInputElement",
+  "HtmlTextAreaElement",
   "KeyboardEvent",
   "Location",
   "MessageEvent",

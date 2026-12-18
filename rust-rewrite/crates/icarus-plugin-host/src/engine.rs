@@ -8,7 +8,7 @@ use std::{path::PathBuf, sync::Arc};
 use async_trait::async_trait;
 use axum::http::HeaderMap;
 use icarus_core::Access;
-use icarus_plugin_api::{ChatRef, ModelRequest, Objects, Role, RouteError, UserRef};
+use icarus_plugin_api::{ChatRef, ModelRequest, Objects, Role, RouteError, Turns, UserRef};
 use uuid::Uuid;
 
 #[async_trait]
@@ -84,6 +84,17 @@ pub trait Engine: Send + Sync {
         &self,
         headers: &HeaderMap,
     ) -> Result<Option<UserRef>, RouteError>;
+
+    /// Scheduled-task turns: create a hidden read-only chat as its owner, then run the prompt.
+    async fn create_read_only_chat(&self, owner: Uuid, title: &str) -> anyhow::Result<Uuid>;
+    async fn run_scheduled_turn(&self, owner: Uuid, chat: Uuid, prompt: &str)
+    -> anyhow::Result<()>;
+    async fn copy_chat_access(
+        &self,
+        chat: Uuid,
+        source_kind: &str,
+        source_id: Uuid,
+    ) -> anyhow::Result<()>;
 }
 
 /// A `Call`'s secrets door: the plugin id is bound here, so a plugin can only read its own keys.
@@ -135,5 +146,34 @@ impl icarus_plugin_api::Model for ModelDoor {
 
     async fn embedding_model(&self) -> anyhow::Result<String> {
         self.engine.embedding_model(self.plugin).await
+    }
+}
+
+/// A `Call`'s turns door: scheduled-task turns run as the named owner through the engine.
+pub struct TurnsDoor {
+    pub engine: Arc<dyn Engine>,
+}
+
+#[async_trait]
+impl Turns for TurnsDoor {
+    async fn create_read_only_chat(&self, owner_id: Uuid, title: &str) -> anyhow::Result<Uuid> {
+        self.engine.create_read_only_chat(owner_id, title).await
+    }
+
+    async fn run(&self, owner_id: Uuid, chat_id: Uuid, prompt: &str) -> anyhow::Result<()> {
+        self.engine
+            .run_scheduled_turn(owner_id, chat_id, prompt)
+            .await
+    }
+
+    async fn copy_access(
+        &self,
+        chat_id: Uuid,
+        source_kind: &str,
+        source_id: Uuid,
+    ) -> anyhow::Result<()> {
+        self.engine
+            .copy_chat_access(chat_id, source_kind, source_id)
+            .await
     }
 }
