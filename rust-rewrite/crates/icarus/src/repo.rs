@@ -23,6 +23,7 @@ pub const MAX_INSTANCES_KEY: &str = "pi.max_instances";
 pub const MAX_PER_USER_KEY: &str = "pi.max_per_user";
 pub const IDLE_TIMEOUT_KEY: &str = "pi.idle_timeout_seconds";
 pub const WATCHDOG_INTERVAL_KEY: &str = "pi.watchdog_interval_seconds";
+pub const PI_MEMORY_MB_KEY: &str = "pi.memory_limit_mb";
 
 /// Service limits and timeouts. They are read again on every watchdog tick, so
 /// changes in the database apply without a restart.
@@ -32,6 +33,7 @@ pub struct Settings {
     pub max_per_user: i64,
     pub idle_timeout: Duration,
     pub watchdog_interval: Duration,
+    pub memory_limit_mb: i64,
 }
 
 /// Find a person by external id, or create one if it does not exist yet.
@@ -954,6 +956,7 @@ pub async fn settings(db: &DatabaseConnection) -> Result<Settings, DbErr> {
         idle_timeout: Duration::from_secs(number(IDLE_TIMEOUT_KEY, 3600).max(0) as u64),
         // Zero would mean a busy loop, so the minimum is one second.
         watchdog_interval: Duration::from_secs(number(WATCHDOG_INTERVAL_KEY, 60).max(1) as u64),
+        memory_limit_mb: number(PI_MEMORY_MB_KEY, icarus_core::DEFAULT_PI_MEMORY_MB as i64),
     })
 }
 

@@ -93,6 +93,7 @@ async fn service_setting_is_seeded_and_settings_are_loaded(pool: sqlx::PgPool) {
         repo::MAX_PER_USER_KEY,
         repo::IDLE_TIMEOUT_KEY,
         repo::WATCHDOG_INTERVAL_KEY,
+        repo::PI_MEMORY_MB_KEY,
     ] {
         assert!(seeded.contains(&key.to_owned()), "no {key}: {seeded:?}");
     }
@@ -101,6 +102,7 @@ async fn service_setting_is_seeded_and_settings_are_loaded(pool: sqlx::PgPool) {
     assert_eq!(settings.max_per_user, 10);
     assert_eq!(settings.idle_timeout, Duration::from_secs(3600));
     assert_eq!(settings.watchdog_interval, Duration::from_secs(60));
+    assert_eq!(settings.memory_limit_mb, 1024);
 
     // A change in the database applies without a restart: settings are read again.
     repo::set_setting(&fixture.db, repo::MAX_INSTANCES_KEY, json!(3))
@@ -109,10 +111,14 @@ async fn service_setting_is_seeded_and_settings_are_loaded(pool: sqlx::PgPool) {
     repo::set_setting(&fixture.db, repo::IDLE_TIMEOUT_KEY, json!(7))
         .await
         .unwrap();
+    repo::set_setting(&fixture.db, repo::PI_MEMORY_MB_KEY, json!(2048))
+        .await
+        .unwrap();
     let settings = repo::settings(&fixture.db).await.unwrap();
     assert_eq!(settings.max_instances, 3);
     assert_eq!(settings.idle_timeout, Duration::from_secs(7));
     assert_eq!(settings.max_per_user, 10);
+    assert_eq!(settings.memory_limit_mb, 2048);
 }
 
 #[sqlx::test(migrations = false)]
@@ -157,6 +163,8 @@ async fn container_spec_is_hardened_and_mounts_chat_dirs(pool: sqlx::PgPool) {
         "--security-opt no-new-privileges",
         "--pids-limit 256",
         "--workdir /workspace",
+        "--memory 1024m",
+        "--memory-swap 1024m",
     ] {
         assert!(args.contains(flag), "no {flag}: {args}");
     }
@@ -780,4 +788,115 @@ async fn a_custom_provider_is_described_with_its_own_url(pool: sqlx::PgPool) {
     assert!(provider["compat"].is_null(), "compat is DeepInfra's");
     assert_eq!(provider["models"][0]["id"], "llama-3.1-70b");
     assert_eq!(provider["models"][0]["reasoning"], false);
+}
+
+#[sqlx::test(migrations = false)]
+async fn service_memory_limit_applies_to_new_containers(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    repo::set_setting(&fixture.db, repo::PI_MEMORY_MB_KEY, json!(2048))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        ask(&fixture, "conv-memory", None, "hello").await.status(),
+        StatusCode::OK
+    );
+    let spec = &fixture.runtime.specs()[0];
+    let args = spec.docker_args().join(" ");
+    assert!(args.contains("--memory 2048m"), "{args}");
+    assert!(args.contains("--memory-swap 2048m"), "{args}");
+}
+
+async fn service_settings_call(
+    fixture: &Fixture,
+    user: Option<&str>,
+    method: &str,
+    body: Option<serde_json::Value>,
+) -> Response {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri("/api/settings/service");
+    if let Some(user) = user {
+        builder = builder.header("Remote-User", user);
+    }
+    let body = match body {
+        Some(value) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(value.to_string())
+        }
+        None => Body::empty(),
+    };
+    icarus::http::router(fixture.state.clone())
+        .oneshot(builder.body(body).unwrap())
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = false)]
+async fn service_settings_api_is_admin_only_and_validates(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+
+    let response = service_settings_call(&fixture, Some("local"), "GET", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["piMemoryMb"], 1024);
+
+    // A regular member cannot read or change the service settings.
+    let user = repo::find_or_create_user(&fixture.db, "member", "Member")
+        .await
+        .unwrap();
+    repo::set_user_role(&fixture.db, user.id, "user")
+        .await
+        .unwrap();
+    assert_eq!(
+        service_settings_call(&fixture, Some("member"), "GET", None)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        service_settings_call(
+            &fixture,
+            Some("member"),
+            "PATCH",
+            Some(json!({"piMemoryMb": 2048})),
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Out of range values are refused without touching the stored value.
+    assert_eq!(
+        service_settings_call(
+            &fixture,
+            Some("local"),
+            "PATCH",
+            Some(json!({"piMemoryMb": 64})),
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        repo::settings(&fixture.db).await.unwrap().memory_limit_mb,
+        1024
+    );
+
+    let response = service_settings_call(
+        &fixture,
+        Some("local"),
+        "PATCH",
+        Some(json!({"piMemoryMb": 4096})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["piMemoryMb"], 4096);
+    assert_eq!(
+        repo::settings(&fixture.db).await.unwrap().memory_limit_mb,
+        4096
+    );
 }

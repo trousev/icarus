@@ -205,6 +205,21 @@ pub struct Health {
     pub db: bool,
 }
 
+/// Default memory cap of one pi container, in megabytes.
+pub const DEFAULT_PI_MEMORY_MB: u64 = 1024;
+/// The smallest memory cap the service settings accept for one pi container, in megabytes.
+pub const MIN_PI_MEMORY_MB: u64 = 128;
+/// The largest memory cap the service settings accept for one pi container, in megabytes.
+pub const MAX_PI_MEMORY_MB: u64 = 65536;
+
+/// The installation-wide settings an administrator edits on the service settings screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceSettings {
+    /// Memory cap of one pi container, in megabytes.
+    pub pi_memory_mb: u64,
+}
+
 /// A row in the left panel. A chat is one kind of item; a plugin may add kinds of its own.
 ///
 /// The item owns what the panel shows — title, pin, folder, icon — while the conversation

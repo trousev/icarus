@@ -506,6 +506,7 @@ impl Pi {
                 )
             })?;
         let connected = repo::list_providers(db).await?;
+        let limits = repo::settings(db).await?;
         let reason = format!("start pi for chat {}", chat.id);
         // Every connected provider reaches pi with its key: a role may name any of them.
         let mut provider_env = Vec::with_capacity(connected.len());
@@ -606,6 +607,7 @@ impl Pi {
             provider_env,
             session.as_ref(),
             token.as_ref().map(BridgeToken::as_str),
+            limits.memory_limit_mb,
         );
         let child = match self.runtime.run(&spec).await {
             Ok(child) => child,
@@ -639,6 +641,7 @@ impl Pi {
         provider_env: Vec<(String, String)>,
         session: Option<&icarus_plugin_host::Session>,
         token: Option<&str>,
+        memory_limit_mb: i64,
     ) -> ContainerSpec {
         let mut env = vec![
             (
@@ -735,6 +738,7 @@ impl Pi {
             bridge_socket: bridge.then(|| self.bridge_socket.clone().unwrap_or_default()),
             uid: self.uid,
             gid: self.gid,
+            memory_limit_mb,
         }
     }
 }

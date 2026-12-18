@@ -33,11 +33,23 @@ use icarus_panel_kit::logo::{IcarusDefs, IcarusMark};
 
 type SettingsEntry = (SettingsSection, fn() -> String, bool);
 
-fn settings_sections() -> [SettingsEntry; 2] {
-    [
-        (SettingsSection::Personal, || tr("Personal settings"), false),
+fn settings_sections(admin: bool) -> Vec<SettingsEntry> {
+    let mut sections: Vec<SettingsEntry> = vec![
+        (
+            SettingsSection::Personal,
+            || tr("Personal settings"),
+            false,
+        ),
         (SettingsSection::Security, || tr("Security"), true),
-    ]
+    ];
+    if admin {
+        sections.push((
+            SettingsSection::Service,
+            || tr("Service settings"),
+            false,
+        ));
+    }
+    sections
 }
 
 #[derive(Clone)]
@@ -821,40 +833,45 @@ pub fn App() -> impl IntoView {
                                     aria-label=move || tr("Settings")
                                     hidden=move || !is_settings.get()
                                 >
-                                    {settings_sections()
-                                        .into_iter()
-                                        .map(|(key, label, soon)| {
-                                            view! {
-                                                <button
-                                                    class=move || {
-                                                        if settings_section.get() == key {
-                                                            "admin-row active"
-                                                        } else {
-                                                            "admin-row"
-                                                        }
-                                                    }
-                                                    type="button"
-                                                    aria-current=move || {
-                                                        (settings_section.get() == key).then_some("true")
-                                                    }
-                                                    on:click=move |_| {
-                                                        navigate(route::settings_path(key));
-                                                        if mobile.get() {
-                                                            drawer.set(false);
-                                                        }
-                                                    }
-                                                >
-                                                    <RowText name=Signal::derive(label)/>
-                                                    {soon
-                                                        .then(|| {
-                                                            view! {
-                                                                <span class="menu-soon">{move || tr("soon")}</span>
+                                    {move || {
+                                        let admin = profile
+                                            .get()
+                                            .is_some_and(|profile| profile.role == "admin");
+                                        settings_sections(admin)
+                                            .into_iter()
+                                            .map(|(key, label, soon)| {
+                                                view! {
+                                                    <button
+                                                        class=move || {
+                                                            if settings_section.get() == key {
+                                                                "admin-row active"
+                                                            } else {
+                                                                "admin-row"
                                                             }
-                                                        })}
-                                                </button>
-                                            }
-                                        })
-                                        .collect_view()}
+                                                        }
+                                                        type="button"
+                                                        aria-current=move || {
+                                                            (settings_section.get() == key).then_some("true")
+                                                        }
+                                                        on:click=move |_| {
+                                                            navigate(route::settings_path(key));
+                                                            if mobile.get() {
+                                                                drawer.set(false);
+                                                            }
+                                                        }
+                                                    >
+                                                        <RowText name=Signal::derive(label)/>
+                                                        {soon
+                                                            .then(|| {
+                                                                view! {
+                                                                    <span class="menu-soon">{move || tr("soon")}</span>
+                                                                }
+                                                            })}
+                                                    </button>
+                                                }
+                                            })
+                                            .collect_view()
+                                    }}
                                 </nav>
 
                                 <nav

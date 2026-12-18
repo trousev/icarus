@@ -63,8 +63,8 @@ Models (`crates/icarus/src/entity/`):
 - `pi_instance` — the log of pi containers: `id`, `chat_id` → `chat` (cascade), `user_id` → `app_user`
   (cascade), `container_name` (not unique: restarts), `session_id`, `started_at`,
   `last_active_at`, `stopped_at`, `stop_reason` (`idle`/`limit`/`exited`/`restart`).
-- `service_setting` — service settings: `key` (pk), `value jsonb`, `updated_at`. The limit and watchdog
-  defaults are seeded by a migration.
+- `service_setting` — service settings: `key` (pk), `value jsonb`, `updated_at`. The limit, watchdog
+  and pi memory defaults are seeded by migrations.
 
 Queries live in `crates/icarus/src/repo.rs`: find or create a user, create a chat, find a chat by
 `conversation_id`, list the owner's chats (newest first), update the title and `updated_at`,
@@ -442,7 +442,8 @@ docker exec <name> touch /etc/x           # Read-only file system
 
 ### Limits, idle and the watchdog
 
-The settings live in `service_setting` (changed in the database, there is no API for them):
+The settings live in `service_setting`. The pi memory limit is edited by an administrator on
+Settings → Service settings (`GET`/`PATCH /api/settings/service`); the others are changed in the database:
 
 | Key | Default | What it is |
 |---|---|---|
@@ -450,6 +451,7 @@ The settings live in `service_setting` (changed in the database, there is no API
 | `pi.max_per_user` | 10 | the maximum number of live containers per person |
 | `pi.idle_timeout_seconds` | 3600 | how many seconds a container lives without activity |
 | `pi.watchdog_interval_seconds` | 60 | the period of the background check |
+| `pi.memory_limit_mb` | 1024 | the memory cap of one pi container in MB (`--memory` and `--memory-swap`) |
 
 When a new instance starts and on every watchdog tick the limits are checked: when they are exceeded,
 the oldest by `last_active_at` are killed (LRU), and the row gets `stop_reason = 'limit'`.
@@ -462,8 +464,9 @@ a start removes only its installation's containers: `./script/server` sets it, b
 on the same daemon (another port, a copy of the database with the same chat ids) may be running a chat.
 
 The watchdog is a background tokio task in `App::serve`; on every tick it re-reads the settings, so
-`pi.idle_timeout_seconds` and `pi.watchdog_interval_seconds` apply without a restart. It does not run
-on an HTTP turn.
+`pi.idle_timeout_seconds` and `pi.watchdog_interval_seconds` apply without a restart. The memory cap is
+read when a container starts, so it applies to the next started pi. The watchdog does not run on an
+HTTP turn.
 
 To change a setting:
 

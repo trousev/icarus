@@ -1,5 +1,5 @@
-//! Service settings: `key` → `value jsonb`. Defaults are seeded by a migration and changed
-//! in the database — no API for them is needed (spec §13).
+//! Service settings: `key` → `value jsonb`. Defaults are seeded by a migration; the
+//! administrator changes the exposed ones on the service settings screen.
 
 use sea_orm::entity::prelude::*;
 
