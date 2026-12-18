@@ -7,6 +7,7 @@
 //! `fetch_artifact` move documents between the workspace and the table.
 
 pub mod entity;
+mod summary;
 
 use std::path::{Component, Path, PathBuf};
 
@@ -16,7 +17,7 @@ use axum::{
     extract::{Path as AxumPath, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use chrono::Utc;
 use icarus_plugin_api::{
@@ -28,14 +29,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::entity::artifact;
+use crate::{
+    entity::{artifact, artifact_version},
+    summary::{Snapshot, summarize_change},
+};
 
 pub struct Artifact;
 
 static MANIFEST: Manifest = Manifest {
     id: "artifact",
     name: "Artifacts",
-    version: "0.3.0",
+    version: "0.4.0",
     description: "HTML documents that sit in the panel, edited in a chat and published to the server.",
     abi: ABI,
     requires: &[],
@@ -45,6 +49,7 @@ static MANIFEST: Manifest = Manifest {
         Capability::Tools,
         Capability::Prompt(PromptPart::Context),
         Capability::Prompt(PromptPart::Rules),
+        Capability::Model,
         Capability::Ui,
     ],
 };
@@ -77,6 +82,23 @@ alter table artifact add column files jsonb not null default '{}'::jsonb;
 alter table artifact drop column if exists file";
 
 /// The icon the sidebar shows for an artifact item, taken from the design.
+/// One row per published version of an artifact: the snapshot to restore and the change note
+/// from the cheap model. The current version is the highest one.
+const ARTIFACT_HISTORY: &str = "create table artifact_version (
+    id uuid primary key,
+    artifact_id uuid not null references artifact(id) on delete cascade,
+    version integer not null,
+    title text not null,
+    description text not null,
+    artifact_title text not null,
+    html text not null,
+    files jsonb not null default '{}'::jsonb,
+    author_id uuid references app_user(id) on delete set null,
+    created_at timestamptz not null default now(),
+    unique (artifact_id, version)
+);
+create index artifact_version_artifact on artifact_version (artifact_id, version desc)";
+
 const ARTIFACT_ICON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2.5H7a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7.5z"></path><path d="M14 2.5v5h5"></path><path d="M8.5 13h7"></path><path d="M8.5 17h5"></path></svg>"#;
 
 const DIRECTORY: &str = "artifacts";
@@ -483,6 +505,72 @@ async fn read_bundle(call: &Call, local_html: &str, additional_files: &[String])
     Ok(Bundle { html, files })
 }
 
+impl Snapshot {
+    fn of(row: &artifact::Model) -> Self {
+        Self {
+            title: row.title.clone(),
+            html: row.html.clone(),
+            files: row.files.clone(),
+        }
+    }
+
+    fn of_version(row: &artifact_version::Model) -> Self {
+        Self {
+            title: row.artifact_title.clone(),
+            html: row.html.clone(),
+            files: row.files.clone(),
+        }
+    }
+}
+
+async fn record_version(
+    call: &Call,
+    artifact_id: Uuid,
+    previous: Option<&Snapshot>,
+    next: &Snapshot,
+    author_id: Option<Uuid>,
+) -> Result<artifact_version::Model> {
+    let version = artifact_version::Entity::find()
+        .filter(artifact_version::Column::ArtifactId.eq(artifact_id))
+        .order_by_desc(artifact_version::Column::Version)
+        .one(call.db.conn())
+        .await?
+        .map_or(1, |row| row.version + 1);
+    let note = summarize_change(call, previous, next).await;
+    Ok(artifact_version::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        artifact_id: Set(artifact_id),
+        version: Set(version),
+        title: Set(note.title),
+        description: Set(note.description),
+        artifact_title: Set(next.title.clone()),
+        html: Set(next.html.clone()),
+        files: Set(next.files.clone()),
+        author_id: Set(author_id),
+        ..Default::default()
+    }
+    .insert(call.db.conn())
+    .await?)
+}
+
+fn version_note(version: Option<&artifact_version::Model>) -> String {
+    match version {
+        Some(version) => {
+            let description = version.description.trim();
+            let period = if description.ends_with(['.', '!', '?', '…']) {
+                ""
+            } else {
+                "."
+            };
+            format!(
+                " Saved version v{}: {} — {description}{period}",
+                version.version, version.title
+            )
+        }
+        None => String::new(),
+    }
+}
+
 async fn publish(call: &Call, args: PublishArgs) -> Result<ToolOut> {
     let owner = call.user_id()?;
     let title = title_or(&args.title);
@@ -511,17 +599,21 @@ async fn publish(call: &Call, args: PublishArgs) -> Result<ToolOut> {
     .insert(call.db.conn())
     .await?;
     materialize(call, &row).await?;
+    let snapshot = Snapshot::of(&row);
+    let version = record_version(call, row.id, None, &snapshot, None).await?;
     Ok(ToolOut::text(format!(
-        "Published artifact `{}` \"{}\" ({}). Its working copy is `{}/`; change it with `read`/`edit` and publish again with `update_artifact`.",
+        "Published artifact `{}` \"{}\" ({}).{} Its working copy is `{}/`; change it with `read`/`edit` and publish again with `update_artifact`.",
         row.id,
         title,
         files_note(&names),
+        version_note(Some(&version)),
         container_dir(row.id),
     )))
 }
 
 async fn update(call: &Call, args: UpdateArgs) -> Result<ToolOut> {
     let row = owned(call, artifact_id(&args.artifact_id)?).await?;
+    let before = Snapshot::of(&row);
     let bundle = read_bundle(call, &args.local_html, &args.additional_files).await?;
     let title = args
         .title
@@ -540,11 +632,18 @@ async fn update(call: &Call, args: UpdateArgs) -> Result<ToolOut> {
     active.updated_at = Set(Utc::now());
     let row = active.update(call.db.conn()).await?;
     materialize(call, &row).await?;
+    let snapshot = Snapshot::of(&row);
+    let version = if snapshot == before {
+        None
+    } else {
+        Some(record_version(call, row.id, Some(&before), &snapshot, None).await?)
+    };
     Ok(ToolOut::text(format!(
-        "Updated artifact `{}` \"{}\" ({}). The working copy in `{}/` now matches the published document.",
+        "Updated artifact `{}` \"{}\" ({}).{} The working copy in `{}/` now matches the published document.",
         row.id,
         title,
         files_note(&names),
+        version_note(version.as_ref()),
         container_dir(row.id),
     )))
 }
@@ -574,6 +673,7 @@ impl Plugin for Artifact {
             Migration::new("0002_artifact_owner_index", INDEX_ARTIFACT_OWNER),
             Migration::new("0003_artifact_file", ARTIFACT_FILE),
             Migration::new("0004_artifact_bundle", ARTIFACT_BUNDLE),
+            Migration::new("0005_artifact_history", ARTIFACT_HISTORY),
         ]
     }
 
@@ -616,6 +716,8 @@ impl Plugin for Artifact {
                     get(detail).patch(update_html).delete(remove),
                 )
                 .route("/artifacts/{id}/page", get(page))
+                .route("/artifacts/{id}/history", get(history))
+                .route("/artifacts/{id}/history/restore", post(restore))
                 .route("/artifacts/{id}/files/{*path}", get(file)),
         )
     }
@@ -736,6 +838,8 @@ async fn insert_artifact(call: &Call, title: &str, html: &str) -> Result<Artifac
     }
     .insert(call.db.conn())
     .await?;
+    let snapshot = Snapshot::of(&row);
+    record_version(call, row.id, None, &snapshot, Some(owner)).await?;
     Ok(ArtifactView {
         artifact_id: row.id,
         item_id: row.item_id,
@@ -841,11 +945,134 @@ async fn update_html(
         .await
         .map_err(RouteError::from)?
         .ok_or_else(|| RouteError::new(StatusCode::NOT_FOUND, "artifact not found"))?;
+    let before = Snapshot::of(&row);
+    if body.html == row.html {
+        return Ok(Json(view(&call, &row).await.map_err(RouteError::from)?));
+    }
     let mut active: artifact::ActiveModel = row.into();
     active.html = Set(body.html);
     active.updated_at = Set(Utc::now());
     let row = active
         .update(call.db.conn())
+        .await
+        .map_err(RouteError::from)?;
+    let after = Snapshot::of(&row);
+    record_version(&call, row.id, Some(&before), &after, Some(owner))
+        .await
+        .map_err(RouteError::from)?;
+    Ok(Json(view(&call, &row).await.map_err(RouteError::from)?))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VersionView {
+    id: Uuid,
+    version: i32,
+    title: String,
+    description: String,
+    author: Option<String>,
+    mine: bool,
+    created_at: i64,
+    current: bool,
+}
+
+async fn history(
+    State(env): State<RouteHost>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<Uuid>,
+) -> std::result::Result<Json<Value>, RouteError> {
+    let call = env.call("artifact", &headers).await?;
+    call.require_page(Access::User)?;
+    let owner = call.user_id().map_err(RouteError::from)?;
+    let row = by_item(&call, id, owner)
+        .await
+        .map_err(RouteError::from)?
+        .ok_or_else(|| RouteError::new(StatusCode::NOT_FOUND, "artifact not found"))?;
+    let rows = artifact_version::Entity::find()
+        .filter(artifact_version::Column::ArtifactId.eq(row.id))
+        .order_by_desc(artifact_version::Column::Version)
+        .all(call.db.conn())
+        .await
+        .map_err(RouteError::from)?;
+    let me = call.user.as_ref();
+    let users = call.objects.users().await.unwrap_or_default();
+    let current = rows.first().map(|version| version.version);
+    let versions = rows
+        .into_iter()
+        .map(|version| {
+            let mine = version.author_id.is_some() && version.author_id == me.map(|user| user.id);
+            let author = version.author_id.map(|author_id| {
+                if mine {
+                    me.map(|user| user.display_name.clone()).unwrap_or_default()
+                } else {
+                    users
+                        .iter()
+                        .find(|user| user.id == author_id)
+                        .map(|user| user.display_name.clone())
+                        .unwrap_or_else(|| author_id.to_string())
+                }
+            });
+            VersionView {
+                id: version.id,
+                current: current == Some(version.version),
+                version: version.version,
+                title: version.title,
+                description: version.description,
+                author,
+                mine,
+                created_at: version.created_at.timestamp_millis(),
+            }
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(json!({ "versions": versions })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RestoreBody {
+    version_id: Uuid,
+}
+
+async fn restore(
+    State(env): State<RouteHost>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(body): Json<RestoreBody>,
+) -> std::result::Result<Json<ArtifactView>, RouteError> {
+    let call = env.call("artifact", &headers).await?;
+    call.require_page(Access::User)?;
+    let owner = call.user_id().map_err(RouteError::from)?;
+    let row = by_item(&call, id, owner)
+        .await
+        .map_err(RouteError::from)?
+        .ok_or_else(|| RouteError::new(StatusCode::NOT_FOUND, "artifact not found"))?;
+    let version = artifact_version::Entity::find_by_id(body.version_id)
+        .filter(artifact_version::Column::ArtifactId.eq(row.id))
+        .one(call.db.conn())
+        .await
+        .map_err(RouteError::from)?
+        .ok_or_else(|| RouteError::new(StatusCode::NOT_FOUND, "version not found"))?;
+    let before = Snapshot::of(&row);
+    let target = Snapshot::of_version(&version);
+    if target == before {
+        return Ok(Json(view(&call, &row).await.map_err(RouteError::from)?));
+    }
+    if target.title != row.title {
+        call.objects
+            .rename_item(row.item_id, &target.title)
+            .await
+            .map_err(RouteError::from)?;
+    }
+    let mut active: artifact::ActiveModel = row.into();
+    active.title = Set(target.title.clone());
+    active.html = Set(target.html.clone());
+    active.files = Set(target.files.clone());
+    active.updated_at = Set(Utc::now());
+    let row = active
+        .update(call.db.conn())
+        .await
+        .map_err(RouteError::from)?;
+    record_version(&call, row.id, Some(&before), &target, Some(owner))
         .await
         .map_err(RouteError::from)?;
     Ok(Json(view(&call, &row).await.map_err(RouteError::from)?))

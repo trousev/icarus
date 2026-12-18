@@ -1,11 +1,12 @@
 //! Artifacts: the page that lists them and the screen that renders one with its chat.
 
+use gloo_timers::future::TimeoutFuture;
 use icarus_core::PanelItem;
 use icarus_panel_kit::alive::Alive;
 use icarus_panel_kit::chat::Conversation;
 use icarus_panel_kit::{
     http::{get, post_json, request_json},
-    i18n::tr,
+    i18n::{current as current_language, format_time, tr, trn},
     icons::{PencilIcon, XIcon},
     js,
 };
@@ -136,28 +137,216 @@ pub fn page() -> impl IntoView {
     }
 }
 
+#[derive(Clone, Debug, Deserialize)]
+struct History {
+    versions: Vec<HistoryVersion>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct HistoryVersion {
+    id: String,
+    version: i32,
+    title: String,
+    description: String,
+    author: Option<String>,
+    mine: bool,
+    created_at: i64,
+    current: bool,
+}
+
+#[component]
+fn ChatTabIcon() -> impl IntoView {
+    view! {
+        <svg class="od-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+        </svg>
+    }
+}
+
+#[component]
+fn HistoryTabIcon() -> impl IntoView {
+    view! {
+        <svg class="od-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 12a9 9 0 1 0 3-6.7"></path>
+            <path d="M3 4v5h5"></path>
+            <path d="M12 8v4l3 2"></path>
+        </svg>
+    }
+}
+
+#[component]
+fn RestoreIcon() -> impl IntoView {
+    view! {
+        <svg class="od-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M1 4v6h6"></path>
+            <path d="M3.5 15a9 9 0 1 0 2.1-9.4L1 10"></path>
+        </svg>
+    }
+}
+
+fn same_day(date: &js_sys::Date, other: &js_sys::Date) -> bool {
+    date.get_full_year() == other.get_full_year()
+        && date.get_month() == other.get_month()
+        && date.get_date() == other.get_date()
+}
+
+/// "today, 14:32" / "yesterday, 18:04" / "8 December, 11:05" in the panel language.
+fn format_history_time(ts: i64) -> String {
+    let date = js_sys::Date::new(&JsValue::from_f64(ts as f64));
+    let now = js_sys::Date::new_0();
+    let time = format_time(ts);
+    if same_day(&date, &now) {
+        return format!("{}, {time}", tr("today"));
+    }
+    let yesterday = js_sys::Date::new(&JsValue::from_f64(now.get_time()));
+    let day = now.get_date();
+    yesterday.set_date(day.saturating_sub(1));
+    if same_day(&date, &yesterday) {
+        return format!("{}, {time}", tr("yesterday"));
+    }
+    let locale = if current_language() == "en" {
+        "en-US"
+    } else {
+        "ru-RU"
+    };
+    let options =
+        js_sys::JSON::parse(r#"{"day":"numeric","month":"long"}"#).unwrap_or(JsValue::NULL);
+    let day = String::from(date.to_locale_date_string(locale, &options));
+    format!("{day}, {time}")
+}
+
+fn history_entry(
+    entry: HistoryVersion,
+    confirm: RwSignal<Option<String>>,
+    restore: Callback<String>,
+) -> AnyView {
+    let id = entry.id.clone();
+    let id_confirm = entry.id.clone();
+    let id_restore = entry.id.clone();
+    let is_current = entry.current;
+    let version = format!("v{}", entry.version);
+    let title = entry.title;
+    let description = entry.description;
+    let author = if entry.mine {
+        tr("You")
+    } else {
+        entry.author.unwrap_or_else(|| "Icarus".to_owned())
+    };
+    let time = format_history_time(entry.created_at);
+    view! {
+        <li class=if is_current { "history-item is-current" } else { "history-item" }>
+            <div class="history-item-top">
+                <span class="history-version">{version}</span>
+                <h3 class="history-item-title">{title}</h3>
+                {is_current
+                    .then(|| {
+                        view! {
+                            <span class="history-badge">{move || tr("Current")}</span>
+                        }
+                    })}
+            </div>
+            <p class="history-desc">{description}</p>
+            <div class="history-meta">
+                <span>{author}</span>
+                <span>{time}</span>
+            </div>
+            {move || {
+                if is_current {
+                    return ().into_any();
+                }
+                if confirm.get().as_deref() == Some(id_confirm.as_str()) {
+                    let id_restore = id_restore.clone();
+                    view! {
+                        <div class="history-confirm">
+                            <p class="history-confirm-text">
+                                {move || {
+                                    tr(
+                                        "Restore this version? The current version will stay in history.",
+                                    )
+                                }}
+                            </p>
+                            <div class="history-confirm-actions">
+                                <button
+                                    class="history-confirm-btn is-primary"
+                                    type="button"
+                                    data-history-action="confirm"
+                                    on:click=move |_| restore.run(id_restore.clone())
+                                >
+                                    {move || tr("Restore")}
+                                </button>
+                                <button
+                                    class="history-confirm-btn"
+                                    type="button"
+                                    data-history-action="cancel"
+                                    on:click=move |_| confirm.set(None)
+                                >
+                                    {move || tr("Cancel")}
+                                </button>
+                            </div>
+                        </div>
+                    }
+                        .into_any()
+                } else {
+                    let id = id.clone();
+                    view! {
+                        <button
+                            class="history-restore-btn"
+                            type="button"
+                            data-history-action="restore"
+                            on:click=move |_| confirm.set(Some(id.clone()))
+                        >
+                            <RestoreIcon />
+                            <span>{move || tr("Restore")}</span>
+                        </button>
+                    }
+                        .into_any()
+                }
+            }}
+        </li>
+    }
+    .into_any()
+}
+
 /// The artifact screen: the rendered document on the left and the chat that edits it on the
 /// right. The chat is the same [`Conversation`] the main screen mounts; it is hidden from the
 /// sidebar because the artifact plugin created it that way.
 pub fn object(item: PanelItem) -> AnyView {
     let id = item.id.clone();
     let save_id = item.id.clone();
+    let history_id = item.id.clone();
+    let restore_id = item.id.clone();
     let page = format!("{DATA}/artifacts/{id}/page");
     let data = RwSignal::new(None::<ArtifactView>);
     let error = RwSignal::new(None::<String>);
     let version = RwSignal::new(0u32);
     let discuss = RwSignal::new(true);
+    let tab = RwSignal::new("chat");
+    let history_data = RwSignal::new(None::<History>);
+    let history_error = RwSignal::new(None::<String>);
+    let history_reload = RwSignal::new(0u32);
+    let confirm = RwSignal::new(None::<String>);
+    let restore_pending = RwSignal::new(false);
+    let toast = RwSignal::new(None::<String>);
+    let toast_seq = RwSignal::new(0u32);
     let frame = NodeRef::<leptos::html::Iframe>::new();
+    let history_ref = NodeRef::<leptos::html::Div>::new();
+    let chat_tab_ref = NodeRef::<leptos::html::Button>::new();
+    let history_tab_ref = NodeRef::<leptos::html::Button>::new();
     let alive = Alive::new();
     {
         let alive = alive.clone();
         on_cleanup(move || alive.dispose());
     }
+    let alive_detail = alive.clone();
+    let alive_history = alive.clone();
+    let alive_restore = alive.clone();
+    let alive_toast = alive.clone();
 
     Effect::new(move |_| {
         let _ = version.get();
         let id = id.clone();
-        let alive = alive.clone();
+        let alive = alive_detail.clone();
         leptos::task::spawn_local(async move {
             let loaded = get::<ArtifactView>(&format!("{DATA}/artifacts/{id}")).await;
             if !alive.is_alive() {
@@ -173,9 +362,110 @@ pub fn object(item: PanelItem) -> AnyView {
         });
     });
 
+    Effect::new(move |_| {
+        if !discuss.get() || tab.get() != "history" {
+            return;
+        }
+        let _ = history_reload.get();
+        let id = history_id.clone();
+        let alive = alive_history.clone();
+        leptos::task::spawn_local(async move {
+            let loaded = get::<History>(&format!("{DATA}/artifacts/{id}/history")).await;
+            if !alive.is_alive() {
+                return;
+            }
+            match loaded {
+                Ok(loaded) => {
+                    history_error.set(None);
+                    history_data.set(Some(loaded));
+                }
+                Err(cause) => history_error.set(Some(cause)),
+            }
+        });
+    });
+
     let refresh = Callback::new(move |_| {
         version.update(|value| *value += 1);
+        history_reload.update(|value| *value += 1);
         js::announce_items_changed();
+    });
+
+    let restore = Callback::new(move |version_id: String| {
+        if restore_pending.get_untracked() {
+            return;
+        }
+        restore_pending.set(true);
+        let id = restore_id.clone();
+        let alive = alive_restore.clone();
+        let alive_toast = alive_toast.clone();
+        leptos::task::spawn_local(async move {
+            let restored = post_json::<ArtifactView, _>(
+                &format!("{DATA}/artifacts/{id}/history/restore"),
+                &serde_json::json!({ "versionId": version_id }),
+            )
+            .await;
+            if !alive.is_alive() {
+                return;
+            }
+            restore_pending.set(false);
+            match restored {
+                Ok(restored) => {
+                    confirm.set(None);
+                    history_error.set(None);
+                    error.set(None);
+                    data.set(Some(restored));
+                    version.update(|value| *value += 1);
+                    history_reload.update(|value| *value += 1);
+                    js::announce_items_changed();
+                    toast.set(Some(tr("Version restored")));
+                    let seq = toast_seq.get_untracked() + 1;
+                    toast_seq.set(seq);
+                    let alive = alive_toast.clone();
+                    leptos::task::spawn_local(async move {
+                        TimeoutFuture::new(2400).await;
+                        if alive.is_alive() && toast_seq.get_untracked() == seq {
+                            toast.set(None);
+                        }
+                    });
+                }
+                Err(cause) => history_error.set(Some(cause)),
+            }
+        });
+    });
+
+    let set_tab = Callback::new(move |next: &'static str| {
+        tab.set(next);
+        confirm.set(None);
+        if next == "history" {
+            history_reload.update(|value| *value += 1);
+            if let Some(panel) = history_ref.get() {
+                panel.set_scroll_top(0);
+            }
+        }
+    });
+
+    let on_tab_key = Callback::new(move |event: web_sys::KeyboardEvent| {
+        let current = tab.get_untracked();
+        let next = match event.key().as_str() {
+            "ArrowLeft" if current == "history" => Some("chat"),
+            "ArrowRight" if current == "chat" => Some("history"),
+            "Home" => Some("chat"),
+            "End" => Some("history"),
+            _ => None,
+        };
+        let Some(next) = next else {
+            return;
+        };
+        event.prevent_default();
+        set_tab.run(next);
+        let target = if next == "history" {
+            history_tab_ref.get()
+        } else {
+            chat_tab_ref.get()
+        };
+        if let Some(button) = target {
+            let _ = button.focus();
+        }
     });
 
     let notify_editing = Callback::new(move |enabled: bool| {
@@ -198,7 +488,7 @@ pub fn object(item: PanelItem) -> AnyView {
         );
         let _ = window.post_message(&message.into(), "*");
     });
-    Effect::new(move |_| notify_editing.run(discuss.get()));
+    Effect::new(move |_| notify_editing.run(discuss.get() && tab.get() == "chat"));
 
     let message = window_event_listener(ev::message, move |event: web_sys::MessageEvent| {
         let data = event.data();
@@ -223,7 +513,10 @@ pub fn object(item: PanelItem) -> AnyView {
             )
             .await;
             match saved {
-                Ok(_) => error.set(None),
+                Ok(_) => {
+                    error.set(None);
+                    history_reload.update(|value| *value += 1);
+                }
                 Err(cause) => error.set(Some(cause)),
             }
         });
@@ -251,7 +544,9 @@ pub fn object(item: PanelItem) -> AnyView {
                         }
                         sandbox="allow-scripts"
                         src=move || format!("{page}?v={}", version.get())
-                        on:load=move |_| notify_editing.run(discuss.get_untracked())
+                        on:load=move |_| {
+                            notify_editing.run(discuss.get_untracked() && tab.get_untracked() == "chat")
+                        }
                     ></iframe>
                 </div>
                 <button
@@ -260,7 +555,10 @@ pub fn object(item: PanelItem) -> AnyView {
                     aria-label=move || tr("Edit with chat")
                     title=move || tr("Edit with chat")
                     hidden=move || discuss.get()
-                    on:click=move |_| discuss.set(true)
+                    on:click=move |_| {
+                        tab.set("chat");
+                        discuss.set(true)
+                    }
                 >
                     <span class="edit-fab-icon" aria-hidden="true">
                         <PencilIcon />
@@ -275,20 +573,176 @@ pub fn object(item: PanelItem) -> AnyView {
                         view! {
                             <aside class="discuss" aria-label=move || tr("Artifact chat")>
                                 <div class="discuss-head">
-                                    <button
-                                        class="icon-btn discuss-close"
-                                        type="button"
-                                        aria-label=move || tr("Hide the chat")
-                                        on:click=move |_| discuss.set(false)
-                                    >
-                                        <XIcon />
-                                    </button>
+                                    <div class="discuss-tools">
+                                        <div
+                                            class="discuss-tabs"
+                                            role="tablist"
+                                            aria-label=move || tr("Panel mode")
+                                        >
+                                            <button
+                                                node_ref=chat_tab_ref
+                                                class=move || {
+                                                    if tab.get() == "chat" {
+                                                        "discuss-tab is-active"
+                                                    } else {
+                                                        "discuss-tab"
+                                                    }
+                                                }
+                                                type="button"
+                                                id="discussTabChat"
+                                                role="tab"
+                                                aria-selected=move || {
+                                                    (tab.get() == "chat").to_string()
+                                                }
+                                                aria-controls="discussThread"
+                                                aria-label=move || tr("Chat")
+                                                title=move || tr("Chat")
+                                                tabindex=move || {
+                                                    if tab.get() == "chat" { "0" } else { "-1" }
+                                                }
+                                                on:click=move |_| set_tab.run("chat")
+                                                on:keydown=move |event| on_tab_key.run(event)
+                                            >
+                                                <ChatTabIcon />
+                                            </button>
+                                            <button
+                                                node_ref=history_tab_ref
+                                                class=move || {
+                                                    if tab.get() == "history" {
+                                                        "discuss-tab is-active"
+                                                    } else {
+                                                        "discuss-tab"
+                                                    }
+                                                }
+                                                type="button"
+                                                id="discussTabHistory"
+                                                role="tab"
+                                                aria-selected=move || {
+                                                    (tab.get() == "history").to_string()
+                                                }
+                                                aria-controls="discussHistory"
+                                                aria-label=move || tr("History")
+                                                title=move || tr("History")
+                                                tabindex=move || {
+                                                    if tab.get() == "history" {
+                                                        "0"
+                                                    } else {
+                                                        "-1"
+                                                    }
+                                                }
+                                                on:click=move |_| set_tab.run("history")
+                                                on:keydown=move |event| on_tab_key.run(event)
+                                            >
+                                                <HistoryTabIcon />
+                                            </button>
+                                        </div>
+                                        <button
+                                            class="icon-btn discuss-close"
+                                            type="button"
+                                            aria-label=move || tr("Hide the chat")
+                                            on:click=move |_| {
+                                                tab.set("chat");
+                                                confirm.set(None);
+                                                discuss.set(false);
+                                            }
+                                        >
+                                            <XIcon />
+                                        </button>
+                                    </div>
                                 </div>
-                                <Conversation chat_id=chat on_changed=refresh side=true/>
+                                <div
+                                    class="discuss-chat-pane"
+                                    hidden=move || tab.get() != "chat"
+                                >
+                                    <Conversation chat_id=chat on_changed=refresh side=true/>
+                                </div>
+                                <div
+                                    class="discuss-history"
+                                    id="discussHistory"
+                                    role="tabpanel"
+                                    aria-labelledby="discussTabHistory"
+                                    node_ref=history_ref
+                                    hidden=move || tab.get() != "history"
+                                >
+                                    {move || {
+                                        history_error
+                                            .get()
+                                            .map(|message| {
+                                                view! {
+                                                    <p class="admin-error" role="alert">
+                                                        {message}
+                                                    </p>
+                                                }
+                                            })
+                                    }}
+                                    <div class="history-head">
+                                        <h2 class="history-title">
+                                            {move || tr("Change history")}
+                                        </h2>
+                                        <p class="history-sub">
+                                            {move || {
+                                                let count = history_data
+                                                    .get()
+                                                    .map(|history| history.versions.len())
+                                                    .unwrap_or(0);
+                                                format!(
+                                                    "{} · {}",
+                                                    trn("{count} version", "{count} versions", count),
+                                                    tr("current highlighted"),
+                                                )
+                                            }}
+                                        </p>
+                                    </div>
+                                    {move || {
+                                        let Some(history) = history_data.get() else {
+                                            return ().into_any();
+                                        };
+                                        if history.versions.is_empty() {
+                                            return view! {
+                                                <div class="history-empty">
+                                                    <span aria-hidden="true">
+                                                        <HistoryTabIcon />
+                                                    </span>
+                                                    <p class="history-empty-title">
+                                                        {move || tr("No versions yet")}
+                                                    </p>
+                                                    <p class="history-empty-text">
+                                                        {move || {
+                                                            tr(
+                                                                "The first version will appear here as soon as you change the artifact.",
+                                                            )
+                                                        }}
+                                                    </p>
+                                                </div>
+                                            }
+                                                .into_any();
+                                        }
+                                        view! {
+                                            <ol class="history-list">
+                                                {history
+                                                    .versions
+                                                    .into_iter()
+                                                    .map(|entry| {
+                                                        history_entry(entry, confirm, restore)
+                                                    })
+                                                    .collect_view()}
+                                            </ol>
+                                        }
+                                            .into_any()
+                                    }}
+                                </div>
                             </aside>
                         }
                     })
             }}
+        </div>
+        <div
+            class="od-toast"
+            role="status"
+            aria-live="polite"
+            hidden=move || toast.get().is_none()
+        >
+            {move || toast.get().unwrap_or_default()}
         </div>
     }
     .into_any()

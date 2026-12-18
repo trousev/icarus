@@ -81,7 +81,7 @@ impl Model {
 
     /// One completion. Returns the message object: `content` and `tool_calls` when they exist.
     pub async fn chat(&self, messages: &[Value], tools: &[Value]) -> anyhow::Result<Value> {
-        self.request(messages, tools, self.max_tokens).await
+        self.request(messages, tools, self.max_tokens, None).await
     }
 
     /// One plain completion the way a plugin asks for it: a prompt, an optional system message
@@ -96,7 +96,9 @@ impl Model {
         }
         messages.push(json!({"role": "user", "content": request.prompt}));
         let max_tokens = request.max_tokens.unwrap_or(self.max_tokens);
-        let answer = self.request(&messages, &[], max_tokens).await?;
+        let answer = self
+            .request(&messages, &[], max_tokens, request.schema.as_ref())
+            .await?;
         Ok(answer["content"]
             .as_str()
             .unwrap_or_default()
@@ -109,6 +111,7 @@ impl Model {
         messages: &[Value],
         tools: &[Value],
         max_tokens: u32,
+        schema: Option<&Value>,
     ) -> anyhow::Result<Value> {
         let mut body = json!({
             "model": self.name,
@@ -119,6 +122,16 @@ impl Model {
         if !tools.is_empty() {
             body["tools"] = json!(tools);
             body["tool_choice"] = json!("auto");
+        }
+        if let Some(schema) = schema {
+            body["response_format"] = json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "response",
+                    "strict": true,
+                    "schema": schema,
+                },
+            });
         }
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
 

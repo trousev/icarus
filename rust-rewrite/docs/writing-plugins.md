@@ -330,6 +330,11 @@ falls back to `main`. The engine owns the
 transport and the key, and the read is journaled with your plugin id as the module. Only the
 OpenAI-shaped dialects are spoken; `anthropic`/`google` answer with a clear error for now.
 
+Add `.schema(schema_of::<Answer>())` when the answer is JSON: the engine sends it as an
+OpenAI-compatible `response_format` (`json_schema`, strict). A provider that rejects structured
+output or returns invalid JSON is the plugin's to handle — the artifact plugin retries without the
+schema and with one correction, then falls back to a deterministic note.
+
 ## Events
 
 `event()` runs after the turn, in a spawned task, in dependency order; an error is logged and never

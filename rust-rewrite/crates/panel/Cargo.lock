@@ -595,6 +595,7 @@ dependencies = [
 name = "icarus-panel-plugin-artifact"
 version = "0.1.0"
 dependencies = [
+ "gloo-timers",
  "icarus-core",
  "icarus-panel-kit",
  "js-sys",
