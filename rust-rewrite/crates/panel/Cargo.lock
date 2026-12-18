@@ -608,6 +608,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "icarus-panel-plugin-context"
+version = "0.1.0"
+dependencies = [
+ "gloo-timers",
+ "icarus-panel-kit",
+ "leptos",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
 name = "icarus-panel-plugin-mcp"
 version = "0.1.0"
 dependencies = [
@@ -669,6 +683,7 @@ dependencies = [
  "icarus-core",
  "icarus-panel-kit",
  "icarus-panel-plugin-artifact",
+ "icarus-panel-plugin-context",
  "icarus-panel-plugin-mcp",
  "icarus-panel-plugin-memory",
  "icarus-panel-plugin-personas",

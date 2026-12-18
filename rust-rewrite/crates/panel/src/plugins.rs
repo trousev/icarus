@@ -295,6 +295,7 @@ fn capability_tag(capability: &str) -> Option<(String, &'static str)> {
         "objects" => (tr("Objects"), "objects"),
         "settings" => (tr("Settings"), "settings"),
         "model" => (tr("Model"), "model"),
+        "promptInspect" => (tr("Prompt inspection"), "settings"),
         _ if capability.starts_with("prompt:") => (tr("Prompt"), "settings"),
         _ => return None,
     })

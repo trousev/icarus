@@ -67,6 +67,13 @@ pub fn pages() -> Vec<Page> {
             min_access: Access::User,
             view: || icarus_panel_plugin_skills::page().into_any(),
         },
+        Page {
+            plugin: "context",
+            id: "context",
+            title: "System prompt",
+            min_access: Access::User,
+            view: || icarus_panel_plugin_context::page().into_any(),
+        },
     ]
 }
 

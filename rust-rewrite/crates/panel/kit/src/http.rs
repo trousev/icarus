@@ -7,15 +7,36 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{Headers, RequestInit, Response};
 
+/// A failed request: the HTTP status when a response arrived, and the service's message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpError {
+    /// `0` when the request never got a response (network or browser failure).
+    pub status: u16,
+    pub message: String,
+}
+
 /// `GET`, parsed as JSON.
 pub async fn get<T: DeserializeOwned>(url: &str) -> Result<T, String> {
+    get_with_status(url).await.map_err(|error| error.message)
+}
+
+/// `GET`, parsed as JSON, keeping the HTTP status so a page can tell 403, 404 and the rest apart.
+pub async fn get_with_status<T: DeserializeOwned>(url: &str) -> Result<T, HttpError> {
     let init = RequestInit::new();
     init.set_method("GET");
-    let response = fetch(url, &init).await?;
+    let response = fetch(url, &init)
+        .await
+        .map_err(|message| HttpError { status: 0, message })?;
+    let status = response.status();
     if !response.ok() {
-        return Err(error_message(response).await);
+        return Err(HttpError {
+            status,
+            message: error_message(response).await,
+        });
     }
-    json(response).await
+    json(response)
+        .await
+        .map_err(|message| HttpError { status, message })
 }
 
 /// `POST` with a JSON body.

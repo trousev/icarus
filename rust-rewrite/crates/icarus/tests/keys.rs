@@ -333,6 +333,87 @@ async fn a_person_writes_only_their_own_key(pool: sqlx::PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn peek_decrypts_without_auditing_and_keeps_access(pool: sqlx::PgPool) {
+    let fixture = common::Fixture::bare(pool).await;
+    let db = &fixture.db;
+    let vault = fixture.state.keys.clone();
+    let alice = person(db, "alice", "user").await;
+    let bob = person(db, "bob", "user").await;
+
+    vault
+        .put(
+            Actor::Person(&alice),
+            Feature::Mcp,
+            "my_mcp_server",
+            Owner::User(alice.id),
+            "alice-token",
+        )
+        .await
+        .unwrap();
+
+    let peeked = vault
+        .peek(
+            Actor::Person(&alice),
+            Feature::Mcp,
+            "my_mcp_server",
+            Owner::User(alice.id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(peeked.expose(), "alice-token");
+
+    let row = api_key::Entity::find().one(db).await.unwrap().unwrap();
+    assert!(row.used_at.is_none());
+    assert!(row.used_by.is_none());
+    assert!(row.reason.is_none());
+    assert!(key_use::Entity::find().all(db).await.unwrap().is_empty());
+
+    let forbidden = vault
+        .peek(
+            Actor::Person(&bob),
+            Feature::Mcp,
+            "my_mcp_server",
+            Owner::User(alice.id),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(forbidden, keys::Error::Forbidden));
+
+    vault
+        .put(
+            Actor::Person(&alice),
+            Feature::Plugin("probe"),
+            "token",
+            Owner::System,
+            "tv-system-1",
+        )
+        .await
+        .unwrap();
+    let service = vault
+        .peek(
+            Actor::Service,
+            Feature::Plugin("probe"),
+            "token",
+            Owner::System,
+        )
+        .await
+        .unwrap();
+    assert_eq!(service.expose(), "tv-system-1");
+    let priv_key = vault
+        .peek(
+            Actor::Service,
+            Feature::Mcp,
+            "my_mcp_server",
+            Owner::User(alice.id),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(priv_key, keys::Error::Forbidden));
+    let uses = key_use::Entity::find().all(db).await.unwrap();
+    assert!(uses.is_empty());
+}
+
+#[sqlx::test(migrations = false)]
 async fn a_missing_key_is_not_found(pool: sqlx::PgPool) {
     let fixture = common::Fixture::bare(pool).await;
     let vault = fixture.state.keys.clone();

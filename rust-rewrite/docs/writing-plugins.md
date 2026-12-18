@@ -593,7 +593,7 @@ labelled dataset in `evals/<id>/dataset.json` (10–20 conversations) and a gree
 - [ ] New English strings translated in `locales/ru.json`; `./script/lint` is clean.
 - [ ] A test that switches the plugin on, calls it, and checks the effect.
 - [ ] A hidden chat or a panel object: `create_chat(.., false)` / `create_item`, plus a panel crate entry for the kind.
-- [ ] A labelled dataset in `evals/<id>/` and a green `./script/evals --plugin <id>`.
+- [ ] A labelled dataset in `evals/<id>/` and a green `./script/evals --plugin <id>`. Non-AI read-only inspector plugins (no prompt, tools, extension, model or settings) are exempt from evals and need exact-fidelity integration tests instead.
 
 ## Where to look
 
@@ -606,6 +606,7 @@ labelled dataset in `evals/<id>/dataset.json` (10–20 conversations) and a gree
 | `crates/plugins/memory` | schema + migrations, vector search, tools, a prompt section, a manager page with history, an API |
 | `crates/plugins/recall` | `requires`, another plugin's API |
 | `crates/plugins/artifact` | a panel object, a hidden chat, a published document, and a workspace working copy edited by pi's built-in `read`/`edit`/`write` |
+| `crates/plugins/context` | a UI-only read-only inspector of the assembled system prompt (`PromptInspect`), no prompt/tools/settings |
 
 Read the code next to the design: `crates/icarus-plugin-api` is the whole contract, and
 `crates/icarus-plugin-host` is what happens to what you return.

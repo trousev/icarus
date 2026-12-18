@@ -485,6 +485,25 @@ fn files_note(names: &[String]) -> String {
     }
 }
 
+/// Whether `materialize` would succeed for this artifact, without touching the workspace. A
+/// missing or stale working copy is not a reason to fall back: the session recreates it before
+/// the prompt reaches the model, so read-only inspection predicts the same opening.
+fn check_materializable(call: &Call, row: &artifact::Model) -> Result<()> {
+    call.workspace
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("this call has no chat workspace"))?;
+    if let Some(files) = row.files.as_object() {
+        for (name, value) in files {
+            relative_path(name)
+                .ok_or_else(|| anyhow::anyhow!("the artifact has an invalid file name `{name}`"))?;
+            value
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("the artifact file `{name}` is not text"))?;
+        }
+    }
+    Ok(())
+}
+
 /// The working copy of one published artifact: its directory is cleared and filled again.
 async fn materialize(call: &Call, row: &artifact::Model) -> Result<PathBuf> {
     let workspace = call
@@ -799,7 +818,12 @@ impl Plugin for Artifact {
             let files = files_note(&file_names(row));
             let dir = container_dir(row.id);
             let path = format!("{dir}/index.html");
-            let opening = if materialize(call, row).await.is_ok() {
+            let ready = if call.read_only {
+                check_materializable(call, row)
+            } else {
+                materialize(call, row).await.map(|_| ())
+            };
+            let opening = if ready.is_ok() {
                 format!(
                     "Its working copy is in `{dir}/`: `index.html` holds the document, {files}. Read it with `read`, change it with `edit` or `write`."
                 )

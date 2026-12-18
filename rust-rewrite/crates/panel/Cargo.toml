@@ -17,6 +17,7 @@ members = [
     "plugins/memory",
     "plugins/mcp",
     "plugins/skills",
+    "plugins/context",
 ]
 
 [lib]

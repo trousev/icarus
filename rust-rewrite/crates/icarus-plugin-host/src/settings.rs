@@ -19,6 +19,7 @@ pub async fn resolve(
     user: Option<Uuid>,
     groups: &[Uuid],
     engine: &dyn crate::engine::Engine,
+    read_only: bool,
 ) -> anyhow::Result<Settings> {
     let mut values: BTreeMap<String, Value> = BTreeMap::new();
 
@@ -46,7 +47,12 @@ pub async fn resolve(
         if def.kind != SettingKind::Secret {
             continue;
         }
-        if let Some(secret) = engine.secret(plugin, def.key, None).await?
+        let secret = if read_only {
+            engine.secret_readonly(plugin, def.key, None).await?
+        } else {
+            engine.secret(plugin, def.key, None).await?
+        };
+        if let Some(secret) = secret
             && !secret.is_empty()
         {
             values.insert(def.key.to_owned(), Value::String(secret));

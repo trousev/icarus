@@ -32,6 +32,8 @@ pub struct Call {
     pub secrets: Option<Arc<dyn Secrets>>,
     /// One-shot completions when it declares `Model`.
     pub model: Option<Arc<dyn Model>>,
+    /// Inspection prompt assembly: no writes to the database, workspace or plugin files.
+    pub read_only: bool,
 }
 
 impl std::fmt::Debug for Call {
@@ -41,6 +43,7 @@ impl std::fmt::Debug for Call {
             .field("user", &self.user.as_ref().map(|user| user.id))
             .field("access", &self.access)
             .field("chat", &self.chat.as_ref().map(|chat| chat.id))
+            .field("read_only", &self.read_only)
             .finish_non_exhaustive()
     }
 }

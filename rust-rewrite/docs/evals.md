@@ -21,6 +21,12 @@ A plugin without a dataset is a plugin whose behaviour nobody has checked. Clock
 websearch and titles have theirs; the other plugins get one as they are touched, and a new plugin
 starts with one.
 
+**Exemption: non-AI read-only inspector plugins.** A plugin with no AI behaviour — no prompt,
+tools, pi extension, model, settings or AI surface — has nothing for a model to do, so a
+conversational dataset would be fake. Such plugins (for example `context`, the read-only system
+prompt inspector) are exempt from the no-plugin-without-evals rule and are verified by
+exact-fidelity integration tests instead. Do not create `evals/<id>/` for them.
+
 ## The three parts
 
 An eval is three things, and all three are required:
