@@ -26,9 +26,11 @@ when it carries meaning.**
   stretch over ten screens: name + purpose on one line, description on the next full-width line.
 - **One content width.** The reference is the chat column (`--content-w: 780px`). Chats,
   settings, memory, admin — all use the same width. New screens are built in this column.
-- **Custom Icarus controls.** No native `<select>` or ugly browser widgets. Dropdowns, comboboxes
-  and multi-select are custom, with the same 44 px height, border, rounding and chevron. A long
-  list gets search; multi-select uses checkboxes in the list.
+- **Custom Icarus controls.** No unstyled native `<select>` or ugly browser widgets. Dropdowns,
+  comboboxes and multi-select are custom — or a native control with a heavy restyle that removes
+  the default browser look and matches Icarus (same 44 px height, border, rounding and chevron;
+  for example the share dialog's `.share-select` counts as a custom control). A long list gets
+  search; multi-select uses checkboxes in the list.
 - **Segmented controls for small choices.** Access level, status, language — a compact
   "filled selected" switch instead of a dropdown when there are 2–4 options.
 - **Smoothness without showing off.** Appearance/disappearance, hover highlights, lightbox with
@@ -88,7 +90,8 @@ when it carries meaning.**
 
 ### Controls and text
 
-- **Native selects and "ugly by default" widgets.** Only custom Icarus controls.
+- **Unstyled native selects and "ugly by default" widgets.** Native controls are allowed only
+  after a heavy restyle to the Icarus look; default browser widgets are not.
 - **A combobox without search for long lists.** If there can be many items (users, models, files),
   search is mandatory.
 - **A combobox that barely fits and clips a word.** Text must be readable in full; do not add width
@@ -155,7 +158,7 @@ when it carries meaning.**
 - [ ] All text carries meaning, no bureaucratic wording or duplication?
 - [ ] Large rounding (24 px), buttons/fields/menus in one style?
 - [ ] Content width matches the reference chat column (780 px)?
-- [ ] Controls are custom, with search where the list is long?
+- [ ] Controls are custom or heavily restyled, with search where the list is long?
 - [ ] Nothing jumps or clips: active states, icons, long words, appearing buttons?
 - [ ] Semantics: addition at the tail, editing in place, access on a concrete entity?
 - [ ] All icons from one family, meaningful, with tooltips where needed?

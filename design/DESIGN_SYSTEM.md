@@ -137,7 +137,10 @@ Rules:
   below with 6 px gap, radius 24, `--bg`, soft shadow, max-height `min(264px, 60vh)`, scrollable,
   options 8 px 10 px with 12 px radius, hover `--hover`, selected check in accent. Long lists
   (users, models, timezones, chats) always have search; the search field can be sticky at the top
-  of the menu. No native `<select>` controls.
+  of the menu. No unstyled native `<select>` controls: a native control counts as a custom
+  control only after a heavy restyle that removes its default appearance and matches the Icarus
+  height/border/rounding/chevron (the share dialog's `.share-select` is such a heavily restyled
+  native select).
 - Small choices (2–4 options: access level, language, status) use a segmented control with the
   selected segment filled, not a dropdown.
 - Checkbox/multi-select lists use the same row rhythm as member lists; checkboxes start the row.
@@ -189,9 +192,10 @@ Rules:
   `0 24px 80px` ink mix).
 - Modal overlay: fixed inset, centered panel, backdrop `ink 42%`; dialogs are not nested cards.
 - Share dialog: header with title and round close button; owner/member rows; role/scope controls
-  are compact custom selects/segmented controls, not native selects; "general access" block with
-  icon, copy and scope/role controls; link row with copy button and toast; permissions for
-  owner/editor/viewer are reflected in available controls.
+  are compact custom selects/segmented controls; a heavily restyled native select such as
+  `.share-select` counts as custom; "general access" block with icon, copy and scope/role
+  controls; link row with copy button and toast; permissions for owner/editor/viewer are
+  reflected in available controls.
 - Toasts are short and polite; errors are human-readable without blame or invented facts.
 
 ## 4. Copy and localization
@@ -224,8 +228,9 @@ Rules:
 - [ ] Uses the shared tokens, fonts and 24 px radius; no new palette or rounded-card hierarchy.
 - [ ] Content sits in the 780 px column; screen padding follows admin/thread rules.
 - [ ] No extra panels, toolbars, divider lines, gray setting cards, badges or subtitles.
-- [ ] Forms: 44 px custom controls, searchable combobox for long lists, segmented for 2–4 choices,
-      edit in place, add at the tail, dangerous action confirmed in the editor.
+- [ ] Forms: 44 px custom or heavily restyled controls, searchable combobox for long lists,
+      segmented for 2–4 choices, edit in place, add at the tail, dangerous action confirmed in
+      the editor.
 - [ ] Nothing jumps or clips: hover/active states, long words, icons, appearing buttons, table
       columns; all icons from one family with tooltips where needed.
 - [ ] Loading, empty, error and disabled states exist and are polite/localized.
