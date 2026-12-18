@@ -20,6 +20,7 @@ mod m20261216_000015_channels;
 mod m20261216_000016_app_user_timezone;
 mod m20261217_000016_chat_read_only;
 mod m20261217_000017_panel_item_archive;
+mod m20261218_000018_pi_memory_limit;
 
 pub struct Migrator;
 
@@ -45,6 +46,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261216_000016_app_user_timezone::Migration),
             Box::new(m20261217_000016_chat_read_only::Migration),
             Box::new(m20261217_000017_panel_item_archive::Migration),
+            Box::new(m20261218_000018_pi_memory_limit::Migration),
         ]
     }
 }

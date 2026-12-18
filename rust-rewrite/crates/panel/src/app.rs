@@ -45,8 +45,12 @@ fn service_status_label() -> String {
     tr("Service status")
 }
 
+fn service_settings_label() -> String {
+    tr("Service settings")
+}
+
 fn settings_sections(admin: bool) -> Vec<SettingsEntry> {
-    let mut sections = vec![
+    let mut sections: Vec<SettingsEntry> = vec![
         (
             SettingsSection::Personal,
             personal_settings_label as fn() -> String,
@@ -59,7 +63,16 @@ fn settings_sections(admin: bool) -> Vec<SettingsEntry> {
         ),
     ];
     if admin {
-        sections.push((SettingsSection::Service, service_status_label, false));
+        sections.push((
+            SettingsSection::Service,
+            service_status_label as fn() -> String,
+            false,
+        ));
+        sections.push((
+            SettingsSection::ServiceSettings,
+            service_settings_label as fn() -> String,
+            false,
+        ));
     }
     sections
 }
@@ -861,45 +874,45 @@ pub fn App() -> impl IntoView {
                                     aria-label=move || tr("Settings")
                                     hidden=move || !is_settings.get()
                                 >
-                                    {settings_sections(
-                                        profile
+                                    {move || {
+                                        let admin = profile
                                             .get()
-                                            .map(|profile| profile.role == "admin")
-                                            .unwrap_or(false),
-                                    )
-                                        .into_iter()
-                                        .map(|(key, label, soon)| {
-                                            view! {
-                                                <button
-                                                    class=move || {
-                                                        if settings_section.get() == key {
-                                                            "admin-row active"
-                                                        } else {
-                                                            "admin-row"
-                                                        }
-                                                    }
-                                                    type="button"
-                                                    aria-current=move || {
-                                                        (settings_section.get() == key).then_some("true")
-                                                    }
-                                                    on:click=move |_| {
-                                                        navigate(route::settings_path(key));
-                                                        if mobile.get() {
-                                                            drawer.set(false);
-                                                        }
-                                                    }
-                                                >
-                                                    <RowText name=Signal::derive(label)/>
-                                                    {soon
-                                                        .then(|| {
-                                                            view! {
-                                                                <span class="menu-soon">{move || tr("soon")}</span>
+                                            .is_some_and(|profile| profile.role == "admin");
+                                        settings_sections(admin)
+                                            .into_iter()
+                                            .map(|(key, label, soon)| {
+                                                view! {
+                                                    <button
+                                                        class=move || {
+                                                            if settings_section.get() == key {
+                                                                "admin-row active"
+                                                            } else {
+                                                                "admin-row"
                                                             }
-                                                        })}
-                                                </button>
-                                            }
-                                        })
-                                        .collect_view()}
+                                                        }
+                                                        type="button"
+                                                        aria-current=move || {
+                                                            (settings_section.get() == key).then_some("true")
+                                                        }
+                                                        on:click=move |_| {
+                                                            navigate(route::settings_path(key));
+                                                            if mobile.get() {
+                                                                drawer.set(false);
+                                                            }
+                                                        }
+                                                    >
+                                                        <RowText name=Signal::derive(label)/>
+                                                        {soon
+                                                            .then(|| {
+                                                                view! {
+                                                                    <span class="menu-soon">{move || tr("soon")}</span>
+                                                                }
+                                                            })}
+                                                    </button>
+                                                }
+                                            })
+                                            .collect_view()
+                                    }}
                                 </nav>
 
                                 <nav

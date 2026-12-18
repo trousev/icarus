@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use icarus_core::Profile;
+use icarus_core::{Profile, ServiceSettings};
 use leptos::prelude::*;
 use leptos::{ev, html};
 use wasm_bindgen::{JsCast, JsValue};
@@ -40,6 +40,28 @@ pub fn Settings(
                     view! {
                         <p class="admin-error" role="alert">
                             {move || tr("Only an administrator can open the service status.")}
+                        </p>
+                    }
+                        .into_any()
+                }
+            }}
+        }
+        .into_any();
+    }
+
+    if section == SettingsSection::ServiceSettings {
+        return view! {
+            {move || {
+                if profile
+                    .get()
+                    .map(|profile| profile.role == "admin")
+                    .unwrap_or(false)
+                {
+                    view! { <ServiceSettingsPanel /> }.into_any()
+                } else {
+                    view! {
+                        <p class="admin-error" role="alert">
+                            {move || tr("Only an administrator can open the service settings.")}
                         </p>
                     }
                         .into_any()
@@ -393,6 +415,87 @@ fn UserPanel(
                 </SettingRow>
             </div>
         </section>
+    }
+}
+
+// The service settings screen: the installation-wide limits an administrator edits.
+#[component]
+fn ServiceSettingsPanel() -> impl IntoView {
+    let saved = RwSignal::new(None::<ServiceSettings>);
+    let value = RwSignal::new(String::new());
+    let error = RwSignal::new(None::<String>);
+    let saving = RwSignal::new(false);
+
+    Effect::new(move |_| {
+        leptos::task::spawn_local(async move {
+            match crate::api::get_service_settings().await {
+                Ok(settings) => {
+                    value.set(settings.pi_memory_mb.to_string());
+                    saved.set(Some(settings));
+                    error.set(None);
+                }
+                Err(message) => error.set(Some(message)),
+            }
+        });
+    });
+
+    let save = move || {
+        let raw = value.get_untracked().trim().to_owned();
+        let parsed: Result<u64, _> = raw.parse();
+        let Ok(pi_memory_mb) = parsed else {
+            error.set(Some(tr("Enter a whole number of megabytes.")));
+            return;
+        };
+        if saved.get_untracked().map(|settings| settings.pi_memory_mb) == Some(pi_memory_mb) {
+            error.set(None);
+            return;
+        }
+        saving.set(true);
+        leptos::task::spawn_local(async move {
+            let settings = ServiceSettings { pi_memory_mb };
+            match crate::api::update_service_settings(&settings).await {
+                Ok(updated) => {
+                    value.set(updated.pi_memory_mb.to_string());
+                    saved.set(Some(updated));
+                    error.set(None);
+                }
+                Err(message) => error.set(Some(message)),
+            }
+            saving.set(false);
+        });
+    };
+
+    view! {
+        <p class="admin-kicker">{move || tr("Service settings")}</p>
+        {move || {
+            error
+                .get()
+                .map(|message| view! { <p class="admin-error" role="alert">{message}</p> })
+        }}
+        <div class="settings-list">
+            <div class="settings-row">
+                <div class="settings-row-head">
+                    <div class="settings-row-title">{move || tr("Memory per pi")}</div>
+                </div>
+                <div class="field service-memory-field">
+                    <input
+                        id="service-memory"
+                        name="piMemoryMb"
+                        type="text"
+                        inputmode="numeric"
+                        pattern="[0-9]*"
+                        autocomplete="off"
+                        spellcheck="false"
+                        prop:value=move || value.get()
+                        disabled=move || saving.get() || saved.get().is_none()
+                        aria-label=move || tr("Memory per pi")
+                        on:input=move |event| value.set(event_target_value(&event))
+                        on:change=move |_| save()
+                    />
+                    <span class="field-suffix">{move || tr("MB")}</span>
+                </div>
+            </div>
+        </div>
     }
 }
 

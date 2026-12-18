@@ -18,7 +18,7 @@ use icarus_plugin_host::Host;
 
 use crate::{
     access_api, admin_api, chat_api, config::Config, diagnostics, impersonation, keys::Vault,
-    maintenance_api, openai, pi::Pi, plugins_api, profile_api, providers_api,
+    maintenance_api, openai, pi::Pi, plugins_api, profile_api, providers_api, service_settings_api,
 };
 
 #[derive(Clone)]
@@ -123,6 +123,10 @@ fn api(state: AppState) -> Router {
         .route(
             "/api/maintenance/{plugin}/{job}",
             post(maintenance_api::trigger),
+        )
+        .route(
+            "/api/settings/service",
+            get(service_settings_api::get).patch(service_settings_api::update),
         )
         .route(
             "/api/profile",

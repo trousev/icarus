@@ -23,6 +23,7 @@ pub const MAX_INSTANCES_KEY: &str = "pi.max_instances";
 pub const MAX_PER_USER_KEY: &str = "pi.max_per_user";
 pub const IDLE_TIMEOUT_KEY: &str = "pi.idle_timeout_seconds";
 pub const WATCHDOG_INTERVAL_KEY: &str = "pi.watchdog_interval_seconds";
+pub const PI_MEMORY_MB_KEY: &str = "pi.memory_limit_mb";
 
 /// Service limits and timeouts. They are read again on every watchdog tick, so
 /// changes in the database apply without a restart.
@@ -32,6 +33,7 @@ pub struct Settings {
     pub max_per_user: i64,
     pub idle_timeout: Duration,
     pub watchdog_interval: Duration,
+    pub memory_limit_mb: i64,
 }
 
 /// Find a person by external id, or create one if it does not exist yet.
@@ -559,15 +561,95 @@ pub async fn chat_history(
         .await
 }
 
-/// Every message of the given chats, for the sidebar search.
-pub async fn chat_messages_for_chats(
+/// Search normalization shared by titles and message text: trim, lowercase ASCII `A-Z` and
+/// Russian Cyrillic uppercase `U+0410..=U+042F` plus `U+0401`, mapping `U+0401` to `U+0451`
+/// and then `U+0451` to `U+0435`; all other Unicode characters stay unchanged. The SQL
+/// translation in [`chat_ids_matching_search`] maps exactly the same set.
+pub(crate) fn normalize_search(text: &str) -> String {
+    text.trim()
+        .chars()
+        .map(|c| match c {
+            'A'..='Z' => char::from(c as u8 + 32),
+            '\u{0410}'..='\u{042F}' => char::from_u32(c as u32 + 32).expect("Cyrillic lowercase"),
+            '\u{0401}' => '\u{0451}',
+            _ => c,
+        })
+        .collect::<String>()
+        .replace('\u{0451}', "\u{0435}")
+}
+
+/// The given chats with a user or assistant message containing `needle`: case-insensitive,
+/// `yo` treated as `ye`, `%` and `_` literal. `needle` is normalized here, so callers may pass
+/// raw user input. User text stops before the attachment note; array content uses its text
+/// parts, as [`crate::pi::content_text`] does.
+pub async fn chat_ids_matching_search(
     db: &DatabaseConnection,
     chat_ids: &[Uuid],
-) -> Result<Vec<chat_message::Model>, DbErr> {
-    chat_message::Entity::find()
-        .filter(chat_message::Column::ChatId.is_in(chat_ids.iter().copied()))
-        .all(db)
-        .await
+    needle: &str,
+) -> Result<Vec<Uuid>, DbErr> {
+    let needle = normalize_search(needle);
+    if needle.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            r#"
+            WITH messages AS (
+                SELECT
+                    chat_id,
+                    role,
+                    CASE jsonb_typeof(payload->'content')
+                        WHEN 'string' THEN payload->>'content'
+                        WHEN 'array' THEN COALESCE((
+                            SELECT string_agg(part->>'text', '' ORDER BY ord)
+                            FROM jsonb_array_elements(payload->'content')
+                                WITH ORDINALITY AS t(part, ord)
+                            WHERE jsonb_typeof(part) = 'object'
+                              AND jsonb_typeof(part->'text') = 'string'
+                        ), '')
+                        ELSE ''
+                    END AS raw
+                FROM chat_message
+                WHERE chat_id = ANY($2)
+                  AND role IN ('user', 'assistant')
+            ),
+            extracted AS (
+                SELECT
+                    chat_id,
+                    CASE role
+                        WHEN 'user' THEN regexp_replace(
+                            split_part(raw, '[icarus:attachments]', 1),
+                            '[[:space:]]+$',
+                            ''
+                        )
+                        ELSE raw
+                    END AS text
+                FROM messages
+            )
+            SELECT DISTINCT chat_id
+            FROM extracted
+            WHERE strpos(
+                replace(
+                    translate(
+                        text,
+                        'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+                            || U&'\0410\0411\0412\0413\0414\0415\0416\0417\0418\0419\041A\041B\041C\041D\041E\041F'
+                            || U&'\0420\0421\0422\0423\0424\0425\0426\0427\0428\0429\042A\042B\042C\042D\042E\042F\0401',
+                        'abcdefghijklmnopqrstuvwxyz'
+                            || U&'\0430\0431\0432\0433\0434\0435\0436\0437\0438\0439\043A\043B\043C\043D\043E\043F'
+                            || U&'\0440\0441\0442\0443\0444\0445\0446\0447\0448\0449\044A\044B\044C\044D\044E\044F\0451'
+                    ),
+                    chr(1105),
+                    chr(1077)
+                ),
+                $1
+            ) > 0
+            "#,
+            [needle.into(), chat_ids.to_vec().into()],
+        ))
+        .await?;
+    rows.iter().map(|row| row.try_get("", "chat_id")).collect()
 }
 
 /// The owner's conversations, newest first.
@@ -942,6 +1024,7 @@ pub async fn settings(db: &DatabaseConnection) -> Result<Settings, DbErr> {
         idle_timeout: Duration::from_secs(number(IDLE_TIMEOUT_KEY, 3600).max(0) as u64),
         // Zero would mean a busy loop, so the minimum is one second.
         watchdog_interval: Duration::from_secs(number(WATCHDOG_INTERVAL_KEY, 60).max(1) as u64),
+        memory_limit_mb: number(PI_MEMORY_MB_KEY, icarus_core::DEFAULT_PI_MEMORY_MB as i64),
     })
 }
 
@@ -1247,4 +1330,17 @@ pub async fn stop_running(db: &DatabaseConnection, reason: &str) -> Result<u64, 
         .exec(db)
         .await?;
     Ok(result.rows_affected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_search;
+
+    #[test]
+    fn search_normalization_folds_only_ascii_and_russian_cyrillic() {
+        assert_eq!(
+            normalize_search("  AZ az \u{0410}\u{042F}\u{0401}\u{0451} \u{0406}\u{00C9}  "),
+            "az az \u{0430}\u{044F}\u{0435}\u{0435} \u{0406}\u{00C9}"
+        );
+    }
 }

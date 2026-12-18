@@ -249,8 +249,10 @@ pub trait Plugin: Send + Sync + 'static {
     }
 
     /// Runs once at startup, before the first turn, in dependency order. Needs no capability.
-    /// The host is an `Arc`, so a plugin that calls another's API keeps it and asks again per
-    /// call — `host.api("memory")`.
+    /// The host is an `Arc`, so a plugin that calls another's API keeps a `Weak<dyn HostApi>`
+    /// (`Arc::downgrade` here, `Weak::upgrade` per call) and asks again per call —
+    /// `host.api("memory")`. Storing a strong `Arc` would create a Host↔plugin cycle and keep
+    /// both alive.
     async fn start(&self, _host: Arc<dyn HostApi>) -> Result<()> {
         Ok(())
     }

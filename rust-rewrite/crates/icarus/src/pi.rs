@@ -17,7 +17,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex as StdMutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout},
-    sync::{Mutex, OwnedMutexGuard, broadcast, oneshot},
+    sync::{Mutex, broadcast, oneshot},
 };
 use uuid::Uuid;
 
@@ -73,8 +73,8 @@ pub struct Pi {
     default_timezone: Option<String>,
     /// Provider keys: a container gets one at start, sealed until that moment.
     keys: Arc<Vault>,
-    /// Per-conversation lock: while a turn runs, a second request does not start pi.
-    turns: Mutex<HashMap<Uuid, Arc<Mutex<()>>>>,
+    /// Chats with a turn running: a second request does not start pi.
+    turns: Arc<StdMutex<HashSet<Uuid>>>,
     /// The event log of the turn in each conversation, for a panel that reloaded mid-answer.
     live: Mutex<HashMap<Uuid, Arc<LiveTurn>>>,
     sessions: Mutex<HashMap<Uuid, Arc<PiSession>>>,
@@ -200,12 +200,65 @@ pub struct PiSession {
     history_path: PathBuf,
     shared: Arc<Shared>,
     stdin: Mutex<ChildStdin>,
-    /// The plugin host and the bridge token of this conversation: the token dies with the
-    /// container, so a leaked one grants nothing after it stops.
-    host: Option<Arc<Host>>,
-    token: Option<String>,
+    /// The bridge token of this conversation: it dies with the session, so a stopped
+    /// container leaves no valid token behind.
+    _token: Option<BridgeToken>,
     /// Keeps the `docker run` process: `kill_on_drop` kills it with the session.
     _child: Child,
+}
+
+/// A bridge token that revokes itself on drop unless it has been handed to a live session.
+struct BridgeToken {
+    host: Arc<Host>,
+    token: String,
+}
+
+impl BridgeToken {
+    fn issue(host: Arc<Host>, chat_id: Uuid) -> Self {
+        let token = host.issue_token(chat_id);
+        Self { host, token }
+    }
+
+    fn as_str(&self) -> &str {
+        &self.token
+    }
+}
+
+impl Drop for BridgeToken {
+    fn drop(&mut self) {
+        self.host.revoke_token(&self.token);
+    }
+}
+
+/// Removes the chat from the running set when the turn ends.
+pub struct TurnGuard {
+    chat_id: Uuid,
+    turns: Arc<StdMutex<HashSet<Uuid>>>,
+}
+
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        turns.remove(&self.chat_id);
+    }
+}
+
+fn try_turn_lock(turns: &Arc<StdMutex<HashSet<Uuid>>>, chat_id: Uuid) -> Option<TurnGuard> {
+    let mut running = turns.lock().unwrap_or_else(|e| e.into_inner());
+    if !running.insert(chat_id) {
+        return None;
+    }
+    Some(TurnGuard {
+        chat_id,
+        turns: turns.clone(),
+    })
+}
+
+fn turn_busy(turns: &StdMutex<HashSet<Uuid>>, chat_id: Uuid) -> bool {
+    turns
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&chat_id)
 }
 
 impl Pi {
@@ -260,7 +313,7 @@ impl Pi {
             bridge_socket: config.bridge_socket.clone(),
             default_timezone: config.default_timezone.clone(),
             keys,
-            turns: Mutex::new(HashMap::new()),
+            turns: Arc::new(StdMutex::new(HashSet::new())),
             live: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             lifecycle: Mutex::new(()),
@@ -273,18 +326,13 @@ impl Pi {
     }
 
     /// Take the conversation for a turn. `None` means a turn is already running and the caller answers 409.
-    pub async fn try_turn(&self, chat_id: Uuid) -> Option<OwnedMutexGuard<()>> {
-        let lock = self.turns.lock().await.entry(chat_id).or_default().clone();
-        lock.try_lock_owned().ok()
+    pub async fn try_turn(&self, chat_id: Uuid) -> Option<TurnGuard> {
+        try_turn_lock(&self.turns, chat_id)
     }
 
     /// Whether a turn is running in this chat. The panel needs it for the blinking dot.
     pub async fn is_busy(&self, chat_id: Uuid) -> bool {
-        let lock = self.turns.lock().await.get(&chat_id).cloned();
-        match lock {
-            Some(lock) => lock.try_lock().is_err(),
-            None => false,
-        }
+        turn_busy(&self.turns, chat_id)
     }
 
     /// Start the event log of a turn before it publishes anything.
@@ -642,6 +690,7 @@ impl Pi {
                 )
             })?;
         let connected = repo::list_providers(db).await?;
+        let limits = repo::settings(db).await?;
         let reason = format!("start pi for chat {}", chat.id);
         // Every connected provider reaches pi with its key: a role may name any of them.
         let mut provider_env = Vec::with_capacity(connected.len());
@@ -715,12 +764,14 @@ impl Pi {
             }
             None => None,
         };
-        let token = host.as_ref().map(|host| host.issue_token(chat.id));
 
         let restart = Uuid::new_v4().simple().to_string();
         let name = format!("{}{}-{}", self.container_prefix, chat.id, &restart[..8]);
         let instance =
             repo::start_instance(db, chat.id, chat.owner_id, &name, &chat.pi_session_id).await?;
+        let token = host
+            .as_ref()
+            .map(|host| BridgeToken::issue(host.clone(), chat.id));
         let host_chat_dir = self.host_data_dir.join("chats").join(chat.id.to_string());
         let dirs = ChatDirs {
             // The workspace belongs to the person, the sessions and the agent to the chat.
@@ -739,19 +790,26 @@ impl Pi {
             &default,
             provider_env,
             session.as_ref(),
-            token.as_deref(),
+            token.as_ref().map(BridgeToken::as_str),
+            limits.memory_limit_mb,
         );
         let child = match self.runtime.run(&spec).await {
             Ok(child) => child,
             Err(error) => {
                 let _ = repo::stop_instance(db, instance.id, "exited").await;
-                if let (Some(host), Some(token)) = (&host, &token) {
-                    host.revoke_token(token);
-                }
                 return Err(error);
             }
         };
-        PiSession::start(chat.id, instance.id, name, history, child, host, token)
+        match PiSession::start(chat.id, instance.id, name.clone(), history, child, token) {
+            Ok(session) => Ok(session),
+            Err(error) => {
+                if let Err(remove_error) = self.runtime.remove(&name).await {
+                    tracing::warn!(container = %name, error = %remove_error, "could not remove the pi container");
+                }
+                let _ = repo::stop_instance(db, instance.id, "exited").await;
+                Err(error)
+            }
+        }
     }
 
     /// Everything that separates pi from the project: the owner's writable workspace, sessions,
@@ -767,6 +825,7 @@ impl Pi {
         provider_env: Vec<(String, String)>,
         session: Option<&icarus_plugin_host::Session>,
         token: Option<&str>,
+        memory_limit_mb: i64,
     ) -> ContainerSpec {
         let mut env = vec![
             (
@@ -863,6 +922,7 @@ impl Pi {
             bridge_socket: bridge.then(|| self.bridge_socket.clone().unwrap_or_default()),
             uid: self.uid,
             gid: self.gid,
+            memory_limit_mb,
         }
     }
 }
@@ -894,14 +954,6 @@ pub fn spawn_watchdog(pi: Arc<Pi>, db: DatabaseConnection) {
     });
 }
 
-impl Drop for PiSession {
-    fn drop(&mut self) {
-        if let (Some(host), Some(token)) = (&self.host, &self.token) {
-            host.revoke_token(token);
-        }
-    }
-}
-
 impl PiSession {
     fn start(
         chat_id: Uuid,
@@ -909,8 +961,7 @@ impl PiSession {
         container_name: String,
         history_path: PathBuf,
         mut child: Child,
-        host: Option<Arc<Host>>,
-        token: Option<String>,
+        token: Option<BridgeToken>,
     ) -> anyhow::Result<Arc<Self>> {
         let stdin = child.stdin.take().context("pi: no stdin")?;
         let stdout = child.stdout.take().context("pi: no stdout")?;
@@ -937,8 +988,7 @@ impl PiSession {
             history_path,
             shared,
             stdin: Mutex::new(stdin),
-            host,
-            token,
+            _token: token,
             _child: child,
         }))
     }
@@ -1394,5 +1444,26 @@ mod tests {
         assert_eq!(entry["input"], json!(["text"]));
         assert!(entry.get("thinkingLevelMap").is_none());
         assert!(entry.get("cost").is_none());
+    }
+
+    #[test]
+    fn turn_lock_marks_busy_and_cleans_up_on_drop() {
+        let turns = Arc::new(StdMutex::new(HashSet::new()));
+        let chat_id = Uuid::new_v4();
+
+        assert!(!turn_busy(&turns, chat_id));
+        let guard = try_turn_lock(&turns, chat_id).expect("first turn starts");
+        assert!(turn_busy(&turns, chat_id));
+        assert!(try_turn_lock(&turns, chat_id).is_none());
+        assert_eq!(turns.lock().unwrap().len(), 1);
+
+        drop(guard);
+        assert!(!turn_busy(&turns, chat_id));
+        assert!(turns.lock().unwrap().is_empty());
+
+        let next = try_turn_lock(&turns, chat_id).expect("turn starts after cleanup");
+        assert!(turn_busy(&turns, chat_id));
+        drop(next);
+        assert!(turns.lock().unwrap().is_empty());
     }
 }

@@ -57,6 +57,7 @@ async fn build(state: &AppState) -> Result<ServiceStatus, ApiError> {
             max_per_user: 0,
             idle_timeout: std::time::Duration::ZERO,
             watchdog_interval: std::time::Duration::ZERO,
+            memory_limit_mb: 0,
         }
     };
     let (open, users) = if db_ok {

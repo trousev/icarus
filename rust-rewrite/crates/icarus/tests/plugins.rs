@@ -3093,6 +3093,15 @@ async fn recall_reads_the_memory_api(pool: sqlx::PgPool) {
     assert!(prompt.contains("You keep a durable memory"), "{prompt}");
 }
 
+#[sqlx::test(migrations = false)]
+async fn dropping_a_fixture_with_recall_drops_the_host(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("recall").await;
+    let host = Arc::downgrade(&fixture.state.plugins);
+    drop(fixture);
+    assert!(host.upgrade().is_none());
+}
+
 // ------------------------------------------------------------ the vault
 
 #[sqlx::test(migrations = false)]

@@ -34,6 +34,7 @@ pub mod providers;
 pub mod providers_api;
 pub mod repo;
 pub mod secrets;
+pub mod service_settings_api;
 pub mod telegram;
 
 /// Everything the server needs to live: settings, the database and the key vault.

@@ -45,6 +45,8 @@ pub struct ContainerSpec {
     /// Who pi runs as: the owner of the mounted chat directories.
     pub uid: u32,
     pub gid: u32,
+    /// Memory cap for this container, in megabytes; `0` leaves it unlimited.
+    pub memory_limit_mb: i64,
 }
 
 impl ContainerSpec {
@@ -75,6 +77,13 @@ impl ContainerSpec {
         ]
         .map(str::to_owned)
         .to_vec();
+        if self.memory_limit_mb > 0 {
+            let memory = format!("{}m", self.memory_limit_mb);
+            args.push("--memory".to_owned());
+            args.push(memory.clone());
+            args.push("--memory-swap".to_owned());
+            args.push(memory);
+        }
         args.push("-v".to_owned());
         args.push(format!("{}:/workspace:rw", self.workspace.display()));
         args.push("-v".to_owned());

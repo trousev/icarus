@@ -290,6 +290,30 @@ async fn search_matches_titles_and_message_text(pool: sqlx::PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn chats_search_accepts_uppercase_cyrillic_yo(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let id = create_id(fixture.state.clone(), "Plain title").await;
+    let sent = send(
+        fixture.state.clone(),
+        id,
+        "message with \u{0451}\u{0436} inside",
+    )
+    .await;
+    assert_eq!(sent.status(), StatusCode::OK);
+
+    // Trimmed uppercase Cyrillic yo/zhe, percent-encoded in the query string.
+    let request = Request::builder()
+        .uri("/api/chats?q=%20%20%D0%81%D0%96%20%20")
+        .body(Body::empty())
+        .unwrap();
+    let response = call(fixture.state.clone(), request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let found = body(response).await.as_array().unwrap().clone();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["id"], id.to_string());
+}
+
+#[sqlx::test(migrations = false)]
 async fn empty_message_and_unknown_chat_are_rejected(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     let id = create_id(fixture.state.clone(), "Chat").await;

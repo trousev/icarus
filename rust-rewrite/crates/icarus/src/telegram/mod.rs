@@ -8,7 +8,7 @@ pub mod reply;
 
 use std::{
     collections::HashMap,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex as StdMutex, OnceLock},
     time::Duration,
 };
 
@@ -48,8 +48,8 @@ pub fn spawn(state: AppState) {
         let bot = Arc::new(TelegramBot {
             state,
             api,
-            places: Mutex::new(HashMap::new()),
-            queues: Mutex::new(HashMap::new()),
+            places: PlaceLocks::default(),
+            queues: Arc::new(PlaceQueues::default()),
         });
         let commands: Vec<(&str, &str)> = COMMANDS.to_vec();
         let _ = bot.api.set_my_commands(&commands).await;
@@ -63,14 +63,215 @@ pub fn spawn(state: AppState) {
     });
 }
 
+/// Per-place mutexes, removed from the map as soon as the last waiter releases them.
+#[derive(Default)]
+struct PlaceLocks {
+    entries: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+struct PlaceLockGuard<'a> {
+    places: &'a PlaceLocks,
+    key: String,
+    lock: Option<Arc<Mutex<()>>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl PlaceLocks {
+    async fn lock(&self, key: &str) -> PlaceLockGuard<'_> {
+        let lock = {
+            let mut entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            entries
+                .entry(key.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        // Build the guard before awaiting so cancellation while waiting still
+        // releases this reference and removes an otherwise idle entry.
+        let mut guard = PlaceLockGuard {
+            places: self,
+            key: key.to_owned(),
+            lock: Some(lock),
+            guard: None,
+        };
+        let waiting = Arc::clone(guard.lock.as_ref().expect("lock is present")).lock_owned();
+        guard.guard = Some(waiting.await);
+        guard
+    }
+}
+
+impl Drop for PlaceLockGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        drop(self.lock.take());
+        let mut entries = self
+            .places
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if entries
+            .get(&self.key)
+            .is_some_and(|entry| Arc::strong_count(entry) == 1)
+        {
+            entries.remove(&self.key);
+        }
+    }
+}
+
+/// Per-place update queues whose idle entries and worker tasks end when drained.
+struct PlaceQueues<T> {
+    inner: StdMutex<QueueInner<T>>,
+}
+
+struct QueueInner<T> {
+    entries: HashMap<String, QueueEntry<T>>,
+    next_id: u64,
+}
+
+struct QueueEntry<T> {
+    id: u64,
+    sender: tokio::sync::mpsc::UnboundedSender<T>,
+}
+
+impl<T> Default for PlaceQueues<T> {
+    fn default() -> Self {
+        Self {
+            inner: StdMutex::new(QueueInner {
+                entries: HashMap::new(),
+                next_id: 0,
+            }),
+        }
+    }
+}
+
+fn insert_queue<T>(
+    inner: &mut QueueInner<T>,
+    key: &str,
+    item: T,
+) -> (u64, tokio::sync::mpsc::UnboundedReceiver<T>) {
+    inner.next_id += 1;
+    let id = inner.next_id;
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let _ = sender.send(item);
+    inner
+        .entries
+        .insert(key.to_owned(), QueueEntry { id, sender });
+    (id, receiver)
+}
+
+impl<T> PlaceQueues<T> {
+    /// Sends to the existing queue, or returns a fresh receiver when a worker must start.
+    fn send(&self, key: &str, item: T) -> Option<(u64, tokio::sync::mpsc::UnboundedReceiver<T>)> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = inner.entries.get(key) {
+            match entry.sender.send(item) {
+                Ok(()) => return None,
+                Err(tokio::sync::mpsc::error::SendError(item)) => {
+                    inner.entries.remove(key);
+                    return Some(insert_queue(&mut inner, key, item));
+                }
+            }
+        }
+        Some(insert_queue(&mut inner, key, item))
+    }
+
+    /// Takes the next queued item, or removes this idle queue under the same lock.
+    fn next_or_finish(
+        &self,
+        key: &str,
+        id: u64,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<T>,
+    ) -> Option<T> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match receiver.try_recv() {
+            Ok(item) => Some(item),
+            Err(
+                tokio::sync::mpsc::error::TryRecvError::Empty
+                | tokio::sync::mpsc::error::TryRecvError::Disconnected,
+            ) => {
+                if inner.entries.get(key).is_some_and(|entry| entry.id == id) {
+                    inner.entries.remove(key);
+                }
+                None
+            }
+        }
+    }
+
+    fn spawn_worker<F, Fut>(
+        self: &Arc<Self>,
+        key: String,
+        id: u64,
+        receiver: tokio::sync::mpsc::UnboundedReceiver<T>,
+        handle: F,
+    ) where
+        T: Send + 'static,
+        F: Fn(T) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut worker = QueueWorker {
+            queues: Arc::clone(self),
+            key,
+            id,
+            receiver: Some(receiver),
+        };
+        tokio::spawn(async move {
+            while let Some(item) = worker.next() {
+                handle(item).await;
+            }
+        });
+    }
+}
+
+struct QueueWorker<T> {
+    queues: Arc<PlaceQueues<T>>,
+    key: String,
+    id: u64,
+    receiver: Option<tokio::sync::mpsc::UnboundedReceiver<T>>,
+}
+
+impl<T> QueueWorker<T> {
+    fn next(&mut self) -> Option<T> {
+        let receiver = self.receiver.as_mut().expect("worker receiver is present");
+        self.queues.next_or_finish(&self.key, self.id, receiver)
+    }
+}
+
+impl<T> Drop for QueueWorker<T> {
+    fn drop(&mut self) {
+        // Drop the receiver first so a concurrent send observes the closed
+        // channel and starts a fresh queue instead of enqueueing to this one.
+        drop(self.receiver.take());
+        let mut inner = self
+            .queues
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner
+            .entries
+            .get(&self.key)
+            .is_some_and(|entry| entry.id == self.id)
+        {
+            inner.entries.remove(&self.key);
+        }
+    }
+}
+
 pub struct TelegramBot {
     state: AppState,
     api: TelegramApi,
     /// One lock per Telegram place: turns of one conversation never race each other.
-    places: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    places: PlaceLocks,
     /// Per-place update queues keep messages of one chat/topic in arrival order while
     /// different chats still run concurrently.
-    queues: Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<Update>>>,
+    queues: Arc<PlaceQueues<Update>>,
 }
 
 impl TelegramBot {
@@ -78,18 +279,9 @@ impl TelegramBot {
         Arc::new(Self {
             state,
             api,
-            places: Mutex::new(HashMap::new()),
-            queues: Mutex::new(HashMap::new()),
+            places: PlaceLocks::default(),
+            queues: Arc::new(PlaceQueues::default()),
         })
-    }
-
-    async fn place_lock(&self, key: &str) -> Arc<Mutex<()>> {
-        self.places
-            .lock()
-            .await
-            .entry(key.to_owned())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
     }
 
     async fn poll(self: &Arc<Self>) {
@@ -120,23 +312,13 @@ impl TelegramBot {
             ),
             None => "unknown".to_owned(),
         };
-        let sender = {
-            let mut queues = self.queues.lock().await;
-            if let Some(sender) = queues.get(&key) {
-                sender.clone()
-            } else {
-                let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<Update>();
-                queues.insert(key, sender.clone());
-                let bot = Arc::clone(self);
-                tokio::spawn(async move {
-                    while let Some(update) = receiver.recv().await {
-                        bot.handle_update(update).await;
-                    }
-                });
-                sender
-            }
-        };
-        let _ = sender.send(update);
+        if let Some((id, receiver)) = self.queues.send(&key, update) {
+            let bot = Arc::clone(self);
+            self.queues.spawn_worker(key, id, receiver, move |update| {
+                let bot = Arc::clone(&bot);
+                async move { bot.handle_update(update).await }
+            });
+        }
     }
 
     pub async fn handle_update(&self, update: Update) {
@@ -207,8 +389,7 @@ impl TelegramBot {
             thread.map(|id| id.to_string()).unwrap_or_default(),
             from.id
         );
-        let lock = self.place_lock(&key).await;
-        let _guard = lock.lock().await;
+        let _guard = self.places.lock(&key).await;
 
         let place = PlaceKey {
             chat: chat_id.to_string(),
@@ -960,3 +1141,191 @@ const TOPIC_RENAMED: &str = "Renamed the conversation to «{title}».";
 const RENAME_NEEDS_NAME: &str = "Write it like this: /rename new name";
 const FALLBACK: &str = "Done.";
 const ERROR: &str = "⚠️ The turn failed: {reason}";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn place_locks_are_removed_after_the_last_user() {
+        let places = Arc::new(PlaceLocks::default());
+        let first = places.lock("same").await;
+        let acquired = Arc::new(AtomicBool::new(false));
+        let places_for_task = Arc::clone(&places);
+        let acquired_for_task = Arc::clone(&acquired);
+        let waiting = tokio::spawn(async move {
+            let _guard = places_for_task.lock("same").await;
+            acquired_for_task.store(true, Ordering::SeqCst);
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!acquired.load(Ordering::SeqCst));
+        assert_eq!(places.entries.lock().unwrap().len(), 1);
+
+        drop(first);
+        waiting.await.unwrap();
+        assert!(acquired.load(Ordering::SeqCst));
+        assert!(places.entries.lock().unwrap().is_empty());
+
+        let again = places.lock("same").await;
+        assert_eq!(places.entries.lock().unwrap().len(), 1);
+        drop(again);
+        assert!(places.entries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn place_lock_cancellation_while_waiting_removes_entry() {
+        use std::{
+            future::Future,
+            task::{Context, Poll, Waker},
+        };
+
+        let places = PlaceLocks::default();
+        let first = places.lock("same").await;
+        let mut waiting = Box::pin(places.lock("same"));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(waiting.as_mut().poll(&mut cx), Poll::Pending));
+
+        // Drop the holder before the cancelled waiter: neither alone may leave
+        // the map entry behind.
+        drop(first);
+        assert_eq!(places.entries.lock().unwrap().len(), 1);
+        drop(waiting);
+        assert!(places.entries.lock().unwrap().is_empty());
+    }
+
+    async fn wait_idle(queues: &PlaceQueues<u32>, seen: &StdMutex<Vec<u32>>, total: usize) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let done = seen.lock().unwrap().len() == total;
+                let empty = queues.inner.lock().unwrap().entries.is_empty();
+                if done && empty {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("queue did not drain and clean up");
+    }
+
+    #[tokio::test]
+    async fn place_queue_preserves_order_and_removes_idle_entry() {
+        let queues = Arc::new(PlaceQueues::<u32>::default());
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let handle = {
+            let seen = Arc::clone(&seen);
+            move |item: u32| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    seen.lock().unwrap().push(item);
+                }
+            }
+        };
+        for item in 0..10 {
+            if let Some((id, receiver)) = queues.send("place", item) {
+                queues.spawn_worker("place".to_owned(), id, receiver, handle.clone());
+            }
+        }
+
+        wait_idle(&queues, &seen, 10).await;
+        assert_eq!(*seen.lock().unwrap(), (0..10).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn place_queue_does_not_lose_updates_racing_cleanup() {
+        let queues = Arc::new(PlaceQueues::<u32>::default());
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let handle = {
+            let seen = Arc::clone(&seen);
+            move |item: u32| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    seen.lock().unwrap().push(item);
+                }
+            }
+        };
+        for item in 0..200 {
+            if let Some((id, receiver)) = queues.send("place", item) {
+                queues.spawn_worker("place".to_owned(), id, receiver, handle.clone());
+            }
+            tokio::task::yield_now().await;
+        }
+
+        wait_idle(&queues, &seen, 200).await;
+        assert_eq!(*seen.lock().unwrap(), (0..200).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn panicking_worker_removes_its_queue_entry() {
+        let queues = Arc::new(PlaceQueues::<u32>::default());
+        let Some((id, receiver)) = queues.send("place", 1) else {
+            panic!("a new place starts with an empty queue");
+        };
+        queues.spawn_worker("place".to_owned(), id, receiver, |_| async {
+            panic!("worker panic");
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if queues.inner.lock().unwrap().entries.is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("panicking worker left its queue entry behind");
+
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let seen_for_handle = Arc::clone(&seen);
+        let handle = move |item: u32| {
+            let seen = Arc::clone(&seen_for_handle);
+            async move {
+                seen.lock().unwrap().push(item);
+            }
+        };
+        let Some((id, receiver)) = queues.send("place", 7) else {
+            panic!("a new place starts with an empty queue");
+        };
+        queues.spawn_worker("place".to_owned(), id, receiver, handle);
+        wait_idle(&queues, &seen, 1).await;
+        assert_eq!(*seen.lock().unwrap(), vec![7]);
+    }
+
+    #[tokio::test]
+    async fn different_places_run_concurrently() {
+        let queues = Arc::new(PlaceQueues::<u32>::default());
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let done = Arc::new(AtomicUsize::new(0));
+        for key in ["a", "b"] {
+            let Some((id, receiver)) = queues.send(key, 1) else {
+                panic!("a new place starts with an empty queue");
+            };
+            let barrier = Arc::clone(&barrier);
+            let done = Arc::clone(&done);
+            queues.spawn_worker(key.to_owned(), id, receiver, move |_| {
+                let barrier = Arc::clone(&barrier);
+                let done = Arc::clone(&done);
+                async move {
+                    barrier.wait().await;
+                    done.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if done.load(Ordering::SeqCst) == 2
+                    && queues.inner.lock().unwrap().entries.is_empty()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("different places did not run concurrently and clean up");
+    }
+}
