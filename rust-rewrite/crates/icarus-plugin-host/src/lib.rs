@@ -658,7 +658,7 @@ impl Host {
         chat: Option<ChatRef>,
     ) -> anyhow::Result<Session> {
         let prompt = self
-            .complete_prompt(user.clone(), access, chat, false)
+            .complete_prompt(user.clone(), access, chat.clone(), false)
             .await?;
         let mut extensions: Vec<(&'static str, Extension)> = Vec::new();
         let mut env = Vec::new();
@@ -705,6 +705,25 @@ impl Host {
                 ));
             }
         }
+        // Per-turn volatile text from enabled plugins, never the system prompt: the same stable
+        // prefix every turn is what keeps the provider cache warm.
+        let mut context_parts = Vec::new();
+        for index in self.registry.order.clone() {
+            let plugin = &self.registry.plugins[index];
+            if !self.enabled(plugin.id()) || !plugin.manifest().has(Capability::Context) {
+                continue;
+            }
+            let call = self
+                .call_index(index, user.clone(), access, chat.clone(), false)
+                .await?;
+            let Some(text) = plugin.plugin.context(&call).await else {
+                continue;
+            };
+            let text = text.trim();
+            if !text.is_empty() {
+                context_parts.push(text.to_owned());
+            }
+        }
         // The bridge registers the Rust tools; a TypeScript tool registers itself in its
         // extension, so the host only puts it into the catalog and the active set. A null schema
         // is the marker: nothing to register over the bridge.
@@ -720,7 +739,7 @@ impl Host {
             prompt: prompt.render(),
             tool_defs,
             tools,
-            context: volatile_context(),
+            context: context_parts.join("\n"),
             extensions: extensions
                 .into_iter()
                 .map(|(_, extension)| extension)
@@ -1114,12 +1133,6 @@ fn language_rule(language: &str) -> Section {
     section
 }
 
-/// Per-turn text, appended to the last user message and never to the system prompt: the same
-/// prefix every turn is what keeps the provider cache warm.
-fn volatile_context() -> String {
-    format!("Now: {}", Utc::now().format("%A, %-d %B %Y, %H:%M UTC"))
-}
-
 /// One job type on the maintenance page, with its read-only schedule and recent runs.
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1293,6 +1306,7 @@ fn capability_label(capability: Capability) -> String {
             Capability::Events => "events",
             Capability::Jobs => "jobs",
             Capability::Ui => "ui",
+            Capability::Context => "context",
             Capability::PromptInspect => "promptInspect",
             Capability::PluginApi => "pluginApi",
             Capability::PiExtension => "piExtension",

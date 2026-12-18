@@ -332,6 +332,10 @@ pub fn App() -> impl IntoView {
         let language = language.clone();
         async move { api::update_ui_language(&language).await }
     });
+    let timezone = Action::new_local(|zone: &String| {
+        let zone = zone.clone();
+        async move { api::update_timezone(&zone).await }
+    });
     Effect::new(move |_| {
         if let Some(Ok(next)) = avatar_change.value().get() {
             profile.set(Some(next));
@@ -349,6 +353,38 @@ pub fn App() -> impl IntoView {
             }
             profile.set(Some(next));
         }
+    });
+    Effect::new(move |_| {
+        if let Some(Ok(next)) = timezone.value().get() {
+            profile.set(Some(next));
+        }
+    });
+
+    // The first visit from a browser fills the missing time zone from the browser itself. The
+    // profile remembers that it was saved, so later visits keep the person's choice.
+    let timezone_synced = RwSignal::new(None::<String>);
+    Effect::new(move |_| {
+        let Some(person) = profile.get() else {
+            return;
+        };
+        if person.timezone_set || person.role == "guest" {
+            return;
+        }
+        if timezone_synced.get_untracked().as_deref() == Some(person.id.as_str()) {
+            return;
+        }
+        let Some(zone) = js::browser_timezone() else {
+            return;
+        };
+        if !js::timezone_valid(&zone) {
+            return;
+        }
+        timezone_synced.set(Some(person.id.clone()));
+        leptos::task::spawn_local(async move {
+            if let Ok(next) = api::update_timezone(&zone).await {
+                profile.set(Some(next));
+            }
+        });
     });
 
     let adopt_identity = move || {
@@ -1389,6 +1425,7 @@ pub fn App() -> impl IntoView {
                                                     on_avatar_change=avatar_change
                                                     on_avatar_clear=avatar_clear
                                                     on_ui_language_change=ui_language
+                                                    on_timezone_change=timezone
                                                 />
                                             }
                                         }}

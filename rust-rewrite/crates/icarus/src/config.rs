@@ -1,6 +1,6 @@
 //! What an installation cannot start without (spec §13). Everything else lives in the panel.
 
-use std::{env, path::Path, path::PathBuf};
+use std::{collections::BTreeMap, env, path::Path, path::PathBuf};
 
 use anyhow::Context;
 use serde::Deserialize;
@@ -49,6 +49,9 @@ pub struct Config {
     pub panel_dev_role: Option<String>,
     /// The unix socket the pi containers call the service on. `None` switches the bridge off.
     pub bridge_socket: Option<PathBuf>,
+    /// The old global `env.TZ` from `config.yaml`, used when a person has no time zone yet.
+    /// Once the panel saves a zone for the person, that value wins.
+    pub default_timezone: Option<String>,
 }
 
 /// The part of `config.yaml` the service needs now. The rest arrives with the panel.
@@ -56,6 +59,8 @@ pub struct Config {
 #[serde(default, rename_all = "camelCase")]
 struct FileConfig {
     panel: PanelConfig,
+    #[serde(default)]
+    env: BTreeMap<String, serde_yaml::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -98,6 +103,14 @@ impl Config {
         {
             anyhow::bail!("panel.devRole must be guest, user or admin, not {role}");
         }
+        let default_timezone = ["ICARUS_TZ", "TZ"].iter().find_map(|key| {
+            file.env
+                .get(*key)
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|zone| is_valid_timezone(zone))
+                .map(str::to_owned)
+        });
         let data_dir: PathBuf = env::var("ICARUS_DATA_DIR")
             .unwrap_or_else(|_| "./data".to_owned())
             .into();
@@ -125,6 +138,7 @@ impl Config {
                 .unwrap_or_else(|| DEFAULT_PANEL_USER_HEADER.to_owned()),
             panel_dev_user,
             panel_dev_role,
+            default_timezone,
             bridge_socket: match env::var("ICARUS_BRIDGE_SOCKET") {
                 Ok(path) if path.trim() == "off" => None,
                 Ok(path) if !path.trim().is_empty() => Some(PathBuf::from(path.trim())),
@@ -132,6 +146,11 @@ impl Config {
             },
         })
     }
+}
+
+/// Whether a string names an IANA time zone the chrono database knows.
+pub fn is_valid_timezone(value: &str) -> bool {
+    value.trim().parse::<chrono_tz::Tz>().is_ok()
 }
 
 /// A number from the environment, or the default when the variable is absent.
@@ -186,5 +205,16 @@ mod tests {
         let file: FileConfig = serde_yaml::from_str("host: 0.0.0.0\n").unwrap();
         assert!(file.panel.user_header.is_none());
         assert!(file.panel.dev_user.is_none());
+    }
+
+    #[test]
+    fn the_old_global_timezone_is_read_and_validated() {
+        let file: FileConfig = serde_yaml::from_str("env:\n  TZ: Europe/Dublin\n").unwrap();
+        assert_eq!(
+            file.env.get("TZ").and_then(|value| value.as_str()),
+            Some("Europe/Dublin")
+        );
+        assert!(is_valid_timezone("Europe/Dublin"));
+        assert!(!is_valid_timezone("Mars/Olympus"));
     }
 }

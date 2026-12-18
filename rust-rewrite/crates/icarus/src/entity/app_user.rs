@@ -13,6 +13,8 @@ pub struct Model {
     pub telegram: Option<String>,
     pub bot_language: String,
     pub ui_language: String,
+    /// IANA time zone chosen by the person; `None` means auto/fallback UTC.
+    pub timezone: Option<String>,
     /// MIME of the stored avatar; `None` means there is none.
     pub avatar_mime: Option<String>,
     pub avatar_updated_at: Option<DateTimeUtc>,

@@ -8,10 +8,13 @@ use leptos::{ev, html};
 use wasm_bindgen::{JsCast, JsValue};
 
 use crate::format::{initials, role_label};
-use crate::i18n::{tr, trp, LANGUAGES};
-use crate::icons::{CheckIcon, ChevronDownIcon, PencilIcon, ShieldIcon, XIcon};
+use crate::i18n::{current, tr, trp, LANGUAGES};
+use crate::icons::{CheckIcon, ChevronDownIcon, PencilIcon, SearchIcon, ShieldIcon, XIcon};
+use crate::js;
 use crate::parts::{tr_signal, HeadText, RowText, SettingRow};
 use crate::route::SettingsSection;
+use gloo_timers::future::TimeoutFuture;
+use icarus_panel_kit::alive::Alive;
 
 #[component]
 pub fn Settings(
@@ -20,6 +23,7 @@ pub fn Settings(
     on_avatar_change: Action<web_sys::File, Result<Profile, String>>,
     on_avatar_clear: Action<(), Result<Profile, String>>,
     on_ui_language_change: Action<String, Result<Profile, String>>,
+    on_timezone_change: Action<String, Result<Profile, String>>,
 ) -> impl IntoView {
     if section == SettingsSection::Security {
         return view! {
@@ -53,6 +57,7 @@ pub fn Settings(
                                 on_avatar_change=on_avatar_change
                                 on_avatar_clear=on_avatar_clear
                                 on_ui_language_change=on_ui_language_change
+                                on_timezone_change=on_timezone_change
                             />
                         }
                     })
@@ -71,11 +76,14 @@ fn UserPanel(
     on_avatar_change: Action<web_sys::File, Result<Profile, String>>,
     on_avatar_clear: Action<(), Result<Profile, String>>,
     on_ui_language_change: Action<String, Result<Profile, String>>,
+    on_timezone_change: Action<String, Result<Profile, String>>,
 ) -> impl IntoView {
     let telegram = RwSignal::new(initial.telegram.clone().unwrap_or_default());
     let bot_language = RwSignal::new(initial.bot_language.clone());
     let ui_language = RwSignal::new(initial.ui_language.clone());
+    let timezone = RwSignal::new(initial.timezone.clone());
     let error = RwSignal::new(None::<String>);
+    let saved_timezone = RwSignal::new(false);
     let file_input = NodeRef::<html::Input>::new();
 
     // The App replaces the profile when a change lands; keeping the last value means the panel
@@ -93,6 +101,8 @@ fn UserPanel(
     let avatar_clear_value = on_avatar_clear.value();
     let language_pending = on_ui_language_change.pending();
     let language_value = on_ui_language_change.value();
+    let timezone_pending = on_timezone_change.pending();
+    let timezone_value = on_timezone_change.value();
 
     let change_avatar = move |file: web_sys::File| {
         error.set(None);
@@ -108,6 +118,13 @@ fn UserPanel(
         ui_language.set(language.clone());
         error.set(None);
         on_ui_language_change.dispatch(language);
+    };
+
+    let change_timezone = move |zone: String| {
+        timezone.set(zone.clone());
+        error.set(None);
+        saved_timezone.set(false);
+        on_timezone_change.dispatch(zone);
     };
 
     // A finished request lands in the action's value: a failure becomes the hint the React
@@ -137,6 +154,7 @@ fn UserPanel(
     Effect::new(move |_| {
         if language_pending.get() {
             error.set(None);
+            saved_timezone.set(false);
         } else if let Some(Err(message)) = language_value.get() {
             if let Some(person) = profile.get_untracked() {
                 ui_language.set(person.ui_language);
@@ -145,6 +163,30 @@ fn UserPanel(
                 "Could not change the language: {message}",
                 &[("message", message.as_str())],
             )));
+        }
+    });
+
+    Effect::new(move |_| {
+        if timezone_pending.get() {
+            error.set(None);
+            saved_timezone.set(false);
+        } else if let Some(result) = timezone_value.get() {
+            match result {
+                Ok(_) => {
+                    error.set(None);
+                    saved_timezone.set(true);
+                }
+                Err(message) => {
+                    if let Some(person) = profile.get_untracked() {
+                        timezone.set(person.timezone);
+                    }
+                    saved_timezone.set(false);
+                    error.set(Some(trp(
+                        "Could not change the time zone: {message}",
+                        &[("message", message.as_str())],
+                    )));
+                }
+            }
         }
     });
 
@@ -219,7 +261,12 @@ fn UserPanel(
         {move || {
             error
                 .get()
-                .map(|message| view! { <p class="settings-hint" role="status">{message}</p> })
+                .map(|message| view! { <p class="settings-hint" role="alert">{message}</p> })
+        }}
+        {move || {
+            saved_timezone
+                .get()
+                .then(|| view! { <p class="settings-hint" role="status">{tr("Time zone saved")}</p> })
         }}
 
         <section class="admin-block">
@@ -280,6 +327,22 @@ fn UserPanel(
                         label="Interface language"
                         on_change=Callback::new(move |language: String| change_language(language))
                     />
+                </SettingRow>
+
+                <SettingRow
+                    title=tr_signal("Time zone")
+                    description=tr_signal("Used by the clock in chats and tasks.")
+                >
+                    <TimezoneCombo
+                        value=timezone
+                        label="Time zone"
+                        on_change=Callback::new(move |zone: String| change_timezone(zone))
+                    />
+                    <Show when=move || !person.get().timezone_set>
+                        <p class="timezone-fallback" role="status">
+                            {move || tr("No time zone saved — using UTC.")}
+                        </p>
+                    </Show>
                 </SettingRow>
             </div>
         </section>
@@ -450,6 +513,320 @@ fn LanguageCombo(
                         .collect_view()}
                 </div>
             </Show>
+        </div>
+    }
+}
+
+/// The time-zone picker: a searchable list of IANA zones with a live local-time preview.
+#[component]
+fn TimezoneCombo(
+    #[prop(into)] value: Signal<String>,
+    /// The English source of the `aria-label`, translated in the view so a language switch
+    /// re-renders it.
+    label: &'static str,
+    on_change: Callback<String>,
+) -> impl IntoView {
+    let open = RwSignal::new(false);
+    let query = RwSignal::new(String::new());
+    let active = RwSignal::new(0i32);
+    let now = RwSignal::new(js::now_millis());
+    let root = NodeRef::<html::Div>::new();
+    let trigger = NodeRef::<html::Button>::new();
+    let search = NodeRef::<html::Input>::new();
+    let detected = js::browser_timezone();
+
+    let zones = {
+        let mut list = js::timezone_choices();
+        if list.is_empty() {
+            list.extend(
+                [
+                    "UTC",
+                    "Europe/London",
+                    "Europe/Dublin",
+                    "Europe/Berlin",
+                    "Europe/Paris",
+                    "Europe/Moscow",
+                    "America/New_York",
+                    "America/Chicago",
+                    "America/Denver",
+                    "America/Los_Angeles",
+                    "Asia/Tokyo",
+                    "Asia/Singapore",
+                    "Asia/Shanghai",
+                    "Asia/Kolkata",
+                    "Asia/Dubai",
+                    "Australia/Sydney",
+                    "Pacific/Auckland",
+                ]
+                .into_iter()
+                .map(str::to_owned),
+            );
+        }
+        if !list.iter().any(|zone| zone == "UTC") {
+            list.push("UTC".to_owned());
+        }
+        if let Some(zone) = detected.as_ref() {
+            if js::timezone_valid(zone) && !list.iter().any(|item| item == zone) {
+                list.push(zone.clone());
+            }
+        }
+        let selected = value.get_untracked();
+        if js::timezone_valid(&selected) && !list.iter().any(|item| item == &selected) {
+            list.push(selected);
+        }
+        list.sort();
+        list
+    };
+
+    let filtered = Memo::new(move |_| {
+        let needle = query.get().trim().to_lowercase().replace('_', " ");
+        let mut out: Vec<String> = zones
+            .iter()
+            .filter(|zone| {
+                needle.is_empty() || zone.to_lowercase().replace('_', " ").contains(&needle)
+            })
+            .cloned()
+            .collect();
+        if needle.is_empty() {
+            // The browser's own zone and UTC are the two suggestions worth seeing first.
+            out.sort_by_key(|zone| {
+                if detected.as_deref() == Some(zone.as_str()) {
+                    0
+                } else if zone == "UTC" {
+                    1
+                } else {
+                    2
+                }
+            });
+        }
+        out
+    });
+
+    let combo_id = RwSignal::new(next_combo_id());
+
+    let show = move || {
+        query.set(String::new());
+        let selected = filtered.get_untracked();
+        active.set(
+            selected
+                .iter()
+                .position(|zone| zone == &value.get_untracked())
+                .map_or(0, |index| index as i32),
+        );
+        open.set(true);
+        js::request_animation_frame(move || {
+            if let Some(input) = search.get_untracked() {
+                let _ = input.focus();
+            }
+        });
+    };
+
+    let close = move |focus: bool| {
+        open.set(false);
+        if focus {
+            if let Some(trigger) = trigger.get_untracked() {
+                let _ = trigger.focus();
+            }
+        }
+    };
+
+    let choose = move |index: usize| {
+        if let Some(zone) = filtered.get_untracked().get(index).cloned() {
+            on_change.run(zone);
+            close(true);
+        }
+    };
+
+    let on_mouse_down = window_event_listener(ev::mousedown, move |event| {
+        if !open.get_untracked() {
+            return;
+        }
+        let inside = event
+            .target()
+            .and_then(|target| target.dyn_into::<web_sys::Node>().ok())
+            .zip(root.get_untracked())
+            .map(|(target, root)| root.contains(Some(&target)))
+            .unwrap_or(false);
+        if !inside {
+            open.set(false);
+        }
+    });
+    on_cleanup(move || on_mouse_down.remove());
+
+    // The preview is live: it ticks every second while the screen is mounted.
+    let alive = Alive::new();
+    on_cleanup({
+        let alive = alive.clone();
+        move || alive.dispose()
+    });
+    leptos::task::spawn_local(async move {
+        loop {
+            TimeoutFuture::new(1000).await;
+            if !alive.is_alive() {
+                break;
+            }
+            now.set(js::now_millis());
+        }
+    });
+
+    let on_trigger_key = move |event: web_sys::KeyboardEvent| match event.key().as_str() {
+        "ArrowDown" | "ArrowUp" | "Enter" | " " => {
+            event.prevent_default();
+            show();
+        }
+        "Escape" if open.get_untracked() => {
+            event.prevent_default();
+            event.stop_propagation();
+            close(true);
+        }
+        _ => {}
+    };
+
+    let on_search_key = move |event: web_sys::KeyboardEvent| match event.key().as_str() {
+        "ArrowDown" | "ArrowUp" => {
+            event.prevent_default();
+            let down = event.key() == "ArrowDown";
+            let len = filtered.get_untracked().len() as i32;
+            active.update(|index| {
+                *index = if down {
+                    (*index + 1).min(len - 1)
+                } else {
+                    (*index - 1).max(0)
+                };
+            });
+        }
+        "Enter" => {
+            event.prevent_default();
+            let index = active.get_untracked();
+            choose(if index < 0 { 0 } else { index as usize });
+        }
+        "Escape" => {
+            event.prevent_default();
+            event.stop_propagation();
+            close(true);
+        }
+        "Tab" => close(false),
+        _ => {}
+    };
+
+    view! {
+        <div class="timezone-field">
+            <div
+                class=move || format!("combo timezone-combo{}", if open.get() { " is-open" } else { "" })
+                node_ref=root
+            >
+                <button
+                    node_ref=trigger
+                    class="combo-control combo-trigger"
+                    type="button"
+                    role="combobox"
+                    aria-haspopup="listbox"
+                    aria-expanded=move || open.get().to_string()
+                    aria-controls=move || combo_id.get()
+                    aria-label=move || tr(label)
+                    on:click=move |_| {
+                        if open.get() { close(true) } else { show() }
+                    }
+                    on:keydown=on_trigger_key
+                >
+                    <span class="combo-value">{move || value.get()}</span>
+                    <span class="combo-chevron" aria-hidden="true">
+                        <ChevronDownIcon />
+                    </span>
+                </button>
+                <Show when=move || open.get()>
+                    {move || {
+                        view! {
+                            <div class="combo-menu timezone-menu">
+                                <div class="timezone-search">
+                                    <span class="combo-search-icon" aria-hidden="true">
+                                        <SearchIcon />
+                                    </span>
+                                    <input
+                                        node_ref=search
+                                        id=move || format!("{}-search", combo_id.get())
+                                        name="timezone-search"
+                                        class="timezone-search-input"
+                                        type="text"
+                                        role="searchbox"
+                                        autocomplete="off"
+                                        spellcheck="false"
+                                        placeholder=move || tr("Search time zones…")
+                                        aria-label=move || tr("Search time zones")
+                                        aria-controls=move || combo_id.get()
+                                        aria-activedescendant=move || {
+                                            let index = active.get();
+                                            if open.get() && index >= 0 {
+                                                Some(format!("{}-{index}", combo_id.get_untracked()))
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                        on:input=move |event| {
+                                            query.set(event_target_value(&event));
+                                            active.set(0);
+                                        }
+                                        on:keydown=on_search_key
+                                    />
+                                </div>
+                                <div class="timezone-list" id=move || combo_id.get() role="listbox">
+                                    {move || {
+                                        let prefix = combo_id.get_untracked();
+                                        let options = filtered.get();
+                                        if options.is_empty() {
+                                            return view! {
+                                                <div class="combo-empty">{tr("No time zones found")}</div>
+                                            }
+                                                .into_any();
+                                        }
+                                        options
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(index, zone)| {
+                                                let option_id = format!("{prefix}-{index}");
+                                                let zone_for_label = zone.clone();
+                                                let zone_for_class = zone.clone();
+                                                let zone_for_aria = zone.clone();
+                                                view! {
+                                                    <button
+                                                        id=option_id
+                                                        class=move || format!(
+                                                            "combo-option timezone-option{}{}",
+                                                            if zone_for_class == value.get() { " is-selected" } else { "" },
+                                                            if index as i32 == active.get() { " is-active" } else { "" },
+                                                        )
+                                                        type="button"
+                                                        role="option"
+                                                        aria-selected=move || (zone_for_aria == value.get()).to_string()
+                                                        on:mousedown=move |event| event.prevent_default()
+                                                        on:click=move |_| choose(index)
+                                                    >
+                                                        <span class="timezone-zone">{zone_for_label}</span>
+                                                        <span class="combo-check" aria-hidden="true">
+                                                            <CheckIcon />
+                                                        </span>
+                                                    </button>
+                                                }
+                                            })
+                                            .collect_view()
+                                            .into_any()
+                                    }}
+                                </div>
+                            </div>
+                        }
+                    }}
+                </Show>
+            </div>
+            <div class="timezone-preview" role="status" aria-live="polite">
+                <span class="timezone-offset">{move || js::timezone_offset(&value.get())}</span>
+                <span class="timezone-sep" aria-hidden="true">"·"</span>
+                <span class="timezone-local">
+                    {move || {
+                        let _ = current();
+                        js::timezone_preview(&value.get(), &current(), now.get() as f64)
+                    }}
+                </span>
+            </div>
         </div>
     }
 }

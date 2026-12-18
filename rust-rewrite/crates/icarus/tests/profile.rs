@@ -79,6 +79,8 @@ async fn profile_names_the_signed_in_person(pool: sqlx::PgPool) {
     assert_eq!(profile["telegram"], Value::Null);
     assert_eq!(profile["botLanguage"], "ru");
     assert_eq!(profile["uiLanguage"], "ru");
+    assert_eq!(profile["timezone"], "UTC");
+    assert_eq!(profile["timezoneSet"], false);
     assert_eq!(profile["avatarUrl"], Value::Null);
 }
 
@@ -148,4 +150,47 @@ async fn interface_language_is_validated(pool: sqlx::PgPool) {
     let response = patch_profile(fixture.state.clone(), r#"{"uiLanguage":"de"}"#).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(profile(fixture.state.clone()).await["uiLanguage"], "ru");
+}
+
+#[sqlx::test(migrations = false)]
+async fn timezone_is_saved_and_validated(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+
+    let response = patch_profile(fixture.state.clone(), r#"{"timezone":"Europe/Dublin"}"#).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let saved = body(response).await;
+    assert_eq!(saved["timezone"], "Europe/Dublin");
+    assert_eq!(saved["timezoneSet"], true);
+    let current = profile(fixture.state.clone()).await;
+    assert_eq!(current["timezone"], "Europe/Dublin");
+    assert_eq!(current["timezoneSet"], true);
+
+    let response = patch_profile(fixture.state.clone(), r#"{"timezone":"Mars/Olympus"}"#).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        profile(fixture.state.clone()).await["timezone"],
+        "Europe/Dublin"
+    );
+
+    // An empty value clears it: the effective zone falls back to UTC and auto-detection runs again.
+    let response = patch_profile(fixture.state.clone(), r#"{"timezone":""}"#).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let cleared = body(response).await;
+    assert_eq!(cleared["timezone"], "UTC");
+    assert_eq!(cleared["timezoneSet"], false);
+}
+
+#[sqlx::test(migrations = false)]
+async fn the_old_config_timezone_is_the_fallback_until_a_profile_sets_one(pool: sqlx::PgPool) {
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.default_timezone = Some("Europe/Dublin".to_owned());
+    })
+    .await;
+    let current = profile(fixture.state.clone()).await;
+    assert_eq!(current["timezone"], "Europe/Dublin");
+    assert_eq!(current["timezoneSet"], false);
+
+    let response = patch_profile(fixture.state.clone(), r#"{"timezone":"Asia/Tokyo"}"#).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body(response).await["timezone"], "Asia/Tokyo");
 }

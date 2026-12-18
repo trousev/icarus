@@ -18,6 +18,7 @@ use crate::{
     access,
     api_error::ApiError,
     chat_api::{current_user, safe_image_mime},
+    config::is_valid_timezone,
     entity::app_user,
     http::AppState,
     impersonation::{Impersonating, Session},
@@ -30,7 +31,11 @@ const AVATAR_LIMIT: usize = 2 * 1024 * 1024;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateProfile {
-    pub ui_language: String,
+    #[serde(default)]
+    pub ui_language: Option<String>,
+    /// An IANA zone; an empty string clears it back to auto/UTC.
+    #[serde(default)]
+    pub timezone: Option<String>,
 }
 
 pub async fn get(
@@ -39,7 +44,11 @@ pub async fn get(
     Extension(session): Extension<Session>,
 ) -> Result<Json<Profile>, ApiError> {
     let user = current_user(&state, &headers).await?;
-    Ok(Json(profile(&user, session.impersonating.as_ref())))
+    Ok(Json(profile(
+        &user,
+        session.impersonating.as_ref(),
+        state.config.default_timezone.as_deref(),
+    )))
 }
 
 /// Save the interface language chosen in the settings.
@@ -49,16 +58,38 @@ pub async fn update(
     Extension(session): Extension<Session>,
     Json(update): Json<UpdateProfile>,
 ) -> Result<Json<Profile>, ApiError> {
-    let user = access::member(&state, &headers).await?;
-    if !is_locale(&update.ui_language) {
-        return Err(ApiError::bad_request(
-            "the interface language must be ru or en",
-        ));
+    let mut user = access::member(&state, &headers).await?;
+    if let Some(language) = &update.ui_language {
+        if !is_locale(language) {
+            return Err(ApiError::bad_request(
+                "the interface language must be ru or en",
+            ));
+        }
+        user = repo::set_user_ui_language(&state.db, user.id, language)
+            .await
+            .map_err(ApiError::db)?;
     }
-    let user = repo::set_user_ui_language(&state.db, user.id, &update.ui_language)
-        .await
-        .map_err(ApiError::db)?;
-    Ok(Json(profile(&user, session.impersonating.as_ref())))
+    if let Some(timezone) = &update.timezone {
+        let timezone = timezone.trim();
+        if timezone.is_empty() {
+            user = repo::set_user_timezone(&state.db, user.id, None)
+                .await
+                .map_err(ApiError::db)?;
+        } else if !is_valid_timezone(timezone) {
+            return Err(ApiError::bad_request(format!(
+                "`{timezone}` is not a known time zone"
+            )));
+        } else {
+            user = repo::set_user_timezone(&state.db, user.id, Some(timezone))
+                .await
+                .map_err(ApiError::db)?;
+        }
+    }
+    Ok(Json(profile(
+        &user,
+        session.impersonating.as_ref(),
+        state.config.default_timezone.as_deref(),
+    )))
 }
 
 /// Replace the avatar. The body is the image itself; `Content-Type` names its format.
@@ -117,7 +148,11 @@ pub async fn upload_avatar(
     let user = repo::set_user_avatar(&state.db, user.id, Some(&mime))
         .await
         .map_err(ApiError::db)?;
-    Ok(Json(profile(&user, session.impersonating.as_ref())))
+    Ok(Json(profile(
+        &user,
+        session.impersonating.as_ref(),
+        state.config.default_timezone.as_deref(),
+    )))
 }
 
 /// Serve the avatar. The URL carries a version, so it can be cached for good.
@@ -169,10 +204,18 @@ pub async fn delete_avatar(
     let user = repo::set_user_avatar(&state.db, user.id, None)
         .await
         .map_err(ApiError::db)?;
-    Ok(Json(profile(&user, session.impersonating.as_ref())))
+    Ok(Json(profile(
+        &user,
+        session.impersonating.as_ref(),
+        state.config.default_timezone.as_deref(),
+    )))
 }
 
-fn profile(user: &app_user::Model, impersonating: Option<&Impersonating>) -> Profile {
+fn profile(
+    user: &app_user::Model,
+    impersonating: Option<&Impersonating>,
+    default_timezone: Option<&str>,
+) -> Profile {
     let avatar_url = user.avatar_mime.as_ref().map(|_| {
         let version = user
             .avatar_updated_at
@@ -180,6 +223,16 @@ fn profile(user: &app_user::Model, impersonating: Option<&Impersonating>) -> Pro
             .unwrap_or_default();
         format!("/api/profile/avatar?v={version}")
     });
+    let stored_timezone = user
+        .timezone
+        .as_deref()
+        .map(str::trim)
+        .filter(|zone| is_valid_timezone(zone));
+    let timezone_set = stored_timezone.is_some();
+    let timezone = stored_timezone
+        .or_else(|| default_timezone.filter(|zone| is_valid_timezone(zone)))
+        .unwrap_or("UTC")
+        .to_owned();
     Profile {
         id: user.id.to_string(),
         login: user.external_id.clone(),
@@ -188,6 +241,8 @@ fn profile(user: &app_user::Model, impersonating: Option<&Impersonating>) -> Pro
         telegram: user.telegram.clone(),
         bot_language: user.bot_language.clone(),
         ui_language: user.ui_language.clone(),
+        timezone,
+        timezone_set,
         avatar_url,
         impersonating: impersonating.map(|target| icarus_core::Impersonation {
             id: target.id.to_string(),

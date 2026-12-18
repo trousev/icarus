@@ -343,6 +343,12 @@ pub struct Profile {
     pub bot_language: String,
     /// `ru` or `en`: the panel language.
     pub ui_language: String,
+    /// The IANA time zone used for the clock in chats and tasks. Falls back to UTC when nobody
+    /// chose one (or the stored value is not a known zone).
+    pub timezone: String,
+    /// Whether a time zone was explicitly saved. A freshly created profile is `false`, and the
+    /// panel fills it from the browser on the first visit.
+    pub timezone_set: bool,
     /// `None` until an avatar is uploaded.
     pub avatar_url: Option<String>,
     /// Set while an administrator views the panel as this person; the panel shows the banner.

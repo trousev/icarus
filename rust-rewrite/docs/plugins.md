@@ -160,7 +160,7 @@ was never declared is a bug the plugin author sees immediately.
 | `Jobs` | periodic or on-demand work, single-flight, a run log on Maintenance | memory |
 | `Ui` | pages in "AI capabilities", and their routes | personas, memory |
 | `PluginApi` | a typed API other plugins may call | memory (`recall` uses it) |
-| `PiExtension` | a TypeScript extension shipped into the container | clock |
+| `PiExtension` | a TypeScript extension shipped into the container | generic API (no bundled plugin needs it today) |
 
 `Prompt(Soul)` and `Tools` are deliberately separate: a tool-only plugin and a voice-only plugin
 are different products and should not ask for each other's privileges. `Model` is separate too:
@@ -268,7 +268,7 @@ its `context` hook appends the volatile block to the last user message (`types.d
 volatile things (the moment, attachments) go into the tail of the last user message, which changes
 anyway. Identical text across turns means an identical prefix, so the provider cache is untouched.
 The legacy reached the same conclusion from a measurement: `ICARUS_LANGUAGE` as a separate message,
-`TIME_INSTRUCTION` without a date, date and time in `clock.ts`'s `context` hook. The hash is what
+`TIME_INSTRUCTION` without a date, date and time in the clock's per-turn `context`. The hash is what
 lets the prompt change only when it genuinely changed: a persona switch takes effect on the
 next turn, not on a container restart.
 
@@ -410,7 +410,7 @@ every compiled plugin (D9).
 
 | Example | Capabilities | What it proves |
 |---|---|---|
-| **clock** | `Settings`, `PiExtension` | A TypeScript tool shipped by a plugin, configured by a setting that arrives as an env var (D14). No prompt section, no handler in Rust. |
+| **clock** | `Settings`, `Context`, `Tools`, `Prompt(Rules)` | The person's saved time zone drives a per-turn `Now:` marker (date and part of day, never clock time), the exact `clock_now` tool in `iso`/`short` format and a stable time rule. No schema, no storage. |
 | **titles** | `Tools`, `Objects`, `Events`, `Settings`, `Model` | A `rename_chat` tool the model calls, and a `turn.settled` handler that refines the engine's placeholder with the cheap model. The legacy sentinel request (`http/title.ts`) is now a tool plus an event. |
 | **personas** | `Schema`, `Objects`, `Prompt(Soul)`, `Prompt(Rules)`, `Ui` | Personas of its own schema assigned to nobody, one person, a group or everyone; edit rights follow the audience; a chat keeps the persona it was created with. Until one applies the soul is empty and that is a valid installation (D7). |
 | **websearch** | `Schema`, `Secrets`, `Tools`, `Prompt(Rules)`, `Ui` | Search and page reading over many providers: the administrator's order and priorities in the plugin's own schema, keys in the vault, quarantines and seven-day counters, two tools and their page. |
@@ -447,14 +447,14 @@ model titles a chat and the key read is in the journal; memory stores, searches,
 removes, keeps personal and group scopes apart, and survives an embedding-model change by
 reindexing through the Maintenance job; `recall` reads memory's API; websearch keeps its provider
 keys in the vault, stores the dragged rotation and lifts a quarantine when the key changes; clock's
-extension and env reach the container spec; a plugin page declares its level, serves its data and
+marker, tool and format setting follow the profile time zone and reach the container spec; a plugin page declares its level, serves its data and
 answers 404 when switched off; every declared event kind reaches its handler and the service emits
 `chat.created` by itself; the Maintenance API lists a job, runs it and returns its log; a job's
 scheduler runs only while its plugin is switched on.
 
 `tests/pi_bridge.rs` is the one that needs Docker: it starts a real `icarus-pi:1.8.0` container
 against a mock OpenAI-compatible SSE endpoint, and asserts that the model received the assembled
-system prompt and both tools (`rename_chat` and the TypeScript `clock_now`), that the volatile
+system prompt and both tools (`rename_chat` and the Rust `clock_now`), that the volatile
 context was appended to the last user message, that pi called the bridged tool, that the service
 renamed the chat, and that the tool result came back to the model.
 

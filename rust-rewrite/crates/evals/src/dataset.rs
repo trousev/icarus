@@ -51,6 +51,9 @@ pub struct WorldSpec {
     /// The title the chat already has, as when a person renamed it themselves.
     #[serde(default)]
     pub title: Option<String>,
+    /// The person's IANA time zone; `None` lets the clock fall back to UTC.
+    #[serde(default)]
+    pub timezone: Option<String>,
     /// The groups the person is a member of.
     #[serde(default)]
     pub groups: Vec<GroupSpec>,

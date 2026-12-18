@@ -471,6 +471,16 @@ impl Surface {
         }
     }
 
+    /// Per-turn volatile text the plugin contributes to the last user message.
+    pub async fn context(&self, settings: &Settings, world: &World) -> Option<String> {
+        if !self.plugin.manifest().has(Capability::Context) {
+            return None;
+        }
+        let text = self.plugin.context(&self.call(settings, world)).await?;
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    }
+
     /// Run one event the way the host does: every plugin that declared `Events` gets it.
     pub async fn emit(
         &self,

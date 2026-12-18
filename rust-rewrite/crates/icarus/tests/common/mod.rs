@@ -185,6 +185,7 @@ impl Fixture {
             panel_dev_role: Some("admin".to_owned()),
             // Off by default: a test that checks the bridge turns it on through `with_config`.
             bridge_socket: None,
+            default_timezone: None,
         };
         configure(&mut config);
 

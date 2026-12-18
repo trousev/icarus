@@ -14,6 +14,8 @@ pub struct UserRef {
     pub display_name: String,
     /// `ru` or `en`: the language this person is answered in.
     pub language: String,
+    /// The person's IANA time zone, when one is saved (the clock falls back to UTC).
+    pub timezone: Option<String>,
     pub access: Access,
 }
 

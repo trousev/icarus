@@ -22,6 +22,11 @@ struct UiLanguageRequest<'a> {
 }
 
 #[derive(Serialize)]
+struct TimezoneRequest<'a> {
+    timezone: &'a str,
+}
+
+#[derive(Serialize)]
 struct RoleRequest<'a> {
     role: &'a str,
 }
@@ -126,6 +131,11 @@ pub async fn update_ui_language(language: &str) -> Result<Profile, String> {
         ui_language: language,
     };
     request_json("PATCH", "/api/profile", &body).await
+}
+
+/// Save the IANA time zone used by the clock and tasks.
+pub async fn update_timezone(timezone: &str) -> Result<Profile, String> {
+    request_json("PATCH", "/api/profile", &TimezoneRequest { timezone }).await
 }
 
 /// Replace the avatar. The body is the image itself; its type goes into `Content-Type`.

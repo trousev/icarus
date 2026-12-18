@@ -990,7 +990,8 @@ async fn tools_run_in_the_service_and_the_bridge_delivers_the_prompt(pool: sqlx:
     assert_eq!(first["tools"], json!(["rename_chat"]));
     assert_eq!(first["toolDefs"][0]["name"], "rename_chat");
     assert_eq!(first["toolDefs"][0]["schema"]["type"], "object");
-    assert!(first["context"].as_str().unwrap().contains("Now:"));
+    // The clock is switched off: nothing is appended to the user message.
+    assert_eq!(first["context"], "");
 
     let hash = first["promptHash"].as_str().unwrap().to_owned();
     let (status, second) = internal(
@@ -2274,15 +2275,29 @@ async fn websearch_rotates_providers_and_keeps_keys_in_the_vault(pool: sqlx::PgP
     assert!(out.text.contains("http://"), "{out:?}");
 }
 
-// ------------------------------------------------------------ the pi extension
+// ------------------------------------------------------------ the clock
 
 #[sqlx::test(migrations = false)]
-async fn clock_ships_a_pi_extension_with_its_settings_as_environment(pool: sqlx::PgPool) {
+async fn clock_follows_the_profile_timezone_and_its_format_setting(pool: sqlx::PgPool) {
     let fixture = Fixture::with_config(pool, Vec::new(), |config| {
         config.bridge_socket = Some(config.data_dir.join("bridge.sock"));
     })
     .await;
     fixture.enable("clock").await;
+
+    let response = call(
+        fixture.state.clone(),
+        "PATCH",
+        "/api/profile",
+        Some(json!({"timezone": "Europe/Dublin"})),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
     let response = call(
         fixture.state.clone(),
         "PUT",
@@ -2302,32 +2317,47 @@ async fn clock_ships_a_pi_extension_with_its_settings_as_environment(pool: sqlx:
     let session = fixture
         .state
         .plugins
-        .prepare_session(Some(admin), Access::User, None, &agent)
+        .prepare_session(Some(admin.clone()), Access::User, None, &agent)
         .await
         .unwrap();
-    assert_eq!(session.extensions.len(), 1);
-    assert_eq!(session.extensions[0].file, "clock.ts");
+    assert!(session.extensions.is_empty(), "the clock is a Rust plugin");
     assert!(session.tools.contains(&"clock_now".to_owned()));
-    let source = std::fs::read_to_string(agent.join("extensions/clock.ts")).unwrap();
-    assert!(source.contains("clock_now"), "{source}");
-    let json = agent.join("session.json");
-    let manifest: Value = serde_json::from_str(&std::fs::read_to_string(json).unwrap()).unwrap();
+    assert!(
+        session.context.contains("Now:") && session.context.contains("Europe/Dublin"),
+        "{}",
+        session.context
+    );
+    assert!(
+        !session.prompt.contains("Now: "),
+        "the prompt stays stable: {}",
+        session.prompt
+    );
+    let manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(agent.join("session.json")).unwrap())
+            .unwrap();
     assert_eq!(manifest["tools"], json!(["clock_now"]));
+    assert_eq!(manifest["context"], session.context);
 
-    // D14: the setting is an environment variable fixed at session start.
-    let env = |key: &str| {
-        session
-            .env
-            .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, value)| value.clone())
-    };
-    assert_eq!(env("ICARUS_PLUGIN_CLOCK_FORMAT").as_deref(), Some("short"));
-    let settings: Value =
-        serde_json::from_str(&env("ICARUS_PLUGIN_CLOCK_SETTINGS").unwrap()).unwrap();
-    assert_eq!(settings["format"], "short");
+    // The tool reads the saved zone and the format setting on every call.
+    let tool = fixture
+        .state
+        .plugins
+        .call_tool("clock_now", json!({}), Some(admin), Access::User, None)
+        .await
+        .unwrap();
+    assert!(!tool.is_error, "{tool:?}");
+    assert!(
+        tool.text.ends_with("Europe/Dublin (UTC+01:00)")
+            || tool.text.ends_with("Europe/Dublin (UTC+00:00)"),
+        "{}",
+        tool.text
+    );
+    assert_eq!(
+        tool.text.len(),
+        "2026-09-18 11:00 Europe/Dublin (UTC+01:00)".len()
+    );
 
-    // The container gets the extension, its settings and the bridge.
+    // The container still gets the bridge and the Rust tool declaration, not a clock extension.
     let chat = new_chat(&fixture).await;
     let response = call(
         fixture.state.clone(),
@@ -2340,7 +2370,7 @@ async fn clock_ships_a_pi_extension_with_its_settings_as_environment(pool: sqlx:
     let specs = fixture.runtime.specs();
     let spec = specs.last().unwrap();
     let args = spec.docker_args().join(" ");
-    assert!(args.contains("-e /agent/extensions/clock.ts"), "{args}");
+    assert!(!args.contains("/agent/extensions/clock.ts"), "{args}");
     assert!(
         args.contains("/opt/icarus/extensions/icarus-bridge.ts"),
         "{args}"
@@ -2355,20 +2385,6 @@ async fn clock_ships_a_pi_extension_with_its_settings_as_environment(pool: sqlx:
         .find(|(name, _)| name == "ICARUS_BRIDGE_TOKEN")
         .map(|(_, value)| value.clone())
         .expect("a per-chat token");
-    assert_eq!(
-        spec.env
-            .iter()
-            .filter(|(name, _)| name == "ICARUS_BRIDGE_TOKEN")
-            .count(),
-        1
-    );
-    assert!(
-        spec.env
-            .iter()
-            .any(|(name, value)| name == "ICARUS_PLUGIN_CLOCK_FORMAT" && value == "short"),
-        "{:?}",
-        spec.env
-    );
     // The token names this conversation, and only it.
     assert_eq!(fixture.state.plugins.chat_of_token(&token), Some(chat.id));
 }

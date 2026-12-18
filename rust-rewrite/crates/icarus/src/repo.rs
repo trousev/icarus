@@ -102,6 +102,21 @@ pub async fn set_user_ui_language(
     user.update(db).await
 }
 
+/// Save the time zone chosen in the settings, or clear it back to auto/UTC.
+pub async fn set_user_timezone(
+    db: &DatabaseConnection,
+    user_id: Uuid,
+    timezone: Option<&str>,
+) -> Result<app_user::Model, DbErr> {
+    let mut user: app_user::ActiveModel = app_user::Entity::find_by_id(user_id)
+        .one(db)
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("app_user".to_owned()))?
+        .into();
+    user.timezone = Set(timezone.map(str::to_owned));
+    user.update(db).await
+}
+
 /// Create a conversation. Messages are not written here — only the link between the owner and the pi session.
 pub async fn create_chat(
     db: &DatabaseConnection,
