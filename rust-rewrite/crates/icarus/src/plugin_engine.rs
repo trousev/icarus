@@ -34,7 +34,10 @@ use crate::{
 
 /// What a scheduled run needs from the running service, attached once the host exists.
 struct Runtime {
-    pi: Arc<Pi>,
+    // Weak references on purpose: the host holds the engine, the engine holds the runtime,
+    // and pi holds the host. Strong links here would keep the whole service (and its database
+    // pool) alive after the state is dropped.
+    pi: Weak<Pi>,
     host: Weak<icarus_plugin_host::Host>,
 }
 
@@ -60,8 +63,11 @@ impl Service {
     }
 
     /// The pi registry and the host are created after the engine; scheduled runs use them.
-    pub fn attach_runtime(&self, pi: Arc<Pi>, host: Weak<icarus_plugin_host::Host>) {
-        let _ = self.runtime.set(Runtime { pi, host });
+    pub fn attach_runtime(&self, pi: &Arc<Pi>, host: Weak<icarus_plugin_host::Host>) {
+        let _ = self.runtime.set(Runtime {
+            pi: Arc::downgrade(pi),
+            host,
+        });
     }
 
     fn user_ref(&self, user: &app_user::Model) -> UserRef {
@@ -287,6 +293,10 @@ impl Engine for Service {
             .runtime
             .get()
             .ok_or_else(|| anyhow::anyhow!("the service runtime is not attached"))?;
+        let pi = runtime
+            .pi
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("the pi registry is gone"))?;
         let host = runtime
             .host
             .upgrade()
@@ -303,7 +313,7 @@ impl Engine for Service {
         let state = AppState {
             db: self.db.clone(),
             config: self.config.clone(),
-            pi: runtime.pi.clone(),
+            pi,
             keys: self.keys.clone(),
             plugins: host,
         };

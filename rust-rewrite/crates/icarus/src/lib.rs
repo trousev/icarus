@@ -105,7 +105,7 @@ impl App {
             icarus_pluginset::install(),
         )?;
         host.start().await?;
-        engine.attach_runtime(pi.clone(), Arc::downgrade(&host));
+        engine.attach_runtime(&pi, Arc::downgrade(&host));
         host.spawn_jobs();
         pi.attach(host.clone()).await;
 

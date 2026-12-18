@@ -202,7 +202,7 @@ async fn a_real_pi_container_gets_the_prompt_and_calls_a_plugin_tool(pool: sqlx:
     ));
     let host = Host::new(db.clone(), engine.clone(), icarus_pluginset::install()).unwrap();
     host.start().await.unwrap();
-    engine.attach_runtime(pi.clone(), Arc::downgrade(&host));
+    engine.attach_runtime(&pi, Arc::downgrade(&host));
     // The model must see the plugin tools, so the two extensions are switched on as the panel does.
     host.set_enabled("titles", true, None).await.unwrap();
     host.set_enabled("clock", true, None).await.unwrap();
