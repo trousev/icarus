@@ -16,6 +16,25 @@ fn main() {
     println!("cargo:rustc-env=ICARUS_VERSION={version}");
     println!("cargo:rerun-if-env-changed=ICARUS_VERSION");
 
+    // Source revision for operations: ICARUS_REVISION wins (a release can pin it), otherwise the
+    // short git hash of the checkout. A clean archive without .git simply has no revision.
+    let revision = std::env::var("ICARUS_REVISION")
+        .ok()
+        .map(|revision| revision.trim().to_owned())
+        .filter(|revision| !revision.is_empty())
+        .or_else(|| {
+            std::process::Command::new("git")
+                .args(["rev-parse", "--short", "HEAD"])
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+                .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+                .filter(|revision| !revision.is_empty())
+        })
+        .unwrap_or_default();
+    println!("cargo:rustc-env=ICARUS_REVISION={revision}");
+    println!("cargo:rerun-if-env-changed=ICARUS_REVISION");
+
     println!("cargo::rerun-if-changed=../panel/dist");
 
     let dist = Path::new(env!("CARGO_MANIFEST_DIR")).join("../panel/dist");

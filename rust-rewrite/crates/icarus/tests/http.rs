@@ -31,6 +31,16 @@ async fn health_reports_database(pool: sqlx::PgPool) {
     let health: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(health["ok"], true);
     assert_eq!(health["db"], true);
+    assert!(
+        health["version"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+    );
+    assert!(health.get("revision").is_some());
+    assert!(
+        health.get("docker").is_none() && health.get("users").is_none(),
+        "the public health stays minimal: {health}"
+    );
 }
 
 #[sqlx::test(migrations = false)]

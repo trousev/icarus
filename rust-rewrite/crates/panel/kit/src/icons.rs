@@ -309,3 +309,13 @@ pub fn GlobeIcon() -> impl IntoView {
         </svg>
     }
 }
+
+#[component]
+pub fn RefreshIcon() -> impl IntoView {
+    view! {
+        <svg class="od-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+        <path d="M21 3v6h-6"/>
+        </svg>
+    }
+}

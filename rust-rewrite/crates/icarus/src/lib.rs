@@ -16,6 +16,7 @@ pub mod chat_api;
 pub mod config;
 pub mod container;
 pub mod db;
+pub mod diagnostics;
 pub mod entity;
 pub mod http;
 pub mod impersonation;
@@ -105,9 +106,9 @@ impl App {
         pi.attach(host.clone()).await;
 
         let state = http::AppState {
-            db: self.db,
+            db: self.db.clone(),
             config: self.config,
-            pi,
+            pi: pi.clone(),
             keys: self.keys,
             plugins: host,
         };
@@ -126,6 +127,11 @@ impl App {
         axum::serve(listener, router)
             .with_graceful_shutdown(shutdown_signal())
             .await?;
+        // Stop the pi containers while the database is still reachable; leftover containers would
+        // only wait for the next startup cleanup otherwise.
+        if let Err(error) = pi.shutdown(&self.db).await {
+            tracing::error!(error = %error, "pi container shutdown");
+        }
         // The embedded postmaster outlives this process otherwise, and the next start would find
         // the cluster locked by a server nobody serves.
         if let Some(embedded) = &self.embedded {

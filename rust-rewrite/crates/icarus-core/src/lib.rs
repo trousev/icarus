@@ -197,12 +197,119 @@ pub fn title_of(prompt: &str) -> String {
     title
 }
 
-/// Response of `GET /api/health`.
+/// Response of `GET /api/health`: the fast, public liveness payload. Detailed infrastructure
+/// state is admin-only (`GET /api/diagnostics`), so an unauthenticated probe never runs Docker.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Health {
     pub ok: bool,
     pub version: String,
+    /// The source revision of the build, when it is known.
+    pub revision: Option<String>,
     pub db: bool,
+}
+
+/// A component check in the admin diagnostics payload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckStatus {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Availability of the pi image.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageStatus {
+    pub name: String,
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// The last finished run of a service task.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunStatus {
+    pub last_run_at: Option<String>,
+    pub last_ok: Option<bool>,
+    pub last_duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// What the startup cleanup and image check found.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupStatus {
+    pub at: Option<String>,
+    pub ok: Option<bool>,
+    pub orphans_removed: usize,
+    pub instances_stopped: usize,
+    pub image_available: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// The configured pi limits, read from the service settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PiLimits {
+    pub max_instances: i64,
+    pub max_per_user: i64,
+    pub idle_timeout_seconds: u64,
+    pub watchdog_interval_seconds: u64,
+}
+
+/// Counts of the current pi processes, containers and database rows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PiStatus {
+    pub active_sessions: usize,
+    pub open_instances: usize,
+    pub running_containers: usize,
+    pub limits: PiLimits,
+}
+
+/// One discrepancy between the database, the live sessions and Docker.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Discrepancy {
+    /// `stale`, `orphaned` or `missing`.
+    pub kind: String,
+    pub container: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<String>,
+}
+
+/// Per-person active instance count.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserStatus {
+    pub id: String,
+    pub login: String,
+    pub display_name: String,
+    pub role: String,
+    pub active_instances: usize,
+}
+
+/// Response of `GET /api/diagnostics`: machine-readable service state for an administrator.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceStatus {
+    pub ok: bool,
+    pub version: String,
+    pub revision: Option<String>,
+    pub started_at: String,
+    pub uptime_seconds: u64,
+    pub db: CheckStatus,
+    pub docker: CheckStatus,
+    pub image: ImageStatus,
+    pub pi: PiStatus,
+    pub watchdog: RunStatus,
+    pub startup: StartupStatus,
+    pub users: Vec<UserStatus>,
+    pub discrepancies: Vec<Discrepancy>,
 }
 
 /// A row in the left panel. A chat is one kind of item; a plugin may add kinds of its own.

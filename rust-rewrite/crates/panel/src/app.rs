@@ -33,11 +33,35 @@ use icarus_panel_kit::logo::{IcarusDefs, IcarusMark};
 
 type SettingsEntry = (SettingsSection, fn() -> String, bool);
 
-fn settings_sections() -> [SettingsEntry; 2] {
-    [
-        (SettingsSection::Personal, || tr("Personal settings"), false),
-        (SettingsSection::Security, || tr("Security"), true),
-    ]
+fn personal_settings_label() -> String {
+    tr("Personal settings")
+}
+
+fn security_label() -> String {
+    tr("Security")
+}
+
+fn service_status_label() -> String {
+    tr("Service status")
+}
+
+fn settings_sections(admin: bool) -> Vec<SettingsEntry> {
+    let mut sections = vec![
+        (
+            SettingsSection::Personal,
+            personal_settings_label as fn() -> String,
+            false,
+        ),
+        (
+            SettingsSection::Security,
+            security_label as fn() -> String,
+            true,
+        ),
+    ];
+    if admin {
+        sections.push((SettingsSection::Service, service_status_label, false));
+    }
+    sections
 }
 
 #[derive(Clone)]
@@ -821,7 +845,12 @@ pub fn App() -> impl IntoView {
                                     aria-label=move || tr("Settings")
                                     hidden=move || !is_settings.get()
                                 >
-                                    {settings_sections()
+                                    {settings_sections(
+                                        profile
+                                            .get()
+                                            .map(|profile| profile.role == "admin")
+                                            .unwrap_or(false),
+                                    )
                                         .into_iter()
                                         .map(|(key, label, soon)| {
                                             view! {

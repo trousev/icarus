@@ -17,8 +17,8 @@ use tower_http::compression::CompressionLayer;
 use icarus_plugin_host::Host;
 
 use crate::{
-    access_api, admin_api, chat_api, config::Config, impersonation, keys::Vault, maintenance_api,
-    openai, pi::Pi, plugins_api, profile_api, providers_api,
+    access_api, admin_api, chat_api, config::Config, diagnostics, impersonation, keys::Vault,
+    maintenance_api, openai, pi::Pi, plugins_api, profile_api, providers_api,
 };
 
 #[derive(Clone)]
@@ -56,6 +56,7 @@ fn api(state: AppState) -> Router {
 
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/diagnostics", get(diagnostics::status))
         .route("/api/chats", get(chat_api::chats).post(chat_api::create))
         .route(
             "/api/chats/{id}",
@@ -161,6 +162,7 @@ async fn health(State(state): State<AppState>) -> Response {
     let health = Health {
         ok: db,
         version: env!("ICARUS_VERSION").to_owned(),
+        revision: diagnostics::revision(),
         db,
     };
     (status, Json(health)).into_response()
