@@ -137,7 +137,16 @@ pub async fn preview(
                 .await
                 .map_err(ApiError::db)?
                 .ok_or_else(|| ApiError::not_found("chat not found"))?;
-            if chat.owner_id != user.id && access::level(&user) < Access::Admin {
+            let shared = crate::permissions::role_for(
+                &state.db,
+                crate::permissions::CHAT,
+                chat.id,
+                crate::permissions::Viewer::User(user.id),
+            )
+            .await
+            .map_err(ApiError::db)?
+            .is_some();
+            if chat.owner_id != user.id && access::level(&user) < Access::Admin && !shared {
                 return Err(ApiError::not_found("chat not found"));
             }
             Some(icarus_plugin_api::ChatRef {

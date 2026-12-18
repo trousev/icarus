@@ -20,7 +20,10 @@ pub mod settings;
 pub mod tool;
 
 pub use async_trait::async_trait;
-pub use icarus_core::Access;
+pub use icarus_core::{
+    Access, AccessEntry, AccessGrantInput, GeneralAccessInput, GeneralScope, ObjectAccess,
+    ObjectRole, SubjectKind,
+};
 pub use schemars::{JsonSchema, schema_for};
 pub use serde_json::{Value, json};
 

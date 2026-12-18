@@ -37,6 +37,143 @@ impl Access {
     }
 }
 
+/// Access inside one object: the owner reads, writes and shares it; an editor reads and writes;
+/// a viewer only reads. Ordering is the permission rank, so comparing two roles is the check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ObjectRole {
+    Viewer,
+    Editor,
+    Owner,
+}
+
+impl ObjectRole {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "viewer" => Some(Self::Viewer),
+            "editor" => Some(Self::Editor),
+            "owner" => Some(Self::Owner),
+            _ => None,
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Editor => "editor",
+            Self::Owner => "owner",
+        }
+    }
+
+    pub fn can_write(self) -> bool {
+        self >= Self::Editor
+    }
+
+    pub fn can_share(self) -> bool {
+        self == Self::Owner
+    }
+}
+
+/// Who a grant applies to: one person, one group, every signed-in person, or anyone with the link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubjectKind {
+    User,
+    Group,
+    Registered,
+    Anonymous,
+}
+
+impl SubjectKind {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "user" => Some(Self::User),
+            "group" => Some(Self::Group),
+            "registered" => Some(Self::Registered),
+            "anonymous" => Some(Self::Anonymous),
+            _ => None,
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Group => "group",
+            Self::Registered => "registered",
+            Self::Anonymous => "anonymous",
+        }
+    }
+}
+
+/// Who an object is shared with in general: only invited people, every signed-in person, or
+/// anyone who has the link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GeneralScope {
+    Restricted,
+    Members,
+    Public,
+}
+
+impl GeneralScope {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "restricted" => Some(Self::Restricted),
+            "members" => Some(Self::Members),
+            "public" => Some(Self::Public),
+            _ => None,
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Restricted => "restricted",
+            Self::Members => "members",
+            Self::Public => "public",
+        }
+    }
+}
+
+/// One resolved access row, as the sharing dialog shows it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessEntry {
+    pub subject_kind: SubjectKind,
+    pub subject_id: Option<String>,
+    pub role: ObjectRole,
+    pub name: String,
+    /// The person's login, when the subject is a user.
+    pub detail: Option<String>,
+    pub is_self: bool,
+}
+
+/// Everything the sharing dialog needs: explicit people and groups, plus the general scope.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectAccess {
+    pub entries: Vec<AccessEntry>,
+    pub scope: GeneralScope,
+    pub general_role: ObjectRole,
+}
+
+/// Body of an explicit grant request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessGrantInput {
+    pub subject_kind: SubjectKind,
+    #[serde(default)]
+    pub subject_id: Option<String>,
+    pub role: ObjectRole,
+}
+
+/// Body of the general-access request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeneralAccessInput {
+    pub scope: GeneralScope,
+    pub role: ObjectRole,
+}
+
 /// Whether a saved or requested value names a language the panel has.
 pub fn is_locale(value: &str) -> bool {
     LANGUAGES.contains(&value)

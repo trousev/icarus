@@ -1,13 +1,15 @@
 //! Artifacts: the page that lists them and the screen that renders one with its chat.
 
+mod share;
+
 use gloo_timers::future::TimeoutFuture;
-use icarus_core::PanelItem;
+use icarus_core::{ObjectRole, PanelItem};
 use icarus_panel_kit::alive::Alive;
 use icarus_panel_kit::chat::Conversation;
 use icarus_panel_kit::{
     http::{get, post_json, request_json},
     i18n::{current as current_language, format_time, tr, trn},
-    icons::{PencilIcon, XIcon},
+    icons::{PencilIcon, ShareIcon, XIcon},
     js,
 };
 use leptos::ev;
@@ -23,6 +25,7 @@ struct ArtifactView {
     item_id: String,
     chat_id: String,
     title: String,
+    role: ObjectRole,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -220,6 +223,7 @@ fn history_entry(
     entry: HistoryVersion,
     confirm: RwSignal<Option<String>>,
     restore: Callback<String>,
+    can_write: Signal<bool>,
 ) -> AnyView {
     let id = entry.id.clone();
     let id_confirm = entry.id.clone();
@@ -252,7 +256,7 @@ fn history_entry(
                 <span>{time}</span>
             </div>
             {move || {
-                if is_current {
+                if is_current || !can_write.get() {
                     return ().into_any();
                 }
                 if confirm.get().as_deref() == Some(id_confirm.as_str()) {
@@ -314,6 +318,7 @@ fn history_entry(
 pub fn object(item: PanelItem) -> AnyView {
     let id = item.id.clone();
     let save_id = item.id.clone();
+    let share_id = item.id.clone();
     let history_id = item.id.clone();
     let restore_id = item.id.clone();
     let page = format!("{DATA}/artifacts/{id}/page");
@@ -322,6 +327,12 @@ pub fn object(item: PanelItem) -> AnyView {
     let version = RwSignal::new(0u32);
     let discuss = RwSignal::new(true);
     let tab = RwSignal::new("chat");
+    let share_open = RwSignal::new(false);
+    let can_write =
+        Signal::derive(move || data.get().is_some_and(|artifact| artifact.role.can_write()));
+    let can_share =
+        Signal::derive(move || data.get().is_some_and(|artifact| artifact.role.can_share()));
+    let read_only = Signal::derive(move || !can_write.get());
     let history_data = RwSignal::new(None::<History>);
     let history_error = RwSignal::new(None::<String>);
     let history_reload = RwSignal::new(0u32);
@@ -488,9 +499,14 @@ pub fn object(item: PanelItem) -> AnyView {
         );
         let _ = window.post_message(&message.into(), "*");
     });
-    Effect::new(move |_| notify_editing.run(discuss.get() && tab.get() == "chat"));
+    Effect::new(move |_| {
+        notify_editing.run(discuss.get() && can_write.get() && tab.get() == "chat")
+    });
 
     let message = window_event_listener(ev::message, move |event: web_sys::MessageEvent| {
+        if !can_write.get_untracked() {
+            return;
+        }
         let data = event.data();
         let kind = js_sys::Reflect::get(&data, &JsValue::from_str("type"))
             .ok()
@@ -545,7 +561,11 @@ pub fn object(item: PanelItem) -> AnyView {
                         sandbox="allow-scripts"
                         src=move || format!("{page}?v={}", version.get())
                         on:load=move |_| {
-                            notify_editing.run(discuss.get_untracked() && tab.get_untracked() == "chat")
+                            notify_editing
+                                .run(
+                                    discuss.get_untracked() && can_write.get_untracked()
+                                        && tab.get_untracked() == "chat",
+                                )
                         }
                     ></iframe>
                 </div>
@@ -554,7 +574,7 @@ pub fn object(item: PanelItem) -> AnyView {
                     type="button"
                     aria-label=move || tr("Edit with chat")
                     title=move || tr("Edit with chat")
-                    hidden=move || discuss.get()
+                    hidden=move || discuss.get() || !can_write.get()
                     on:click=move |_| {
                         tab.set("chat");
                         discuss.set(true)
@@ -636,6 +656,24 @@ pub fn object(item: PanelItem) -> AnyView {
                                                 <HistoryTabIcon />
                                             </button>
                                         </div>
+                                        {move || {
+                                            can_share
+                                                .get()
+                                                .then(|| {
+                                                    view! {
+                                                        <button
+                                                            class="icon-btn discuss-share"
+                                                            type="button"
+                                                            aria-label=move || tr("Share artifact")
+                                                            title=move || tr("Share")
+                                                            aria-haspopup="dialog"
+                                                            on:click=move |_| share_open.set(true)
+                                                        >
+                                                            <ShareIcon />
+                                                        </button>
+                                                    }
+                                                })
+                                        }}
                                         <button
                                             class="icon-btn discuss-close"
                                             type="button"
@@ -654,7 +692,12 @@ pub fn object(item: PanelItem) -> AnyView {
                                     class="discuss-chat-pane"
                                     hidden=move || tab.get() != "chat"
                                 >
-                                    <Conversation chat_id=chat on_changed=refresh side=true/>
+                                    <Conversation
+                                        chat_id=chat
+                                        on_changed=refresh
+                                        side=true
+                                        read_only=read_only
+                                    />
                                 </div>
                                 <div
                                     class="discuss-history"
@@ -723,7 +766,12 @@ pub fn object(item: PanelItem) -> AnyView {
                                                     .versions
                                                     .into_iter()
                                                     .map(|entry| {
-                                                        history_entry(entry, confirm, restore)
+                                                        history_entry(
+                                                            entry,
+                                                            confirm,
+                                                            restore,
+                                                            can_write,
+                                                        )
                                                     })
                                                     .collect_view()}
                                             </ol>
@@ -735,6 +783,7 @@ pub fn object(item: PanelItem) -> AnyView {
                         }
                     })
             }}
+            <share::ShareDialog item_id=share_id open=share_open />
         </div>
         <div
             class="od-toast"

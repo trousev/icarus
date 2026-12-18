@@ -15,6 +15,7 @@ mod m20261212_000010_create_model_role;
 mod m20261213_000011_model_role_effort;
 mod m20261213_000012_create_ai_provider_model;
 mod m20261214_000013_create_panel_item;
+mod m20261215_000014_object_access;
 
 pub struct Migrator;
 
@@ -35,6 +36,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261213_000011_model_role_effort::Migration),
             Box::new(m20261213_000012_create_ai_provider_model::Migration),
             Box::new(m20261214_000013_create_panel_item::Migration),
+            Box::new(m20261215_000014_object_access::Migration),
         ]
     }
 }

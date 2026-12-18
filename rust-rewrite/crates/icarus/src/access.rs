@@ -20,22 +20,34 @@ pub async fn person(
     config: &Config,
     headers: &HeaderMap,
 ) -> Result<app_user::Model, ApiError> {
-    let external_id = headers
+    person_optional(db, config, headers).await?.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            format!(
+                "the SSO proxy passed no {} header; for a local run set panel.devUser",
+                config.panel_user_header
+            ),
+        )
+    })
+}
+
+/// The signed-in person, or `None` when the request carries no identity at all. A public link
+/// uses this to reach an object shared with anonymous visitors.
+pub async fn person_optional(
+    db: &sea_orm::DatabaseConnection,
+    config: &Config,
+    headers: &HeaderMap,
+) -> Result<Option<app_user::Model>, ApiError> {
+    let Some(external_id) = headers
         .get(config.panel_user_header.as_str())
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
         .or_else(|| config.panel_dev_user.clone())
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                format!(
-                    "the SSO proxy passed no {} header; for a local run set panel.devUser",
-                    config.panel_user_header
-                ),
-            )
-        })?;
+    else {
+        return Ok(None);
+    };
     let user = repo::find_or_create_user(db, &external_id, &external_id)
         .await
         .map_err(ApiError::db)?;
@@ -46,9 +58,10 @@ pub async fn person(
     {
         return repo::set_user_role(db, user.id, role)
             .await
-            .map_err(ApiError::db);
+            .map_err(ApiError::db)
+            .map(Some);
     }
-    Ok(user)
+    Ok(Some(user))
 }
 
 /// A person's level. An unknown role is the least privileged: the check fails closed.
