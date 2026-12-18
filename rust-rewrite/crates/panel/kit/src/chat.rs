@@ -9,9 +9,9 @@ use crate::alive::Alive;
 use crate::chat_api::{self, PersonaChoice, StreamEvent};
 use crate::i18n::{format_bytes, format_time, tr, trn, trp};
 use crate::icons::{
-    AttachIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, DotsIcon,
-    DownloadIcon, FileIcon, FolderIcon, FolderMinusIcon, PencilIcon, PinIcon, PlusIcon, ReasonIcon,
-    SendIcon, SpinnerIcon, XIcon,
+    ArchiveIcon, AttachIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon,
+    DotsIcon, DownloadIcon, FileIcon, FolderIcon, FolderMinusIcon, PencilIcon, PinIcon, PlusIcon,
+    ReasonIcon, RestoreIcon, SendIcon, SpinnerIcon, XIcon,
 };
 use crate::logo::IcarusMark;
 use crate::markdown;
@@ -59,15 +59,20 @@ pub fn ChatRow(
         (false, true) => "chat-item",
         (false, false) => "chat-item is-object",
     };
+    let archived = chat.archived;
     view! {
         <div class=row_class data-chat-id=id>
             <button
                 class=item_class
                 type="button"
-                draggable="true"
+                draggable=if archived { "false" } else { "true" }
                 aria-current=active.then_some("page")
                 on:click=move |_| on_open.run(())
-                on:dragstart=move |event: web_sys::DragEvent| on_drag_start.run(event)
+                on:dragstart=move |event: web_sys::DragEvent| {
+                    if !archived {
+                        on_drag_start.run(event)
+                    }
+                }
                 on:dragend=move |_| on_drag_end.run(())
             >
                 {is_chat
@@ -138,12 +143,14 @@ pub fn ChatMenu(
     on_move: Callback<ChatFolder>,
     on_create_folder: Callback<String>,
     on_remove_from_folder: Callback<()>,
+    on_archive: Callback<()>,
 ) -> impl IntoView {
     let submenu = RwSignal::new(false);
     let mode = RwSignal::new("menu");
     let title = RwSignal::new(chat.title.clone());
     let folder_name = RwSignal::new(String::new());
     let pinned = chat.pinned;
+    let archived = chat.archived;
     let in_folder = chat.folder_id.is_some();
     let current_folder = chat.folder_id.clone();
     let rename_input = NodeRef::<leptos::html::Input>::new();
@@ -357,6 +364,23 @@ pub fn ChatMenu(
                                 </button>
                             }
                         })}
+                    <button
+                        class="chat-menu-item"
+                        type="button"
+                        role="menuitem"
+                        on:click=move |_| on_archive.run(())
+                    >
+                        {if archived { view! { <RestoreIcon /> }.into_any() } else { view! { <ArchiveIcon /> }.into_any() }}
+                        <span class="chat-menu-label">
+                            {move || {
+                                if archived {
+                                    tr("Restore from archive")
+                                } else {
+                                    tr("Move to archive")
+                                }
+                            }}
+                        </span>
+                    </button>
                 }
                     .into_any()
             }}

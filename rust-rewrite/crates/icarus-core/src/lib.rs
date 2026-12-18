@@ -229,6 +229,8 @@ pub struct PanelItem {
     pub working: bool,
     /// The item is in the "Pinned" section.
     pub pinned: bool,
+    /// The item is in the "Archive" section: out of the daily list, not deleted.
+    pub archived: bool,
     /// The item's folder; `None` means "Recent".
     pub folder_id: Option<String>,
     /// The channel of the last turn of a chat (`web`, `telegram`, `api`).

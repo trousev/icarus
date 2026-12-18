@@ -57,6 +57,8 @@ struct ItemChanges<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pinned: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    archived: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     folder_id: Option<Option<&'a str>>,
 }
 
@@ -73,6 +75,7 @@ struct CreateFolderRequest<'a> {
 pub struct ItemChangesOwned {
     pub title: Option<String>,
     pub pinned: Option<bool>,
+    pub archived: Option<bool>,
     /// `Some(None)` removes the item from its folder.
     pub folder_id: Option<Option<String>>,
 }
@@ -107,6 +110,7 @@ pub async fn update_item(id: &str, changes: &ItemChangesOwned) -> Result<PanelIt
     let body = ItemChanges {
         title: changes.title.as_deref(),
         pinned: changes.pinned,
+        archived: changes.archived,
         folder_id: changes.folder_id.as_ref().map(|folder| folder.as_deref()),
     };
     request_json("PATCH", &format!("/api/panel/items/{id}"), &body).await

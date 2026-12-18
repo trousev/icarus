@@ -853,10 +853,13 @@ impl Plugin for Artifact {
                 if role_of(call, row).await.ok().flatten().is_none() {
                     continue;
                 }
-                let title = match call.objects.item(row.item_id).await {
-                    Ok(Some(item)) => item.title.unwrap_or_else(|| row.title.clone()),
-                    _ => row.title.clone(),
-                };
+                let item = call.objects.item(row.item_id).await.ok().flatten();
+                if item.as_ref().is_some_and(|item| item.archived) {
+                    continue;
+                }
+                let title = item
+                    .and_then(|item| item.title)
+                    .unwrap_or_else(|| row.title.clone());
                 list.push(format!("- `{}` — {title}", row.id));
                 if list.len() == 20 {
                     break;
@@ -896,19 +899,23 @@ struct ArtifactView {
     chat_id: Uuid,
     title: String,
     role: ObjectRole,
+    archived: bool,
 }
 
 async fn view_with_role(call: &Call, row: &artifact::Model, role: ObjectRole) -> ArtifactView {
-    let title = match call.objects.item(row.item_id).await {
-        Ok(Some(item)) => item.title.unwrap_or_else(|| row.title.clone()),
-        _ => row.title.clone(),
-    };
+    let item = call.objects.item(row.item_id).await.ok().flatten();
+    let title = item
+        .as_ref()
+        .and_then(|item| item.title.clone())
+        .unwrap_or_else(|| row.title.clone());
+    let archived = item.as_ref().is_some_and(|item| item.archived);
     ArtifactView {
         artifact_id: row.id,
         item_id: row.item_id,
         chat_id: row.chat_id,
         title,
         role,
+        archived,
     }
 }
 
