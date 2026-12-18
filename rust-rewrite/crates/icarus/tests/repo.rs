@@ -186,6 +186,79 @@ async fn deleting_user_cascades_to_chats(pool: sqlx::PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn message_search_reads_user_and_assistant_text(pool: sqlx::PgPool) {
+    let db = common::migrate(pool).await.unwrap();
+    let alice = user(&db, "alice").await;
+    let chat = repo::create_chat(&db, alice.id, "conv-1", "pi-1", None)
+        .await
+        .unwrap();
+    let other = repo::create_chat(&db, alice.id, "conv-2", "pi-2", None)
+        .await
+        .unwrap();
+    repo::save_history(
+        &db,
+        chat.id,
+        &[
+            serde_json::json!({
+                "role": "user",
+                "content": "look 100% done\n\n[icarus:attachments]\n- /sessions/secret.txt",
+            }),
+            serde_json::json!({
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "hidden"},
+                    {"type": "text", "text": "Found_under"},
+                    {"type": "text", "text": " \u{0401}\u{0416} \u{00C9}\u{0404}"},
+                ],
+            }),
+            serde_json::json!({"role": "toolResult", "content": "ignore me"}),
+        ],
+    )
+    .await
+    .unwrap();
+    repo::append_user_message(&db, other.id, "plain")
+        .await
+        .unwrap();
+
+    let ids = [chat.id, other.id];
+    let matching = |needle: &'static str| {
+        let db = db.clone();
+        async move {
+            let mut found = repo::chat_ids_matching_search(&db, &ids, needle)
+                .await
+                .unwrap();
+            found.sort();
+            found
+        }
+    };
+    assert_eq!(matching("100%").await, vec![chat.id]);
+    assert_eq!(matching("%").await, vec![chat.id]);
+    assert_eq!(matching("_").await, vec![chat.id]);
+    assert_eq!(
+        matching("found_under \u{0435}\u{0436}").await,
+        vec![chat.id]
+    );
+    assert_eq!(
+        matching("  FOUND_UNDER \u{0401}\u{0416} \n").await,
+        vec![chat.id]
+    );
+    assert_eq!(matching(" \u{0415}\u{0416} ").await, vec![chat.id]);
+    assert!(matching("  ").await.is_empty());
+    assert!(matching("secret").await.is_empty());
+    assert!(matching("ignore").await.is_empty());
+    // Outside ASCII and Russian Cyrillic, case is left untouched on both sides.
+    assert_eq!(matching("\u{00C9}\u{0404}").await, vec![chat.id]);
+    assert!(matching("\u{00E9}").await.is_empty());
+    assert!(matching("\u{0454}").await.is_empty());
+    assert!(
+        repo::chat_ids_matching_search(&db, &[other.id], "100%")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[sqlx::test(migrations = false)]
 async fn chat_title_and_updated_at_are_updated(pool: sqlx::PgPool) {
     let db = common::migrate(pool).await.unwrap();
     let alice = user(&db, "alice").await;
