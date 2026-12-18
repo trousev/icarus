@@ -855,3 +855,25 @@ async fn foreign_folder_and_chat_are_not_touched(pool: sqlx::PgPool) {
     assert_eq!(list.as_array().unwrap().len(), 1);
     assert_eq!(list[0]["name"], "Bob");
 }
+
+#[sqlx::test(migrations = false)]
+async fn archive_hides_from_daily_list_and_restore_brings_back(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let id = create_id(fixture.state.clone(), "Archive me").await;
+
+    let archived = patch(fixture.state.clone(), id, json!({ "archived": true })).await;
+    assert_eq!(archived.status(), StatusCode::OK);
+    let view = body(archived).await;
+    assert_eq!(view["archived"], true);
+
+    let request = Request::builder()
+        .uri(format!("/api/panel/items/{id}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = call(fixture.state.clone(), request).await;
+    assert_eq!(body(response).await["archived"], true);
+
+    let restored = patch(fixture.state.clone(), id, json!({ "archived": false })).await;
+    assert_eq!(restored.status(), StatusCode::OK);
+    assert_eq!(body(restored).await["archived"], false);
+}

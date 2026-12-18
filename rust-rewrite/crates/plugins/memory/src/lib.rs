@@ -1,7 +1,9 @@
 //! Memory: durable facts about the person, in sections and in two scopes.
 //!
 //! A fact is a row with a vector. Writing (`add`, `update`, `remove`) is explicit: the model
-//! calls a tool, the plugin embeds the text and keeps the row. Reading is RAG: `search_memory`
+//! calls a tool, the plugin embeds the text and keeps the row. After a chat has been quiet for
+//! thirty minutes, a cheap model also reviews the new messages and adds missed durable facts
+//! (personal only, validated against the person's own words). Reading is RAG: `search_memory`
 //! embeds the question, takes the nearest rows among the newest 10,000, reranks by meaning and
 //! freshness, and puts the top N into the conversation. `last_used_at` records when a memory last
 //! reached a prompt; it is the quiet replacement for a sweep.
@@ -16,7 +18,8 @@ use std::time::Duration;
 
 use icarus_plugin_api::{
     ABI, Access, Call, Capability, Event, GroupRef, HostApi, Job, JobLog, JsonSchema, Manifest,
-    Migration, Plugin, PromptPart, Result, Section as PromptSection, Tool, ToolOut, schema_of,
+    Migration, Plugin, PromptPart, Result, Section as PromptSection, SettingDef, Tool, ToolOut,
+    schema_of,
 };
 use sea_orm::{
     ConnectionTrait, DatabaseBackend, Statement,
@@ -27,18 +30,22 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 mod consolidate;
+mod extraction;
 pub mod panel;
 
 pub struct Memory {
     /// Kept from `start`: a model-role change triggers the reindex job through it. Weak, so the
     /// plugin does not keep the host (and its database pool) alive after the fixture drops it.
     host: OnceLock<Weak<dyn HostApi>>,
+    /// One pending quiet-extraction timer per chat, cancelled by the next turn.
+    timers: extraction::Timers,
 }
 
 impl Memory {
     pub fn new() -> Self {
         Self {
             host: OnceLock::new(),
+            timers: extraction::Timers::new(),
         }
     }
 }
@@ -52,7 +59,7 @@ impl Default for Memory {
 static MANIFEST: Manifest = Manifest {
     id: "memory",
     name: "Memory",
-    version: "0.4.0",
+    version: "0.5.0",
     description: "Keeps durable facts in sections, personal or group, and finds them by meaning.",
     abi: ABI,
     requires: &[],
@@ -66,6 +73,7 @@ static MANIFEST: Manifest = Manifest {
         Capability::Ui,
         Capability::Jobs,
         Capability::Events,
+        Capability::Settings,
     ],
 };
 
@@ -143,6 +151,18 @@ create unique index if not exists memory_entry_group_normalized
     on memory_entry (group_id, lower(btrim(text))) where scope = 'group';
 ";
 
+/// Per-chat watermark for quiet background extraction: only messages after the last reviewed
+/// snapshot are shown to the cheap model again.
+const EXTRACTION_STATE: &str = "
+create table if not exists memory_extraction_state (
+    chat_id uuid primary key references public.chat(id) on delete cascade,
+    last_message_count integer not null default 0,
+    last_run_at timestamptz not null default now(),
+    last_summary text not null default '',
+    last_error text not null default ''
+);
+";
+
 /// The consolidation job's state marker: one row, rewritten after every run.
 const CONSOLIDATION_STATE: &str = "
 create table if not exists memory_consolidation_state (
@@ -206,8 +226,7 @@ impl Section {
         }
     }
 
-    #[cfg(test)]
-    fn parse(value: &str) -> Option<Self> {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
         match value {
             "identity" => Some(Self::Identity),
             "preferences" => Some(Self::Preferences),
@@ -1121,6 +1140,7 @@ impl Plugin for Memory {
             Migration::new("0005_add_embedding_model", EMBEDDING_MODEL),
             Migration::new("0006_normalized_unique", NORMALIZED_UNIQUE),
             Migration::new("0007_consolidation_state", CONSOLIDATION_STATE),
+            Migration::new("0008_memory_extraction_state", EXTRACTION_STATE),
         ]
     }
 
@@ -1151,17 +1171,41 @@ impl Plugin for Memory {
         ]
     }
 
-    async fn event(&self, event: &Event, _call: &Call) -> Result<()> {
-        let Event::ModelRoleChanged { role, .. } = event else {
-            return Ok(());
+    fn settings(&self) -> Vec<SettingDef> {
+        let delay = SettingDef {
+            default: "1800",
+            ..SettingDef::text(
+                extraction::DELAY_SETTING,
+                "Quiet time before background memory extraction, in seconds",
+            )
         };
-        if role != "embedding" {
-            return Ok(());
+        vec![
+            SettingDef::boolean(
+                extraction::ENABLED_SETTING,
+                "Learn durable facts in the background after a chat goes quiet",
+                true,
+            )
+            .per_user(),
+            delay.per_user(),
+        ]
+    }
+
+    async fn event(&self, event: &Event, call: &Call) -> Result<()> {
+        match event {
+            Event::ModelRoleChanged { role, .. } => {
+                if role != "embedding" {
+                    return Ok(());
+                }
+                if let Some(host) = self.host.get().and_then(Weak::upgrade) {
+                    host.trigger_job("memory", "reindex")?;
+                }
+                Ok(())
+            }
+            Event::TurnSettled { chat } => {
+                extraction::turn_settled(&self.timers, *chat, call).await
+            }
+            _ => Ok(()),
         }
-        if let Some(host) = self.host.get().and_then(Weak::upgrade) {
-            host.trigger_job("memory", "reindex")?;
-        }
-        Ok(())
     }
 
     fn pages(&self) -> Vec<icarus_plugin_api::PageDef> {

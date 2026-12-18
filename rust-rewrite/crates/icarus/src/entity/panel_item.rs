@@ -1,6 +1,6 @@
 //! A row in the left panel. A chat is one kind of item; a plugin may add kinds of its own.
 //!
-//! The item owns what the panel shows — title, pin, folder, icon — while the conversation
+//! The item owns what the panel shows — title, pin, folder, archive, icon — while the conversation
 //! (messages, unread, the pi session) lives in `chat`. A chat without an item is hidden: it
 //! exists, but the sidebar never lists it.
 
@@ -23,6 +23,7 @@ pub struct Model {
     /// A custom icon: the SVG markup a plugin asked for.
     pub icon: Option<String>,
     pub pinned: bool,
+    pub archived: bool,
     pub folder_id: Option<Uuid>,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,

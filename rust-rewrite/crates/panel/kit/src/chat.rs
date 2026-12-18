@@ -9,13 +9,14 @@ use crate::alive::Alive;
 use crate::chat_api::{self, PersonaChoice, StreamEvent};
 use crate::i18n::{format_bytes, format_time, tr, trn, trp};
 use crate::icons::{
-    AttachIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, DotsIcon,
-    DownloadIcon, FileIcon, FolderIcon, FolderMinusIcon, PencilIcon, PinIcon, PlusIcon, ReasonIcon,
-    SendIcon, SpinnerIcon, XIcon,
+    AgentIcon, ArchiveIcon, AttachIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon,
+    ChevronRightIcon, DotsIcon, DownloadIcon, FileIcon, FolderIcon, FolderMinusIcon, PencilIcon,
+    PinIcon, PlusIcon, ReasonIcon, RestoreIcon, SendIcon, SpinnerIcon, XIcon,
 };
 use crate::logo::IcarusMark;
 use crate::markdown;
 use crate::mcp_auth::McpAuthCard;
+use serde::Deserialize;
 
 /// The icon of an object whose plugin did not set one: the design's artifact page.
 const OBJECT_ICON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2.5H7a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7.5z"></path><path d="M14 2.5v5h5"></path><path d="M8.5 13h7"></path><path d="M8.5 17h5"></path></svg>"#;
@@ -59,15 +60,20 @@ pub fn ChatRow(
         (false, true) => "chat-item",
         (false, false) => "chat-item is-object",
     };
+    let archived = chat.archived;
     view! {
         <div class=row_class data-chat-id=id>
             <button
                 class=item_class
                 type="button"
-                draggable="true"
+                draggable=if archived { "false" } else { "true" }
                 aria-current=active.then_some("page")
                 on:click=move |_| on_open.run(())
-                on:dragstart=move |event: web_sys::DragEvent| on_drag_start.run(event)
+                on:dragstart=move |event: web_sys::DragEvent| {
+                    if !archived {
+                        on_drag_start.run(event)
+                    }
+                }
                 on:dragend=move |_| on_drag_end.run(())
             >
                 {is_chat
@@ -138,12 +144,14 @@ pub fn ChatMenu(
     on_move: Callback<ChatFolder>,
     on_create_folder: Callback<String>,
     on_remove_from_folder: Callback<()>,
+    on_archive: Callback<()>,
 ) -> impl IntoView {
     let submenu = RwSignal::new(false);
     let mode = RwSignal::new("menu");
     let title = RwSignal::new(chat.title.clone());
     let folder_name = RwSignal::new(String::new());
     let pinned = chat.pinned;
+    let archived = chat.archived;
     let in_folder = chat.folder_id.is_some();
     let current_folder = chat.folder_id.clone();
     let rename_input = NodeRef::<leptos::html::Input>::new();
@@ -357,6 +365,23 @@ pub fn ChatMenu(
                                 </button>
                             }
                         })}
+                    <button
+                        class="chat-menu-item"
+                        type="button"
+                        role="menuitem"
+                        on:click=move |_| on_archive.run(())
+                    >
+                        {if archived { view! { <RestoreIcon /> }.into_any() } else { view! { <ArchiveIcon /> }.into_any() }}
+                        <span class="chat-menu-label">
+                            {move || {
+                                if archived {
+                                    tr("Restore from archive")
+                                } else {
+                                    tr("Move to archive")
+                                }
+                            }}
+                        </span>
+                    </button>
                 }
                     .into_any()
             }}
@@ -805,6 +830,7 @@ pub fn ToolGroup(
                 status: "ok".to_owned(),
                 result: Some(thinking),
                 error: None,
+                details: None,
             });
         }
         entries.extend(tools.get());
@@ -846,15 +872,300 @@ pub fn ToolGroup(
     }
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubagentInfo {
+    #[serde(default)]
+    agent: String,
+    #[serde(default)]
+    task: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    activity: Option<String>,
+    #[serde(default)]
+    actions: Vec<String>,
+    #[serde(default)]
+    actions_total: Option<usize>,
+    #[serde(default)]
+    ms: Option<u64>,
+    #[serde(default)]
+    output: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct SubagentDetails {
+    #[serde(default)]
+    subagents: Vec<SubagentInfo>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+fn subagent_details(tool: &ChatTool) -> Option<SubagentDetails> {
+    let details = tool.details.as_ref()?;
+    if details.get("subagents").is_none() && details.get("error").is_none() {
+        return None;
+    }
+    Some(serde_json::from_value(details.clone()).unwrap_or_default())
+}
+
+fn subagent_status_word(status: &str) -> String {
+    match status {
+        "queued" => tr("queued"),
+        "running" => tr("running"),
+        "ok" => tr("done"),
+        "error" => tr("error"),
+        "aborted" => tr("stopped"),
+        "skipped" => tr("skipped"),
+        other => other.to_owned(),
+    }
+}
+
+fn subagent_seconds(ms: u64) -> String {
+    let seconds = ms as f64 / 1000.0;
+    let text = if seconds < 10.0 {
+        format!("{seconds:.1}")
+    } else {
+        format!("{seconds:.0}")
+    };
+    trp("{count}s", &[("count", &text)])
+}
+
+fn subagent_summary(children: &[SubagentInfo]) -> String {
+    let total = children.len();
+    let done = children.iter().filter(|child| child.status == "ok").count();
+    let running = children
+        .iter()
+        .filter(|child| child.status == "running")
+        .count();
+    let queued = children
+        .iter()
+        .filter(|child| child.status == "queued")
+        .count();
+    let failed = children
+        .iter()
+        .filter(|child| child.status == "error" || child.status == "aborted")
+        .count();
+    let mut parts = vec![trp(
+        "{done} of {total}",
+        &[("done", &done.to_string()), ("total", &total.to_string())],
+    )];
+    if running > 0 {
+        parts.push(trp("{count} running", &[("count", &running.to_string())]));
+    }
+    if queued > 0 {
+        parts.push(trp("{count} queued", &[("count", &queued.to_string())]));
+    }
+    if failed > 0 {
+        parts.push(trp(
+            "{count} without a result",
+            &[("count", &failed.to_string())],
+        ));
+    }
+    parts.join(" · ")
+}
+
+fn action_tool(action: &str, id: String, status: &str) -> ChatTool {
+    let trimmed = action.trim();
+    let (name, arg) = match trimmed.split_once(": ") {
+        Some((name, arg)) => (name.trim(), arg.trim()),
+        None => (trimmed, ""),
+    };
+    ChatTool {
+        id,
+        name: name.to_owned(),
+        arg: arg.to_owned(),
+        status: status.to_owned(),
+        result: None,
+        error: None,
+        details: None,
+    }
+}
+
 #[component]
-pub fn ToolRow(tool: ChatTool) -> impl IntoView {
-    let running = tool.status == "running";
-    let failed = tool.status == "error" || tool.error.is_some();
-    let has_detail = tool.result.is_some() || tool.error.is_some();
+fn SubagentRow(child: SubagentInfo) -> AnyView {
+    let status = if child.status.is_empty() {
+        "queued".to_owned()
+    } else {
+        child.status.clone()
+    };
+    let running = status == "running";
+    let failed = status == "error" || status == "aborted";
+    let has_detail = !child.actions.is_empty() || child.output.is_some() || child.error.is_some();
     let class = if failed {
-        "tool-call is-error"
+        "tool-call is-error is-agent"
     } else if running {
-        "tool-call"
+        "tool-call is-agent"
+    } else {
+        "tool-call is-ok is-agent"
+    };
+    let agent = if child.agent.is_empty() {
+        tr("agent")
+    } else {
+        child.agent.clone()
+    };
+    let task = child.task.split_whitespace().collect::<Vec<_>>().join(" ");
+    let status_word = subagent_status_word(&status);
+    let meta = {
+        let mut parts = vec![status_word.clone()];
+        if let Some(ms) = child.ms {
+            parts.push(subagent_seconds(ms));
+        }
+        if running {
+            if let Some(activity) = child
+                .activity
+                .as_deref()
+                .filter(|text| !text.trim().is_empty())
+            {
+                parts.push(activity.to_owned());
+            }
+        }
+        parts.join(" · ")
+    };
+    let actions = child.actions.clone();
+    let actions_len = actions.len();
+    let actions_total = child.actions_total.unwrap_or(actions_len);
+    let actions_head = (actions_total > actions_len).then(|| {
+        trp(
+            "Actions: {total} · last {shown}",
+            &[
+                ("total", &actions_total.to_string()),
+                ("shown", &actions_len.to_string()),
+            ],
+        )
+    });
+    let action_rows = actions
+        .iter()
+        .enumerate()
+        .map(|(index, action)| {
+            let action_status = if running && index + 1 == actions_len {
+                "running"
+            } else {
+                "ok"
+            };
+            action_tool(action, format!("subagent-action-{index}"), action_status)
+        })
+        .collect::<Vec<_>>();
+    let error = child.error.clone();
+    let output = child.output.clone();
+    let status_label = subagent_status_word(&status);
+    view! {
+        <details class=class>
+            <summary>
+                <span
+                    class=if failed {
+                        "tool-call-ic is-agent is-error"
+                    } else if running {
+                        "tool-call-ic is-agent is-running"
+                    } else {
+                        "tool-call-ic is-agent"
+                    }
+                    aria-label=status_label
+                >
+                    {failed
+                        .then(|| view! { <XIcon /> })}
+                    {running
+                        .then(|| view! { <SpinnerIcon /> })}
+                    {(!failed && !running)
+                        .then(|| view! { <AgentIcon /> })}
+                </span>
+                <span class="tool-call-name">{agent}</span>
+                <span class="tool-call-arg">{task}</span>
+                <span class="subagent-state">{meta}</span>
+                {has_detail
+                    .then(|| {
+                        view! {
+                            <span class="tool-call-chev">
+                                <ChevronDownIcon />
+                            </span>
+                        }
+                    })}
+            </summary>
+            {has_detail
+                .then(|| {
+                    view! {
+                        <div class="tool-call-agent-body">
+                            {error
+                                .clone()
+                                .map(|text| {
+                                    view! {
+                                        <div class="tool-call-agent-text subagent-error">{text}</div>
+                                    }
+                                })}
+                            {output
+                                .clone()
+                                .map(|text| {
+                                    view! { <div class="tool-call-agent-text">{text}</div> }
+                                })}
+                            {actions_head
+                                .clone()
+                                .map(|text| {
+                                    view! { <div class="subagent-actions-head">{text}</div> }
+                                })}
+                            {(!action_rows.is_empty())
+                                .then(|| {
+                                    view! {
+                                        <div class="tool-sub">
+                                            {action_rows
+                                                .iter()
+                                                .cloned()
+                                                .map(|action| view! { <ToolRow tool=action /> })
+                                                .collect_view()}
+                                        </div>
+                                    }
+                                })}
+                        </div>
+                    }
+                })}
+        </details>
+    }
+    .into_any()
+}
+
+#[component]
+pub fn ToolRow(tool: ChatTool) -> AnyView {
+    let subagents = subagent_details(&tool);
+    let is_subagent = tool.name == "subagent" || subagents.is_some();
+    let children = subagents
+        .as_ref()
+        .map(|details| details.subagents.clone())
+        .unwrap_or_default();
+    let children_running = children
+        .iter()
+        .any(|child| child.status == "running" || child.status == "queued");
+    let running = tool.status == "running" || (is_subagent && children_running);
+    let failed = tool.status == "error"
+        || tool.error.is_some()
+        || subagents
+            .as_ref()
+            .is_some_and(|details| details.error.is_some() && details.subagents.is_empty());
+    let has_detail = if is_subagent {
+        !children.is_empty()
+            || tool.result.is_some()
+            || tool.error.is_some()
+            || subagents
+                .as_ref()
+                .and_then(|details| details.error.as_deref())
+                .is_some()
+    } else {
+        tool.result.is_some() || tool.error.is_some()
+    };
+    let class = if failed {
+        if is_subagent {
+            "tool-call is-error is-agent"
+        } else {
+            "tool-call is-error"
+        }
+    } else if running {
+        if is_subagent {
+            "tool-call is-agent"
+        } else {
+            "tool-call"
+        }
+    } else if is_subagent {
+        "tool-call is-ok is-agent"
     } else {
         "tool-call is-ok"
     };
@@ -864,26 +1175,74 @@ pub fn ToolRow(tool: ChatTool) -> impl IntoView {
         .or(tool.error.clone())
         .unwrap_or_default();
     let name = tool.name.clone();
-    let arg = tool.arg.clone();
+    let arg = if is_subagent && !children.is_empty() {
+        subagent_summary(&children)
+    } else {
+        tool.arg.clone()
+    };
+    let subagent_error = subagents
+        .as_ref()
+        .and_then(|details| details.error.clone())
+        .or_else(|| tool.error.clone());
+    let show_subagent = is_subagent;
+    let subagent_text = show_subagent
+        .then(|| {
+            subagent_error.or_else(|| {
+                if children.is_empty() {
+                    Some(detail.clone()).filter(|text| !text.trim().is_empty())
+                } else {
+                    None
+                }
+            })
+        })
+        .flatten();
+    let generic_detail = (!show_subagent)
+        .then(|| Some(detail.clone()).filter(|text| !text.trim().is_empty()))
+        .flatten();
+    let subagent_children = children.clone();
     view! {
         <details class=class>
             <summary>
-                {failed
-                    .then(|| {
+                {if show_subagent {
+                    if failed {
                         view! {
-                            <span class="tool-call-ic is-error" aria-label=move || tr("Failed")>
+                            <span class="tool-call-ic is-agent is-error" aria-label=move || tr("Failed")>
                                 <XIcon />
                             </span>
                         }
-                    })}
-                {running
-                    .then(|| {
+                            .into_any()
+                    } else if running {
                         view! {
-                            <span class="tool-call-ic is-running" aria-label=move || tr("Running")>
+                            <span class="tool-call-ic is-agent is-running" aria-label=move || tr("Running")>
                                 <SpinnerIcon />
                             </span>
                         }
-                    })}
+                            .into_any()
+                    } else {
+                        view! {
+                            <span class="tool-call-ic is-agent" aria-label=move || tr("Finished")>
+                                <AgentIcon />
+                            </span>
+                        }
+                            .into_any()
+                    }
+                } else if failed {
+                    view! {
+                        <span class="tool-call-ic is-error" aria-label=move || tr("Failed")>
+                            <XIcon />
+                        </span>
+                    }
+                        .into_any()
+                } else if running {
+                    view! {
+                        <span class="tool-call-ic is-running" aria-label=move || tr("Running")>
+                            <SpinnerIcon />
+                        </span>
+                    }
+                        .into_any()
+                } else {
+                    ().into_any()
+                }}
                 <span class="tool-call-name">{name}</span>
                 <span class="tool-call-arg">{arg}</span>
                 {has_detail
@@ -895,9 +1254,35 @@ pub fn ToolRow(tool: ChatTool) -> impl IntoView {
                         }
                     })}
             </summary>
-            {has_detail.then(|| view! { <div class="tool-call-body">{detail}</div> })}
+            {show_subagent
+                .then(|| {
+                    view! {
+                        <div class="tool-call-agent-body">
+                            {subagent_text
+                                .clone()
+                                .map(|text| {
+                                    view! { <div class="tool-call-agent-text">{text}</div> }
+                                })}
+                            {(!subagent_children.is_empty())
+                                .then(|| {
+                                    view! {
+                                        <div class="tool-sub">
+                                            {subagent_children
+                                                .iter()
+                                                .cloned()
+                                                .map(|child| view! { <SubagentRow child=child /> })
+                                                .collect_view()}
+                                        </div>
+                                    }
+                                })}
+                        </div>
+                    }
+                })}
+            {generic_detail
+                .map(|text| view! { <div class="tool-call-body">{text}</div> })}
         </details>
     }
+    .into_any()
 }
 
 /// The voice a new chat speaks with: shown only when there is a choice.
@@ -1011,17 +1396,36 @@ pub fn apply_stream_event(messages: &mut Vec<ChatMessage>, event: StreamEvent) {
                 status: "running".to_owned(),
                 result: None,
                 error: None,
+                details: None,
             });
+        }
+        StreamEvent::ToolUpdate {
+            id,
+            result,
+            details,
+        } => {
+            if let Some(tool) = message.tools.iter_mut().find(|tool| tool.id == id) {
+                if let Some(result) = result {
+                    tool.result = Some(result);
+                }
+                if let Some(details) = details {
+                    tool.details = Some(details);
+                }
+            }
         }
         StreamEvent::ToolEnd {
             id,
             result,
             is_error,
+            details,
         } => {
             if let Some(tool) = message.tools.iter_mut().find(|tool| tool.id == id) {
                 tool.status = if is_error { "error" } else { "ok" }.to_owned();
                 tool.result = if is_error { None } else { Some(result) };
                 tool.error = if is_error { Some(tr("error")) } else { None };
+                if let Some(details) = details {
+                    tool.details = Some(details);
+                }
             }
         }
         StreamEvent::Done | StreamEvent::Error { .. } => {}
@@ -1110,6 +1514,7 @@ mod tests {
             status: "running".to_owned(),
             result: None,
             error: None,
+            details: None,
         });
         apply_stream_event(
             &mut messages,
@@ -1117,6 +1522,7 @@ mod tests {
                 id: "1".to_owned(),
                 result: "ok".to_owned(),
                 is_error: false,
+                details: None,
             },
         );
         assert_eq!(messages[0].tools[0].status, "ok");
@@ -1128,11 +1534,79 @@ mod tests {
                 id: "1".to_owned(),
                 result: "boom".to_owned(),
                 is_error: true,
+                details: None,
             },
         );
         assert_eq!(messages[0].tools[0].status, "error");
         assert!(messages[0].tools[0].error.is_some());
         assert!(messages[0].tools[0].result.is_none());
+    }
+
+    #[test]
+    fn live_subagent_updates_replace_the_trace_snapshot() {
+        let mut messages = vec![assistant()];
+        apply_stream_event(
+            &mut messages,
+            StreamEvent::ToolStart {
+                id: "sub".to_owned(),
+                name: "subagent".to_owned(),
+                arg: "tasks".to_owned(),
+            },
+        );
+        apply_stream_event(
+            &mut messages,
+            StreamEvent::ToolUpdate {
+                id: "sub".to_owned(),
+                result: None,
+                details: Some(serde_json::json!({
+                    "subagents": [
+                        {"index": 0, "agent": "scout", "task": "read", "status": "running", "activity": "read: a.txt"}
+                    ]
+                })),
+            },
+        );
+        let details = super::subagent_details(&messages[0].tools[0]).unwrap();
+        assert_eq!(details.subagents.len(), 1);
+        assert_eq!(details.subagents[0].status, "running");
+        assert_eq!(
+            details.subagents[0].activity.as_deref(),
+            Some("read: a.txt")
+        );
+
+        apply_stream_event(
+            &mut messages,
+            StreamEvent::ToolUpdate {
+                id: "sub".to_owned(),
+                result: None,
+                details: Some(serde_json::json!({
+                    "subagents": [
+                        {"index": 0, "agent": "scout", "task": "read", "status": "ok", "output": "done", "ms": 1200}
+                    ]
+                })),
+            },
+        );
+        let details = super::subagent_details(&messages[0].tools[0]).unwrap();
+        assert_eq!(details.subagents[0].status, "ok");
+        assert_eq!(details.subagents[0].output.as_deref(), Some("done"));
+        assert_eq!(details.subagents[0].ms, Some(1200));
+    }
+
+    #[test]
+    fn subagent_summary_counts_statuses_and_parses_details() {
+        let details: super::SubagentDetails = serde_json::from_value(serde_json::json!({
+            "subagents": [
+                {"agent": "scout", "task": "a", "status": "ok"},
+                {"agent": "checker", "task": "b", "status": "running"},
+                {"agent": "worker", "task": "c", "status": "queued"},
+                {"agent": "worker", "task": "d", "status": "error", "error": "boom"}
+            ],
+            "total": 4
+        }))
+        .unwrap();
+        assert_eq!(details.subagents.len(), 4);
+        let summary = super::subagent_summary(&details.subagents);
+        assert!(summary.contains("1"), "{summary}");
+        assert!(summary.contains("4"), "{summary}");
     }
 }
 

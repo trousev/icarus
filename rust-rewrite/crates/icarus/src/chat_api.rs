@@ -72,6 +72,8 @@ pub struct UpdateChatRequest {
     title: Option<String>,
     #[serde(default)]
     pinned: Option<bool>,
+    #[serde(default)]
+    archived: Option<bool>,
     /// `null` removes the chat from its folder; a missing field leaves it alone.
     #[serde(default, deserialize_with = "some_option")]
     folder_id: Option<Option<Uuid>>,
@@ -166,6 +168,7 @@ async fn collect(
         if shown.owner_id != user.id {
             shown.folder_id = None;
             shown.pinned = false;
+            shown.archived = false;
         }
         let view = item_view(&shown, chat, working);
         let title_matches = repo::normalize_search(&view.title).contains(&needle);
@@ -192,6 +195,7 @@ pub async fn item(
     if item.owner_id != user.id {
         item.folder_id = None;
         item.pinned = false;
+        item.archived = false;
     }
     let chat = match item.chat_id {
         Some(chat_id) => repo::find_chat(&state.db, chat_id)
@@ -270,12 +274,17 @@ pub async fn update(
         .await
         .map_err(ApiError::db)?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "panel item not found"))?;
-    if (request.title.is_some() || request.folder_id.is_some() || request.pinned.is_some())
+    if (request.title.is_some()
+        || request.folder_id.is_some()
+        || request.pinned.is_some()
+        || request.archived.is_some())
         && !role.can_write()
     {
         return Err(ApiError::forbidden("this item is read-only for you"));
     }
-    if (request.folder_id.is_some() || request.pinned.is_some()) && !role.can_share() {
+    if (request.folder_id.is_some() || request.pinned.is_some() || request.archived.is_some())
+        && !role.can_share()
+    {
         return Err(ApiError::forbidden(
             "only the owner can change the sidebar item",
         ));
@@ -315,6 +324,11 @@ pub async fn update(
     }
     if let Some(pinned) = request.pinned {
         item = repo::set_panel_item_pinned(&state.db, item.id, pinned)
+            .await
+            .map_err(ApiError::db)?;
+    }
+    if let Some(archived) = request.archived {
+        item = repo::set_panel_item_archived(&state.db, item.id, archived)
             .await
             .map_err(ApiError::db)?;
     }
@@ -497,14 +511,25 @@ fn chat_event(event: LiveEvent) -> ChatEvent {
         LiveEvent::Turn(TurnEvent::ToolStart { id, name, arg }) => {
             ChatEvent::ToolStart { id, name, arg }
         }
+        LiveEvent::Turn(TurnEvent::ToolUpdate {
+            id,
+            result,
+            details,
+        }) => ChatEvent::ToolUpdate {
+            id,
+            result,
+            details,
+        },
         LiveEvent::Turn(TurnEvent::ToolEnd {
             id,
             result,
             is_error,
+            details,
         }) => ChatEvent::ToolEnd {
             id,
             result,
             is_error,
+            details,
         },
         LiveEvent::Done => ChatEvent::Done,
         LiveEvent::Error(message) => ChatEvent::Error { message },
@@ -544,6 +569,7 @@ fn item_view(item: &panel_item::Model, chat: Option<&chat::Model>, working: bool
         unread: chat.filter(|_| from_chat).is_some_and(|chat| chat.unread),
         working: working && from_chat,
         pinned: item.pinned,
+        archived: item.archived,
         folder_id: item.folder_id.map(|id| id.to_string()),
         channel: chat
             .filter(|_| from_chat)
@@ -690,6 +716,7 @@ impl Turn {
                         status: "running".to_owned(),
                         result: None,
                         error: None,
+                        details: None,
                     });
                 }
                 _ => {}
@@ -710,6 +737,11 @@ impl Turn {
         let is_error = row.payload["isError"].as_bool().unwrap_or(false);
         let tool = &mut self.tools[index];
         tool.status = if is_error { "error" } else { "ok" }.to_owned();
+        tool.details = row
+            .payload
+            .get("details")
+            .filter(|value| !value.is_null())
+            .cloned();
         if is_error {
             tool.error = Some(if text.trim().is_empty() {
                 "error".to_owned()
@@ -1070,10 +1102,16 @@ enum ChatEvent {
         name: String,
         arg: String,
     },
+    ToolUpdate {
+        id: String,
+        result: Option<String>,
+        details: Option<serde_json::Value>,
+    },
     ToolEnd {
         id: String,
         result: String,
         is_error: bool,
+        details: Option<serde_json::Value>,
     },
     Done,
     Error {

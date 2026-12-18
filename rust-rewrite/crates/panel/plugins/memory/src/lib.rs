@@ -4,6 +4,11 @@
 //! one file per section, a table with created/used dates, a bulk delete, and a history panel.
 //! The embedding model is chosen on the Providers screen; the "i" button explains the choices.
 
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+
 use icarus_panel_kit::{
     http::{get, post_json},
     i18n::{tr, trn, trp},
@@ -15,7 +20,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use wasm_bindgen::JsCast;
 
+mod logic;
+
+use logic::{encode_component, highlight};
+
 const OVERVIEW: &str = "/api/plugins/memory/data/overview";
+const SEARCH: &str = "/api/plugins/memory/data/search";
 const DELETE: &str = "/api/plugins/memory/data/delete";
 const HISTORY: &str = "/api/plugins/memory/data/history";
 const RESTORE: &str = "/api/plugins/memory/data/history/restore";
@@ -50,6 +60,30 @@ struct Entry {
     text: String,
     created_at: String,
     used_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct SearchResponse {
+    results: Vec<SearchResult>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct SearchResult {
+    id: String,
+    text: String,
+    created_at: String,
+    used_at: Option<String>,
+    scope: SearchScope,
+    section: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct SearchScope {
+    key: String,
+    kind: String,
+    name: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -426,6 +460,16 @@ pub fn page() -> impl IntoView {
     let history_reload = RwSignal::new(0u32);
     let viewing = RwSignal::new(None::<usize>);
     let restore_pending = RwSignal::new(false);
+    let query = RwSignal::new(String::new());
+    let search_results = RwSignal::new(Vec::<SearchResult>::new());
+    let search_loading = RwSignal::new(false);
+    let search_seq = RwSignal::new(0u64);
+    let search_input = NodeRef::<html::Input>::new();
+    let alive = Arc::new(AtomicBool::new(true));
+    on_cleanup({
+        let alive = alive.clone();
+        move || alive.store(false, Ordering::Relaxed)
+    });
 
     let current_scope = Memo::new(move |_| {
         data.get().and_then(|overview| {
@@ -451,11 +495,16 @@ pub fn page() -> impl IntoView {
         })
     });
 
+    let alive_overview = alive.clone();
     Effect::new(move |_| {
         let _ = reload.get();
+        let alive = alive_overview.clone();
         leptos::task::spawn_local(async move {
             match get::<Overview>(OVERVIEW).await {
                 Ok(overview) => {
+                    if !alive.load(Ordering::Relaxed) {
+                        return;
+                    }
                     if let Some(scope_now) = overview
                         .scopes
                         .iter()
@@ -473,11 +522,59 @@ pub fn page() -> impl IntoView {
                     data.set(Some(overview));
                     error.set(None);
                 }
-                Err(cause) => error.set(Some(cause)),
+                Err(cause) => {
+                    if alive.load(Ordering::Relaxed) {
+                        error.set(Some(cause));
+                    }
+                }
             }
         });
     });
 
+    let alive_search = alive.clone();
+    Effect::new(move |_| {
+        let _ = reload.get();
+        let needle = query.get().trim().to_owned();
+        selected.set(Vec::new());
+        let seq = search_seq.get_untracked() + 1;
+        search_seq.set(seq);
+        if needle.is_empty() {
+            search_results.set(Vec::new());
+            search_loading.set(false);
+            return;
+        }
+        history_open.set(false);
+        viewing.set(None);
+        search_loading.set(true);
+        let url = format!("{SEARCH}?q={}", encode_component(&needle));
+        let alive = alive_search.clone();
+        leptos::task::spawn_local(async move {
+            gloo_timers::future::TimeoutFuture::new(160).await;
+            if !alive.load(Ordering::Relaxed) || search_seq.get_untracked() != seq {
+                return;
+            }
+            match get::<SearchResponse>(&url).await {
+                Ok(response) => {
+                    if !alive.load(Ordering::Relaxed) || search_seq.get_untracked() != seq {
+                        return;
+                    }
+                    search_results.set(response.results);
+                    error.set(None);
+                }
+                Err(cause) => {
+                    if !alive.load(Ordering::Relaxed) || search_seq.get_untracked() != seq {
+                        return;
+                    }
+                    error.set(Some(cause));
+                }
+            }
+            if alive.load(Ordering::Relaxed) && search_seq.get_untracked() == seq {
+                search_loading.set(false);
+            }
+        });
+    });
+
+    let alive_history = alive.clone();
     Effect::new(move |_| {
         let _ = history_reload.get();
         if !history_open.get_untracked() {
@@ -496,13 +593,21 @@ pub fn page() -> impl IntoView {
             .map(|group| format!("&group={group}"))
             .unwrap_or_default();
         let url = format!("{HISTORY}?scope={}&section={section}{group}", scope.kind);
+        let alive = alive_history.clone();
         leptos::task::spawn_local(async move {
             match get::<History>(&url).await {
                 Ok(history) => {
+                    if !alive.load(Ordering::Relaxed) {
+                        return;
+                    }
                     history_data.set(Some(history));
                     error.set(None);
                 }
-                Err(cause) => error.set(Some(cause)),
+                Err(cause) => {
+                    if alive.load(Ordering::Relaxed) {
+                        error.set(Some(cause));
+                    }
+                }
             }
         });
     });
@@ -518,6 +623,7 @@ pub fn page() -> impl IntoView {
         history_reload.update(|value| *value += 1);
     };
     let on_scope = Callback::new(move |key: String| {
+        query.set(String::new());
         selected.set(Vec::new());
         close_history();
         let next = data
@@ -534,9 +640,17 @@ pub fn page() -> impl IntoView {
         }
     });
     let on_section = Callback::new(move |key: String| {
+        query.set(String::new());
         selected.set(Vec::new());
         close_history();
         section.set(key);
+    });
+    let on_open_result = Callback::new(move |(scope_key, section_key): (String, String)| {
+        query.set(String::new());
+        selected.set(Vec::new());
+        close_history();
+        section.set(section_key);
+        scope.set(scope_key);
     });
     let scope_options = Memo::new(move |_| {
         data.get()
@@ -566,37 +680,57 @@ pub fn page() -> impl IntoView {
             })
             .unwrap_or_default()
     });
+    let alive_delete = alive.clone();
     let delete = move |_| {
         let ids = selected.get();
         if ids.is_empty() {
             return;
         }
+        let alive = alive_delete.clone();
         leptos::task::spawn_local(async move {
             match post_json::<Value, _>(DELETE, &json!({ "ids": ids })).await {
                 Ok(_) => {
+                    if !alive.load(Ordering::Relaxed) {
+                        return;
+                    }
                     selected.set(Vec::new());
                     reload.update(|value| *value += 1);
                     close_history();
                 }
-                Err(cause) => error.set(Some(cause)),
+                Err(cause) => {
+                    if alive.load(Ordering::Relaxed) {
+                        error.set(Some(cause));
+                    }
+                }
             }
         });
     };
+    let alive_restore = alive.clone();
     let restore = move |_| {
         let Some(id) = viewing_version.get().and_then(|version| version.id) else {
             return;
         };
         restore_pending.set(true);
+        let alive = alive_restore.clone();
         leptos::task::spawn_local(async move {
             match post_json::<Value, _>(RESTORE, &json!({ "versionId": id })).await {
                 Ok(_) => {
+                    if !alive.load(Ordering::Relaxed) {
+                        return;
+                    }
                     viewing.set(None);
                     reload.update(|value| *value += 1);
                     history_reload.update(|value| *value += 1);
                 }
-                Err(cause) => error.set(Some(cause)),
+                Err(cause) => {
+                    if alive.load(Ordering::Relaxed) {
+                        error.set(Some(cause));
+                    }
+                }
             }
-            restore_pending.set(false);
+            if alive.load(Ordering::Relaxed) {
+                restore_pending.set(false);
+            }
         });
     };
 
@@ -614,7 +748,7 @@ pub fn page() -> impl IntoView {
                 .map(|message| view! { <p class="admin-error" role="alert">{message}</p> })
         }}
 
-                    <header class="admin-head">
+                    <header class="admin-head memory-head">
                     <div class="memory-crumbs">
                         <HeadCombo
                             options=Signal::derive(move || scope_options.get())
@@ -653,7 +787,12 @@ pub fn page() -> impl IntoView {
                             <HistoryIcon />
                             <span>{move || tr("Restore version")}</span>
                         </button>
-                        <button class="memory-history-btn" type="button" on:click=open_history>
+                        <button
+                            class="memory-history-btn"
+                            type="button"
+                            hidden=move || !query.get().trim().is_empty()
+                            on:click=open_history
+                        >
                             <HistoryIcon />
                             <span>{move || tr("History")}</span>
                         </button>
@@ -709,12 +848,87 @@ pub fn page() -> impl IntoView {
                     </div>
                 </header>
 
+                <div class="memory-search-wrap" hidden=move || viewing_version.get().is_some()>
+                    <div class="memory-search">
+                        <span class="memory-search-icon" aria-hidden="true">
+                            <SearchIcon />
+                        </span>
+                        <input
+                            node_ref=search_input
+                            class="memory-search-input"
+                            type="search"
+                            placeholder=move || tr("Search all memory")
+                            aria-label=move || tr("Search all memory")
+                            autocomplete="off"
+                            spellcheck="false"
+                            prop:value=move || query.get()
+                            on:input=move |event| query.set(event_target_value(&event))
+                            on:keydown=move |event: web_sys::KeyboardEvent| {
+                                if event.key() == "Escape" {
+                                    event.prevent_default();
+                                    query.set(String::new());
+                                }
+                            }
+                        />
+                        <button
+                            class="memory-search-clear"
+                            type="button"
+                            aria-label=move || tr("Clear search")
+                            hidden=move || query.get().is_empty()
+                            on:click=move |_| {
+                                query.set(String::new());
+                                if let Some(input) = search_input.get() {
+                                    let _ = input.focus();
+                                }
+                            }
+                        >
+                            <XIcon />
+                        </button>
+                    </div>
+                </div>
+
                 <section class="admin-block">
-                    {move || match viewing_version.get() {
-                        Some(version) => view! { <VersionTable version=version /> }.into_any(),
-                        None => {
-                            view! { <LiveTable file=current_file.get() selected=selected /> }
-                                .into_any()
+                    {move || {
+                        let needle = query.get().trim().to_owned();
+                        if !needle.is_empty() {
+                            let results = search_results.get();
+                            if results.is_empty() {
+                                if search_loading.get() {
+                                    view! {
+                                        <div class="memory-empty">{move || tr("Searching…")}</div>
+                                    }
+                                        .into_any()
+                                } else {
+                                    let message = trp(
+                                        "No matches for “{query}”.",
+                                        &[("query", &needle)],
+                                    );
+                                    view! { <div class="memory-empty">{message}</div> }
+                                        .into_any()
+                                }
+                            } else {
+                                view! {
+                                    <SearchTable
+                                        results=results
+                                        query=needle
+                                        selected=selected
+                                        on_open=on_open_result
+                                    />
+                                }
+                                    .into_any()
+                            }
+                        } else {
+                            match viewing_version.get() {
+                                Some(version) => {
+                                    view! { <VersionTable version=version /> }.into_any()
+                                }
+                                None => {
+                                    view! {
+                                        <LiveTable file=current_file.get() selected=selected />
+                                    }
+                                        .into_any()
+                                }
+                            }
                         }
                     }}
                 </section>
@@ -814,6 +1028,126 @@ pub fn page() -> impl IntoView {
                     }}
                 </div>
             </aside>
+        </div>
+    }
+}
+
+#[component]
+fn SearchTable(
+    results: Vec<SearchResult>,
+    query: String,
+    selected: RwSignal<Vec<String>>,
+    on_open: Callback<(String, String)>,
+) -> impl IntoView {
+    let all = results
+        .iter()
+        .map(|result| result.id.clone())
+        .collect::<Vec<_>>();
+    let header_ids = all.clone();
+    let rows = results
+        .into_iter()
+        .map(|result| {
+            let id = result.id.clone();
+            let check_id = id.clone();
+            let checked_id = id.clone();
+            let scope_key = result.scope.key.clone();
+            let section_key = result.section.clone();
+            let scope_label = if result.scope.kind == "personal" {
+                tr("Personal")
+            } else {
+                result.scope.name.clone().unwrap_or_default()
+            };
+            let path = format!("{} / {}", scope_label, section_label(&result.section));
+            let text_parts = highlight(&result.text, &query)
+                .into_iter()
+                .map(|part| {
+                    if part.matched {
+                        view! { <mark class="memory-mark">{part.text}</mark> }.into_any()
+                    } else {
+                        view! { <span>{part.text}</span> }.into_any()
+                    }
+                })
+                .collect_view();
+            view! {
+                <tr class=move || {
+                    if selected.get().contains(&id) { "is-selected" } else { "" }
+                }>
+                    <td class="memory-col-check">
+                        <input
+                            class="memory-check"
+                            type="checkbox"
+                            aria-label=move || tr("Select entry")
+                            prop:checked=move || selected.get().contains(&checked_id)
+                            on:change=move |event| {
+                                let checked = event_target_checked(&event);
+                                let id = check_id.clone();
+                                selected.update(|ids| {
+                                    if checked {
+                                        if !ids.contains(&id) {
+                                            ids.push(id);
+                                        }
+                                    } else {
+                                        ids.retain(|known| known != &id);
+                                    }
+                                });
+                            }
+                        />
+                    </td>
+                    <td class="memory-cell-text">
+                        <button
+                            class="memory-result-open"
+                            type="button"
+                            on:click=move |_| {
+                                on_open.run((scope_key.clone(), section_key.clone()));
+                            }
+                        >
+                            {path}
+                        </button>
+                        <div class="memory-result-text">{text_parts}</div>
+                    </td>
+                    <td class="memory-col-date">{format_date(&result.created_at)}</td>
+                    <td class="memory-col-date">
+                        {result
+                            .used_at
+                            .as_deref()
+                            .map(format_date)
+                            .unwrap_or_else(|| "—".to_owned())}
+                    </td>
+                </tr>
+            }
+        })
+        .collect_view();
+
+    view! {
+        <div class="memory-table-wrap">
+            <table class="memory-table">
+                <thead>
+                    <tr>
+                        <th class="memory-col-check">
+                            <input
+                                class="memory-check"
+                                type="checkbox"
+                                aria-label=move || tr("Select all entries")
+                                prop:checked=move || {
+                                    !all.is_empty()
+                                        && all.iter().all(|id| selected.get().contains(id))
+                                }
+                                on:change=move |event| {
+                                    if event_target_checked(&event) {
+                                        selected.set(header_ids.clone());
+                                    } else {
+                                        selected.set(Vec::new());
+                                    }
+                                }
+                            />
+                        </th>
+                        <th>{move || tr("Entry")}</th>
+                        <th class="memory-col-date">{move || tr("Created")}</th>
+                        <th class="memory-col-date">{move || tr("Used")}</th>
+                    </tr>
+                </thead>
+                <tbody>{rows}</tbody>
+            </table>
         </div>
     }
 }

@@ -437,6 +437,7 @@ impl Objects for WorldObjects {
                 title: chat.title.clone(),
                 icon: None,
                 pinned: false,
+                archived: false,
                 folder_id: None,
             };
             created.items.insert(item.id, item);
@@ -460,6 +461,7 @@ impl Objects for WorldObjects {
             title: Some(title.to_owned()),
             icon: icon.map(str::to_owned),
             pinned: false,
+            archived: false,
             folder_id: None,
         };
         self.created
@@ -471,13 +473,29 @@ impl Objects for WorldObjects {
     }
 
     async fn item(&self, id: Uuid) -> Result<Option<ItemRef>> {
-        Ok(self
+        if let Some(item) = self
             .created
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .items
             .get(&id)
-            .cloned())
+            .cloned()
+        {
+            return Ok(Some(item));
+        }
+        // A chat the world declares is a visible panel chat, like a chat created from the panel.
+        let chat = self.state().chat.clone().filter(|chat| chat.id == id);
+        Ok(chat.map(|chat| ItemRef {
+            id,
+            kind: "chat".to_owned(),
+            plugin: None,
+            chat_id: Some(id),
+            title: chat.title,
+            icon: None,
+            pinned: false,
+            archived: false,
+            folder_id: None,
+        }))
     }
 
     async fn delete_item(&self, id: Uuid) -> Result<()> {

@@ -5,7 +5,10 @@
 pub enum SettingsSection {
     Personal,
     Security,
+    /// The administrator's service diagnostics.
     Service,
+    /// The administrator's service limits.
+    ServiceSettings,
 }
 
 impl SettingsSection {
@@ -14,6 +17,7 @@ impl SettingsSection {
             SettingsSection::Personal => "/settings/personal",
             SettingsSection::Security => "/settings/security",
             SettingsSection::Service => "/settings/service",
+            SettingsSection::ServiceSettings => "/settings/service-settings",
         }
     }
 }
@@ -109,6 +113,11 @@ pub fn parse(pathname: &str) -> Route {
             section: SettingsSection::Service,
         };
     }
+    if pathname == settings_path(SettingsSection::ServiceSettings) {
+        return Route::Settings {
+            section: SettingsSection::ServiceSettings,
+        };
+    }
     if let Some(id) = pathname.strip_prefix("/objects/") {
         if !id.is_empty() && !id.contains('/') {
             return Route::Object { id: id.to_owned() };
@@ -157,6 +166,12 @@ mod tests {
             parse("/settings/service"),
             Route::Settings {
                 section: SettingsSection::Service
+            }
+        );
+        assert_eq!(
+            parse("/settings/service-settings"),
+            Route::Settings {
+                section: SettingsSection::ServiceSettings
             }
         );
     }

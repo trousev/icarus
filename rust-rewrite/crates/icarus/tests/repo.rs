@@ -296,6 +296,11 @@ async fn folder_deletion_keeps_the_chat(pool: sqlx::PgPool) {
         .unwrap();
     assert!(pinned.pinned);
 
+    let archived = repo::set_panel_item_archived(&db, item.id, true)
+        .await
+        .unwrap();
+    assert!(archived.archived);
+
     chat_folder::Entity::delete_by_id(folder.id)
         .exec(&db)
         .await
@@ -304,6 +309,7 @@ async fn folder_deletion_keeps_the_chat(pool: sqlx::PgPool) {
     let found = repo::find_panel_item(&db, item.id).await.unwrap().unwrap();
     assert_eq!(found.folder_id, None);
     assert!(found.pinned);
+    assert!(found.archived);
     assert!(repo::find_chat(&db, chat.id).await.unwrap().is_some());
 }
 

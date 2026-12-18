@@ -1427,6 +1427,7 @@ name = "icarus-core"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1550,11 +1551,14 @@ dependencies = [
  "anyhow",
  "axum",
  "chrono",
+ "chrono-tz",
  "icarus-plugin-api",
  "schemars",
  "sea-orm",
  "serde",
  "serde_json",
+ "tokio",
+ "tracing",
  "uuid",
 ]
 
@@ -1599,6 +1603,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "icarus-plugin-subagents"
+version = "0.1.0"
+dependencies = [
+ "icarus-plugin-api",
+]
+
+[[package]]
 name = "icarus-plugin-titles"
 version = "0.1.0"
 dependencies = [
@@ -1638,6 +1649,7 @@ dependencies = [
  "icarus-plugin-personas",
  "icarus-plugin-recall",
  "icarus-plugin-skills",
+ "icarus-plugin-subagents",
  "icarus-plugin-titles",
  "icarus-plugin-websearch",
 ]

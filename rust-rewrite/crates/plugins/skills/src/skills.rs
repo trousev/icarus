@@ -7,11 +7,14 @@
 
 use chrono::Utc;
 use icarus_plugin_api::{Access, Call, GroupRef, Result};
-use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::entity::skill::{self, Entity};
+use crate::entity::{
+    skill::{self, Entity},
+    skill_version,
+};
 
 pub const USER: &str = "user";
 pub const GROUP: &str = "group";
@@ -157,10 +160,14 @@ fn audience_view(kind: &str, id: Option<Uuid>, owner: Uuid) -> (String, Option<U
     }
 }
 
-pub fn view(row: &skill::Model, user: Uuid, groups: &[Uuid], access: Access) -> SkillView {
-    let editable = may_edit(row, user, groups, access);
-    let (kind, id) = audience_view(&row.target_kind, row.target_id, row.owner_id);
-    let access = if row.enabled {
+pub fn access_view(
+    target_kind: &str,
+    target_id: Option<Uuid>,
+    owner: Uuid,
+    enabled: bool,
+) -> AccessView {
+    let (kind, id) = audience_view(target_kind, target_id, owner);
+    if enabled {
         AccessView {
             kind,
             id,
@@ -172,7 +179,12 @@ pub fn view(row: &skill::Model, user: Uuid, groups: &[Uuid], access: Access) -> 
             id: None,
             resume: Some(ResumeView { kind, id }),
         }
-    };
+    }
+}
+
+pub fn view(row: &skill::Model, user: Uuid, groups: &[Uuid], access: Access) -> SkillView {
+    let editable = may_edit(row, user, groups, access);
+    let access = access_view(&row.target_kind, row.target_id, row.owner_id, row.enabled);
     SkillView {
         id: row.id,
         name: row.name.clone(),
@@ -316,11 +328,90 @@ pub fn unique_error(error: &sea_orm::DbErr) -> Option<String> {
         .then(|| "a skill with this name already exists".to_owned())
 }
 
+/// The content and audience a version snapshot restores.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub name: String,
+    pub description: String,
+    pub body: String,
+    pub target_kind: String,
+    pub target_id: Option<Uuid>,
+    pub enabled: bool,
+}
+
+impl Snapshot {
+    pub fn of_row(row: &skill::Model) -> Self {
+        Self {
+            name: row.name.clone(),
+            description: row.description.clone(),
+            body: row.body.clone(),
+            target_kind: row.target_kind.clone(),
+            target_id: row.target_id,
+            enabled: row.enabled,
+        }
+    }
+
+    pub fn of_normalized(normalized: &Normalized) -> Self {
+        Self {
+            name: normalized.name.clone(),
+            description: normalized.description.clone(),
+            body: normalized.body.clone(),
+            target_kind: normalized.target_kind.clone(),
+            target_id: normalized.target_id,
+            enabled: normalized.enabled,
+        }
+    }
+
+    pub fn of_version(row: &skill_version::Model) -> Self {
+        Self {
+            name: row.name.clone(),
+            description: row.description.clone(),
+            body: row.body.clone(),
+            target_kind: row.target_kind.clone(),
+            target_id: row.target_id,
+            enabled: row.enabled,
+        }
+    }
+}
+
+/// Append a snapshot of the row after a change. The highest version is the current one.
+pub async fn record_version(
+    call: &Call,
+    skill_id: Uuid,
+    kind: &str,
+    snapshot: &Snapshot,
+    author_id: Option<Uuid>,
+) -> Result<skill_version::Model> {
+    let version = skill_version::Entity::find()
+        .filter(skill_version::Column::SkillId.eq(skill_id))
+        .order_by_desc(skill_version::Column::Version)
+        .one(call.db.conn())
+        .await?
+        .map_or(1, |row| row.version + 1);
+    Ok(skill_version::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        skill_id: Set(skill_id),
+        version: Set(version),
+        kind: Set(kind.to_owned()),
+        name: Set(snapshot.name.clone()),
+        description: Set(snapshot.description.clone()),
+        body: Set(snapshot.body.clone()),
+        target_kind: Set(snapshot.target_kind.clone()),
+        target_id: Set(snapshot.target_id),
+        enabled: Set(snapshot.enabled),
+        author_id: Set(author_id),
+        ..Default::default()
+    }
+    .insert(call.db.conn())
+    .await?)
+}
+
 pub async fn insert(call: &Call, normalized: Normalized) -> Result<skill::Model> {
     let now = Utc::now();
+    let user = call.user_id()?;
     let row = skill::ActiveModel {
         id: Set(Uuid::new_v4()),
-        owner_id: Set(call.user_id()?),
+        owner_id: Set(user),
         name: Set(normalized.name),
         description: Set(normalized.description),
         body: Set(normalized.body),
@@ -330,12 +421,14 @@ pub async fn insert(call: &Call, normalized: Normalized) -> Result<skill::Model>
         created_at: Set(now),
         updated_at: Set(now),
     };
-    row.insert(call.db.conn()).await.map_err(|error| {
+    let row = row.insert(call.db.conn()).await.map_err(|error| {
         anyhow::anyhow!(
             "{}",
             unique_error(&error).unwrap_or_else(|| error.to_string())
         )
-    })
+    })?;
+    record_version(call, row.id, "create", &Snapshot::of_row(&row), Some(user)).await?;
+    Ok(row)
 }
 
 pub async fn update(
@@ -343,6 +436,11 @@ pub async fn update(
     row: &skill::Model,
     normalized: Normalized,
 ) -> Result<skill::Model> {
+    let before = Snapshot::of_row(row);
+    let after = Snapshot::of_normalized(&normalized);
+    if before == after {
+        return Ok(row.clone());
+    }
     let mut active: skill::ActiveModel = row.clone().into();
     active.name = Set(normalized.name);
     active.description = Set(normalized.description);
@@ -351,19 +449,92 @@ pub async fn update(
     active.target_id = Set(normalized.target_id);
     active.enabled = Set(normalized.enabled);
     active.updated_at = Set(Utc::now());
-    active.update(call.db.conn()).await.map_err(|error| {
+    let row = active.update(call.db.conn()).await.map_err(|error| {
         anyhow::anyhow!(
             "{}",
             unique_error(&error).unwrap_or_else(|| error.to_string())
         )
-    })
+    })?;
+    record_version(
+        call,
+        row.id,
+        "update",
+        &Snapshot::of_row(&row),
+        Some(call.user_id()?),
+    )
+    .await?;
+    Ok(row)
 }
 
 pub async fn set_enabled(call: &Call, row: &skill::Model, enabled: bool) -> Result<skill::Model> {
+    if row.enabled == enabled {
+        return Ok(row.clone());
+    }
     let mut active: skill::ActiveModel = row.clone().into();
     active.enabled = Set(enabled);
     active.updated_at = Set(Utc::now());
-    Ok(active.update(call.db.conn()).await?)
+    let row = active.update(call.db.conn()).await?;
+    record_version(
+        call,
+        row.id,
+        if enabled { "enable" } else { "disable" },
+        &Snapshot::of_row(&row),
+        Some(call.user_id()?),
+    )
+    .await?;
+    Ok(row)
+}
+
+/// Replace the row with a stored version. The current state stays in history, and the restore
+/// itself is recorded as a new version.
+pub async fn restore(
+    call: &Call,
+    row: &skill::Model,
+    version: &skill_version::Model,
+    groups: &[GroupRef],
+) -> Result<skill::Model> {
+    let user = call.user_id()?;
+    let name = validate_name(&version.name)?;
+    let description = validate_description(&version.description)?;
+    let body = validate_body(&version.body)?;
+    let kind = match version.target_kind.as_str() {
+        USER => USER,
+        GROUP => GROUP,
+        SYSTEM => SYSTEM,
+        other => anyhow::bail!("unknown access level `{other}`"),
+    };
+    let target_id = match kind {
+        USER => Some(row.owner_id),
+        GROUP => Some(
+            version
+                .target_id
+                .ok_or_else(|| anyhow::anyhow!("choose a group"))?,
+        ),
+        _ => None,
+    };
+    let group_ids = group_ids(groups);
+    if !may_target(kind, target_id, user, &group_ids, call.access) {
+        anyhow::bail!("this person cannot share a skill with that audience");
+    }
+    if user != row.owner_id && !may_edit(row, user, &group_ids, call.access) {
+        anyhow::bail!("this skill is not yours to restore");
+    }
+    let mut active: skill::ActiveModel = row.clone().into();
+    active.name = Set(name);
+    active.description = Set(description);
+    active.body = Set(body);
+    active.target_kind = Set(kind.to_owned());
+    active.target_id = Set(target_id);
+    active.enabled = Set(version.enabled);
+    active.updated_at = Set(Utc::now());
+    let row = active.update(call.db.conn()).await.map_err(|error| {
+        anyhow::anyhow!(
+            "{}",
+            unique_error(&error).unwrap_or_else(|| error.to_string())
+        )
+    })?;
+    record_version(call, row.id, "restore", &Snapshot::of_row(&row), Some(user)).await?;
+    Ok(row)
 }
 
 pub async fn remove(call: &Call, id: Uuid) -> Result<()> {

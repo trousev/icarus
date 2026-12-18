@@ -17,7 +17,8 @@ use http_body_util::BodyExt;
 use icarus::http::{AppState, router};
 use icarus::{plugin_engine, repo};
 use icarus_plugin_api::{
-    ABI, Access, Call, Capability, Manifest, Plugin, SettingDef, Tool, ToolOut, schema_of,
+    ABI, Access, Call, Capability, Manifest, Plugin, ScopeKind, SettingDef, Tool, ToolOut,
+    schema_of,
 };
 use icarus_plugin_host::Host;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
@@ -207,6 +208,68 @@ where
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     false
+}
+
+fn chat_completions(mock: &MockModel) -> Vec<Value> {
+    mock.requests()
+        .into_iter()
+        .filter(|request| request.get("messages").is_some())
+        .collect()
+}
+
+fn chat_ref(chat: &icarus::entity::chat::Model) -> icarus_plugin_api::ChatRef {
+    icarus_plugin_api::ChatRef {
+        id: chat.id,
+        owner_id: chat.owner_id,
+        title: chat.title.clone(),
+    }
+}
+
+async fn history(fixture: &Fixture, chat: &icarus::entity::chat::Model, messages: Vec<Value>) {
+    repo::save_history(&fixture.db, chat.id, &messages)
+        .await
+        .unwrap();
+}
+
+async fn memory_rows(fixture: &Fixture) -> Vec<(String, String, String)> {
+    fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select scope, section, text from plugin_memory.memory_entry order by text".to_owned(),
+        ))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            (
+                row.try_get::<String>("", "scope").unwrap(),
+                row.try_get::<String>("", "section").unwrap(),
+                row.try_get::<String>("", "text").unwrap(),
+            )
+        })
+        .collect()
+}
+
+async fn set_extraction_setting(
+    fixture: &Fixture,
+    user: &icarus_plugin_api::UserRef,
+    key: &str,
+    value: Value,
+) {
+    fixture
+        .state
+        .plugins
+        .write_setting(
+            "memory",
+            key,
+            ScopeKind::User,
+            Some(user.id),
+            &value,
+            Some(user.id),
+        )
+        .await
+        .unwrap();
 }
 
 async fn caller(fixture: &Fixture, login: &str) -> icarus_plugin_api::UserRef {
@@ -427,6 +490,7 @@ async fn migrations_deploy_every_compiled_plugin(pool: sqlx::PgPool) {
             "memory__0005_add_embedding_model".to_owned(),
             "memory__0006_normalized_unique".to_owned(),
             "memory__0007_consolidation_state".to_owned(),
+            "memory__0008_memory_extraction_state".to_owned(),
         ]
     );
 
@@ -1572,6 +1636,439 @@ async fn memory_blocks_near_duplicates_and_normalizes_exact_ones(pool: sqlx::PgP
 }
 
 #[sqlx::test(migrations = false)]
+async fn memory_background_extraction_adds_a_personal_fact_once(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("unused").await;
+    mock_provider(&fixture, &mock).await;
+    fixture.enable("memory").await;
+    let admin = caller(&fixture, "local").await;
+    set_extraction_setting(&fixture, &admin, "extraction_delay_seconds", json!("0")).await;
+    let chat = new_chat(&fixture).await;
+    history(
+        &fixture,
+        &chat,
+        vec![
+            json!({"role": "user", "content": "I started learning Japanese every evening after work."}),
+            json!({"role": "assistant", "content": "That sounds like a great habit."}),
+        ],
+    )
+    .await;
+    mock.set_answer(
+        json!({
+            "facts": [{
+                "action": "add",
+                "text": "The person is learning Japanese every evening after work.",
+                "section": "projects",
+                "evidence": "I started learning Japanese every evening after work."
+            }]
+        })
+        .to_string(),
+    );
+
+    fixture
+        .state
+        .plugins
+        .emit(
+            &icarus_plugin_api::Event::TurnSettled { chat: chat.id },
+            Some(admin.clone()),
+            Access::User,
+            Some(chat_ref(&chat)),
+        )
+        .await
+        .unwrap();
+
+    let rows = memory_rows(&fixture).await;
+    assert_eq!(
+        rows,
+        vec![(
+            "personal".to_owned(),
+            "projects".to_owned(),
+            "The person is learning Japanese every evening after work.".to_owned()
+        )]
+    );
+    let completions = chat_completions(&mock);
+    assert_eq!(completions.len(), 1);
+    let prompt = completions[0]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["content"].as_str().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        prompt.contains("PERSON: I started learning Japanese"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("ICARUS (context, not a source)"),
+        "{prompt}"
+    );
+
+    // The same settled turn does not send the same messages to the model again.
+    fixture
+        .state
+        .plugins
+        .emit(
+            &icarus_plugin_api::Event::TurnSettled { chat: chat.id },
+            Some(admin),
+            Access::User,
+            Some(chat_ref(&chat)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat_completions(&mock).len(), 1);
+    assert_eq!(memory_rows(&fixture).await.len(), 1);
+}
+
+#[sqlx::test(migrations = false)]
+async fn memory_background_extraction_rejects_advice_and_unsupported_quotes(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("unused").await;
+    mock_provider(&fixture, &mock).await;
+    fixture.enable("memory").await;
+    let admin = caller(&fixture, "local").await;
+    set_extraction_setting(&fixture, &admin, "extraction_delay_seconds", json!("0")).await;
+    let chat = new_chat(&fixture).await;
+    history(
+        &fixture,
+        &chat,
+        vec![
+            json!({"role": "user", "content": "Any tips for brewing green tea?"}),
+            json!({"role": "assistant", "content": "Brew green tea at 70 degrees."}),
+            json!({"role": "user", "content": "Thanks, I'll try that."}),
+        ],
+    )
+    .await;
+    mock.set_answer(
+        json!({
+            "facts": [
+                {
+                    "action": "add",
+                    "text": "The person brews green tea at 70 degrees.",
+                    "section": "preferences",
+                    "evidence": "Brew green tea at 70 degrees."
+                },
+                {
+                    "action": "add",
+                    "text": "The person drinks green tea every day.",
+                    "section": "preferences",
+                    "evidence": "I drink green tea every day."
+                }
+            ]
+        })
+        .to_string(),
+    );
+
+    fixture
+        .state
+        .plugins
+        .emit(
+            &icarus_plugin_api::Event::TurnSettled { chat: chat.id },
+            Some(admin),
+            Access::User,
+            Some(chat_ref(&chat)),
+        )
+        .await
+        .unwrap();
+
+    assert!(memory_rows(&fixture).await.is_empty());
+    let state = fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select last_summary, last_error from plugin_memory.memory_extraction_state".to_owned(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(state.len(), 1);
+    assert!(
+        state[0]
+            .try_get::<String>("", "last_summary")
+            .unwrap()
+            .contains("2 rejected"),
+        "{:?}",
+        state[0].try_get::<String>("", "last_summary")
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn memory_background_extraction_never_writes_groups_and_skips_disabled_and_hidden(
+    pool: sqlx::PgPool,
+) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("unused").await;
+    mock_provider(&fixture, &mock).await;
+    fixture.enable("memory").await;
+    let admin = caller(&fixture, "local").await;
+    let team = repo::create_group(&fixture.db, "Team").await.unwrap();
+    repo::add_group_member(&fixture.db, team.id, admin.id)
+        .await
+        .unwrap();
+    set_extraction_setting(&fixture, &admin, "extraction_delay_seconds", json!("0")).await;
+    mock.set_answer(
+        json!({
+            "facts": [{
+                "action": "add",
+                "text": "The team brand color is orange.",
+                "section": "projects",
+                "evidence": "Our team brand color is orange."
+            }]
+        })
+        .to_string(),
+    );
+
+    // A group is in the world and the conversation mentions it, but background extraction is
+    // personal only.
+    let chat = new_chat(&fixture).await;
+    history(
+        &fixture,
+        &chat,
+        vec![json!({"role": "user", "content": "Our team brand color is orange."})],
+    )
+    .await;
+    fixture
+        .state
+        .plugins
+        .emit(
+            &icarus_plugin_api::Event::TurnSettled { chat: chat.id },
+            Some(admin.clone()),
+            Access::User,
+            Some(chat_ref(&chat)),
+        )
+        .await
+        .unwrap();
+    let rows = memory_rows(&fixture).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "personal");
+    let group_rows = fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select id from plugin_memory.memory_entry where scope = 'group'".to_owned(),
+        ))
+        .await
+        .unwrap();
+    assert!(group_rows.is_empty());
+
+    // The setting switches extraction off for the person.
+    set_extraction_setting(&fixture, &admin, "background_extraction", json!(false)).await;
+    let completions = chat_completions(&mock).len();
+    let off_chat = new_chat(&fixture).await;
+    history(
+        &fixture,
+        &off_chat,
+        vec![json!({"role": "user", "content": "My favorite color is blue."})],
+    )
+    .await;
+    fixture
+        .state
+        .plugins
+        .emit(
+            &icarus_plugin_api::Event::TurnSettled { chat: off_chat.id },
+            Some(admin.clone()),
+            Access::User,
+            Some(chat_ref(&off_chat)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat_completions(&mock).len(), completions);
+    assert_eq!(memory_rows(&fixture).await.len(), 1);
+
+    // A hidden chat (created without a panel item) is not reviewed either.
+    set_extraction_setting(&fixture, &admin, "background_extraction", json!(true)).await;
+    let hidden = repo::create_chat(&fixture.db, admin.id, "hidden", "hidden", None)
+        .await
+        .unwrap();
+    history(
+        &fixture,
+        &hidden,
+        vec![json!({"role": "user", "content": "My favorite color is green."})],
+    )
+    .await;
+    fixture
+        .state
+        .plugins
+        .emit(
+            &icarus_plugin_api::Event::TurnSettled { chat: hidden.id },
+            Some(admin),
+            Access::User,
+            Some(chat_ref(&hidden)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat_completions(&mock).len(), completions);
+    assert_eq!(memory_rows(&fixture).await.len(), 1);
+}
+
+#[sqlx::test(migrations = false)]
+async fn memory_background_extraction_waits_for_quiet_and_restarts_on_a_new_turn(
+    pool: sqlx::PgPool,
+) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("unused").await;
+    mock_provider(&fixture, &mock).await;
+    fixture.enable("memory").await;
+    let admin = caller(&fixture, "local").await;
+    set_extraction_setting(&fixture, &admin, "extraction_delay_seconds", json!("1")).await;
+    let chat = new_chat(&fixture).await;
+    history(
+        &fixture,
+        &chat,
+        vec![json!({"role": "user", "content": "I like strong black coffee in the morning."})],
+    )
+    .await;
+    mock.set_answer(
+        json!({
+            "facts": [{
+                "action": "add",
+                "text": "The person likes strong black coffee in the morning.",
+                "section": "preferences",
+                "evidence": "I like strong black coffee in the morning."
+            }]
+        })
+        .to_string(),
+    );
+
+    let emit = || {
+        let plugins = fixture.state.plugins.clone();
+        let admin = admin.clone();
+        let chat = chat.clone();
+        async move {
+            plugins
+                .emit(
+                    &icarus_plugin_api::Event::TurnSettled { chat: chat.id },
+                    Some(admin),
+                    Access::User,
+                    Some(chat_ref(&chat)),
+                )
+                .await
+                .unwrap();
+        }
+    };
+    emit().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    emit().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(memory_rows(&fixture).await.is_empty());
+    let extracted = eventually(|| async { !memory_rows(&fixture).await.is_empty() }).await;
+    assert!(extracted, "the quiet extraction did not run");
+    assert_eq!(chat_completions(&mock).len(), 1);
+    assert_eq!(memory_rows(&fixture).await.len(), 1);
+}
+
+#[sqlx::test(migrations = false)]
+async fn memory_background_extraction_updates_corrections_and_retries_after_failure(
+    pool: sqlx::PgPool,
+) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("unused").await;
+    mock_provider(&fixture, &mock).await;
+    fixture.enable("memory").await;
+    let admin = caller(&fixture, "local").await;
+    set_extraction_setting(&fixture, &admin, "extraction_delay_seconds", json!("0")).await;
+    fixture
+        .state
+        .plugins
+        .call_tool(
+            "add_memory",
+            json!({"text": "The person lives in Berlin.", "section": "identity"}),
+            Some(admin.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let chat = new_chat(&fixture).await;
+    history(
+        &fixture,
+        &chat,
+        vec![json!({"role": "user", "content": "I moved to Lisbon last month."})],
+    )
+    .await;
+    mock.set_answer("I cannot answer in JSON".to_owned());
+    fixture
+        .state
+        .plugins
+        .emit(
+            &icarus_plugin_api::Event::TurnSettled { chat: chat.id },
+            Some(admin.clone()),
+            Access::User,
+            Some(chat_ref(&chat)),
+        )
+        .await
+        .unwrap();
+    let state = fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select last_message_count, last_error from plugin_memory.memory_extraction_state where chat_id = $1"
+                .replace("$1", &format!("'{}'", chat.id)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(state.len(), 1);
+    assert_eq!(
+        state[0].try_get::<i32>("", "last_message_count").unwrap(),
+        0
+    );
+    assert!(
+        !state[0]
+            .try_get::<String>("", "last_error")
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(memory_rows(&fixture).await.len(), 1);
+
+    // A failed review keeps its watermark, so the next settlement retries the same messages.
+    mock.set_answer(
+        json!({
+            "facts": [{
+                "action": "update",
+                "old_text": "The person lives in Berlin.",
+                "text": "The person lives in Lisbon.",
+                "section": "identity",
+                "evidence": "I moved to Lisbon last month."
+            }]
+        })
+        .to_string(),
+    );
+    fixture
+        .state
+        .plugins
+        .emit(
+            &icarus_plugin_api::Event::TurnSettled { chat: chat.id },
+            Some(admin),
+            Access::User,
+            Some(chat_ref(&chat)),
+        )
+        .await
+        .unwrap();
+    let rows = memory_rows(&fixture).await;
+    assert_eq!(
+        rows,
+        vec![(
+            "personal".to_owned(),
+            "identity".to_owned(),
+            "The person lives in Lisbon.".to_owned()
+        )]
+    );
+    let versions = fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select kind from plugin_memory.memory_version order by created_at".to_owned(),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        versions
+            .iter()
+            .any(|row| row.try_get::<String>("", "kind").unwrap() == "update")
+    );
+}
+
+#[sqlx::test(migrations = false)]
 async fn memory_consolidation_merges_duplicates_and_restores(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     let mock = mock_model("unused").await;
@@ -1997,6 +2494,144 @@ async fn memory_scopes_are_isolated(pool: sqlx::PgPool) {
         "{found:?}"
     );
     assert!(found.text.contains("group “Team”"), "{found:?}");
+}
+
+#[sqlx::test(migrations = false)]
+async fn memory_panel_search_finds_accessible_entries_across_scopes(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("unused").await;
+    mock_provider(&fixture, &mock).await;
+    fixture.enable("memory").await;
+    user_with_role(&fixture, "alice", "user").await;
+    user_with_role(&fixture, "bob", "user").await;
+    let alice = caller(&fixture, "alice").await;
+    let bob = caller(&fixture, "bob").await;
+    let team = repo::create_group(&fixture.db, "Team").await.unwrap();
+    repo::add_group_member(&fixture.db, team.id, alice.id)
+        .await
+        .unwrap();
+    let other = repo::create_group(&fixture.db, "Other").await.unwrap();
+    repo::add_group_member(&fixture.db, other.id, bob.id)
+        .await
+        .unwrap();
+
+    for (text, section, scope, group) in [
+        ("Alice prefers dark mode.", "preferences", None, None),
+        ("Alice likes tea.", "identity", None, None),
+        (
+            "The Team ships dark releases on Friday.",
+            "projects",
+            Some("group"),
+            Some("Team"),
+        ),
+        ("Bob prefers dark mode too.", "preferences", None, None),
+        (
+            "Other has a dark secret.",
+            "general",
+            Some("group"),
+            Some("Other"),
+        ),
+    ] {
+        let mut args = json!({"text": text, "section": section});
+        if let Some(scope) = scope {
+            args["scope"] = json!(scope);
+        }
+        if let Some(group) = group {
+            args["group"] = json!(group);
+        }
+        let owner = if text.starts_with("Bob") || text.starts_with("Other") {
+            bob.clone()
+        } else {
+            alice.clone()
+        };
+        let out = fixture
+            .state
+            .plugins
+            .call_tool("add_memory", args, Some(owner), Access::User, None)
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{out:?}");
+    }
+
+    // Alice sees her personal entries and her group's entry, case-insensitively, but not Bob's.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "GET",
+        "/api/plugins/memory/data/search?q=DARK",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let found = body(response).await;
+    let results = found["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "{found}");
+    let texts = results
+        .iter()
+        .map(|result| result["text"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(texts.contains(&"Alice prefers dark mode."), "{found}");
+    assert!(
+        texts.contains(&"The Team ships dark releases on Friday."),
+        "{found}"
+    );
+    let group = results
+        .iter()
+        .find(|result| result["scope"]["kind"] == "group")
+        .unwrap();
+    assert_eq!(group["scope"]["name"], "Team");
+    assert_eq!(group["scope"]["key"], team.id.to_string());
+    assert_eq!(group["section"], "projects");
+    let personal = results
+        .iter()
+        .find(|result| result["scope"]["kind"] == "personal")
+        .unwrap();
+    assert_eq!(personal["scope"]["key"], "personal");
+    assert_eq!(personal["section"], "preferences");
+
+    // Bob cannot see Alice's personal entry or the Team entry either.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "GET",
+        "/api/plugins/memory/data/search?q=Alice",
+        None,
+    )
+    .await;
+    let found = body(response).await;
+    assert!(found["results"].as_array().unwrap().is_empty(), "{found}");
+
+    // Blank and unmatched queries answer with an empty list instead of every entry.
+    for uri in [
+        "/api/plugins/memory/data/search?q=",
+        "/api/plugins/memory/data/search?q=%20%20",
+        "/api/plugins/memory/data/search?q=coffee",
+    ] {
+        let response = call_as(fixture.state.clone(), Some("alice"), "GET", uri, None).await;
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let found = body(response).await;
+        assert!(
+            found["results"].as_array().unwrap().is_empty(),
+            "{uri}: {found}"
+        );
+    }
+
+    // A guest cannot use the panel search at all.
+    let guest = repo::find_or_create_user(&fixture.db, "guest-search", "guest-search")
+        .await
+        .unwrap();
+    repo::set_user_role(&fixture.db, guest.id, "guest")
+        .await
+        .unwrap();
+    let response = call_as(
+        fixture.state.clone(),
+        Some("guest-search"),
+        "GET",
+        "/api/plugins/memory/data/search?q=Alice",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
 #[sqlx::test(migrations = false)]
@@ -4196,6 +4831,54 @@ async fn mcp_oauth_resumes_the_call_after_the_person_signs_in(pool: sqlx::PgPool
 // ------------------------------------------------------------ artifacts
 
 #[sqlx::test(migrations = false)]
+async fn artifact_archives_from_the_sidebar_and_restores(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("artifact").await;
+
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/plugins/artifact/data/artifacts",
+        Some(json!({ "title": "Archive me" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body(response).await;
+    assert_eq!(created["archived"], false);
+    let item_id = created["itemId"].as_str().unwrap().to_owned();
+
+    let archived = call(
+        fixture.state.clone(),
+        "PATCH",
+        &format!("/api/panel/items/{item_id}"),
+        Some(json!({ "archived": true })),
+    )
+    .await;
+    assert_eq!(archived.status(), StatusCode::OK);
+    assert_eq!(body(archived).await["archived"], true);
+
+    let listed = call(
+        fixture.state.clone(),
+        "GET",
+        "/api/plugins/artifact/data/artifacts",
+        None,
+    )
+    .await;
+    let list = body(listed).await;
+    assert_eq!(list["artifacts"][0]["archived"], true, "{list}");
+
+    let restored = call(
+        fixture.state.clone(),
+        "PATCH",
+        &format!("/api/panel/items/{item_id}"),
+        Some(json!({ "archived": false })),
+    )
+    .await;
+    assert_eq!(restored.status(), StatusCode::OK);
+    assert_eq!(body(restored).await["archived"], false);
+}
+
+#[sqlx::test(migrations = false)]
 async fn artifact_history_snapshots_changes_and_restores(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     fixture.enable("artifact").await;
@@ -4851,6 +5534,277 @@ async fn skills_reach_pi_as_skill_md_and_drop_no_skills(pool: sqlx::PgPool) {
     assert!(!args.contains("--no-skills"), "{args}");
     let agent_dir = fixture.chat_dir(chat.id).join("agent");
     assert!(agent_dir.join("skills/local-skill/SKILL.md").exists());
+}
+
+#[sqlx::test(migrations = false)]
+async fn skills_history_records_changes_and_restores_versions(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("skills").await;
+    let alice = user_with_role(&fixture, "alice", "user").await;
+    let bob = user_with_role(&fixture, "bob", "user").await;
+    user_with_role(&fixture, "carol", "user").await;
+    let team = repo::create_group(&fixture.db, "Team").await.unwrap();
+    repo::add_group_member(&fixture.db, team.id, alice)
+        .await
+        .unwrap();
+    repo::add_group_member(&fixture.db, team.id, bob)
+        .await
+        .unwrap();
+
+    let response = create_skill(
+        &fixture,
+        "alice",
+        "standup-format",
+        "Use when I ask for a daily standup summary.",
+        "List yesterday, today and blockers.",
+        json!({"type": "user"}),
+    )
+    .await;
+    let status = response.status();
+    let skill = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{skill}");
+    let skill_id = skill["id"].as_str().unwrap().to_owned();
+
+    let history = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "GET",
+        &format!("/api/plugins/skills/data/skills/{skill_id}/history"),
+        None,
+    )
+    .await;
+    assert_eq!(history.status(), StatusCode::OK);
+    let history = body(history).await;
+    assert_eq!(history["canEdit"], true);
+    let versions = history["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 1, "{history}");
+    assert_eq!(versions[0]["version"], 1);
+    assert_eq!(versions[0]["kind"], "create");
+    assert_eq!(versions[0]["name"], "standup-format");
+    assert_eq!(versions[0]["text"], "List yesterday, today and blockers.");
+    assert_eq!(versions[0]["current"], true);
+    assert_eq!(versions[0]["author"], "alice");
+    let first_id = versions[0]["id"].as_str().unwrap().to_owned();
+
+    // Saving an edit adds a version; switching off and on does too.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "PUT",
+        &format!("/api/plugins/skills/data/skills/{skill_id}"),
+        Some(json!({
+            "name": "standup-format",
+            "trigger": "Use when I ask for a daily standup summary.",
+            "text": "List yesterday, today, blockers and risks.",
+            "access": {"type": "user"},
+        })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    for (enabled, kind) in [(false, "disable"), (true, "enable")] {
+        let response = call_as(
+            fixture.state.clone(),
+            Some("alice"),
+            "POST",
+            &format!("/api/plugins/skills/data/skills/{skill_id}/toggle"),
+            Some(json!({"enabled": enabled})),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{}",
+            body(response).await
+        );
+        let history = call_as(
+            fixture.state.clone(),
+            Some("alice"),
+            "GET",
+            &format!("/api/plugins/skills/data/skills/{skill_id}/history"),
+            None,
+        )
+        .await;
+        let history = body(history).await;
+        assert_eq!(history["versions"][0]["kind"], kind, "{history}");
+        assert_eq!(history["versions"][0]["enabled"], enabled, "{history}");
+    }
+    let history = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "GET",
+        &format!("/api/plugins/skills/data/skills/{skill_id}/history"),
+        None,
+    )
+    .await;
+    let history = body(history).await;
+    let versions = history["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 4, "{history}");
+    assert_eq!(versions[0]["version"], 4);
+    assert_eq!(versions[0]["current"], true);
+
+    // Restoring the first version brings back its text and records the restore as a new version.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        &format!("/api/plugins/skills/data/skills/{skill_id}/history/restore"),
+        Some(json!({"versionId": first_id})),
+    )
+    .await;
+    let status = response.status();
+    let restored = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(restored["text"], "List yesterday, today and blockers.");
+    let history = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "GET",
+        &format!("/api/plugins/skills/data/skills/{skill_id}/history"),
+        None,
+    )
+    .await;
+    let history = body(history).await;
+    let versions = history["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 5, "{history}");
+    assert_eq!(versions[0]["version"], 5);
+    assert_eq!(versions[0]["kind"], "restore");
+    assert_eq!(versions[0]["text"], "List yesterday, today and blockers.");
+
+    // Outsiders cannot see a personal skill's history.
+    let hidden = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "GET",
+        &format!("/api/plugins/skills/data/skills/{skill_id}/history"),
+        None,
+    )
+    .await;
+    assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+
+    // A group member sees and restores a shared skill; an outsider sees neither.
+    let response = create_skill(
+        &fixture,
+        "alice",
+        "team-notes",
+        "Use for weekly team notes.",
+        "Version one.",
+        json!({"type": "group", "id": team.id}),
+    )
+    .await;
+    let team_skill = body(response).await;
+    let team_id = team_skill["id"].as_str().unwrap().to_owned();
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "PUT",
+        &format!("/api/plugins/skills/data/skills/{team_id}"),
+        Some(json!({
+            "name": "team-notes",
+            "trigger": "Use for weekly team notes.",
+            "text": "Version two.",
+            "access": {"type": "group", "id": team.id},
+        })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let history = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "GET",
+        &format!("/api/plugins/skills/data/skills/{team_id}/history"),
+        None,
+    )
+    .await;
+    assert_eq!(history.status(), StatusCode::OK);
+    let history = body(history).await;
+    assert_eq!(history["canEdit"], true);
+    let first_id = history["versions"][1]["id"].as_str().unwrap().to_owned();
+    let hidden = call_as(
+        fixture.state.clone(),
+        Some("carol"),
+        "GET",
+        &format!("/api/plugins/skills/data/skills/{team_id}/history"),
+        None,
+    )
+    .await;
+    assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "POST",
+        &format!("/api/plugins/skills/data/skills/{team_id}/history/restore"),
+        Some(json!({"versionId": first_id})),
+    )
+    .await;
+    let status = response.status();
+    let restored = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(restored["text"], "Version one.");
+
+    // A shared global skill is readable history for everyone, but only an admin may restore it.
+    let response = create_skill(
+        &fixture,
+        "local",
+        "global-style",
+        "Always apply.",
+        "Be concise.",
+        json!({"type": "system"}),
+    )
+    .await;
+    let status = response.status();
+    let global = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{global}");
+    let global_id = global["id"].as_str().unwrap().to_owned();
+    let response = call_as(
+        fixture.state.clone(),
+        Some("local"),
+        "PUT",
+        &format!("/api/plugins/skills/data/skills/{global_id}"),
+        Some(json!({
+            "name": "global-style",
+            "trigger": "Always apply.",
+            "text": "Be short.",
+            "access": {"type": "system"},
+        })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let history = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "GET",
+        &format!("/api/plugins/skills/data/skills/{global_id}/history"),
+        None,
+    )
+    .await;
+    assert_eq!(history.status(), StatusCode::OK);
+    let history = body(history).await;
+    assert_eq!(history["canEdit"], false);
+    let first_id = history["versions"][1]["id"].as_str().unwrap().to_owned();
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "POST",
+        &format!("/api/plugins/skills/data/skills/{global_id}/history/restore"),
+        Some(json!({"versionId": first_id})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
 #[sqlx::test(migrations = false)]

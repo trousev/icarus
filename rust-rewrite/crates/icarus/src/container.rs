@@ -104,6 +104,13 @@ impl ContainerSpec {
     }
 }
 
+/// One container as Docker reports it, without environment or mounts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerInfo {
+    pub name: String,
+    pub running: bool,
+}
+
 /// What starts the container. Production is Docker, tests are a fake without Docker.
 #[async_trait]
 pub trait ContainerRuntime: Send + Sync {
@@ -113,8 +120,13 @@ pub trait ContainerRuntime: Send + Sync {
     async fn remove(&self, name: &str) -> anyhow::Result<()>;
     /// Whether a container with this name is running.
     async fn running(&self, name: &str) -> anyhow::Result<bool>;
+    /// List every container whose name starts with the prefix.
+    async fn list(&self, prefix: &str) -> anyhow::Result<Vec<ContainerInfo>>;
     /// Remove every container with the name prefix (cleanup of a crashed run; the caller sets the scope).
-    async fn remove_orphans(&self, prefix: &str) -> anyhow::Result<()>;
+    /// Returns how many containers were removed.
+    async fn remove_orphans(&self, prefix: &str) -> anyhow::Result<usize>;
+    /// Fail when the daemon is unavailable or the image is not present.
+    async fn image(&self, image: &str) -> anyhow::Result<()>;
 }
 
 /// Production: `docker` from PATH, one container per conversation.
@@ -161,7 +173,39 @@ impl ContainerRuntime for DockerRuntime {
         Ok(!output.stdout.is_empty())
     }
 
-    async fn remove_orphans(&self, prefix: &str) -> anyhow::Result<()> {
+    async fn list(&self, prefix: &str) -> anyhow::Result<Vec<ContainerInfo>> {
+        let filter = format!("name={prefix}");
+        let output = docker(&[
+            "ps",
+            "-a",
+            "--filter",
+            &filter,
+            "--format",
+            "{{.Names}} {{.State}}",
+        ])
+        .await?;
+        if !output.status.success() {
+            bail!(
+                "docker ps: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let (name, state) = line.trim().split_once(' ')?;
+                if !name.starts_with(prefix) {
+                    return None;
+                }
+                Some(ContainerInfo {
+                    name: name.to_owned(),
+                    running: state == "running",
+                })
+            })
+            .collect())
+    }
+
+    async fn remove_orphans(&self, prefix: &str) -> anyhow::Result<usize> {
         let filter = format!("name={prefix}");
         let output = docker(&["ps", "-aq", "--filter", &filter]).await?;
         if !output.status.success() {
@@ -177,7 +221,7 @@ impl ContainerRuntime for DockerRuntime {
             .map(str::to_owned)
             .collect();
         if names.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let mut command = Command::new("docker");
         command.args(["rm", "-f"]).args(&names);
@@ -189,7 +233,11 @@ impl ContainerRuntime for DockerRuntime {
             );
         }
         tracing::info!(count = names.len(), "removed orphaned pi containers");
-        Ok(())
+        Ok(names.len())
+    }
+
+    async fn image(&self, image: &str) -> anyhow::Result<()> {
+        self.check_image(image).await
     }
 }
 

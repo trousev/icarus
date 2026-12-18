@@ -176,6 +176,15 @@ async fn chats_have_owners_editors_viewers_and_general_access(pool: sqlx::PgPool
     )
     .await;
     assert_eq!(rename.status(), StatusCode::FORBIDDEN);
+    let archive = call(
+        state.clone(),
+        "PATCH",
+        &format!("/api/panel/items/{id}"),
+        Some("bob"),
+        Some(json!({ "archived": true })),
+    )
+    .await;
+    assert_eq!(archive.status(), StatusCode::FORBIDDEN);
 
     // An editor writes, including a message and a title change.
     assert_eq!(
@@ -194,6 +203,15 @@ async fn chats_have_owners_editors_viewers_and_general_access(pool: sqlx::PgPool
     .await;
     assert_eq!(rename.status(), StatusCode::OK);
     assert_eq!(body(rename).await["title"], "Edited title");
+    let archive = call(
+        state.clone(),
+        "PATCH",
+        &format!("/api/panel/items/{id}"),
+        Some("bob"),
+        Some(json!({ "archived": true })),
+    )
+    .await;
+    assert_eq!(archive.status(), StatusCode::FORBIDDEN);
     let send = call(
         state.clone(),
         "POST",

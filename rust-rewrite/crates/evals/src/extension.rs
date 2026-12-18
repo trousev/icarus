@@ -31,8 +31,11 @@ const pi = {
     tools.set(tool.name, tool);
   },
   on() {},
+  getAllTools() { return [...tools.values()].map((tool) => ({ name: tool.name })); },
+  getActiveTools() { return [...tools.keys()]; },
+  setActiveTools() {},
 };
-register(pi);
+await register(pi);
 const mode = process.env.EVAL_MODE;
 if (mode === 'list') {
   const list = [...tools.values()].map((tool) => ({
@@ -44,7 +47,14 @@ if (mode === 'list') {
 } else if (mode === 'call') {
   const tool = tools.get(process.env.EVAL_TOOL);
   if (!tool) throw new Error(`the extension ${extension} has no tool ${process.env.EVAL_TOOL}`);
-  const result = (await tool.execute('eval-call', JSON.parse(process.env.EVAL_ARGS || '{}'))) ?? {};
+  const modelRef = process.env.EVAL_MODEL || '';
+  const slash = modelRef.indexOf('/');
+  const ctx = {
+    cwd: process.env.EVAL_CWD || process.cwd(),
+    model: slash > 0 ? { provider: modelRef.slice(0, slash), id: modelRef.slice(slash + 1) } : undefined,
+  };
+  const signal = new AbortController().signal;
+  const result = (await tool.execute('eval-call', JSON.parse(process.env.EVAL_ARGS || '{}'), signal, undefined, ctx)) ?? {};
   process.stdout.write(JSON.stringify(result));
 } else {
   throw new Error(`unknown EVAL_MODE ${mode}`);
@@ -144,7 +154,7 @@ impl ExtensionRunner {
             command.env("EVAL_ARGS", args.to_string());
         }
 
-        let output = tokio::time::timeout(Duration::from_secs(60), command.output())
+        let output = tokio::time::timeout(Duration::from_secs(300), command.output())
             .await
             .with_context(|| format!("running node for the extension `{file}`"))??;
         if !output.status.success() {
