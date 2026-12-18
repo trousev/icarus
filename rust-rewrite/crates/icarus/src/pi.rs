@@ -17,7 +17,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex as StdMutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout},
-    sync::{Mutex, OwnedMutexGuard, broadcast, oneshot},
+    sync::{Mutex, broadcast, oneshot},
 };
 use uuid::Uuid;
 
@@ -71,8 +71,8 @@ pub struct Pi {
     default_timezone: Option<String>,
     /// Provider keys: a container gets one at start, sealed until that moment.
     keys: Arc<Vault>,
-    /// Per-conversation lock: while a turn runs, a second request does not start pi.
-    turns: Mutex<HashMap<Uuid, Arc<Mutex<()>>>>,
+    /// Chats with a turn running: a second request does not start pi.
+    turns: Arc<StdMutex<HashSet<Uuid>>>,
     /// The event log of the turn in each conversation, for a panel that reloaded mid-answer.
     live: Mutex<HashMap<Uuid, Arc<LiveTurn>>>,
     sessions: Mutex<HashMap<Uuid, Arc<PiSession>>>,
@@ -193,6 +193,37 @@ pub struct PiSession {
     _child: Child,
 }
 
+/// Removes the chat from the running set when the turn ends.
+pub struct TurnGuard {
+    chat_id: Uuid,
+    turns: Arc<StdMutex<HashSet<Uuid>>>,
+}
+
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        turns.remove(&self.chat_id);
+    }
+}
+
+fn try_turn_lock(turns: &Arc<StdMutex<HashSet<Uuid>>>, chat_id: Uuid) -> Option<TurnGuard> {
+    let mut running = turns.lock().unwrap_or_else(|e| e.into_inner());
+    if !running.insert(chat_id) {
+        return None;
+    }
+    Some(TurnGuard {
+        chat_id,
+        turns: turns.clone(),
+    })
+}
+
+fn turn_busy(turns: &StdMutex<HashSet<Uuid>>, chat_id: Uuid) -> bool {
+    turns
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&chat_id)
+}
+
 impl Pi {
     /// Resolves the host path behind `ICARUS_DATA_VOLUME`, if any: pi is started on the host
     /// docker, and a named volume is not a directory this process can point `docker run` at.
@@ -228,7 +259,7 @@ impl Pi {
             bridge_socket: config.bridge_socket.clone(),
             default_timezone: config.default_timezone.clone(),
             keys,
-            turns: Mutex::new(HashMap::new()),
+            turns: Arc::new(StdMutex::new(HashSet::new())),
             live: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             lifecycle: Mutex::new(()),
@@ -241,18 +272,13 @@ impl Pi {
     }
 
     /// Take the conversation for a turn. `None` means a turn is already running and the caller answers 409.
-    pub async fn try_turn(&self, chat_id: Uuid) -> Option<OwnedMutexGuard<()>> {
-        let lock = self.turns.lock().await.entry(chat_id).or_default().clone();
-        lock.try_lock_owned().ok()
+    pub async fn try_turn(&self, chat_id: Uuid) -> Option<TurnGuard> {
+        try_turn_lock(&self.turns, chat_id)
     }
 
     /// Whether a turn is running in this chat. The panel needs it for the blinking dot.
     pub async fn is_busy(&self, chat_id: Uuid) -> bool {
-        let lock = self.turns.lock().await.get(&chat_id).cloned();
-        match lock {
-            Some(lock) => lock.try_lock().is_err(),
-            None => false,
-        }
+        turn_busy(&self.turns, chat_id)
     }
 
     /// Start the event log of a turn before it publishes anything.
@@ -1185,5 +1211,26 @@ mod tests {
         assert_eq!(entry["input"], json!(["text"]));
         assert!(entry.get("thinkingLevelMap").is_none());
         assert!(entry.get("cost").is_none());
+    }
+
+    #[test]
+    fn turn_lock_marks_busy_and_cleans_up_on_drop() {
+        let turns = Arc::new(StdMutex::new(HashSet::new()));
+        let chat_id = Uuid::new_v4();
+
+        assert!(!turn_busy(&turns, chat_id));
+        let guard = try_turn_lock(&turns, chat_id).expect("first turn starts");
+        assert!(turn_busy(&turns, chat_id));
+        assert!(try_turn_lock(&turns, chat_id).is_none());
+        assert_eq!(turns.lock().unwrap().len(), 1);
+
+        drop(guard);
+        assert!(!turn_busy(&turns, chat_id));
+        assert!(turns.lock().unwrap().is_empty());
+
+        let next = try_turn_lock(&turns, chat_id).expect("turn starts after cleanup");
+        assert!(turn_busy(&turns, chat_id));
+        drop(next);
+        assert!(turns.lock().unwrap().is_empty());
     }
 }
