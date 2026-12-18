@@ -1,5 +1,6 @@
 //! Artifacts: the page that lists them and the screen that renders one with its chat.
 
+mod schedule;
 mod share;
 
 use gloo_timers::future::TimeoutFuture;
@@ -26,6 +27,7 @@ struct ArtifactView {
     chat_id: String,
     title: String,
     role: ObjectRole,
+    scheduled: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -179,6 +181,30 @@ fn HistoryTabIcon() -> impl IntoView {
 }
 
 #[component]
+fn ScheduleTabIcon() -> impl IntoView {
+    view! {
+        <svg class="od-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="9"></circle>
+            <path d="M12 7v5l3 2"></path>
+        </svg>
+    }
+}
+
+#[component]
+fn RunsTabIcon() -> impl IntoView {
+    view! {
+        <svg class="od-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M8 6h13"></path>
+            <path d="M8 12h13"></path>
+            <path d="M8 18h13"></path>
+            <path d="M3 6h.01"></path>
+            <path d="M3 12h.01"></path>
+            <path d="M3 18h.01"></path>
+        </svg>
+    }
+}
+
+#[component]
 fn RestoreIcon() -> impl IntoView {
     view! {
         <svg class="od-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -288,6 +314,7 @@ fn history_entry(
 /// sidebar because the artifact plugin created it that way.
 pub fn object(item: PanelItem) -> AnyView {
     let id = item.id.clone();
+    let panel_item_id = StoredValue::new(item.id.clone());
     let save_id = item.id.clone();
     let share_id = item.id.clone();
     let history_id = item.id.clone();
@@ -297,7 +324,7 @@ pub fn object(item: PanelItem) -> AnyView {
     let data = RwSignal::new(None::<ArtifactView>);
     let error = RwSignal::new(None::<String>);
     let version = RwSignal::new(0u32);
-    let discuss = RwSignal::new(true);
+    let discuss = RwSignal::new(false);
     let tab = RwSignal::new("chat");
     let share_open = RwSignal::new(false);
     let can_write =
@@ -318,6 +345,9 @@ pub fn object(item: PanelItem) -> AnyView {
     let history_ref = NodeRef::<leptos::html::Div>::new();
     let chat_tab_ref = NodeRef::<leptos::html::Button>::new();
     let history_tab_ref = NodeRef::<leptos::html::Button>::new();
+    let schedule_tab_ref = NodeRef::<leptos::html::Button>::new();
+    let runs_tab_ref = NodeRef::<leptos::html::Button>::new();
+    let scheduled = Signal::derive(move || data.get().is_some_and(|artifact| artifact.scheduled));
     let alive = Alive::new();
     {
         let alive = alive.clone();
@@ -450,12 +480,20 @@ pub fn object(item: PanelItem) -> AnyView {
     });
 
     let on_tab_key = Callback::new(move |event: web_sys::KeyboardEvent| {
-        let current = tab.get_untracked();
-        let next = match event.key().as_str() {
-            "ArrowLeft" if current == "history" => Some("chat"),
-            "ArrowRight" if current == "chat" => Some("history"),
-            "Home" => Some("chat"),
-            "End" => Some("history"),
+        let mut order = vec!["chat", "history", "schedule"];
+        if scheduled.get_untracked() {
+            order.push("runs");
+        }
+        let current = order
+            .iter()
+            .position(|value| *value == tab.get_untracked())
+            .unwrap_or(0);
+        let key = event.key();
+        let next = match key.as_str() {
+            "ArrowLeft" => Some(order[(current + order.len() - 1) % order.len()]),
+            "ArrowRight" => Some(order[(current + 1) % order.len()]),
+            "Home" => Some(order[0]),
+            "End" => Some(order[order.len() - 1]),
             _ => None,
         };
         let Some(next) = next else {
@@ -463,10 +501,11 @@ pub fn object(item: PanelItem) -> AnyView {
         };
         event.prevent_default();
         set_tab.run(next);
-        let target = if next == "history" {
-            history_tab_ref.get()
-        } else {
-            chat_tab_ref.get()
+        let target = match next {
+            "history" => history_tab_ref.get(),
+            "schedule" => schedule_tab_ref.get(),
+            "runs" => runs_tab_ref.get(),
+            _ => chat_tab_ref.get(),
         };
         if let Some(button) = target {
             let _ = button.focus();
@@ -775,6 +814,74 @@ pub fn object(item: PanelItem) -> AnyView {
                                             >
                                                 <HistoryTabIcon />
                                             </button>
+                                            <button
+                                                node_ref=schedule_tab_ref
+                                                class=move || {
+                                                    if tab.get() == "schedule" {
+                                                        "discuss-tab is-active"
+                                                    } else {
+                                                        "discuss-tab"
+                                                    }
+                                                }
+                                                type="button"
+                                                id="discussTabSchedule"
+                                                role="tab"
+                                                aria-selected=move || {
+                                                    (tab.get() == "schedule").to_string()
+                                                }
+                                                aria-controls="discussSchedule"
+                                                aria-label=move || tr("Schedule")
+                                                title=move || tr("Schedule")
+                                                tabindex=move || {
+                                                    if tab.get() == "schedule" {
+                                                        "0"
+                                                    } else {
+                                                        "-1"
+                                                    }
+                                                }
+                                                on:click=move |_| set_tab.run("schedule")
+                                                on:keydown=move |event| on_tab_key.run(event)
+                                            >
+                                                <ScheduleTabIcon />
+                                            </button>
+                                            {move || {
+                                                scheduled
+                                                    .get()
+                                                    .then(|| {
+                                                        view! {
+                                                            <button
+                                                                node_ref=runs_tab_ref
+                                                                class=move || {
+                                                                    if tab.get() == "runs" {
+                                                                        "discuss-tab is-active"
+                                                                    } else {
+                                                                        "discuss-tab"
+                                                                    }
+                                                                }
+                                                                type="button"
+                                                                id="discussTabRuns"
+                                                                role="tab"
+                                                                aria-selected=move || {
+                                                                    (tab.get() == "runs").to_string()
+                                                                }
+                                                                aria-controls="discussRuns"
+                                                                aria-label=move || tr("Runs")
+                                                                title=move || tr("Runs")
+                                                                tabindex=move || {
+                                                                    if tab.get() == "runs" {
+                                                                        "0"
+                                                                    } else {
+                                                                        "-1"
+                                                                    }
+                                                                }
+                                                                on:click=move |_| set_tab.run("runs")
+                                                                on:keydown=move |event| on_tab_key.run(event)
+                                                            >
+                                                                <RunsTabIcon />
+                                                            </button>
+                                                        }
+                                                    })
+                                            }}
                                         </div>
                                         {move || {
                                             can_share
@@ -898,6 +1005,42 @@ pub fn object(item: PanelItem) -> AnyView {
                                             </ol>
                                         }
                                             .into_any()
+                                    }}
+                                </div>
+                                <div
+                                    class="discuss-history schedule-pane"
+                                    id="discussSchedule"
+                                    role="tabpanel"
+                                    aria-labelledby="discussTabSchedule"
+                                    hidden=move || tab.get() != "schedule"
+                                >
+                                    <schedule::SchedulePanel
+                                        item_id=panel_item_id.get_value()
+                                        can_write=can_write
+                                        on_changed=refresh
+                                    />
+                                </div>
+                                <div
+                                    class="discuss-runs-pane"
+                                    id="discussRuns"
+                                    role="tabpanel"
+                                    aria-labelledby="discussTabRuns"
+                                    hidden=move || tab.get() != "runs"
+                                >
+                                    {move || {
+                                        scheduled
+                                            .get()
+                                            .then(move || {
+                                                let item_id = panel_item_id.get_value();
+                                                view! {
+                                                    <schedule::RunsPanel
+                                                        item_id=item_id
+                                                        visible=Signal::derive(move || tab.get() == "runs")
+                                                        reload=Signal::derive(move || version.get())
+                                                        on_changed=refresh
+                                                    />
+                                                }
+                                            })
                                     }}
                                 </div>
                             </aside>

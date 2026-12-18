@@ -206,8 +206,9 @@ impl Fixture {
         ));
         let mut plugins = icarus_pluginset::install();
         plugins.extend(extra);
-        let host = Host::new(db.clone(), engine, plugins).unwrap();
+        let host = Host::new(db.clone(), engine.clone(), plugins).unwrap();
         host.start().await.unwrap();
+        engine.attach_runtime(pi.clone(), Arc::downgrade(&host));
         pi.attach(host.clone()).await;
         // pi cannot start without a provider, so every test begins with one.
         if seed {

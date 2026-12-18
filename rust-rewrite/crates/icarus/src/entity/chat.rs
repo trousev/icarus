@@ -14,6 +14,8 @@ pub struct Model {
     pub unread: bool,
     /// The channel of the last turn (`web`, `telegram`, `api`).
     pub last_channel: String,
+    /// A scheduled-run chat is read-only: the panel and API may read it but not write.
+    pub read_only: bool,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
 }

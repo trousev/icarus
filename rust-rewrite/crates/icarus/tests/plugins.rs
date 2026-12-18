@@ -4433,6 +4433,525 @@ async fn artifact_tool_updates_are_authored_by_icarus(pool: sqlx::PgPool) {
     assert_eq!(versions[1]["mine"], true);
 }
 
+#[sqlx::test(migrations = false)]
+async fn artifact_schedule_crud_validates_and_computes_the_next_run(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("artifact").await;
+    let mock = mock_model(r#"{"title":"Initial","description":"Starts empty."}"#).await;
+    mock_provider(&fixture, &mock).await;
+
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/plugins/artifact/data/artifacts",
+        Some(json!({"title": "Parcels"})),
+    )
+    .await;
+    let status = response.status();
+    let created = body(response).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let item_id = created["itemId"].as_str().unwrap().to_owned();
+    assert_eq!(created["scheduled"], false);
+
+    // An ordinary artifact starts unconfigured; the default is a daily rule.
+    let initial = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/schedule"),
+        None,
+    )
+    .await;
+    assert_eq!(initial.status(), StatusCode::OK);
+    let initial = body(initial).await;
+    assert_eq!(initial["configured"], false);
+    assert_eq!(initial["schedule"]["kind"], "daily");
+
+    // Saving a prompt and a daily rule computes the next run in the task's time zone.
+    let response = call(
+        fixture.state.clone(),
+        "PATCH",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/schedule"),
+        Some(json!({
+            "prompt": "Check my parcels and update the list.",
+            "schedule": {"kind": "daily", "time": "09:00"},
+            "timezone": "Europe/Dublin",
+            "enabled": true,
+        })),
+    )
+    .await;
+    let status = response.status();
+    let saved = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["configured"], true);
+    assert_eq!(saved["prompt"], "Check my parcels and update the list.");
+    assert_eq!(saved["timezone"], "Europe/Dublin");
+    assert_eq!(saved["enabled"], true);
+    assert!(saved["nextRunAt"].as_i64().unwrap() > 0);
+    let detail = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(body(detail).await["scheduled"], true);
+
+    // Preview returns the same next run and refuses garbage with a human message.
+    let preview = call(
+        fixture.state.clone(),
+        "POST",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/schedule/preview"),
+        Some(json!({
+            "schedule": {"kind": "weekly", "time": "08:30", "weekdays": [1, 3]},
+            "timezone": "Europe/Dublin",
+            "enabled": true,
+        })),
+    )
+    .await;
+    assert_eq!(preview.status(), StatusCode::OK);
+    assert!(body(preview).await["nextRunAt"].as_i64().unwrap() > 0);
+
+    let bad_time = call(
+        fixture.state.clone(),
+        "POST",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/schedule/preview"),
+        Some(json!({
+            "schedule": {"kind": "daily", "time": "8:00"},
+            "timezone": "UTC",
+            "enabled": true,
+        })),
+    )
+    .await;
+    assert_eq!(bad_time.status(), StatusCode::BAD_REQUEST);
+
+    let bad_weekdays = call(
+        fixture.state.clone(),
+        "PATCH",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/schedule"),
+        Some(json!({
+            "prompt": "Check my parcels.",
+            "schedule": {"kind": "weekly", "time": "09:00", "weekdays": []},
+            "timezone": "UTC",
+            "enabled": true,
+        })),
+    )
+    .await;
+    assert_eq!(bad_weekdays.status(), StatusCode::BAD_REQUEST);
+
+    let empty_prompt = call(
+        fixture.state.clone(),
+        "PATCH",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/schedule"),
+        Some(json!({
+            "prompt": "   ",
+            "schedule": {"kind": "daily", "time": "09:00"},
+            "timezone": "UTC",
+            "enabled": true,
+        })),
+    )
+    .await;
+    assert_eq!(empty_prompt.status(), StatusCode::BAD_REQUEST);
+
+    let past_once = call(
+        fixture.state.clone(),
+        "PATCH",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/schedule"),
+        Some(json!({
+            "prompt": "Check my parcels.",
+            "schedule": {"kind": "once", "date": "2020-01-01", "time": "09:00"},
+            "timezone": "UTC",
+            "enabled": true,
+        })),
+    )
+    .await;
+    assert_eq!(past_once.status(), StatusCode::BAD_REQUEST);
+
+    let bad_zone = call(
+        fixture.state.clone(),
+        "PATCH",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/schedule"),
+        Some(json!({
+            "prompt": "Check my parcels.",
+            "schedule": {"kind": "daily", "time": "09:00"},
+            "timezone": "Mars/Olympus",
+            "enabled": true,
+        })),
+    )
+    .await;
+    assert_eq!(bad_zone.status(), StatusCode::BAD_REQUEST);
+
+    // Pausing clears the next run; the prompt and rule stay.
+    let paused = call(
+        fixture.state.clone(),
+        "PATCH",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/schedule"),
+        Some(json!({
+            "prompt": "Check my parcels and update the list.",
+            "schedule": {"kind": "daily", "time": "09:00"},
+            "timezone": "Europe/Dublin",
+            "enabled": false,
+        })),
+    )
+    .await;
+    let status = paused.status();
+    let paused = body(paused).await;
+    assert_eq!(status, StatusCode::OK, "{paused}");
+    assert_eq!(paused["enabled"], false);
+    assert_eq!(paused["nextRunAt"], Value::Null);
+    assert_eq!(paused["prompt"], "Check my parcels and update the list.");
+
+    let runs = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/runs"),
+        None,
+    )
+    .await;
+    assert_eq!(runs.status(), StatusCode::OK);
+    assert_eq!(body(runs).await["runs"].as_array().unwrap().len(), 0);
+}
+
+#[sqlx::test(migrations = false)]
+async fn scheduled_artifact_runs_in_a_read_only_chat_and_records_failures(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("artifact").await;
+    let mock = mock_model(r#"{"title":"Initial","description":"Starts empty."}"#).await;
+    mock_provider(&fixture, &mock).await;
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/plugins/artifact/data/artifacts",
+        Some(json!({"title": "Parcels"})),
+    )
+    .await;
+    let created = body(response).await;
+    let item_id = created["itemId"].as_str().unwrap().to_owned();
+    let artifact_id = created["artifactId"].as_str().unwrap().to_owned();
+    let edit_chat: Uuid = created["chatId"].as_str().unwrap().parse().unwrap();
+
+    let response = call(
+        fixture.state.clone(),
+        "PATCH",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/schedule"),
+        Some(json!({
+            "prompt": "Check my parcels and update the list.",
+            "schedule": {"kind": "daily", "time": "09:00"},
+            "timezone": "UTC",
+            "enabled": true,
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Pretend the schedule is due and run the plugin's job once.
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            "update plugin_artifact.artifact
+             set next_run_at = now() - interval '1 minute'
+             where id = '{artifact_id}'"
+        ))
+        .await
+        .unwrap();
+    fixture
+        .state
+        .plugins
+        .trigger_job("artifact", "scheduler")
+        .await
+        .unwrap();
+    // Poll the real runs endpoint until the job has written the finished run.
+    let mut runs = Vec::new();
+    for _ in 0..200 {
+        let response = call(
+            fixture.state.clone(),
+            "GET",
+            &format!("/api/plugins/artifact/data/artifacts/{item_id}/runs"),
+            None,
+        )
+        .await;
+        runs = body(response).await["runs"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if runs.first().and_then(|run| run["status"].as_str()) == Some("succeeded") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let run = &runs[0];
+    assert_eq!(run["status"], "succeeded", "{run}");
+    let chat_id = run["chatId"].as_str().unwrap().to_owned();
+    let run_chat: Uuid = chat_id.parse().unwrap();
+    assert_ne!(run_chat, edit_chat);
+
+    // The scheduled prompt reached pi and the existing working copy was materialized.
+    assert!(
+        fixture
+            .prompts()
+            .iter()
+            .any(|prompt| prompt == "Check my parcels and update the list."),
+        "{:?}",
+        fixture.prompts()
+    );
+
+    // The run chat is readable but the API refuses to write into it.
+    let detail = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/chats/{chat_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(detail.status(), StatusCode::OK);
+    let send = call(
+        fixture.state.clone(),
+        "POST",
+        &format!("/api/chats/{chat_id}/messages"),
+        Some(json!({"text": "hello"})),
+    )
+    .await;
+    assert_eq!(send.status(), StatusCode::FORBIDDEN);
+
+    // Sharing the artifact makes its runs readable too, still read-only.
+    let bob = user_with_role(&fixture, "bob", "user").await;
+    let granted = call(
+        fixture.state.clone(),
+        "POST",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/access/grants"),
+        Some(json!({
+            "subjectKind": "user",
+            "subjectId": bob.to_string(),
+            "role": "viewer",
+        })),
+    )
+    .await;
+    assert_eq!(granted.status(), StatusCode::OK);
+    let shared_read = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "GET",
+        &format!("/api/chats/{chat_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(shared_read.status(), StatusCode::OK);
+    let shared_send = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "POST",
+        &format!("/api/chats/{chat_id}/messages"),
+        Some(json!({"text": "hello"})),
+    )
+    .await;
+    assert_eq!(shared_send.status(), StatusCode::FORBIDDEN);
+
+    let schedule = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/schedule"),
+        None,
+    )
+    .await;
+    let schedule = body(schedule).await;
+    assert_eq!(schedule["lastRunStatus"], "succeeded");
+    assert!(schedule["lastRunAt"].as_i64().unwrap() > 0);
+    assert!(schedule["nextRunAt"].as_i64().unwrap() > schedule["lastRunAt"].as_i64().unwrap());
+
+    // A failing turn becomes an honest failed run without stopping future runs.
+    let response = call(
+        fixture.state.clone(),
+        "PATCH",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/schedule"),
+        Some(json!({
+            "prompt": "[[error]] check parcels",
+            "schedule": {"kind": "daily", "time": "09:00"},
+            "timezone": "UTC",
+            "enabled": true,
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            "update plugin_artifact.artifact
+             set next_run_at = now() - interval '1 minute'
+             where id = '{artifact_id}'"
+        ))
+        .await
+        .unwrap();
+    fixture
+        .state
+        .plugins
+        .trigger_job("artifact", "scheduler")
+        .await
+        .unwrap();
+    let mut failed = None;
+    for _ in 0..200 {
+        let response = call(
+            fixture.state.clone(),
+            "GET",
+            &format!("/api/plugins/artifact/data/artifacts/{item_id}/runs"),
+            None,
+        )
+        .await;
+        let runs = body(response).await["runs"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        failed = runs.into_iter().find(|run| run["status"] == "failed");
+        if failed.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let failed = failed.expect("a failed run");
+    assert!(
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("provider rejected the key"),
+        "{failed}"
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn scheduled_task_tools_create_only_after_explicit_confirmation(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("artifact").await;
+    let mock = mock_model(r#"{"title":"Initial","description":"Starts empty."}"#).await;
+    mock_provider(&fixture, &mock).await;
+
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/chats",
+        Some(json!({"title": "Ordinary chat"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body(response).await;
+    let chat_id: Uuid = created["id"].as_str().unwrap().parse().unwrap();
+    let owner = repo::find_or_create_user(&fixture.db, "local", "local")
+        .await
+        .unwrap()
+        .id;
+    let draft = fixture.user_workspace(owner).join("drafts").join("parcels");
+    std::fs::create_dir_all(&draft).unwrap();
+    std::fs::write(
+        draft.join("index.html"),
+        "<article><h1>Parcels</h1><p>No parcels yet.</p></article>",
+    )
+    .unwrap();
+    let token = fixture.state.plugins.issue_token(chat_id);
+    let (status, out) = internal(
+        fixture.state.clone(),
+        "/internal/tools/propose_scheduled_task",
+        json!({
+            "token": token,
+            "arguments": {
+                "title": "Parcel tracking",
+                "local_html": "drafts/parcels/index.html",
+                "prompt": "Check my parcels and update the statuses.",
+                "schedule": {"kind": "daily", "time": "09:00"},
+                "timezone": "UTC"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(out["isError"], false, "{out}");
+    let proposal_text = out["content"][0]["text"].as_str().unwrap();
+    assert!(
+        proposal_text.contains("created nothing yet"),
+        "{proposal_text}"
+    );
+
+    // Nothing was created in the panel yet.
+    let list = call(
+        fixture.state.clone(),
+        "GET",
+        "/api/plugins/artifact/data/artifacts",
+        None,
+    )
+    .await;
+    assert_eq!(body(list).await["artifacts"].as_array().unwrap().len(), 0);
+
+    let proposal_id: Uuid = fixture
+        .db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select id from plugin_artifact.artifact_schedule_proposal limit 1".to_owned(),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "id")
+        .unwrap();
+
+    // Confirming in the same turn is refused.
+    let (_, same_turn) = internal(
+        fixture.state.clone(),
+        "/internal/tools/confirm_scheduled_task",
+        json!({"token": token, "arguments": {"proposal_id": proposal_id.to_string()}}),
+    )
+    .await;
+    assert_eq!(same_turn["isError"], true, "{same_turn}");
+    let list = call(
+        fixture.state.clone(),
+        "GET",
+        "/api/plugins/artifact/data/artifacts",
+        None,
+    )
+    .await;
+    assert_eq!(body(list).await["artifacts"].as_array().unwrap().len(), 0);
+
+    // A new explicit user message confirms it and creates the scheduled artifact.
+    repo::append_user_message(&fixture.db, chat_id, "yes, create it")
+        .await
+        .unwrap();
+    let (_, confirmed) = internal(
+        fixture.state.clone(),
+        "/internal/tools/confirm_scheduled_task",
+        json!({"token": token, "arguments": {"proposal_id": proposal_id.to_string()}}),
+    )
+    .await;
+    assert_eq!(confirmed["isError"], false, "{confirmed}");
+    let confirmed_text = confirmed["content"][0]["text"].as_str().unwrap();
+    assert!(
+        confirmed_text.contains("Created scheduled artifact"),
+        "{confirmed_text}"
+    );
+
+    let list = call(
+        fixture.state.clone(),
+        "GET",
+        "/api/plugins/artifact/data/artifacts",
+        None,
+    )
+    .await;
+    let list = body(list).await;
+    let artifacts = list["artifacts"].as_array().unwrap();
+    assert_eq!(artifacts.len(), 1, "{list}");
+    assert_eq!(artifacts[0]["title"], "Parcel tracking");
+    assert_eq!(artifacts[0]["scheduled"], true);
+    let item_id = artifacts[0]["itemId"].as_str().unwrap();
+    let schedule = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/schedule"),
+        None,
+    )
+    .await;
+    let schedule = body(schedule).await;
+    assert_eq!(
+        schedule["prompt"],
+        "Check my parcels and update the statuses."
+    );
+    assert_eq!(schedule["configured"], true);
+}
+
 // ------------------------------------------------------------ Skills
 
 #[allow(clippy::too_many_arguments)]

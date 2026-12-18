@@ -545,6 +545,7 @@ impl Surface {
             } else {
                 None
             },
+            turns: None,
             read_only: false,
         }
     }

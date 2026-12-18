@@ -25,7 +25,7 @@ use icarus_core::Access;
 use icarus_plugin_api::{
     Call, Capability, ChatRef, Db, Event, Extension, Job, JobLog, JobSchedule, Manifest, Model,
     Prompt, PromptPart, PromptReport, Result, RouteError, RouteHost, Secrets, Section, SessionFile,
-    SettingDef, Settings, Tool, ToolInfo, ToolOut, UserRef,
+    SettingDef, Settings, Tool, ToolInfo, ToolOut, Turns, UserRef,
 };
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 use serde_json::{Value, json};
@@ -352,6 +352,11 @@ impl Host {
                 plugin: manifest.id,
             }) as Arc<dyn Model>
         });
+        let turns: Option<Arc<dyn Turns>> = manifest.has(Capability::Turns).then(|| {
+            Arc::new(crate::engine::TurnsDoor {
+                engine: self.engine.clone(),
+            }) as Arc<dyn Turns>
+        });
         // A chat's workspace belongs to its owner; a plugin page works in the caller's own.
         let workspace_owner = chat
             .as_ref()
@@ -376,6 +381,7 @@ impl Host {
             workspace,
             secrets,
             model,
+            turns,
             read_only,
         })
     }
@@ -1319,6 +1325,7 @@ fn capability_label(capability: Capability) -> String {
         other => match other {
             Capability::Schema => "schema",
             Capability::Objects => "objects",
+            Capability::Turns => "turns",
             Capability::Files => "files",
             Capability::Secrets => "secrets",
             Capability::Settings => "settings",

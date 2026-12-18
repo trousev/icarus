@@ -11,6 +11,8 @@ pub enum Capability {
     Schema,
     /// The engine API: chats, folders, people, groups.
     Objects,
+    /// Start a turn in a read-only chat owned by a named person: scheduled tasks.
+    Turns,
     /// `data_dir/plugins/<id>` and nothing else.
     Files,
     /// Named doors in the vault, audited like every other key read.

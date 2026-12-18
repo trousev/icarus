@@ -7,9 +7,13 @@
 //! `fetch_artifact` move documents between the workspace and the table.
 
 pub mod entity;
+mod schedule;
 mod summary;
 
-use std::path::{Component, Path, PathBuf};
+use std::{
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::Context;
 use axum::{
@@ -19,19 +23,25 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use chrono::Utc;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono_tz::Tz;
+use icarus_core::TaskSchedule;
 use icarus_plugin_api::{
-    ABI, Access, AccessGrantInput, Call, Capability, GeneralAccessInput, JsonSchema, Manifest,
-    Migration, ObjectAccess, ObjectRole, PageDef, Plugin, PromptPart, Result, RouteError,
-    RouteHost, Section, SubjectKind, Tool, ToolOut, schema_of,
+    ABI, Access, AccessGrantInput, Call, Capability, GeneralAccessInput, HostApi, Job, JobLog,
+    JsonSchema, Manifest, Migration, ObjectAccess, ObjectRole, PageDef, Plugin, PromptPart, Result,
+    RouteError, RouteHost, Section, SubjectKind, Tool, ToolOut, schema_of,
 };
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, Statement,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::{
-    entity::{artifact, artifact_version},
+    entity::{artifact, artifact_proposal, artifact_run, artifact_version},
+    schedule::{ScheduleSpec, first_run, next_run_after, normalize_schedule, timezone},
     summary::{Snapshot, summarize_change},
 };
 
@@ -51,6 +61,8 @@ static MANIFEST: Manifest = Manifest {
         Capability::Prompt(PromptPart::Context),
         Capability::Prompt(PromptPart::Rules),
         Capability::Model,
+        Capability::Jobs,
+        Capability::Turns,
         Capability::Ui,
     ],
 };
@@ -100,6 +112,42 @@ const ARTIFACT_HISTORY: &str = "create table artifact_version (
 );
 create index artifact_version_artifact on artifact_version (artifact_id, version desc)";
 
+/// Scheduled tasks are artifacts with a saved prompt, a repeat rule and runs.
+const ARTIFACT_SCHEDULE: &str = "alter table artifact add column schedule_prompt text;
+alter table artifact add column schedule jsonb;
+alter table artifact add column schedule_timezone text not null default 'UTC';
+alter table artifact add column schedule_enabled boolean not null default true;
+alter table artifact add column next_run_at timestamptz;
+alter table artifact add column last_run_at timestamptz;
+alter table artifact add column last_run_status text;
+alter table artifact add column last_run_error text;
+create table artifact_run (
+    id uuid primary key,
+    artifact_id uuid not null references artifact(id) on delete cascade,
+    chat_id uuid not null unique references public.chat(id) on delete cascade,
+    scheduled_for timestamptz not null,
+    started_at timestamptz not null default now(),
+    finished_at timestamptz,
+    status text not null check (status in ('running', 'succeeded', 'failed')),
+    error text
+);
+create index artifact_run_artifact on artifact_run (artifact_id, started_at desc);
+create unique index artifact_run_running on artifact_run (artifact_id) where status = 'running';
+create table artifact_schedule_proposal (
+    id uuid primary key,
+    owner_id uuid not null references public.app_user(id) on delete cascade,
+    chat_id uuid not null references public.chat(id) on delete cascade,
+    title text not null,
+    html text not null,
+    files jsonb not null default '{}'::jsonb,
+    prompt text not null,
+    schedule jsonb not null,
+    timezone text not null,
+    history_len integer not null,
+    last_user_text text,
+    created_at timestamptz not null default now()
+);";
+
 const ARTIFACT_ICON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2.5H7a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7.5z"></path><path d="M14 2.5v5h5"></path><path d="M8.5 13h7"></path><path d="M8.5 17h5"></path></svg>"#;
 
 const DIRECTORY: &str = "artifacts";
@@ -147,7 +195,8 @@ const RULES: &str = "An artifact is an HTML document in the left panel, not a ch
 To create an artifact: build the document under `/workspace/drafts/` — not under `/workspace/artifacts/`, which holds fetched working copies — (a small skeleton with `write`, then sections with `edit`), then call `publish_artifact` with `title`, `local_html` (its workspace path) and `additional_files` (the other files, under the same directory). This creates the artifact and its own hidden chat; the current chat does not change.
 To change an existing artifact from another chat: call `fetch_artifact(artifact_id)` first. It replaces `/workspace/artifacts/<id>/` with the published copy; edit `index.html`, then call `update_artifact` with the same `artifact_id`, `local_html` and `additional_files`.
 In the artifact's own chat the working copy is already fetched: edit it and call `update_artifact`, never `publish_artifact`.
-Relative links in the document resolve against the artifact's published files, so `style.css` next to `index.html` keeps working. Earlier turns may say that artifacts are unavailable or that HTML has to be copied into the Artifacts page; those statements are outdated.";
+Relative links in the document resolve against the artifact's published files, so `style.css` next to `index.html` keeps working. Earlier turns may say that artifacts are unavailable or that HTML has to be copied into the Artifacts page; those statements are outdated.
+A scheduled task is a new artifact created only after the person confirms. When the person asks for a scheduled or recurring task, do not call `publish_artifact` or `update_artifact` for it: build the draft under `/workspace/drafts/` and call `propose_scheduled_task` instead. It creates nothing yet. Show the person the title, prompt and schedule, wait for their explicit confirmation in a new message, and only then call `confirm_scheduled_task`.";
 
 const PAGE_STYLE: &str = r#":root {
   --surface: #fbf8f3;
@@ -380,6 +429,32 @@ async fn by_item(call: &Call, item: Uuid) -> Result<Option<artifact::Model>> {
 
 async fn by_id(call: &Call, id: Uuid) -> Result<Option<artifact::Model>> {
     Ok(artifact::Entity::find_by_id(id).one(call.db.conn()).await?)
+}
+
+async fn by_run_chat(call: &Call, chat: Uuid) -> Result<Option<artifact_run::Model>> {
+    Ok(artifact_run::Entity::find()
+        .filter(artifact_run::Column::ChatId.eq(chat))
+        .one(call.db.conn())
+        .await?)
+}
+
+async fn has_running_run(call: &Call, artifact_id: Uuid) -> Result<bool> {
+    let count = artifact_run::Entity::find()
+        .filter(artifact_run::Column::ArtifactId.eq(artifact_id))
+        .filter(artifact_run::Column::Status.eq("running"))
+        .count(call.db.conn())
+        .await?;
+    Ok(count > 0)
+}
+
+async fn run_chat_ids(call: &Call, artifact_id: Uuid) -> Result<Vec<Uuid>> {
+    Ok(artifact_run::Entity::find()
+        .filter(artifact_run::Column::ArtifactId.eq(artifact_id))
+        .all(call.db.conn())
+        .await?
+        .into_iter()
+        .map(|run| run.chat_id)
+        .collect())
 }
 
 async fn role_of(call: &Call, row: &artifact::Model) -> Result<Option<ObjectRole>> {
@@ -725,10 +800,468 @@ async fn fetch(call: &Call, args: FetchArgs) -> Result<ToolOut> {
     )))
 }
 
+// ---------------------------------------------------------------- scheduled tasks
+
+fn schedule_from_row(row: &artifact::Model) -> Result<TaskSchedule, String> {
+    let value = row
+        .schedule
+        .clone()
+        .ok_or_else(|| "the artifact has no schedule".to_owned())?;
+    serde_json::from_value(value).map_err(|_| "the artifact schedule is invalid".to_owned())
+}
+
+async fn set_artifact_failure(call: &Call, id: Uuid, error: &str) -> Result<()> {
+    artifact::Entity::update_many()
+        .set(artifact::ActiveModel {
+            last_run_status: Set(Some("failed".to_owned())),
+            last_run_error: Set(Some(error.to_owned())),
+            ..Default::default()
+        })
+        .filter(artifact::Column::Id.eq(id))
+        .exec(call.db.conn())
+        .await?;
+    Ok(())
+}
+
+async fn disable_broken_schedule(call: &Call, id: Uuid, error: &str) -> Result<()> {
+    artifact::Entity::update_many()
+        .set(artifact::ActiveModel {
+            last_run_status: Set(Some("failed".to_owned())),
+            last_run_error: Set(Some(error.to_owned())),
+            schedule_enabled: Set(false),
+            next_run_at: Set(None),
+            ..Default::default()
+        })
+        .filter(artifact::Column::Id.eq(id))
+        .exec(call.db.conn())
+        .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create_scheduled_artifact(
+    call: &Call,
+    title: String,
+    html: String,
+    files: Value,
+    prompt: String,
+    schedule: TaskSchedule,
+    tz: Tz,
+    next_run: DateTime<Utc>,
+) -> Result<artifact::Model> {
+    let owner = call.user_id()?;
+    let title = title_or(&title);
+    let chat = call
+        .objects
+        .create_chat(Some(&title), false)
+        .await
+        .context("creating the scheduled artifact's hidden chat")?;
+    let item = call
+        .objects
+        .create_item("artifact.html", &title, Some(ARTIFACT_ICON), Some(chat.id))
+        .await
+        .context("creating the scheduled artifact's panel item")?;
+    let row = artifact::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        owner_id: Set(owner),
+        item_id: Set(item.id),
+        chat_id: Set(chat.id),
+        title: Set(title.clone()),
+        html: Set(html),
+        files: Set(files),
+        schedule_prompt: Set(Some(prompt)),
+        schedule: Set(Some(json!(schedule))),
+        schedule_timezone: Set(tz.name().to_owned()),
+        schedule_enabled: Set(true),
+        next_run_at: Set(Some(next_run)),
+        ..Default::default()
+    }
+    .insert(call.db.conn())
+    .await?;
+    call.objects.own(OBJECT_KIND, row.item_id).await?;
+    if call.workspace.is_some() {
+        materialize(call, &row).await?;
+    }
+    let snapshot = Snapshot::of(&row);
+    record_version(call, row.id, None, &snapshot, Some(owner)).await?;
+    Ok(row)
+}
+
+async fn perform_run(
+    call: &Call,
+    row: &artifact::Model,
+    scheduled_for: DateTime<Utc>,
+    log: Option<&JobLog>,
+) -> Result<()> {
+    let prompt = row
+        .schedule_prompt
+        .clone()
+        .filter(|prompt| !prompt.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("this artifact has no saved prompt"))?;
+    if has_running_run(call, row.id).await? {
+        anyhow::bail!("a scheduled run of this artifact is already running");
+    }
+    let turns = call.turns()?.clone();
+    let chat_id = turns
+        .create_read_only_chat(row.owner_id, &row.title)
+        .await
+        .context("creating the run chat")?;
+    turns
+        .copy_access(chat_id, OBJECT_KIND, row.item_id)
+        .await
+        .context("sharing the run chat")?;
+    if has_running_run(call, row.id).await? {
+        return Ok(());
+    }
+    let run_id = Uuid::new_v4();
+    let inserted = artifact_run::ActiveModel {
+        id: Set(run_id),
+        artifact_id: Set(row.id),
+        chat_id: Set(chat_id),
+        scheduled_for: Set(scheduled_for),
+        started_at: Set(Utc::now()),
+        status: Set("running".to_owned()),
+        ..Default::default()
+    }
+    .insert(call.db.conn())
+    .await;
+    if let Err(error) = inserted {
+        if error.to_string().contains("artifact_run_running") {
+            return Ok(());
+        }
+        return Err(error.into());
+    }
+    artifact::Entity::update_many()
+        .set(artifact::ActiveModel {
+            last_run_at: Set(Some(Utc::now())),
+            last_run_status: Set(Some("running".to_owned())),
+            last_run_error: Set(None),
+            ..Default::default()
+        })
+        .filter(artifact::Column::Id.eq(row.id))
+        .exec(call.db.conn())
+        .await?;
+    if let Some(log) = log {
+        log.line(format!("Starting run of \"{}\"", row.title));
+    }
+    let result = turns.run(row.owner_id, chat_id, &prompt).await;
+    let (status, error) = match &result {
+        Ok(()) => ("succeeded", None),
+        Err(error) => ("failed", Some(format!("{error:#}"))),
+    };
+    artifact_run::Entity::update_many()
+        .set(artifact_run::ActiveModel {
+            finished_at: Set(Some(Utc::now())),
+            status: Set(status.to_owned()),
+            error: Set(error.clone()),
+            ..Default::default()
+        })
+        .filter(artifact_run::Column::Id.eq(run_id))
+        .exec(call.db.conn())
+        .await?;
+    artifact::Entity::update_many()
+        .set(artifact::ActiveModel {
+            last_run_status: Set(Some(status.to_owned())),
+            last_run_error: Set(error.clone()),
+            ..Default::default()
+        })
+        .filter(artifact::Column::Id.eq(row.id))
+        .exec(call.db.conn())
+        .await?;
+    if let Some(log) = log {
+        match &error {
+            Some(error) => log.line(format!("Failed: {error}")),
+            None => log.line("Done"),
+        }
+    }
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+async fn run_due(call: &Call, log: &JobLog) -> Result<()> {
+    let now = Utc::now();
+    let rows = artifact::Entity::find()
+        .filter(artifact::Column::SchedulePrompt.is_not_null())
+        .filter(artifact::Column::ScheduleEnabled.eq(true))
+        .filter(artifact::Column::NextRunAt.lte(now))
+        .order_by_asc(artifact::Column::NextRunAt)
+        .all(call.db.conn())
+        .await?;
+    for row in rows {
+        if has_running_run(call, row.id).await? {
+            continue;
+        }
+        let schedule = match schedule_from_row(&row) {
+            Ok(schedule) => schedule,
+            Err(error) => {
+                let _ = disable_broken_schedule(call, row.id, &error).await;
+                continue;
+            }
+        };
+        let tz = match timezone(&row.schedule_timezone) {
+            Ok(tz) => tz,
+            Err(error) => {
+                let _ = disable_broken_schedule(call, row.id, &error).await;
+                continue;
+            }
+        };
+        let next = next_run_after(&schedule, now, tz);
+        let expected = row.next_run_at;
+        let active = artifact::ActiveModel {
+            next_run_at: Set(next),
+            schedule_enabled: Set(next.is_some() && row.schedule_enabled),
+            ..Default::default()
+        };
+        let updated = artifact::Entity::update_many()
+            .set(active)
+            .filter(artifact::Column::Id.eq(row.id))
+            .filter(artifact::Column::NextRunAt.eq(expected))
+            .exec(call.db.conn())
+            .await?;
+        if updated.rows_affected == 0 {
+            continue;
+        }
+        if next.is_none() {
+            log.line(format!("\"{}\" has no more runs: switched off", row.title));
+        }
+        if let Err(error) = perform_run(call, &row, expected.unwrap_or(now), Some(log)).await {
+            let message = format!("{error:#}");
+            let _ = set_artifact_failure(call, row.id, &message).await;
+            log.line(format!("Run error: {message}"));
+        }
+    }
+    Ok(())
+}
+
+fn is_confirmation(text: &str) -> bool {
+    let lower = text.trim().to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let tokens: Vec<&str> = lower
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .collect();
+    let negative_exact = [
+        "no",
+        "not",
+        "never",
+        "cancel",
+        "stop",
+        "\u{043d}\u{0435}\u{0442}",
+        "\u{043d}\u{0435}",
+    ];
+    let negative_roots = [
+        "\u{043e}\u{0442}\u{043c}\u{0435}\u{043d}",
+        "\u{0438}\u{0437}\u{043c}\u{0435}\u{043d}",
+        "\u{043f}\u{043e}\u{0434}\u{043e}\u{0436}\u{0434}",
+        "\u{043f}\u{043e}\u{0437}\u{0436}\u{0435}",
+        "change",
+        "wait",
+        "later",
+    ];
+    if tokens.iter().any(|token| {
+        negative_exact.contains(token) || negative_roots.iter().any(|root| token.starts_with(root))
+    }) {
+        return false;
+    }
+    let positive = [
+        "yes",
+        "yeah",
+        "yep",
+        "ok",
+        "okay",
+        "sure",
+        "confirm",
+        "confirmed",
+        "\u{0434}\u{0430}",
+        "\u{0430}\u{0433}\u{0430}",
+        "\u{043e}\u{043a}",
+        "\u{043e}\u{043a}\u{0435}\u{0439}",
+        "\u{043f}\u{043e}\u{0434}\u{0442}\u{0432}\u{0435}\u{0440}\u{0436}\u{0434}\u{0430}\u{044e}",
+        "\u{043f}\u{043e}\u{0434}\u{0442}\u{0432}\u{0435}\u{0440}\u{0434}\u{0438}",
+        "\u{0441}\u{043e}\u{0437}\u{0434}\u{0430}\u{0432}\u{0430}\u{0439}",
+        "\u{0441}\u{043e}\u{0437}\u{0434}\u{0430}\u{0439}",
+        "\u{0437}\u{0430}\u{043f}\u{0443}\u{0441}\u{043a}\u{0430}\u{0439}",
+        "\u{0434}\u{0435}\u{043b}\u{0430}\u{0439}",
+        "\u{0441}\u{043e}\u{0433}\u{043b}\u{0430}\u{0441}\u{0435}\u{043d}",
+        "\u{0441}\u{043e}\u{0433}\u{043b}\u{0430}\u{0441}\u{043d}\u{0430}",
+        "\u{0432}\u{0435}\u{0440}\u{043d}\u{043e}",
+    ];
+    if tokens.iter().any(|token| positive.contains(token)) {
+        return true;
+    }
+    let words = tokens.join(" ");
+    words.contains("go ahead") || words.contains("do it")
+}
+async fn propose(call: &Call, args: ProposeArgs) -> Result<ToolOut> {
+    let owner = call.user_id()?;
+    let chat_id = call.chat_id()?;
+    let prompt = args.prompt.trim().to_owned();
+    if prompt.is_empty() {
+        return Ok(ToolOut::error("the scheduled task needs a prompt"));
+    }
+    if prompt.chars().count() > 8000 {
+        return Ok(ToolOut::error(
+            "the prompt is too long (8000 characters max)",
+        ));
+    }
+    let schedule = match args.schedule.into_schedule() {
+        Ok(schedule) => schedule,
+        Err(error) => return Ok(ToolOut::error(error)),
+    };
+    let timezone_name = args
+        .timezone
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(row_default_timezone);
+    let (schedule, tz, next) = match first_run(&schedule, Utc::now(), &timezone_name) {
+        Ok(value) => value,
+        Err(error) => return Ok(ToolOut::error(error)),
+    };
+    let bundle = match read_bundle(call, &args.local_html, &args.additional_files).await {
+        Ok(bundle) => bundle,
+        Err(error) => return Ok(ToolOut::error(format!("{error:#}"))),
+    };
+    let history = call.objects.history(chat_id).await.unwrap_or_default();
+    let history_len = history.len() as i32;
+    let last_user_text = history
+        .iter()
+        .rev()
+        .find(|message| message.role == "user")
+        .map(|message| message.text.clone());
+    let proposal_id = Uuid::new_v4();
+    artifact_proposal::ActiveModel {
+        id: Set(proposal_id),
+        owner_id: Set(owner),
+        chat_id: Set(chat_id),
+        title: Set(title_or(&args.title)),
+        html: Set(bundle.html),
+        files: Set(Value::Object(bundle.files)),
+        prompt: Set(prompt),
+        schedule: Set(json!(schedule)),
+        timezone: Set(tz.name().to_owned()),
+        history_len: Set(history_len),
+        last_user_text: Set(last_user_text),
+        ..Default::default()
+    }
+    .insert(call.db.conn())
+    .await?;
+    let _ = next;
+    Ok(ToolOut::text(format!(
+        "Proposed a scheduled artifact, but created nothing yet. Proposal id: `{proposal_id}`. Show the person the title, prompt and schedule and ask them to confirm explicitly. Only after they reply with an explicit confirmation in a new message, call `confirm_scheduled_task` with proposal_id `{proposal_id}`. Do not call confirm in this turn."
+    )))
+}
+
+fn row_default_timezone() -> String {
+    crate::schedule::environment_timezone().name().to_owned()
+}
+
+async fn confirm(call: &Call, args: ConfirmArgs) -> Result<ToolOut> {
+    let owner = call.user_id()?;
+    let chat_id = call.chat_id()?;
+    let proposal_id = Uuid::parse_str(args.proposal_id.trim())
+        .map_err(|_| anyhow::anyhow!("`{}` is not a proposal id", args.proposal_id))?;
+    let Some(proposal) = artifact_proposal::Entity::find_by_id(proposal_id)
+        .one(call.db.conn())
+        .await?
+    else {
+        return Ok(ToolOut::error(
+            "that proposal does not exist or was already confirmed",
+        ));
+    };
+    if proposal.owner_id != owner || proposal.chat_id != chat_id {
+        return Ok(ToolOut::error(
+            "that proposal belongs to another conversation",
+        ));
+    }
+    if proposal.created_at < Utc::now() - ChronoDuration::hours(24) {
+        let _ = artifact_proposal::Entity::delete_by_id(proposal.id)
+            .exec(call.db.conn())
+            .await;
+        return Ok(ToolOut::error(
+            "that proposal has expired; make a fresh one",
+        ));
+    }
+    let history = call.objects.history(chat_id).await.unwrap_or_default();
+    let last_user = history
+        .iter()
+        .rev()
+        .find(|message| message.role == "user")
+        .map(|message| message.text.trim().to_owned());
+    let new_message = history.len() as i32 > proposal.history_len && last_user.is_some();
+    if !new_message {
+        return Ok(ToolOut::error(
+            "The person has not answered yet. Ask them to confirm explicitly and wait for their next message before calling confirm_scheduled_task.",
+        ));
+    }
+    let Some(last_user) = last_user else {
+        return Ok(ToolOut::error("there is no confirmation message"));
+    };
+    if !is_confirmation(&last_user) {
+        return Ok(ToolOut::error(
+            "The person's latest message is not an explicit confirmation. Answer them and wait for a clear yes before creating the task.",
+        ));
+    }
+    let schedule: TaskSchedule = match serde_json::from_value(proposal.schedule.clone()) {
+        Ok(schedule) => schedule,
+        Err(_) => return Ok(ToolOut::error("the proposal's schedule is invalid")),
+    };
+    let (_normalized, tz, next) = match first_run(&schedule, Utc::now(), &proposal.timezone) {
+        Ok(value) => value,
+        Err(error) => return Ok(ToolOut::error(error)),
+    };
+    let claimed = artifact_proposal::Entity::delete_many()
+        .filter(artifact_proposal::Column::Id.eq(proposal.id))
+        .exec(call.db.conn())
+        .await?;
+    if claimed.rows_affected == 0 {
+        return Ok(ToolOut::error("that proposal was already confirmed"));
+    }
+    let row = create_scheduled_artifact(
+        call,
+        proposal.title.clone(),
+        proposal.html.clone(),
+        proposal.files.clone(),
+        proposal.prompt.clone(),
+        schedule,
+        tz,
+        next,
+    )
+    .await?;
+    Ok(ToolOut::text(format!(
+        "Created scheduled artifact `{}` \"{}\". It has its own hidden edit chat and will run its saved prompt on schedule; open it from the left panel.",
+        row.id, row.title
+    )))
+}
+
 #[icarus_plugin_api::async_trait]
 impl Plugin for Artifact {
     fn manifest(&self) -> &'static Manifest {
         &MANIFEST
+    }
+
+    async fn start(&self, host: Arc<dyn HostApi>) -> Result<()> {
+        let db = host.db();
+        let message = "Interrupted by a service restart.";
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "update plugin_artifact.artifact_run
+             set status = 'failed', finished_at = now(), error = coalesce(error, $1)
+             where status = 'running'",
+            [message.into()],
+        ))
+        .await?;
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "update plugin_artifact.artifact
+             set last_run_status = 'failed', last_run_error = $1
+             where last_run_status = 'running'",
+            [message.into()],
+        ))
+        .await?;
+        Ok(())
     }
 
     fn migrations(&self) -> Vec<Migration> {
@@ -738,6 +1271,7 @@ impl Plugin for Artifact {
             Migration::new("0003_artifact_file", ARTIFACT_FILE),
             Migration::new("0004_artifact_bundle", ARTIFACT_BUNDLE),
             Migration::new("0005_artifact_history", ARTIFACT_HISTORY),
+            Migration::new("0006_artifact_schedule", ARTIFACT_SCHEDULE),
         ]
     }
 
@@ -768,7 +1302,31 @@ impl Plugin for Artifact {
             .min_access(Access::User)
             .schema(schema_of::<FetchArgs>())
             .handle(|args: FetchArgs, call: Call| async move { fetch(&call, args).await }),
+            Tool::new(
+                "propose_scheduled_task",
+                "Propose a new scheduled artifact from a workspace draft, prompt and repeat rule. Use this instead of publish_artifact when the person asks for a scheduled task. Creates nothing until the person explicitly confirms; then call confirm_scheduled_task with the returned proposal_id.",
+            )
+            .min_access(Access::User)
+            .schema(schema_of::<ProposeArgs>())
+            .handle(|args: ProposeArgs, call: Call| async move { propose(&call, args).await }),
+            Tool::new(
+                "confirm_scheduled_task",
+                "Create the scheduled artifact after the person explicitly confirmed the proposal in a new message.",
+            )
+            .min_access(Access::User)
+            .schema(schema_of::<ConfirmArgs>())
+            .handle(|args: ConfirmArgs, call: Call| async move { confirm(&call, args).await }),
         ]
+    }
+
+    fn jobs(&self) -> Vec<Job> {
+        vec![Job::every(
+            "scheduler",
+            "Scheduled artifacts",
+            "Run artifact prompts whose schedule is due.",
+            std::time::Duration::from_secs(15),
+            |call: Call, log: JobLog| async move { run_due(&call, &log).await },
+        )]
     }
 
     fn router(&self) -> Option<Router<RouteHost>> {
@@ -791,6 +1349,13 @@ impl Plugin for Artifact {
                     get(version_file),
                 )
                 .route("/artifacts/{id}/files/{*path}", get(file))
+                .route(
+                    "/artifacts/{id}/schedule",
+                    get(schedule_view).patch(update_schedule),
+                )
+                .route("/artifacts/{id}/schedule/preview", post(preview_schedule))
+                .route("/artifacts/{id}/schedule/run", post(run_now))
+                .route("/artifacts/{id}/runs", get(runs))
                 .route("/artifacts/{id}/access", get(access))
                 .route("/artifacts/{id}/access/grants", post(grant_access))
                 .route(
@@ -805,6 +1370,44 @@ impl Plugin for Artifact {
     }
 
     async fn prompt(&self, call: &Call) -> Vec<Section> {
+        if let Some(chat) = call.chat.as_ref()
+            && let Ok(Some(run)) = by_run_chat(call, chat.id).await
+            && let Ok(Some(row)) = by_id(call, run.artifact_id).await
+        {
+            let title = match call.objects.item(row.item_id).await {
+                Ok(Some(item)) => item.title.unwrap_or_else(|| row.title.clone()),
+                _ => row.title.clone(),
+            };
+            let files = files_note(&file_names(&row));
+            let dir = container_dir(row.id);
+            let path = format!("{dir}/index.html");
+            let ready = if call.read_only {
+                check_materializable(call, &row)
+            } else {
+                materialize(call, &row).await.map(|_| ())
+            };
+            let opening = if ready.is_ok() {
+                format!(
+                    "The previous published version is already in `{dir}/`: `index.html` holds the document, {files}. Read it with `read`, update it with `edit` or `write`, then publish the new version with `update_artifact`."
+                )
+            } else {
+                format!(
+                    "Call `fetch_artifact` with `{}` to get the previous version before updating it.",
+                    row.id
+                )
+            };
+            return vec![
+                Section::context(
+                    "Scheduled artifact run",
+                    format!(
+                        "This is a scheduled run of the HTML artifact \"{title}\" (id `{}`). {opening} Use `update_artifact` with artifact_id `{}`, title \"{title}\", local_html `{path}` and the same additional files. Update the existing information rather than starting from scratch; if nothing changed, leave the artifact as it is and answer briefly. Do not ask the person questions in a scheduled run.",
+                        row.id, row.id
+                    ),
+                )
+                .order(4),
+                Section::rules("Artifacts", RULES),
+            ];
+        }
         let row = match call.chat.as_ref() {
             Some(chat) => by_chat(call, chat.id).await.ok().flatten(),
             None => None,
@@ -880,6 +1483,262 @@ impl Plugin for Artifact {
     }
 }
 
+// ---------------------------------------------------------------- schedule API
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScheduleView {
+    configured: bool,
+    prompt: String,
+    schedule: Value,
+    timezone: String,
+    enabled: bool,
+    next_run_at: Option<i64>,
+    last_run_at: Option<i64>,
+    last_run_status: Option<String>,
+    last_run_error: Option<String>,
+    running: bool,
+}
+
+async fn schedule_view_for(call: &Call, row: &artifact::Model) -> Result<ScheduleView> {
+    let configured = row.schedule_prompt.is_some();
+    let schedule = match row
+        .schedule
+        .as_ref()
+        .and_then(|value| serde_json::from_value::<TaskSchedule>(value.clone()).ok())
+    {
+        Some(schedule) => json!(schedule),
+        None => json!(TaskSchedule::Daily {
+            time: "09:00".to_owned()
+        }),
+    };
+    let timezone = if row.schedule_timezone.trim().is_empty() {
+        row_default_timezone()
+    } else {
+        row.schedule_timezone.clone()
+    };
+    Ok(ScheduleView {
+        configured,
+        prompt: row.schedule_prompt.clone().unwrap_or_default(),
+        schedule,
+        timezone,
+        enabled: row.schedule_enabled,
+        next_run_at: row.next_run_at.map(|value| value.timestamp_millis()),
+        last_run_at: row.last_run_at.map(|value| value.timestamp_millis()),
+        last_run_status: row.last_run_status.clone(),
+        last_run_error: row.last_run_error.clone(),
+        running: has_running_run(call, row.id).await.unwrap_or(false),
+    })
+}
+
+async fn schedule_view(
+    State(env): State<RouteHost>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<Uuid>,
+) -> std::result::Result<Json<ScheduleView>, RouteError> {
+    let call = env.call_optional("artifact", &headers).await?;
+    let (row, _) = route_artifact(&call, id, ObjectRole::Viewer).await?;
+    Ok(Json(
+        schedule_view_for(&call, &row)
+            .await
+            .map_err(RouteError::from)?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateScheduleBody {
+    prompt: String,
+    schedule: TaskSchedule,
+    #[serde(default)]
+    timezone: Option<String>,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+async fn update_schedule(
+    State(env): State<RouteHost>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(body): Json<UpdateScheduleBody>,
+) -> std::result::Result<Json<ScheduleView>, RouteError> {
+    let call = env.call_optional("artifact", &headers).await?;
+    let (row, _) = route_artifact(&call, id, ObjectRole::Editor).await?;
+    let prompt = body.prompt.trim().to_owned();
+    if prompt.is_empty() {
+        return Err(RouteError::new(
+            StatusCode::BAD_REQUEST,
+            "write what the agent should do on the schedule",
+        ));
+    }
+    if prompt.chars().count() > 8000 {
+        return Err(RouteError::new(
+            StatusCode::BAD_REQUEST,
+            "the prompt is too long (8000 characters max)",
+        ));
+    }
+    let timezone_name = body
+        .timezone
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(row_default_timezone);
+    let normalized = normalize_schedule(&body.schedule)
+        .map_err(|error| RouteError::new(StatusCode::BAD_REQUEST, error))?;
+    let tz = timezone(&timezone_name)
+        .map_err(|error| RouteError::new(StatusCode::BAD_REQUEST, error))?;
+    let enabled = body.enabled.unwrap_or(row.schedule_enabled);
+    let next = if enabled {
+        Some(next_run_after(&normalized, Utc::now(), tz).ok_or_else(|| {
+            RouteError::new(
+                StatusCode::BAD_REQUEST,
+                if matches!(normalized, TaskSchedule::Once { .. }) {
+                    "this time has already passed; choose a future one"
+                } else {
+                    "this schedule has no upcoming run"
+                },
+            )
+        })?)
+    } else {
+        None
+    };
+    let mut active: artifact::ActiveModel = row.into();
+    active.schedule_prompt = Set(Some(prompt));
+    active.schedule = Set(Some(json!(normalized)));
+    active.schedule_timezone = Set(tz.name().to_owned());
+    active.schedule_enabled = Set(enabled);
+    active.next_run_at = Set(next);
+    active.updated_at = Set(Utc::now());
+    let row = active
+        .update(call.db.conn())
+        .await
+        .map_err(RouteError::from)?;
+    Ok(Json(
+        schedule_view_for(&call, &row)
+            .await
+            .map_err(RouteError::from)?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewScheduleBody {
+    schedule: TaskSchedule,
+    #[serde(default)]
+    timezone: Option<String>,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+async fn preview_schedule(
+    State(env): State<RouteHost>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(body): Json<PreviewScheduleBody>,
+) -> std::result::Result<Json<Value>, RouteError> {
+    let call = env.call_optional("artifact", &headers).await?;
+    let (_row, _) = route_artifact(&call, id, ObjectRole::Editor).await?;
+    let normalized = normalize_schedule(&body.schedule)
+        .map_err(|error| RouteError::new(StatusCode::BAD_REQUEST, error))?;
+    let timezone_name = body
+        .timezone
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(row_default_timezone);
+    let tz = timezone(&timezone_name)
+        .map_err(|error| RouteError::new(StatusCode::BAD_REQUEST, error))?;
+    let enabled = body.enabled.unwrap_or(true);
+    let next = if enabled {
+        Some(next_run_after(&normalized, Utc::now(), tz).ok_or_else(|| {
+            RouteError::new(
+                StatusCode::BAD_REQUEST,
+                if matches!(normalized, TaskSchedule::Once { .. }) {
+                    "this time has already passed; choose a future one"
+                } else {
+                    "this schedule has no upcoming run"
+                },
+            )
+        })?)
+    } else {
+        None
+    };
+    Ok(Json(json!({
+        "nextRunAt": next.map(|value| value.timestamp_millis()),
+    })))
+}
+
+async fn run_now(
+    State(env): State<RouteHost>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<Uuid>,
+) -> std::result::Result<Json<Value>, RouteError> {
+    let call = env.call_optional("artifact", &headers).await?;
+    let (row, _) = route_artifact(&call, id, ObjectRole::Editor).await?;
+    if row.schedule_prompt.is_none() {
+        return Err(RouteError::new(
+            StatusCode::BAD_REQUEST,
+            "this artifact has no schedule yet",
+        ));
+    }
+    if has_running_run(&call, row.id)
+        .await
+        .map_err(RouteError::from)?
+    {
+        return Err(RouteError::new(
+            StatusCode::CONFLICT,
+            "a scheduled run of this artifact is already running",
+        ));
+    }
+    let call = call.clone();
+    let row = row.clone();
+    tokio::spawn(async move {
+        if let Err(error) = perform_run(&call, &row, Utc::now(), None).await {
+            let message = format!("{error:#}");
+            let _ = set_artifact_failure(&call, row.id, &message).await;
+            eprintln!("manual scheduled run of {}: {message}", row.id);
+        }
+    });
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RunView {
+    id: Uuid,
+    chat_id: Uuid,
+    scheduled_for: i64,
+    started_at: i64,
+    finished_at: Option<i64>,
+    status: String,
+    error: Option<String>,
+}
+
+async fn runs(
+    State(env): State<RouteHost>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<Uuid>,
+) -> std::result::Result<Json<Value>, RouteError> {
+    let call = env.call_optional("artifact", &headers).await?;
+    let (row, _) = route_artifact(&call, id, ObjectRole::Viewer).await?;
+    let rows = artifact_run::Entity::find()
+        .filter(artifact_run::Column::ArtifactId.eq(row.id))
+        .order_by_desc(artifact_run::Column::StartedAt)
+        .limit(100)
+        .all(call.db.conn())
+        .await
+        .map_err(RouteError::from)?;
+    let views = rows
+        .into_iter()
+        .map(|run| RunView {
+            id: run.id,
+            chat_id: run.chat_id,
+            scheduled_for: run.scheduled_for.timestamp_millis(),
+            started_at: run.started_at.timestamp_millis(),
+            finished_at: run.finished_at.map(|value| value.timestamp_millis()),
+            status: run.status,
+            error: run.error,
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(json!({ "runs": views })))
+}
+
 // ---------------------------------------------------------------- the panel's data
 
 #[derive(Deserialize)]
@@ -896,6 +1755,7 @@ struct ArtifactView {
     chat_id: Uuid,
     title: String,
     role: ObjectRole,
+    scheduled: bool,
 }
 
 async fn view_with_role(call: &Call, row: &artifact::Model, role: ObjectRole) -> ArtifactView {
@@ -909,6 +1769,7 @@ async fn view_with_role(call: &Call, row: &artifact::Model, role: ObjectRole) ->
         chat_id: row.chat_id,
         title,
         role,
+        scheduled: row.schedule_prompt.is_some(),
     }
 }
 
@@ -1318,9 +2179,19 @@ async fn grant_access(
     let call = env.call("artifact", &headers).await?;
     let (row, _) = route_artifact(&call, id, ObjectRole::Owner).await?;
     let subject_id = parse_subject(input.subject_kind, input.subject_id.as_deref())?;
-    for (kind, object) in [(OBJECT_KIND, row.item_id), ("chat", row.chat_id)] {
+    let mut targets = vec![
+        (OBJECT_KIND.to_owned(), row.item_id),
+        ("chat".to_owned(), row.chat_id),
+    ];
+    for chat in run_chat_ids(&call, row.id)
+        .await
+        .map_err(RouteError::from)?
+    {
+        targets.push(("chat".to_owned(), chat));
+    }
+    for (kind, object) in targets {
         call.objects
-            .grant(kind, object, input.subject_kind, subject_id, input.role)
+            .grant(&kind, object, input.subject_kind, subject_id, input.role)
             .await
             .map_err(share_error)?;
     }
@@ -1342,9 +2213,19 @@ async fn revoke_access(
     let subject_kind = SubjectKind::parse(&subject_kind)
         .ok_or_else(|| RouteError::new(StatusCode::BAD_REQUEST, "unknown subject kind"))?;
     let subject_id = parse_subject(subject_kind, Some(&subject_id))?;
-    for (kind, object) in [(OBJECT_KIND, row.item_id), ("chat", row.chat_id)] {
+    let mut targets = vec![
+        (OBJECT_KIND.to_owned(), row.item_id),
+        ("chat".to_owned(), row.chat_id),
+    ];
+    for chat in run_chat_ids(&call, row.id)
+        .await
+        .map_err(RouteError::from)?
+    {
+        targets.push(("chat".to_owned(), chat));
+    }
+    for (kind, object) in targets {
         call.objects
-            .revoke(kind, object, subject_kind, subject_id)
+            .revoke(&kind, object, subject_kind, subject_id)
             .await
             .map_err(share_error)?;
     }
@@ -1364,9 +2245,19 @@ async fn set_general_access(
 ) -> std::result::Result<Json<ObjectAccess>, RouteError> {
     let call = env.call("artifact", &headers).await?;
     let (row, _) = route_artifact(&call, id, ObjectRole::Owner).await?;
-    for (kind, object) in [(OBJECT_KIND, row.item_id), ("chat", row.chat_id)] {
+    let mut targets = vec![
+        (OBJECT_KIND.to_owned(), row.item_id),
+        ("chat".to_owned(), row.chat_id),
+    ];
+    for chat in run_chat_ids(&call, row.id)
+        .await
+        .map_err(RouteError::from)?
+    {
+        targets.push(("chat".to_owned(), chat));
+    }
+    for (kind, object) in targets {
         call.objects
-            .set_general(kind, object, input.scope, input.role)
+            .set_general(&kind, object, input.scope, input.role)
             .await
             .map_err(share_error)?;
     }
@@ -1414,6 +2305,30 @@ struct UpdateArgs {
 struct FetchArgs {
     /// The artifact id to copy into `/workspace/artifacts/<id>/`.
     artifact_id: String,
+}
+
+#[derive(JsonSchema, Deserialize)]
+struct ProposeArgs {
+    /// The title the sidebar shows for the new scheduled artifact.
+    title: String,
+    /// The workspace path of the draft HTML document, e.g. `drafts/parcels/index.html`.
+    local_html: String,
+    /// Other text files (CSS, JS, SVG, JSON) the document uses, under the same directory.
+    #[serde(default)]
+    additional_files: Vec<String>,
+    /// The instruction the agent runs on the schedule and which keeps the artifact current.
+    prompt: String,
+    /// The repeat rule: kind = once/daily/weekly/cron with the matching fields.
+    schedule: ScheduleSpec,
+    /// IANA time zone for the wall-clock rule; omit for the installation's time zone.
+    #[serde(default)]
+    timezone: Option<String>,
+}
+
+#[derive(JsonSchema, Deserialize)]
+struct ConfirmArgs {
+    /// The proposal id returned by propose_scheduled_task.
+    proposal_id: String,
 }
 
 fn artifact_id(id: &str) -> Result<Uuid> {

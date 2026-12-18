@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
-    sea_query::OnConflict,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
+    DatabaseTransaction, DbErr, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
+    Set, Statement, TransactionTrait, sea_query::OnConflict,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -183,18 +183,70 @@ pub async fn create_chat(
     pi_session_id: &str,
     title: Option<&str>,
 ) -> Result<chat::Model, DbErr> {
+    create_chat_marked(db, owner_id, conversation_id, pi_session_id, title, false).await
+}
+
+/// A hidden chat the owner may read but not write: a scheduled task's run conversation.
+pub async fn create_read_only_chat(
+    db: &DatabaseConnection,
+    owner_id: Uuid,
+    conversation_id: &str,
+    pi_session_id: &str,
+    title: Option<&str>,
+) -> Result<chat::Model, DbErr> {
+    create_chat_marked(db, owner_id, conversation_id, pi_session_id, title, true).await
+}
+
+async fn create_chat_marked(
+    db: &DatabaseConnection,
+    owner_id: Uuid,
+    conversation_id: &str,
+    pi_session_id: &str,
+    title: Option<&str>,
+    read_only: bool,
+) -> Result<chat::Model, DbErr> {
     let chat = chat::ActiveModel {
         id: Set(Uuid::new_v4()),
         owner_id: Set(owner_id),
         conversation_id: Set(conversation_id.to_owned()),
         pi_session_id: Set(pi_session_id.to_owned()),
         title: Set(title.map(str::to_owned)),
+        read_only: Set(read_only),
         ..Default::default()
     }
     .insert(db)
     .await?;
     permissions::own(db, CHAT, chat.id, owner_id).await?;
     Ok(chat)
+}
+
+/// Mirror the grants of one object onto a new chat: a scheduled-run chat is readable by exactly
+/// the people who can read the artifact it belongs to.
+pub async fn copy_object_access(
+    db: &DatabaseConnection,
+    from_kind: &str,
+    from_id: Uuid,
+    to_kind: &str,
+    to_id: Uuid,
+) -> Result<(), DbErr> {
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "insert into object_access
+            (object_kind, object_id, subject_kind, subject_id, role, created_at, updated_at)
+         select $3, $4, subject_kind, subject_id, role, now(), now()
+         from object_access
+         where object_kind = $1 and object_id = $2
+         on conflict (object_kind, object_id, subject_kind, subject_id)
+         do update set role = excluded.role, updated_at = now()",
+        [
+            from_kind.to_owned().into(),
+            from_id.into(),
+            to_kind.to_owned().into(),
+            to_id.into(),
+        ],
+    ))
+    .await?;
+    Ok(())
 }
 
 pub async fn find_chat_by_conversation_id(
