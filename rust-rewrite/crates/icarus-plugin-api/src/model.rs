@@ -2,6 +2,7 @@
 //! a URL or a key.
 
 use async_trait::async_trait;
+use serde_json::Value;
 
 use crate::Result;
 
@@ -27,12 +28,15 @@ impl Role {
     }
 }
 
-/// One completion. Deliberately small: a prompt, an optional system message and a cap.
+/// One completion. Deliberately small: a prompt, an optional system message, a cap and an
+/// optional JSON Schema the answer has to follow.
 #[derive(Clone, Debug, Default)]
 pub struct ModelRequest {
     pub system: Option<String>,
     pub prompt: String,
     pub max_tokens: Option<u32>,
+    /// When present, the provider receives it as a structured-output `response_format`.
+    pub schema: Option<Value>,
 }
 
 impl ModelRequest {
@@ -50,6 +54,12 @@ impl ModelRequest {
 
     pub fn max_tokens(mut self, max_tokens: u32) -> Self {
         self.max_tokens = Some(max_tokens);
+        self
+    }
+
+    /// Ask the provider for a JSON answer that matches this schema.
+    pub fn schema(mut self, schema: Value) -> Self {
+        self.schema = Some(schema);
         self
     }
 }

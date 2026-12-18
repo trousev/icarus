@@ -98,6 +98,9 @@ impl ModelClient {
         if role_model.effort != "off" {
             body["reasoning_effort"] = json!(role_model.effort);
         }
+        if let Some(schema) = &request.schema {
+            body["response_format"] = Self::response_format(schema);
+        }
 
         let url = format!(
             "{}/chat/completions",
@@ -132,6 +135,18 @@ impl ModelClient {
                 )
             })?;
         Ok(text.to_owned())
+    }
+
+    /// The OpenAI-compatible structured-output request: one named, strict JSON Schema.
+    pub fn response_format(schema: &serde_json::Value) -> serde_json::Value {
+        json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "response",
+                "strict": true,
+                "schema": schema,
+            },
+        })
     }
 
     /// The identity of the model behind `embed`, as `provider/model`.

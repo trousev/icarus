@@ -3688,3 +3688,225 @@ async fn mcp_oauth_resumes_the_call_after_the_person_signs_in(pool: sqlx::PgPool
     .await;
     assert!(body(response).await.is_null(), "the wait is over");
 }
+
+// ------------------------------------------------------------ artifacts
+
+#[sqlx::test(migrations = false)]
+async fn artifact_history_snapshots_changes_and_restores(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("artifact").await;
+    let mock = mock_model(
+        r#"{"title":"Initial layout","description":"The report starts with a heading and palette."}"#,
+    )
+    .await;
+    mock_provider(&fixture, &mock).await;
+
+    // A new artifact starts with its first version, written by the cheap model.
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/plugins/artifact/data/artifacts",
+        Some(json!({"title": "Palette"})),
+    )
+    .await;
+    let status = response.status();
+    let created = body(response).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let item_id = created["itemId"].as_str().unwrap().to_owned();
+    let history = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/history"),
+        None,
+    )
+    .await;
+    assert_eq!(history.status(), StatusCode::OK);
+    let history = body(history).await;
+    let versions = history["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 1, "{history}");
+    assert_eq!(versions[0]["version"], 1);
+    assert_eq!(versions[0]["current"], true);
+    assert_eq!(versions[0]["title"], "Initial layout");
+    assert_eq!(
+        versions[0]["description"],
+        "The report starts with a heading and palette."
+    );
+    assert_eq!(versions[0]["mine"], true);
+    assert!(versions[0]["createdAt"].as_i64().unwrap() > 0);
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 1, "one cheap call for the initial version");
+    assert_eq!(requests[0]["response_format"]["type"], "json_schema");
+    assert_eq!(
+        requests[0]["response_format"]["json_schema"]["strict"],
+        true
+    );
+    let prompt = requests[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(prompt.contains("index.html"), "{prompt}");
+    assert!(prompt.contains("Icarus palette"), "{prompt}");
+
+    // Inline editing makes the next version and asks the model about the diff only.
+    let response = call(
+        fixture.state.clone(),
+        "PATCH",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}"),
+        Some(json!({"html": "<h1>Q3 review</h1><p>Revenue grew.</p>"})),
+    )
+    .await;
+    let status = response.status();
+    let response_body = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{response_body}");
+    let history = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/history"),
+        None,
+    )
+    .await;
+    let history = body(history).await;
+    let versions = history["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 2, "{history}");
+    assert_eq!(versions[0]["version"], 2);
+    assert_eq!(versions[0]["current"], true);
+    assert_eq!(versions[1]["version"], 1);
+    assert_eq!(versions[1]["current"], false);
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    let prompt = requests[1]["messages"][1]["content"].as_str().unwrap();
+    assert!(prompt.contains("Icarus palette"), "{prompt}");
+    assert!(prompt.contains("Q3 review"), "{prompt}");
+
+    // Saving the same document is not a change: no version and no model call.
+    let response = call(
+        fixture.state.clone(),
+        "PATCH",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}"),
+        Some(json!({"html": "<h1>Q3 review</h1><p>Revenue grew.</p>"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let history = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/history"),
+        None,
+    )
+    .await;
+    assert_eq!(body(history).await["versions"].as_array().unwrap().len(), 2);
+    assert_eq!(mock.requests().len(), 2);
+
+    // Restoring keeps the old versions and adds a new current one.
+    let saved = versions[1]["id"].clone();
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/history/restore"),
+        Some(json!({"versionId": saved})),
+    )
+    .await;
+    let status = response.status();
+    let restored = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(restored["title"], "Palette");
+    let page = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/page"),
+        None,
+    )
+    .await;
+    let page = String::from_utf8(
+        page.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(page.contains("Icarus palette"), "{page}");
+    assert!(!page.contains("Q3 review"), "{page}");
+    let history = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/history"),
+        None,
+    )
+    .await;
+    let history = body(history).await;
+    let versions = history["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 3, "{history}");
+    assert_eq!(versions[0]["version"], 3);
+    assert_eq!(versions[0]["current"], true);
+    assert_eq!(versions[1]["version"], 2);
+    assert_eq!(versions[1]["current"], false);
+    assert_eq!(versions[2]["version"], 1);
+    assert_eq!(versions[2]["current"], false);
+    assert_eq!(mock.requests().len(), 3, "restore gets its own note");
+}
+
+#[sqlx::test(migrations = false)]
+async fn artifact_tool_updates_are_authored_by_icarus(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("artifact").await;
+    let mock =
+        mock_model(r#"{"title":"Heading tweak","description":"The heading changed to Q3."}"#).await;
+    mock_provider(&fixture, &mock).await;
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/plugins/artifact/data/artifacts",
+        Some(json!({"title": "Report"})),
+    )
+    .await;
+    let status = response.status();
+    let created = body(response).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let artifact_id = created["artifactId"].as_str().unwrap().to_owned();
+    let item_id = created["itemId"].as_str().unwrap().to_owned();
+    let chat_id: Uuid = created["chatId"].as_str().unwrap().parse().unwrap();
+    let owner = repo::find_or_create_user(&fixture.db, "local", "local")
+        .await
+        .unwrap()
+        .id;
+    let dir = fixture
+        .user_workspace(owner)
+        .join("artifacts")
+        .join(&artifact_id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("index.html"), "<h1>Q3</h1><p>Revenue.</p>").unwrap();
+    let token = fixture.state.plugins.issue_token(chat_id);
+    let (status, out) = internal(
+        fixture.state.clone(),
+        "/internal/tools/update_artifact",
+        json!({
+            "token": token,
+            "arguments": {
+                "artifact_id": artifact_id,
+                "local_html": format!("/workspace/artifacts/{artifact_id}/index.html"),
+            },
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(out["isError"], false, "{out}");
+    let text = out["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Saved version v2"), "{text}");
+
+    let history = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/history"),
+        None,
+    )
+    .await;
+    let history = body(history).await;
+    let versions = history["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 2, "{history}");
+    assert_eq!(versions[0]["version"], 2);
+    assert_eq!(versions[0]["mine"], false);
+    assert_eq!(versions[0]["author"], Value::Null);
+    assert_eq!(versions[0]["title"], "Heading tweak");
+    assert_eq!(versions[0]["description"], "The heading changed to Q3.");
+    assert_eq!(versions[1]["mine"], true);
+}

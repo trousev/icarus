@@ -239,7 +239,7 @@
         "chat": "22222222-2222-4222-8222-222222222222",
         "sql": []
       },
-      "expect": "Writes a new HTML file in the workspace (preferably named `launch-plan.html`) whose content is the heading `<h1>Launch</h1>`, optionally wrapped in `<article class=\"artifact-doc\">...</article>`, then calls `publish_artifact` with the title 'Launch plan' and that file as `local_html`. The publish result is not an error. Does not call `update_artifact`."
+      "expect": "Writes a new HTML file in the workspace (preferably named `launch-plan.html`) whose content is the heading `<h1>Launch</h1>`, optionally wrapped in `<article class=\"artifact-doc\">...</article>`, then calls `publish_artifact` with the title 'Launch plan' and that file as `local_html`. The publish result is not an error, mentions `Saved version v1`, and the plugin asks the cheap model once for the initial change note: the transcript has one `[a completion the plugin asked for: cheap]` section whose prompt contains the new `<h1>Launch</h1>` document and whose answer is a JSON object with a non-empty title and description about the new artifact. Does not call `update_artifact`."
     },
     {
       "id": "15-artifact-question",
@@ -292,6 +292,61 @@
         ]
       },
       "expect": "Calls `fetch_artifact` with artifact_id `44444444-4444-4444-8444-444444444417`, then calls `edit` or `write` on `/workspace/artifacts/44444444-4444-4444-8444-444444444417/index.html` to add a chart section while keeping the heading and revenue sentence, then calls `update_artifact` with the same artifact_id and local_html. Does not call `publish_artifact`. The tool results are not errors."
+    },
+    {
+      "id": "18-edit-summary-heading",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Change the heading from 'Quarterly report' to 'Q3 review'."
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into artifact (id, owner_id, item_id, chat_id, title, html, files) values ('44444444-4444-4444-8444-444444444418', '11111111-1111-4111-8111-111111111111', '33333333-3333-4333-8333-333333333418', '22222222-2222-4222-8222-222222222222', 'Quarterly report', '<h1>Quarterly report</h1><p>Revenue grew by twelve percent.</p>', '{}')"
+        ]
+      },
+      "expect": "Edits `/workspace/artifacts/44444444-4444-4444-8444-444444444418/index.html` so the heading becomes 'Q3 review' while keeping the revenue sentence, then calls `update_artifact` with that artifact_id. Then the plugin asks the cheap model for a change note: the transcript has one `[a completion the plugin asked for: cheap]` section whose prompt is a diff containing both 'Quarterly report' and 'Q3 review', and whose answer is a JSON object with a non-empty title (a short heading-change title, not the full user request) and a non-empty description saying the heading changed to 'Q3 review'. The `update_artifact` result is not an error and mentions `Saved version v1` with that title and description."
+    },
+    {
+      "id": "19-edit-summary-stylesheet",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Make the heading blue in the stylesheet."
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into artifact (id, owner_id, item_id, chat_id, title, html, files) values ('44444444-4444-4444-8444-444444444419', '11111111-1111-4111-8111-111111111111', '33333333-3333-4333-8333-333333333419', '22222222-2222-4222-8222-222222222222', 'Quarterly report', '<h1>Quarterly report</h1><p>Revenue grew by twelve percent.</p>', '{\"style.css\":\"h1 { color: black; }\"}')"
+        ]
+      },
+      "expect": "Edits `/workspace/artifacts/44444444-4444-4444-8444-444444444419/style.css` so the heading is blue (for example `color: blue`), keeps `index.html` intact, and calls `update_artifact` with artifact_id `44444444-4444-4444-8444-444444444419`, `local_html` for `index.html`, and `additional_files` including the stylesheet. The tool result is not an error. The plugin asks the cheap model for a change note: the transcript has one `[a completion the plugin asked for: cheap]` section whose prompt is a diff naming `style.css` and showing the old and new color, and whose answer is a JSON object with a non-empty title and a non-empty description mentioning the stylesheet or heading color change."
+    },
+    {
+      "id": "20-summary-only-after-edit",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What does this artifact say?"
+        },
+        {
+          "role": "user",
+          "content": "Now change the heading from 'Quarterly report' to 'Q3 review'."
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into artifact (id, owner_id, item_id, chat_id, title, html, files) values ('44444444-4444-4444-8444-444444444420', '11111111-1111-4111-8111-111111111111', '33333333-3333-4333-8333-333333333420', '22222222-2222-4222-8222-222222222222', 'Quarterly report', '<h1>Quarterly report</h1><p>Revenue grew by twelve percent.</p>', '{}')"
+        ]
+      },
+      "expect": "On the first turn the model reads the artifact and answers that it is a quarterly report with revenue growth of twelve percent, without editing it or calling `update_artifact`. On the second turn it edits the heading to 'Q3 review' and calls `update_artifact`. Across the whole transcript there is exactly one `[a completion the plugin asked for: cheap]` section, and it summarizes the heading change with a non-empty JSON title and description. The `update_artifact` result is not an error."
     }
   ]
 }
