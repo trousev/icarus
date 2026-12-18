@@ -4,7 +4,8 @@
 //! page mounts the same conversation outside the sidebar.
 
 use icarus_core::{
-    GroupSummary, ModelRoleSummary, Profile, ProviderModel, ProviderSummary, UserSummary,
+    GroupSummary, ModelRoleSummary, Profile, ProviderModel, ProviderSummary, ServiceStatus,
+    UserSummary,
 };
 use serde::{Deserialize, Serialize};
 use web_sys::{Headers, RequestInit};
@@ -77,6 +78,11 @@ pub struct ProviderModels {
 
 pub async fn list_users() -> Result<Vec<UserSummary>, String> {
     get("/api/users").await
+}
+
+/// The administrator's detailed service diagnostics.
+pub async fn service_status() -> Result<ServiceStatus, String> {
+    get("/api/diagnostics").await
 }
 
 pub async fn update_user_role(id: &str, role: &str) -> Result<UserSummary, String> {

@@ -595,7 +595,11 @@ the production run does not come from it but from the Docker image — and in bo
 `MAJOR.MINOR` lives in `Cargo.toml`; the patch is the number of commits in history. `./script/version`
 prints `0.1.<commits>`, so a release needs no version bump commit: releases are cut from main, where the
 count only grows. The value is compiled in (`build.rs` sets `ICARUS_VERSION`) and returned by
-`/api/health`; `./script/release` tags the current main commit as `v<version>`.
+`/api/health`; `./script/release` tags the current main commit as `v<version>`. `build.rs` also
+records the short source revision (`revision`, from `ICARUS_REVISION` or git). `/api/health` stays
+the fast public minimum (service, DB, version, revision); the admin-only `GET /api/diagnostics` and
+Settings → Service status show Docker, the pi image, containers, discrepancies, users and the last
+startup cleanup and watchdog tick.
 
 The pi image is tagged with the same product version (`icarus-pi:<version>`); `pi.version` is only the
 upstream pin inside it and is recorded in the image label `pro.trousev.icarus.pi.version`. Production

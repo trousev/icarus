@@ -14,6 +14,7 @@ use crate::icons::{CheckIcon, ChevronDownIcon, PencilIcon, SearchIcon, ShieldIco
 use crate::js;
 use crate::parts::{tr_signal, HeadText, RowText, SettingRow};
 use crate::route::SettingsSection;
+use crate::service::ServiceStatusView;
 use gloo_timers::future::TimeoutFuture;
 use icarus_panel_kit::alive::Alive;
 
@@ -26,6 +27,28 @@ pub fn Settings(
     on_profile_change: Action<ProfileChanges, Result<Profile, String>>,
     on_timezone_change: Action<String, Result<Profile, String>>,
 ) -> impl IntoView {
+    if section == SettingsSection::Service {
+        return view! {
+            {move || {
+                if profile
+                    .get()
+                    .map(|profile| profile.role == "admin")
+                    .unwrap_or(false)
+                {
+                    view! { <ServiceStatusView /> }.into_any()
+                } else {
+                    view! {
+                        <p class="admin-error" role="alert">
+                            {move || tr("Only an administrator can open the service status.")}
+                        </p>
+                    }
+                        .into_any()
+                }
+            }}
+        }
+        .into_any();
+    }
+
     if section == SettingsSection::Security {
         return view! {
             <p class="admin-kicker">{move || tr("Security")}</p>
