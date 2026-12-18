@@ -4787,6 +4787,45 @@ body.mcp-auth-open { overflow: hidden; }
     letter-spacing: 0.03em;
 }
 /* ---------- skills ---------- */
+.skills-page {
+  display: flex;
+  height: 100%;
+  min-height: 0;
+}
+.skills-main-wrap {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: clamp(24px, 5vw, 56px) clamp(20px, 5vw, 48px) 64px;
+}
+.skills-main {
+  width: 100%;
+  max-width: var(--content-w);
+  margin: 0 auto;
+  min-width: 0;
+}
+#pluginPageView:has(.skills-page) {
+  padding: 0;
+  overflow: hidden;
+}
+#pluginPageView .admin-inner:has(.skills-page) {
+  max-width: none;
+  height: 100%;
+}
+.skills-version-preview {
+  margin-top: 0;
+}
+.skills-version-preview .persona-textarea,
+.skills-version-preview input {
+  opacity: 1;
+  color: var(--ink);
+}
+.skills-version-access {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+}
 .skill-tag--user,
 .skill-tag--group {
   color: color-mix(in srgb, var(--ink) 58%, var(--muted));

@@ -4893,6 +4893,277 @@ async fn skills_reach_pi_as_skill_md_and_drop_no_skills(pool: sqlx::PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn skills_history_records_changes_and_restores_versions(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("skills").await;
+    let alice = user_with_role(&fixture, "alice", "user").await;
+    let bob = user_with_role(&fixture, "bob", "user").await;
+    user_with_role(&fixture, "carol", "user").await;
+    let team = repo::create_group(&fixture.db, "Team").await.unwrap();
+    repo::add_group_member(&fixture.db, team.id, alice)
+        .await
+        .unwrap();
+    repo::add_group_member(&fixture.db, team.id, bob)
+        .await
+        .unwrap();
+
+    let response = create_skill(
+        &fixture,
+        "alice",
+        "standup-format",
+        "Use when I ask for a daily standup summary.",
+        "List yesterday, today and blockers.",
+        json!({"type": "user"}),
+    )
+    .await;
+    let status = response.status();
+    let skill = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{skill}");
+    let skill_id = skill["id"].as_str().unwrap().to_owned();
+
+    let history = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "GET",
+        &format!("/api/plugins/skills/data/skills/{skill_id}/history"),
+        None,
+    )
+    .await;
+    assert_eq!(history.status(), StatusCode::OK);
+    let history = body(history).await;
+    assert_eq!(history["canEdit"], true);
+    let versions = history["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 1, "{history}");
+    assert_eq!(versions[0]["version"], 1);
+    assert_eq!(versions[0]["kind"], "create");
+    assert_eq!(versions[0]["name"], "standup-format");
+    assert_eq!(versions[0]["text"], "List yesterday, today and blockers.");
+    assert_eq!(versions[0]["current"], true);
+    assert_eq!(versions[0]["author"], "alice");
+    let first_id = versions[0]["id"].as_str().unwrap().to_owned();
+
+    // Saving an edit adds a version; switching off and on does too.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "PUT",
+        &format!("/api/plugins/skills/data/skills/{skill_id}"),
+        Some(json!({
+            "name": "standup-format",
+            "trigger": "Use when I ask for a daily standup summary.",
+            "text": "List yesterday, today, blockers and risks.",
+            "access": {"type": "user"},
+        })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    for (enabled, kind) in [(false, "disable"), (true, "enable")] {
+        let response = call_as(
+            fixture.state.clone(),
+            Some("alice"),
+            "POST",
+            &format!("/api/plugins/skills/data/skills/{skill_id}/toggle"),
+            Some(json!({"enabled": enabled})),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{}",
+            body(response).await
+        );
+        let history = call_as(
+            fixture.state.clone(),
+            Some("alice"),
+            "GET",
+            &format!("/api/plugins/skills/data/skills/{skill_id}/history"),
+            None,
+        )
+        .await;
+        let history = body(history).await;
+        assert_eq!(history["versions"][0]["kind"], kind, "{history}");
+        assert_eq!(history["versions"][0]["enabled"], enabled, "{history}");
+    }
+    let history = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "GET",
+        &format!("/api/plugins/skills/data/skills/{skill_id}/history"),
+        None,
+    )
+    .await;
+    let history = body(history).await;
+    let versions = history["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 4, "{history}");
+    assert_eq!(versions[0]["version"], 4);
+    assert_eq!(versions[0]["current"], true);
+
+    // Restoring the first version brings back its text and records the restore as a new version.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        &format!("/api/plugins/skills/data/skills/{skill_id}/history/restore"),
+        Some(json!({"versionId": first_id})),
+    )
+    .await;
+    let status = response.status();
+    let restored = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(restored["text"], "List yesterday, today and blockers.");
+    let history = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "GET",
+        &format!("/api/plugins/skills/data/skills/{skill_id}/history"),
+        None,
+    )
+    .await;
+    let history = body(history).await;
+    let versions = history["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 5, "{history}");
+    assert_eq!(versions[0]["version"], 5);
+    assert_eq!(versions[0]["kind"], "restore");
+    assert_eq!(versions[0]["text"], "List yesterday, today and blockers.");
+
+    // Outsiders cannot see a personal skill's history.
+    let hidden = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "GET",
+        &format!("/api/plugins/skills/data/skills/{skill_id}/history"),
+        None,
+    )
+    .await;
+    assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+
+    // A group member sees and restores a shared skill; an outsider sees neither.
+    let response = create_skill(
+        &fixture,
+        "alice",
+        "team-notes",
+        "Use for weekly team notes.",
+        "Version one.",
+        json!({"type": "group", "id": team.id}),
+    )
+    .await;
+    let team_skill = body(response).await;
+    let team_id = team_skill["id"].as_str().unwrap().to_owned();
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "PUT",
+        &format!("/api/plugins/skills/data/skills/{team_id}"),
+        Some(json!({
+            "name": "team-notes",
+            "trigger": "Use for weekly team notes.",
+            "text": "Version two.",
+            "access": {"type": "group", "id": team.id},
+        })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let history = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "GET",
+        &format!("/api/plugins/skills/data/skills/{team_id}/history"),
+        None,
+    )
+    .await;
+    assert_eq!(history.status(), StatusCode::OK);
+    let history = body(history).await;
+    assert_eq!(history["canEdit"], true);
+    let first_id = history["versions"][1]["id"].as_str().unwrap().to_owned();
+    let hidden = call_as(
+        fixture.state.clone(),
+        Some("carol"),
+        "GET",
+        &format!("/api/plugins/skills/data/skills/{team_id}/history"),
+        None,
+    )
+    .await;
+    assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "POST",
+        &format!("/api/plugins/skills/data/skills/{team_id}/history/restore"),
+        Some(json!({"versionId": first_id})),
+    )
+    .await;
+    let status = response.status();
+    let restored = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(restored["text"], "Version one.");
+
+    // A shared global skill is readable history for everyone, but only an admin may restore it.
+    let response = create_skill(
+        &fixture,
+        "local",
+        "global-style",
+        "Always apply.",
+        "Be concise.",
+        json!({"type": "system"}),
+    )
+    .await;
+    let status = response.status();
+    let global = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{global}");
+    let global_id = global["id"].as_str().unwrap().to_owned();
+    let response = call_as(
+        fixture.state.clone(),
+        Some("local"),
+        "PUT",
+        &format!("/api/plugins/skills/data/skills/{global_id}"),
+        Some(json!({
+            "name": "global-style",
+            "trigger": "Always apply.",
+            "text": "Be short.",
+            "access": {"type": "system"},
+        })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let history = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "GET",
+        &format!("/api/plugins/skills/data/skills/{global_id}/history"),
+        None,
+    )
+    .await;
+    assert_eq!(history.status(), StatusCode::OK);
+    let history = body(history).await;
+    assert_eq!(history["canEdit"], false);
+    let first_id = history["versions"][1]["id"].as_str().unwrap().to_owned();
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "POST",
+        &format!("/api/plugins/skills/data/skills/{global_id}/history/restore"),
+        Some(json!({"versionId": first_id})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[sqlx::test(migrations = false)]
 async fn skill_writer_creates_a_personal_skill_and_overwrites_only_its_own(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     fixture.enable("skills").await;
