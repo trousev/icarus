@@ -609,7 +609,30 @@ impl Objects for WorldObjects {
             .owners
             .get(&(kind.to_owned(), id))
             .copied();
-        Ok((owner == Some(user.id)).then_some(ObjectRole::Owner))
+        if owner == Some(user.id) {
+            return Ok(Some(ObjectRole::Owner));
+        }
+        // A case may seed a plugin object row directly in its SQL (`artifact` has `item_id`
+        // and `owner_id`); the engine would have an owner grant for it, so the world answers
+        // the same way instead of pretending the seeded object has no owner.
+        let schema = self.db.schema();
+        if !schema.is_empty() && kind.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            let table = format!("{schema}.{kind}");
+            if let Ok(Some(row)) = self
+                .db
+                .conn()
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    format!("select owner_id from {table} where item_id = $1"),
+                    [id.into()],
+                ))
+                .await
+            {
+                let seeded = row.try_get::<Uuid>("", "owner_id").ok();
+                return Ok((seeded == Some(user.id)).then_some(ObjectRole::Owner));
+            }
+        }
+        Ok(None)
     }
 
     async fn access(&self, kind: &str, id: Uuid) -> Result<ObjectAccess> {

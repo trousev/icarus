@@ -1472,6 +1472,8 @@ dependencies = [
  "anyhow",
  "axum",
  "chrono",
+ "chrono-tz",
+ "icarus-core",
  "icarus-plugin-api",
  "mime_guess",
  "schemars",

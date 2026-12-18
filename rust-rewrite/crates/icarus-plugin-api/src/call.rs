@@ -6,7 +6,7 @@ use icarus_core::Access;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::{ChatRef, Db, Model, Objects, Result, Secrets, Settings, UserRef};
+use crate::{ChatRef, Db, Model, Objects, Result, Secrets, Settings, Turns, UserRef};
 
 /// What a plugin gets per call: who is asking, what the chat is, and the doors it declared.
 ///
@@ -32,6 +32,8 @@ pub struct Call {
     pub secrets: Option<Arc<dyn Secrets>>,
     /// One-shot completions when it declares `Model`.
     pub model: Option<Arc<dyn Model>>,
+    /// Scheduled-task turns when it declares `Turns`.
+    pub turns: Option<Arc<dyn Turns>>,
     /// Inspection prompt assembly: no writes to the database, workspace or plugin files.
     pub read_only: bool,
 }
@@ -99,6 +101,12 @@ impl Call {
         self.model
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("this plugin declares no Model capability"))
+    }
+
+    pub fn turns(&self) -> Result<&Arc<dyn Turns>> {
+        self.turns
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("this plugin declares no Turns capability"))
     }
 
     /// A file inside the plugin's own directory.

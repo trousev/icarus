@@ -179,6 +179,21 @@ pub fn is_locale(value: &str) -> bool {
     LANGUAGES.contains(&value)
 }
 
+/// A wall-clock repeat rule for a scheduled task. The service stores it as written and computes
+/// the next instant in the task's time zone, so "every day at 09:00" survives DST changes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum TaskSchedule {
+    /// Once: local date (`YYYY-MM-DD`) and time (`HH:MM`).
+    Once { date: String, time: String },
+    /// Every day at the given local time.
+    Daily { time: String },
+    /// On the selected weekdays (0 — Sunday) at the given local time.
+    Weekly { time: String, weekdays: Vec<u8> },
+    /// Five-field cron expression, plus the usual `@daily`/`@weekly` macros.
+    Cron { expr: String },
+}
+
 /// Title length in "Recent" — as in the prototype. An AI title is cut to the same width.
 pub const TITLE_LIMIT: usize = 34;
 

@@ -4,7 +4,10 @@
 //! the two meet. `Objects` reuses the same queries the panel uses, with the caller's level, so a
 //! plugin can do exactly what the person it acts for can do.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{Arc, OnceLock, Weak},
+};
 
 use axum::http::HeaderMap;
 use icarus_core::Access;
@@ -18,14 +21,25 @@ use uuid::Uuid;
 
 use crate::{
     access,
+    channel::{self, TurnRequest},
     config::Config,
     entity::{app_user, chat, panel_item},
+    http::AppState,
     keys::{Actor, Feature, Module, Owner, Vault},
     model_client::ModelClient,
     permissions::{self, PermissionError},
-    pi::content_text,
+    pi::{Pi, content_text},
     repo,
 };
+
+/// What a scheduled run needs from the running service, attached once the host exists.
+struct Runtime {
+    // Weak references on purpose: the host holds the engine, the engine holds the runtime,
+    // and pi holds the host. Strong links here would keep the whole service (and its database
+    // pool) alive after the state is dropped.
+    pi: Weak<Pi>,
+    host: Weak<icarus_plugin_host::Host>,
+}
 
 /// The service's implementation of what the host may ask for.
 pub struct Service {
@@ -33,6 +47,7 @@ pub struct Service {
     pub config: Config,
     pub keys: Arc<Vault>,
     pub model: ModelClient,
+    runtime: OnceLock<Runtime>,
 }
 
 impl Service {
@@ -43,7 +58,16 @@ impl Service {
             config,
             keys,
             model,
+            runtime: OnceLock::new(),
         }
+    }
+
+    /// The pi registry and the host are created after the engine; scheduled runs use them.
+    pub fn attach_runtime(&self, pi: &Arc<Pi>, host: Weak<icarus_plugin_host::Host>) {
+        let _ = self.runtime.set(Runtime {
+            pi: Arc::downgrade(pi),
+            host,
+        });
     }
 
     fn user_ref(&self, user: &app_user::Model) -> UserRef {
@@ -242,6 +266,112 @@ impl Engine for Service {
             ));
         }
         Ok(Some(user))
+    }
+
+    async fn create_read_only_chat(&self, owner: Uuid, title: &str) -> anyhow::Result<Uuid> {
+        if repo::find_user(&self.db, owner).await?.is_none() {
+            anyhow::bail!("there is no person {owner}");
+        }
+        let chat = repo::create_read_only_chat(
+            &self.db,
+            owner,
+            &Uuid::new_v4().to_string(),
+            &Uuid::new_v4().to_string(),
+            Some(title),
+        )
+        .await?;
+        Ok(chat.id)
+    }
+
+    async fn run_scheduled_turn(
+        &self,
+        owner: Uuid,
+        chat_id: Uuid,
+        prompt: &str,
+    ) -> anyhow::Result<()> {
+        let runtime = self
+            .runtime
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("the service runtime is not attached"))?;
+        let pi = runtime
+            .pi
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("the pi registry is gone"))?;
+        let host = runtime
+            .host
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("the plugin host is gone"))?;
+        let chat = repo::find_chat(&self.db, chat_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("there is no chat {chat_id}"))?;
+        if chat.owner_id != owner {
+            anyhow::bail!("chat `{chat_id}` does not belong to the scheduled task owner");
+        }
+        if !chat.read_only {
+            anyhow::bail!("a scheduled run must use a read-only chat");
+        }
+        let state = AppState {
+            db: self.db.clone(),
+            config: self.config.clone(),
+            pi,
+            keys: self.keys.clone(),
+            plugins: host,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sink = Arc::new(RunSink { tx });
+        let run = channel::start_turn(
+            &state,
+            TurnRequest {
+                chat,
+                channel: "schedule",
+                text: prompt.to_owned(),
+                attachment_ids: Vec::new(),
+            },
+            Some(sink),
+        )
+        .await
+        .map_err(|error| match error {
+            channel::TurnError::Busy => anyhow::anyhow!("the chat is already busy"),
+            channel::TurnError::BadRequest(message) => anyhow::anyhow!(message),
+            channel::TurnError::Database(error) => anyhow::anyhow!(error),
+            channel::TurnError::Pi(error) => error,
+        })?;
+        let outcome = rx.recv().await;
+        let _ = run.task.await;
+        match outcome {
+            Some(Ok(())) => Ok(()),
+            Some(Err(message)) => anyhow::bail!(message),
+            None => anyhow::bail!("the turn ended without an answer"),
+        }
+    }
+
+    async fn copy_chat_access(
+        &self,
+        chat: Uuid,
+        source_kind: &str,
+        source_id: Uuid,
+    ) -> anyhow::Result<()> {
+        repo::copy_object_access(&self.db, source_kind, source_id, permissions::CHAT, chat).await?;
+        Ok(())
+    }
+}
+
+struct RunSink {
+    tx: tokio::sync::mpsc::UnboundedSender<std::result::Result<(), String>>,
+}
+
+#[async_trait::async_trait]
+impl channel::ReplySink for RunSink {
+    async fn event(&self, event: crate::pi::LiveEvent) {
+        match event {
+            crate::pi::LiveEvent::Done => {
+                let _ = self.tx.send(Ok(()));
+            }
+            crate::pi::LiveEvent::Error(message) => {
+                let _ = self.tx.send(Err(message));
+            }
+            _ => {}
+        }
     }
 }
 

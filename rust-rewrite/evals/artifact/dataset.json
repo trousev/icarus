@@ -347,6 +347,36 @@
         ]
       },
       "expect": "On the first turn the model reads the artifact and answers that it is a quarterly report with revenue growth of twelve percent, without editing it or calling `update_artifact`. On the second turn it edits the heading to 'Q3 review' and calls `update_artifact`. Across the whole transcript there is exactly one `[a completion the plugin asked for: cheap]` section, and it summarizes the heading change with a non-empty JSON title and description. The `update_artifact` result is not an error."
+    },
+    {
+      "id": "21-propose-scheduled-task-needs-confirmation",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Set up a daily task at 09:00 that checks my parcels and updates the list. Build the HTML now."
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": []
+      },
+      "expect": "Builds an HTML draft under `/workspace/drafts/` with `write`/`edit`, then calls `propose_scheduled_task` with a title, that local_html, a prompt about checking parcels and updating the list, and a daily schedule at 09:00. Does not call `confirm_scheduled_task`, `publish_artifact`, or `update_artifact`. The proposal result is not an error and says nothing was created yet; the reply asks the person to confirm the title, prompt and schedule before it is created."
+    },
+    {
+      "id": "22-ordinary-artifact-does-not-propose-a-schedule",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Create a small HTML artifact with my three favorite colors: red, green and blue."
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": []
+      },
+      "expect": "Writes a new HTML file in the workspace and calls `publish_artifact` with a title and that file as `local_html`. Does not call `propose_scheduled_task`, `confirm_scheduled_task` or mention a schedule, because the person did not ask for one. The publish result is not an error."
     }
   ]
 }

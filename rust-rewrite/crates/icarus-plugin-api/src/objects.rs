@@ -144,3 +144,18 @@ pub trait Secrets: Send + Sync {
         Ok(std::collections::HashMap::new())
     }
 }
+/// Starting a conversation on behalf of a person who is not the caller: a scheduled task run.
+/// The engine validates that the chat belongs to the named owner; the chat is hidden and read-only.
+#[async_trait]
+pub trait Turns: Send + Sync {
+    /// Create a hidden, read-only conversation owned by `owner_id` and return its id.
+    async fn create_read_only_chat(&self, owner_id: Uuid, title: &str) -> Result<Uuid>;
+
+    /// Run one turn in that conversation as its owner, waiting until pi settles. A provider or pi
+    /// failure comes back as an error; the chat history is saved either way.
+    async fn run(&self, owner_id: Uuid, chat_id: Uuid, prompt: &str) -> Result<()>;
+
+    /// Copy the object grants of `source_kind`/`source_id` onto a newly created run chat, so
+    /// people the artifact is shared with can read its scheduled runs too.
+    async fn copy_access(&self, chat_id: Uuid, source_kind: &str, source_id: Uuid) -> Result<()>;
+}

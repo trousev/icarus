@@ -100,9 +100,13 @@ impl App {
             self.config.clone(),
             self.keys.clone(),
         ));
-        let host =
-            icarus_plugin_host::Host::new(self.db.clone(), engine, icarus_pluginset::install())?;
+        let host = icarus_plugin_host::Host::new(
+            self.db.clone(),
+            engine.clone(),
+            icarus_pluginset::install(),
+        )?;
         host.start().await?;
+        engine.attach_runtime(&pi, Arc::downgrade(&host));
         host.spawn_jobs();
         pi.attach(host.clone()).await;
 

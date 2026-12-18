@@ -473,6 +473,15 @@ fn extensions(&self) -> Vec<Extension> {
   is no hot path. A tool that must react to profile changes immediately (the clock) is a Rust tool
   instead, reading `Call.user` and resolved settings on every call.
 
+## Scheduled turns
+
+`Turns` is the narrow door for scheduled work: `call.turns()?.create_read_only_chat(owner, title)`
+creates a hidden chat owned by that person and `run(owner, chat, prompt)` runs one turn in it,
+waiting until pi settles. `copy_access(chat, source_kind, source_id)` mirrors an object's grants
+onto the run chat, so people the object is shared with can read the run too. The panel hides the
+composer for read-only chats and the chat API refuses writes to them. The artifact plugin uses
+this for scheduled artifacts; a job runs as the installation and passes each artifact's owner.
+
 ## Files for the harness
 
 Some harness features are configured by a file in the agent directory rather than by an extension.
