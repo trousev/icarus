@@ -493,6 +493,7 @@ impl Objects for WorldObjects {
             title: chat.title,
             icon: None,
             pinned: false,
+            archived: false,
             folder_id: None,
         }))
     }
