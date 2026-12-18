@@ -107,10 +107,16 @@ pub enum TurnEvent {
         name: String,
         arg: String,
     },
+    ToolUpdate {
+        id: String,
+        result: Option<String>,
+        details: Option<Value>,
+    },
     ToolEnd {
         id: String,
         result: String,
         is_error: bool,
+        details: Option<Value>,
     },
 }
 
@@ -1022,13 +1028,36 @@ impl PiSession {
                             });
                         }
                     }
+                    Some("tool_execution_update") => {
+                        let id = record["toolCallId"].as_str().unwrap_or_default();
+                        if !id.is_empty() {
+                            let partial = &record["partialResult"];
+                            let details = partial
+                                .get("details")
+                                .filter(|value| !value.is_null())
+                                .cloned();
+                            let result = (!partial.is_null())
+                                .then(|| tool_result_text(partial))
+                                .filter(|text| !text.trim().is_empty());
+                            on_event(TurnEvent::ToolUpdate {
+                                id: id.to_owned(),
+                                result,
+                                details,
+                            });
+                        }
+                    }
                     Some("tool_execution_end") => {
                         let id = record["toolCallId"].as_str().unwrap_or_default();
                         if !id.is_empty() {
+                            let details = record["result"]
+                                .get("details")
+                                .filter(|value| !value.is_null())
+                                .cloned();
                             on_event(TurnEvent::ToolEnd {
                                 id: id.to_owned(),
                                 result: tool_result_text(&record["result"]),
                                 is_error: record["isError"].as_bool().unwrap_or(false),
+                                details,
                             });
                         }
                     }

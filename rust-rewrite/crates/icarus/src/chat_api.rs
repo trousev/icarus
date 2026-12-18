@@ -522,14 +522,25 @@ fn chat_event(event: LiveEvent) -> ChatEvent {
         LiveEvent::Turn(TurnEvent::ToolStart { id, name, arg }) => {
             ChatEvent::ToolStart { id, name, arg }
         }
+        LiveEvent::Turn(TurnEvent::ToolUpdate {
+            id,
+            result,
+            details,
+        }) => ChatEvent::ToolUpdate {
+            id,
+            result,
+            details,
+        },
         LiveEvent::Turn(TurnEvent::ToolEnd {
             id,
             result,
             is_error,
+            details,
         }) => ChatEvent::ToolEnd {
             id,
             result,
             is_error,
+            details,
         },
         LiveEvent::Done => ChatEvent::Done,
         LiveEvent::Error(message) => ChatEvent::Error { message },
@@ -716,6 +727,7 @@ impl Turn {
                         status: "running".to_owned(),
                         result: None,
                         error: None,
+                        details: None,
                     });
                 }
                 _ => {}
@@ -736,6 +748,11 @@ impl Turn {
         let is_error = row.payload["isError"].as_bool().unwrap_or(false);
         let tool = &mut self.tools[index];
         tool.status = if is_error { "error" } else { "ok" }.to_owned();
+        tool.details = row
+            .payload
+            .get("details")
+            .filter(|value| !value.is_null())
+            .cloned();
         if is_error {
             tool.error = Some(if text.trim().is_empty() {
                 "error".to_owned()
@@ -1096,10 +1113,16 @@ enum ChatEvent {
         name: String,
         arg: String,
     },
+    ToolUpdate {
+        id: String,
+        result: Option<String>,
+        details: Option<serde_json::Value>,
+    },
     ToolEnd {
         id: String,
         result: String,
         is_error: bool,
+        details: Option<serde_json::Value>,
     },
     Done,
     Error {

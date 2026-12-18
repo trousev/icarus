@@ -75,6 +75,17 @@ pub fn ReasonIcon() -> impl IntoView {
 }
 
 #[component]
+pub fn AgentIcon() -> impl IntoView {
+    view! {
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="4" y="4" width="16" height="16" rx="3"/>
+        <rect x="9" y="9" width="6" height="6" rx="1"/>
+        <path d="M9 2v2M15 2v2M9 20v2M15 20v2M20 9h2M20 15h2M2 9h2M2 15h2"/>
+        </svg>
+    }
+}
+
+#[component]
 pub fn SpinnerIcon() -> impl IntoView {
     view! {
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true">

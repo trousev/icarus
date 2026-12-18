@@ -610,6 +610,7 @@ labelled dataset in `evals/<id>/dataset.json` (10–20 conversations) and a gree
 | `crates/plugins/recall` | `requires`, another plugin's API |
 | `crates/plugins/artifact` | a panel object, a hidden chat, a published document, and a workspace working copy edited by pi's built-in `read`/`edit`/`write` |
 | `crates/plugins/context` | a UI-only read-only inspector of the assembled system prompt (`PromptInspect`), no prompt/tools/settings |
+| `crates/plugins/subagents` | a pi extension tool that spawns child pi processes, settings delivered to the extension as environment, and a settings-driven runtime with evals |
 
 Read the code next to the design: `crates/icarus-plugin-api` is the whole contract, and
 `crates/icarus-plugin-host` is what happens to what you return.

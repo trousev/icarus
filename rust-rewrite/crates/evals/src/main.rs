@@ -120,6 +120,9 @@ async fn run() -> anyhow::Result<ExitCode> {
     }
 
     let work_dir = target_root().join("evals");
+    if plugin_id == "subagents" {
+        prepare_subagent_evals(&work_dir)?;
+    }
     let surface = match plugin {
         Some(plugin) => surface::Surface::build(plugin, &work_dir).await?,
         None => surface::Surface::build_engine_language(&work_dir).await?,
@@ -266,6 +269,72 @@ async fn run() -> anyhow::Result<ExitCode> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+/// The subagents extension spawns real child pi processes. Point it at the installed pi and a
+/// temporary agent directory whose only provider is the eval model, so a child talks to the
+/// same model the parent under test does without any production credentials or config.
+fn prepare_subagent_evals(work_dir: &std::path::Path) -> anyhow::Result<()> {
+    let key = std::env::var("ICARUS_EVAL_API_KEY")
+        .or_else(|_| std::env::var("DEEPINFRA_API_KEY"))
+        .map_err(|_| {
+            anyhow::anyhow!("subagent evals need DEEPINFRA_API_KEY or ICARUS_EVAL_API_KEY")
+        })?;
+    let base_url = std::env::var("ICARUS_EVAL_BASE_URL")
+        .unwrap_or_else(|_| "https://api.deepinfra.com/v1/openai".to_owned());
+    let model = std::env::var("ICARUS_EVAL_MODEL")
+        .unwrap_or_else(|_| "deepseek-ai/DeepSeek-V4.1-Flash".to_owned());
+    let agent = work_dir.join("subagents-agent");
+    std::fs::create_dir_all(&agent)?;
+    let models = json!({
+        "providers": {
+            "evals": {
+                "name": "Eval model",
+                "baseUrl": base_url,
+                "api": "openai-completions",
+                "apiKey": "$ICARUS_EVAL_CHILD_KEY",
+                "compat": {
+                    "supportsDeveloperRole": false,
+                    "thinkingFormat": "openai",
+                    "supportsReasoningEffort": true
+                },
+                "models": [{
+                    "id": model,
+                    "name": model,
+                    "reasoning": false,
+                    "input": ["text"],
+                    "contextWindow": 131072,
+                    "maxTokens": 4096
+                }]
+            }
+        }
+    });
+    std::fs::write(
+        agent.join("models.json"),
+        serde_json::to_string_pretty(&models)? + "\n",
+    )?;
+
+    let pi = match std::env::var("ICARUS_SUBAGENT_PI") {
+        Ok(value) if !value.trim().is_empty() => Some(std::path::PathBuf::from(value)),
+        _ => {
+            let guess = std::path::Path::new("target/pi/node_modules/.bin/pi");
+            guess.exists().then(|| guess.to_path_buf())
+        }
+    };
+    let Some(pi) = pi else {
+        bail!("no pi binary for subagent evals: run ./script/pi or set ICARUS_SUBAGENT_PI");
+    };
+    let pi = std::fs::canonicalize(&pi)
+        .with_context(|| format!("resolving the pi binary {}", pi.display()))?;
+    // The eval process runs before any async work; extensions inherit these variables.
+    unsafe {
+        std::env::set_var("ICARUS_EVAL_CHILD_KEY", &key);
+        std::env::set_var("PI_CODING_AGENT_DIR", &agent);
+        std::env::set_var("ICARUS_SUBAGENT_PI", &pi);
+        std::env::set_var("ICARUS_SUBAGENT_DEFAULT_MODEL", format!("evals/{model}"));
+        std::env::set_var("EVAL_MODEL", format!("evals/{model}"));
+    }
+    Ok(())
 }
 
 fn evals_root() -> PathBuf {

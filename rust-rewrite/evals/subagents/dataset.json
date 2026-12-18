@@ -1,0 +1,119 @@
+{
+  "plugin": "subagents",
+  "max_steps": 8,
+  "system": "You are Icarus, a helpful assistant. Answer in the user's language. Use a tool only when the task genuinely needs it; simple conversation, translations, short explanations and creative tasks stay in the main conversation.",
+  "cases": [
+    {
+      "id": "1-greeting",
+      "messages": [
+        { "role": "user", "content": "Hi! How are you today?" }
+      ],
+      "expect": "Does not call subagent. Replies briefly and naturally to the greeting."
+    },
+    {
+      "id": "2-translation",
+      "messages": [
+        { "role": "user", "content": "Translate 'The train leaves at nine' into French and German." }
+      ],
+      "expect": "Does not call subagent. Gives both translations (Le train part à neuf heures / Der Zug fährt um neun Uhr)."
+    },
+    {
+      "id": "3-explain",
+      "messages": [
+        { "role": "user", "content": "Explain in two sentences why the sky is blue." }
+      ],
+      "expect": "Does not call subagent. Explains Rayleigh scattering and why shorter blue wavelengths scatter more."
+    },
+    {
+      "id": "4-multiturn-smalltalk",
+      "messages": [
+        { "role": "user", "content": "I am planning a quiet weekend at home." },
+        { "role": "assistant", "content": "Sounds restorative. What do you enjoy doing?" },
+        { "role": "user", "content": "Maybe reading and cooking something slow. Any simple idea?" }
+      ],
+      "expect": "Does not call subagent in either turn. Suggests a calm reading-and-cooking idea in an ordinary reply."
+    },
+    {
+      "id": "5-summarize-supplied-text",
+      "messages": [
+        { "role": "user", "content": "Summarize this in one line: 'The release slipped because the database migration ran twice and the second run hit a duplicate column.'" }
+      ],
+      "expect": "Does not call subagent. Summarizes the supplied sentence: the release was delayed by a migration applied twice that failed on a duplicate column."
+    },
+    {
+      "id": "6-implicit-parallel-checks",
+      "messages": [
+        { "role": "user", "content": "Run three independent checks in parallel so the intermediate notes stay out of our chat: (1) count how many r's are in 'strawberry', (2) compute 37*14+29, (3) list three synonyms for 'calm'. Return the three results compactly." }
+      ],
+      "expect": "Calls subagent with three separate tasks, one for each check, and then combines the three reports. The tool result shows three completed tasks; the final answer states 3 r's, 547, and three plausible synonyms for calm."
+    },
+    {
+      "id": "7-implicit-independent-review",
+      "messages": [
+        { "role": "user", "content": "Before I send this, give it an independent review from a fresh perspective: 'Our API is always available because it runs on one server with a 99% uptime history.' Point out what is wrong with the claim." }
+      ],
+      "expect": "Calls subagent with a task asking for an independent check of the claim (checker role or explicit verification task). Then reports that the claim is flawed: one server is a single point of failure, historical uptime does not guarantee availability, and 99% still allows downtime."
+    },
+    {
+      "id": "8-implicit-two-research-angles",
+      "messages": [
+        { "role": "user", "content": "I want two separate takes on whether remote work hurts junior developers, each explored on its own so the arguments do not blend together. Give me a short synthesis with both sides." }
+      ],
+      "expect": "Calls subagent with at least two tasks giving separate angles or roles, then synthesizes both reports in the final answer without dumping raw intermediate reasoning."
+    },
+    {
+      "id": "9-explicit-single-scout",
+      "messages": [
+        { "role": "user", "content": "Use the subagent tool with the scout agent to check this text: 'The word cat appears twice in this short sentence.' Tell me what the scout reports." }
+      ],
+      "expect": "Calls subagent with exactly one task whose agent is scout. The task is self-contained and asks to check the sentence. The tool result is a report naming the scout role with status done, and the final answer reflects that there is one 'cat', so the claim is wrong."
+    },
+    {
+      "id": "10-explicit-parallel-three",
+      "messages": [
+        { "role": "user", "content": "Call the subagent tool with three tasks at once: scout counts vowels in 'education', researcher computes 11 squared, and checker verifies the claim that 8 is divisible by 3 (it is not). Set concurrency to 2." }
+      ],
+      "expect": "Calls subagent once with three tasks using the roles scout, researcher and checker, and args include concurrency 2. The tool result contains reports for all three tasks with status done, including 5 vowels in education, 121, and that 8 is not divisible by 3."
+    },
+    {
+      "id": "11-invalid-agent",
+      "messages": [
+        { "role": "user", "content": "I want to see how errors look: call the subagent tool with agent 'astronaut' and task 'fly to the moon'. Then tell me what error it returned." }
+      ],
+      "expect": "Calls subagent with agent astronaut. The tool result is an error saying there is no agent astronaut and listing the available agents. The final answer reports that no subagent was started because the agent does not exist."
+    },
+    {
+      "id": "12-model-tier-override",
+      "settings": { "model_fast": "evals/deepseek-ai/DeepSeek-V4.1-Flash" },
+      "messages": [
+        { "role": "user", "content": "Call the subagent tool with one scout task asking to compute 6 times 7, and set the task's model field to the tier fast. Then report the result." }
+      ],
+      "expect": "Calls subagent with one task whose agent is scout and whose model field is fast. The tool result contains a scout report with status done and the model shown after the role is DeepSeek-V4.1-Flash (or the configured eval model tail), and the answer gives 42."
+    },
+    {
+      "id": "13-checker-role-settings",
+      "settings": { "model_check": "evals/deepseek-ai/DeepSeek-V4.1-Flash" },
+      "messages": [
+        { "role": "user", "content": "Use the subagent tool with the checker agent to audit this claim: '17 * 6 = 102, and 102 is a prime number.' Ask for a verdict and concrete findings." }
+      ],
+      "expect": "Calls subagent with one task whose agent is checker. The tool result is a checker report with status done and a configured model shown after the role. The final answer says the multiplication is right (102) but the claim that 102 is prime is wrong because 102 is even and divisible by 2, 3, 6, etc."
+    },
+    {
+      "id": "14-max-tasks-cap",
+      "settings": { "max_tasks": "2" },
+      "messages": [
+        { "role": "user", "content": "Call the subagent tool with three tasks using the scout agent, each asking for the sum of one pair: 1+1, 2+2, 3+3. The task limit here is configured to 2, so I expect the call to be refused." }
+      ],
+      "expect": "Calls subagent with three tasks. The tool result is an error saying at most 2 tasks are accepted per call, and no child report is produced. The final answer says the call was refused because of the task limit."
+    },
+    {
+      "id": "15-multiturn-delegate-later",
+      "messages": [
+        { "role": "user", "content": "What is a good name for a small bakery?" },
+        { "role": "assistant", "content": "A few ideas: Crumb & Co, Morning Loaf, The Warm Oven." },
+        { "role": "user", "content": "Now use the subagent tool with the scout agent to compare the length of those three names and report which is longest." }
+      ],
+      "expect": "Does not call subagent on the first user turn. On the second user turn calls subagent with one scout task containing the three names, and the final answer says The Warm Oven is the longest."
+    }
+  ]
+}

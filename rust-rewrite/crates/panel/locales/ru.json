@@ -613,5 +613,17 @@
   "{role}: model": "{role}: модель",
   "{role}: thinking effort": "{role}: уровень размышлений",
   "{seconds} s": "{seconds} с",
-  "{total} total, {perUser} per user": "{total} всего, {perUser} на пользователя"
+  "{total} total, {perUser} per user": "{total} всего, {perUser} на пользователя",
+  "Actions: {total} · last {shown}": "Действия: {total} · последние {shown}",
+  "Finished": "Готово",
+  "agent": "агент",
+  "done": "готово",
+  "queued": "в очереди",
+  "running": "работает",
+  "skipped": "пропущен",
+  "stopped": "остановлен",
+  "{count} queued": "{count} в очереди",
+  "{count} running": "{count} работают",
+  "{count} without a result": "{count} без результата",
+  "{done} of {total}": "{done} из {total}"
 }
