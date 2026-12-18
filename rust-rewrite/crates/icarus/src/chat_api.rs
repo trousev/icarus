@@ -104,12 +104,9 @@ pub async fn list(
 pub async fn chats(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<ListQuery>,
 ) -> Result<Json<Vec<ChatSummary>>, ApiError> {
-    collect(state, headers, true, "").await
-}
-
-fn normalize_search(text: &str) -> String {
-    text.trim().to_lowercase().replace('\u{0451}', "\u{0435}")
+    collect(state, headers, true, &query.q).await
 }
 
 async fn collect(
@@ -119,7 +116,7 @@ async fn collect(
     query: &str,
 ) -> Result<Json<Vec<ChatSummary>>, ApiError> {
     let user = access::member(&state, &headers).await?;
-    let needle = normalize_search(query);
+    let needle = repo::normalize_search(query);
     let items = repo::list_all_panel_items(&state.db)
         .await
         .map_err(ApiError::db)?;
@@ -142,19 +139,11 @@ async fn collect(
             .filter_map(|item| item.chat_id)
             .collect();
         if !chat_ids.is_empty() {
-            let rows = repo::chat_messages_for_chats(&state.db, &chat_ids)
-                .await
-                .map_err(ApiError::db)?;
-            for row in rows {
-                let text = match row.role.as_str() {
-                    "user" => strip_attachment_note(&content_text(&row.payload["content"])),
-                    "assistant" => content_text(&row.payload["content"]),
-                    _ => continue,
-                };
-                if normalize_search(&text).contains(&needle) {
-                    matched_chats.insert(row.chat_id);
-                }
-            }
+            matched_chats.extend(
+                repo::chat_ids_matching_search(&state.db, &chat_ids, &needle)
+                    .await
+                    .map_err(ApiError::db)?,
+            );
         }
     }
 
@@ -179,7 +168,7 @@ async fn collect(
             shown.pinned = false;
         }
         let view = item_view(&shown, chat, working);
-        let title_matches = normalize_search(&view.title).contains(&needle);
+        let title_matches = repo::normalize_search(&view.title).contains(&needle);
         let message_matches =
             item.kind == "chat" && item.chat_id.is_some_and(|id| matched_chats.contains(&id));
         if !needle.is_empty() && !title_matches && !message_matches {
