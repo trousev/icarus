@@ -1002,7 +1002,8 @@ async fn tools_run_in_the_service_and_the_bridge_delivers_the_prompt(pool: sqlx:
     assert_eq!(first["tools"], json!(["rename_chat"]));
     assert_eq!(first["toolDefs"][0]["name"], "rename_chat");
     assert_eq!(first["toolDefs"][0]["schema"]["type"], "object");
-    assert!(first["context"].as_str().unwrap().contains("Now:"));
+    // The clock is switched off: nothing is appended to the user message.
+    assert_eq!(first["context"], "");
 
     let hash = first["promptHash"].as_str().unwrap().to_owned();
     let (status, second) = internal(
@@ -1999,6 +2000,144 @@ async fn memory_scopes_are_isolated(pool: sqlx::PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn memory_panel_search_finds_accessible_entries_across_scopes(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("unused").await;
+    mock_provider(&fixture, &mock).await;
+    fixture.enable("memory").await;
+    user_with_role(&fixture, "alice", "user").await;
+    user_with_role(&fixture, "bob", "user").await;
+    let alice = caller(&fixture, "alice").await;
+    let bob = caller(&fixture, "bob").await;
+    let team = repo::create_group(&fixture.db, "Team").await.unwrap();
+    repo::add_group_member(&fixture.db, team.id, alice.id)
+        .await
+        .unwrap();
+    let other = repo::create_group(&fixture.db, "Other").await.unwrap();
+    repo::add_group_member(&fixture.db, other.id, bob.id)
+        .await
+        .unwrap();
+
+    for (text, section, scope, group) in [
+        ("Alice prefers dark mode.", "preferences", None, None),
+        ("Alice likes tea.", "identity", None, None),
+        (
+            "The Team ships dark releases on Friday.",
+            "projects",
+            Some("group"),
+            Some("Team"),
+        ),
+        ("Bob prefers dark mode too.", "preferences", None, None),
+        (
+            "Other has a dark secret.",
+            "general",
+            Some("group"),
+            Some("Other"),
+        ),
+    ] {
+        let mut args = json!({"text": text, "section": section});
+        if let Some(scope) = scope {
+            args["scope"] = json!(scope);
+        }
+        if let Some(group) = group {
+            args["group"] = json!(group);
+        }
+        let owner = if text.starts_with("Bob") || text.starts_with("Other") {
+            bob.clone()
+        } else {
+            alice.clone()
+        };
+        let out = fixture
+            .state
+            .plugins
+            .call_tool("add_memory", args, Some(owner), Access::User, None)
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{out:?}");
+    }
+
+    // Alice sees her personal entries and her group's entry, case-insensitively, but not Bob's.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "GET",
+        "/api/plugins/memory/data/search?q=DARK",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let found = body(response).await;
+    let results = found["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "{found}");
+    let texts = results
+        .iter()
+        .map(|result| result["text"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(texts.contains(&"Alice prefers dark mode."), "{found}");
+    assert!(
+        texts.contains(&"The Team ships dark releases on Friday."),
+        "{found}"
+    );
+    let group = results
+        .iter()
+        .find(|result| result["scope"]["kind"] == "group")
+        .unwrap();
+    assert_eq!(group["scope"]["name"], "Team");
+    assert_eq!(group["scope"]["key"], team.id.to_string());
+    assert_eq!(group["section"], "projects");
+    let personal = results
+        .iter()
+        .find(|result| result["scope"]["kind"] == "personal")
+        .unwrap();
+    assert_eq!(personal["scope"]["key"], "personal");
+    assert_eq!(personal["section"], "preferences");
+
+    // Bob cannot see Alice's personal entry or the Team entry either.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "GET",
+        "/api/plugins/memory/data/search?q=Alice",
+        None,
+    )
+    .await;
+    let found = body(response).await;
+    assert!(found["results"].as_array().unwrap().is_empty(), "{found}");
+
+    // Blank and unmatched queries answer with an empty list instead of every entry.
+    for uri in [
+        "/api/plugins/memory/data/search?q=",
+        "/api/plugins/memory/data/search?q=%20%20",
+        "/api/plugins/memory/data/search?q=coffee",
+    ] {
+        let response = call_as(fixture.state.clone(), Some("alice"), "GET", uri, None).await;
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let found = body(response).await;
+        assert!(
+            found["results"].as_array().unwrap().is_empty(),
+            "{uri}: {found}"
+        );
+    }
+
+    // A guest cannot use the panel search at all.
+    let guest = repo::find_or_create_user(&fixture.db, "guest-search", "guest-search")
+        .await
+        .unwrap();
+    repo::set_user_role(&fixture.db, guest.id, "guest")
+        .await
+        .unwrap();
+    let response = call_as(
+        fixture.state.clone(),
+        Some("guest-search"),
+        "GET",
+        "/api/plugins/memory/data/search?q=Alice",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[sqlx::test(migrations = false)]
 async fn memory_search_ignores_vectors_from_another_embedding_model(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     let mock = mock_model("unused").await;
@@ -2753,15 +2892,29 @@ async fn websearch_rotates_providers_and_keeps_keys_in_the_vault(pool: sqlx::PgP
     assert!(out.text.contains("http://"), "{out:?}");
 }
 
-// ------------------------------------------------------------ the pi extension
+// ------------------------------------------------------------ the clock
 
 #[sqlx::test(migrations = false)]
-async fn clock_ships_a_pi_extension_with_its_settings_as_environment(pool: sqlx::PgPool) {
+async fn clock_follows_the_profile_timezone_and_its_format_setting(pool: sqlx::PgPool) {
     let fixture = Fixture::with_config(pool, Vec::new(), |config| {
         config.bridge_socket = Some(config.data_dir.join("bridge.sock"));
     })
     .await;
     fixture.enable("clock").await;
+
+    let response = call(
+        fixture.state.clone(),
+        "PATCH",
+        "/api/profile",
+        Some(json!({"timezone": "Europe/Dublin"})),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
     let response = call(
         fixture.state.clone(),
         "PUT",
@@ -2781,32 +2934,47 @@ async fn clock_ships_a_pi_extension_with_its_settings_as_environment(pool: sqlx:
     let session = fixture
         .state
         .plugins
-        .prepare_session(Some(admin), Access::User, None, &agent)
+        .prepare_session(Some(admin.clone()), Access::User, None, &agent)
         .await
         .unwrap();
-    assert_eq!(session.extensions.len(), 1);
-    assert_eq!(session.extensions[0].file, "clock.ts");
+    assert!(session.extensions.is_empty(), "the clock is a Rust plugin");
     assert!(session.tools.contains(&"clock_now".to_owned()));
-    let source = std::fs::read_to_string(agent.join("extensions/clock.ts")).unwrap();
-    assert!(source.contains("clock_now"), "{source}");
-    let json = agent.join("session.json");
-    let manifest: Value = serde_json::from_str(&std::fs::read_to_string(json).unwrap()).unwrap();
+    assert!(
+        session.context.contains("Now:") && session.context.contains("Europe/Dublin"),
+        "{}",
+        session.context
+    );
+    assert!(
+        !session.prompt.contains("Now: "),
+        "the prompt stays stable: {}",
+        session.prompt
+    );
+    let manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(agent.join("session.json")).unwrap())
+            .unwrap();
     assert_eq!(manifest["tools"], json!(["clock_now"]));
+    assert_eq!(manifest["context"], session.context);
 
-    // D14: the setting is an environment variable fixed at session start.
-    let env = |key: &str| {
-        session
-            .env
-            .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, value)| value.clone())
-    };
-    assert_eq!(env("ICARUS_PLUGIN_CLOCK_FORMAT").as_deref(), Some("short"));
-    let settings: Value =
-        serde_json::from_str(&env("ICARUS_PLUGIN_CLOCK_SETTINGS").unwrap()).unwrap();
-    assert_eq!(settings["format"], "short");
+    // The tool reads the saved zone and the format setting on every call.
+    let tool = fixture
+        .state
+        .plugins
+        .call_tool("clock_now", json!({}), Some(admin), Access::User, None)
+        .await
+        .unwrap();
+    assert!(!tool.is_error, "{tool:?}");
+    assert!(
+        tool.text.ends_with("Europe/Dublin (UTC+01:00)")
+            || tool.text.ends_with("Europe/Dublin (UTC+00:00)"),
+        "{}",
+        tool.text
+    );
+    assert_eq!(
+        tool.text.len(),
+        "2026-09-18 11:00 Europe/Dublin (UTC+01:00)".len()
+    );
 
-    // The container gets the extension, its settings and the bridge.
+    // The container still gets the bridge and the Rust tool declaration, not a clock extension.
     let chat = new_chat(&fixture).await;
     let response = call(
         fixture.state.clone(),
@@ -2819,7 +2987,7 @@ async fn clock_ships_a_pi_extension_with_its_settings_as_environment(pool: sqlx:
     let specs = fixture.runtime.specs();
     let spec = specs.last().unwrap();
     let args = spec.docker_args().join(" ");
-    assert!(args.contains("-e /agent/extensions/clock.ts"), "{args}");
+    assert!(!args.contains("/agent/extensions/clock.ts"), "{args}");
     assert!(
         args.contains("/opt/icarus/extensions/icarus-bridge.ts"),
         "{args}"
@@ -2834,20 +3002,6 @@ async fn clock_ships_a_pi_extension_with_its_settings_as_environment(pool: sqlx:
         .find(|(name, _)| name == "ICARUS_BRIDGE_TOKEN")
         .map(|(_, value)| value.clone())
         .expect("a per-chat token");
-    assert_eq!(
-        spec.env
-            .iter()
-            .filter(|(name, _)| name == "ICARUS_BRIDGE_TOKEN")
-            .count(),
-        1
-    );
-    assert!(
-        spec.env
-            .iter()
-            .any(|(name, value)| name == "ICARUS_PLUGIN_CLOCK_FORMAT" && value == "short"),
-        "{:?}",
-        spec.env
-    );
     // The token names this conversation, and only it.
     assert_eq!(fixture.state.plugins.chat_of_token(&token), Some(chat.id));
 }
@@ -4171,6 +4325,54 @@ async fn mcp_oauth_resumes_the_call_after_the_person_signs_in(pool: sqlx::PgPool
 // ------------------------------------------------------------ artifacts
 
 #[sqlx::test(migrations = false)]
+async fn artifact_archives_from_the_sidebar_and_restores(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("artifact").await;
+
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/plugins/artifact/data/artifacts",
+        Some(json!({ "title": "Archive me" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body(response).await;
+    assert_eq!(created["archived"], false);
+    let item_id = created["itemId"].as_str().unwrap().to_owned();
+
+    let archived = call(
+        fixture.state.clone(),
+        "PATCH",
+        &format!("/api/panel/items/{item_id}"),
+        Some(json!({ "archived": true })),
+    )
+    .await;
+    assert_eq!(archived.status(), StatusCode::OK);
+    assert_eq!(body(archived).await["archived"], true);
+
+    let listed = call(
+        fixture.state.clone(),
+        "GET",
+        "/api/plugins/artifact/data/artifacts",
+        None,
+    )
+    .await;
+    let list = body(listed).await;
+    assert_eq!(list["artifacts"][0]["archived"], true, "{list}");
+
+    let restored = call(
+        fixture.state.clone(),
+        "PATCH",
+        &format!("/api/panel/items/{item_id}"),
+        Some(json!({ "archived": false })),
+    )
+    .await;
+    assert_eq!(restored.status(), StatusCode::OK);
+    assert_eq!(body(restored).await["archived"], false);
+}
+
+#[sqlx::test(migrations = false)]
 async fn artifact_history_snapshots_changes_and_restores(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     fixture.enable("artifact").await;
@@ -5345,6 +5547,277 @@ async fn skills_reach_pi_as_skill_md_and_drop_no_skills(pool: sqlx::PgPool) {
     assert!(!args.contains("--no-skills"), "{args}");
     let agent_dir = fixture.chat_dir(chat.id).join("agent");
     assert!(agent_dir.join("skills/local-skill/SKILL.md").exists());
+}
+
+#[sqlx::test(migrations = false)]
+async fn skills_history_records_changes_and_restores_versions(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("skills").await;
+    let alice = user_with_role(&fixture, "alice", "user").await;
+    let bob = user_with_role(&fixture, "bob", "user").await;
+    user_with_role(&fixture, "carol", "user").await;
+    let team = repo::create_group(&fixture.db, "Team").await.unwrap();
+    repo::add_group_member(&fixture.db, team.id, alice)
+        .await
+        .unwrap();
+    repo::add_group_member(&fixture.db, team.id, bob)
+        .await
+        .unwrap();
+
+    let response = create_skill(
+        &fixture,
+        "alice",
+        "standup-format",
+        "Use when I ask for a daily standup summary.",
+        "List yesterday, today and blockers.",
+        json!({"type": "user"}),
+    )
+    .await;
+    let status = response.status();
+    let skill = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{skill}");
+    let skill_id = skill["id"].as_str().unwrap().to_owned();
+
+    let history = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "GET",
+        &format!("/api/plugins/skills/data/skills/{skill_id}/history"),
+        None,
+    )
+    .await;
+    assert_eq!(history.status(), StatusCode::OK);
+    let history = body(history).await;
+    assert_eq!(history["canEdit"], true);
+    let versions = history["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 1, "{history}");
+    assert_eq!(versions[0]["version"], 1);
+    assert_eq!(versions[0]["kind"], "create");
+    assert_eq!(versions[0]["name"], "standup-format");
+    assert_eq!(versions[0]["text"], "List yesterday, today and blockers.");
+    assert_eq!(versions[0]["current"], true);
+    assert_eq!(versions[0]["author"], "alice");
+    let first_id = versions[0]["id"].as_str().unwrap().to_owned();
+
+    // Saving an edit adds a version; switching off and on does too.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "PUT",
+        &format!("/api/plugins/skills/data/skills/{skill_id}"),
+        Some(json!({
+            "name": "standup-format",
+            "trigger": "Use when I ask for a daily standup summary.",
+            "text": "List yesterday, today, blockers and risks.",
+            "access": {"type": "user"},
+        })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    for (enabled, kind) in [(false, "disable"), (true, "enable")] {
+        let response = call_as(
+            fixture.state.clone(),
+            Some("alice"),
+            "POST",
+            &format!("/api/plugins/skills/data/skills/{skill_id}/toggle"),
+            Some(json!({"enabled": enabled})),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{}",
+            body(response).await
+        );
+        let history = call_as(
+            fixture.state.clone(),
+            Some("alice"),
+            "GET",
+            &format!("/api/plugins/skills/data/skills/{skill_id}/history"),
+            None,
+        )
+        .await;
+        let history = body(history).await;
+        assert_eq!(history["versions"][0]["kind"], kind, "{history}");
+        assert_eq!(history["versions"][0]["enabled"], enabled, "{history}");
+    }
+    let history = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "GET",
+        &format!("/api/plugins/skills/data/skills/{skill_id}/history"),
+        None,
+    )
+    .await;
+    let history = body(history).await;
+    let versions = history["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 4, "{history}");
+    assert_eq!(versions[0]["version"], 4);
+    assert_eq!(versions[0]["current"], true);
+
+    // Restoring the first version brings back its text and records the restore as a new version.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        &format!("/api/plugins/skills/data/skills/{skill_id}/history/restore"),
+        Some(json!({"versionId": first_id})),
+    )
+    .await;
+    let status = response.status();
+    let restored = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(restored["text"], "List yesterday, today and blockers.");
+    let history = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "GET",
+        &format!("/api/plugins/skills/data/skills/{skill_id}/history"),
+        None,
+    )
+    .await;
+    let history = body(history).await;
+    let versions = history["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 5, "{history}");
+    assert_eq!(versions[0]["version"], 5);
+    assert_eq!(versions[0]["kind"], "restore");
+    assert_eq!(versions[0]["text"], "List yesterday, today and blockers.");
+
+    // Outsiders cannot see a personal skill's history.
+    let hidden = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "GET",
+        &format!("/api/plugins/skills/data/skills/{skill_id}/history"),
+        None,
+    )
+    .await;
+    assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+
+    // A group member sees and restores a shared skill; an outsider sees neither.
+    let response = create_skill(
+        &fixture,
+        "alice",
+        "team-notes",
+        "Use for weekly team notes.",
+        "Version one.",
+        json!({"type": "group", "id": team.id}),
+    )
+    .await;
+    let team_skill = body(response).await;
+    let team_id = team_skill["id"].as_str().unwrap().to_owned();
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "PUT",
+        &format!("/api/plugins/skills/data/skills/{team_id}"),
+        Some(json!({
+            "name": "team-notes",
+            "trigger": "Use for weekly team notes.",
+            "text": "Version two.",
+            "access": {"type": "group", "id": team.id},
+        })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let history = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "GET",
+        &format!("/api/plugins/skills/data/skills/{team_id}/history"),
+        None,
+    )
+    .await;
+    assert_eq!(history.status(), StatusCode::OK);
+    let history = body(history).await;
+    assert_eq!(history["canEdit"], true);
+    let first_id = history["versions"][1]["id"].as_str().unwrap().to_owned();
+    let hidden = call_as(
+        fixture.state.clone(),
+        Some("carol"),
+        "GET",
+        &format!("/api/plugins/skills/data/skills/{team_id}/history"),
+        None,
+    )
+    .await;
+    assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "POST",
+        &format!("/api/plugins/skills/data/skills/{team_id}/history/restore"),
+        Some(json!({"versionId": first_id})),
+    )
+    .await;
+    let status = response.status();
+    let restored = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(restored["text"], "Version one.");
+
+    // A shared global skill is readable history for everyone, but only an admin may restore it.
+    let response = create_skill(
+        &fixture,
+        "local",
+        "global-style",
+        "Always apply.",
+        "Be concise.",
+        json!({"type": "system"}),
+    )
+    .await;
+    let status = response.status();
+    let global = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{global}");
+    let global_id = global["id"].as_str().unwrap().to_owned();
+    let response = call_as(
+        fixture.state.clone(),
+        Some("local"),
+        "PUT",
+        &format!("/api/plugins/skills/data/skills/{global_id}"),
+        Some(json!({
+            "name": "global-style",
+            "trigger": "Always apply.",
+            "text": "Be short.",
+            "access": {"type": "system"},
+        })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let history = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "GET",
+        &format!("/api/plugins/skills/data/skills/{global_id}/history"),
+        None,
+    )
+    .await;
+    assert_eq!(history.status(), StatusCode::OK);
+    let history = body(history).await;
+    assert_eq!(history["canEdit"], false);
+    let first_id = history["versions"][1]["id"].as_str().unwrap().to_owned();
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "POST",
+        &format!("/api/plugins/skills/data/skills/{global_id}/history/restore"),
+        Some(json!({"versionId": first_id})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
 #[sqlx::test(migrations = false)]

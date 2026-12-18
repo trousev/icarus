@@ -1,0 +1,10 @@
+[package]
+name = "icarus-plugin-subagents"
+description = "Subagents: delegate self-contained tasks to child pi processes with isolated context"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+icarus-plugin-api = { path = "../../icarus-plugin-api" }

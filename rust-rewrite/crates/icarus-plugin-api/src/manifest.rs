@@ -21,6 +21,8 @@ pub enum Capability {
     Settings,
     /// A part of the system prompt.
     Prompt(PromptPart),
+    /// Per-turn volatile text appended to the last user message, never to the system prompt.
+    Context,
     /// Tools and their handlers.
     Tools,
     /// One-shot completions by role.

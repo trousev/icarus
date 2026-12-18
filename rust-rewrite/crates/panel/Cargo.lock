@@ -553,6 +553,7 @@ name = "icarus-core"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -635,6 +636,7 @@ dependencies = [
 name = "icarus-panel-plugin-memory"
 version = "0.1.0"
 dependencies = [
+ "gloo-timers",
  "icarus-panel-kit",
  "leptos",
  "serde",
@@ -657,10 +659,13 @@ dependencies = [
 name = "icarus-panel-plugin-skills"
 version = "0.1.0"
 dependencies = [
+ "gloo-timers",
  "icarus-panel-kit",
+ "js-sys",
  "leptos",
  "serde",
  "serde_json",
+ "wasm-bindgen",
 ]
 
 [[package]]

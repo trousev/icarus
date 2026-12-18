@@ -98,6 +98,7 @@ impl Embedded {
             external_id: "eval".to_owned(),
             display_name: "Eval User".to_owned(),
             language: "en".to_owned(),
+            timezone: spec.timezone.clone(),
             access: icarus_plugin_api::Access::User,
         });
         let chat = spec.chat.map(|id| ChatRef {
@@ -436,6 +437,7 @@ impl Objects for WorldObjects {
                 title: chat.title.clone(),
                 icon: None,
                 pinned: false,
+                archived: false,
                 folder_id: None,
             };
             created.items.insert(item.id, item);
@@ -459,6 +461,7 @@ impl Objects for WorldObjects {
             title: Some(title.to_owned()),
             icon: icon.map(str::to_owned),
             pinned: false,
+            archived: false,
             folder_id: None,
         };
         self.created

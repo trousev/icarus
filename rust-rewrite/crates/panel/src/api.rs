@@ -4,7 +4,8 @@
 //! page mounts the same conversation outside the sidebar.
 
 use icarus_core::{
-    GroupSummary, ModelRoleSummary, Profile, ProviderModel, ProviderSummary, UserSummary,
+    GroupSummary, ModelRoleSummary, Profile, ProviderModel, ProviderSummary, ServiceStatus,
+    UserSummary,
 };
 use serde::{Deserialize, Serialize};
 use web_sys::{Headers, RequestInit};
@@ -25,6 +26,11 @@ pub struct ProfileChanges {
     pub bot_language: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ui_language: Option<String>,
+}
+
+#[derive(Serialize)]
+struct TimezoneRequest<'a> {
+    timezone: &'a str,
 }
 
 #[derive(Serialize)]
@@ -72,6 +78,11 @@ pub struct ProviderModels {
 
 pub async fn list_users() -> Result<Vec<UserSummary>, String> {
     get("/api/users").await
+}
+
+/// The administrator's detailed service diagnostics.
+pub async fn service_status() -> Result<ServiceStatus, String> {
+    get("/api/diagnostics").await
 }
 
 pub async fn update_user_role(id: &str, role: &str) -> Result<UserSummary, String> {
@@ -129,6 +140,11 @@ pub async fn get_profile() -> Result<Profile, String> {
 /// Save profile settings: Telegram username, bot language and/or interface language.
 pub async fn update_profile(changes: &ProfileChanges) -> Result<Profile, String> {
     request_json("PATCH", "/api/profile", changes).await
+}
+
+/// Save the IANA time zone used by the clock and tasks.
+pub async fn update_timezone(timezone: &str) -> Result<Profile, String> {
+    request_json("PATCH", "/api/profile", &TimezoneRequest { timezone }).await
 }
 
 /// Replace the avatar. The body is the image itself; its type goes into `Content-Type`.

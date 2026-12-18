@@ -33,11 +33,35 @@ use icarus_panel_kit::logo::{IcarusDefs, IcarusMark};
 
 type SettingsEntry = (SettingsSection, fn() -> String, bool);
 
-fn settings_sections() -> [SettingsEntry; 2] {
-    [
-        (SettingsSection::Personal, || tr("Personal settings"), false),
-        (SettingsSection::Security, || tr("Security"), true),
-    ]
+fn personal_settings_label() -> String {
+    tr("Personal settings")
+}
+
+fn security_label() -> String {
+    tr("Security")
+}
+
+fn service_status_label() -> String {
+    tr("Service status")
+}
+
+fn settings_sections(admin: bool) -> Vec<SettingsEntry> {
+    let mut sections = vec![
+        (
+            SettingsSection::Personal,
+            personal_settings_label as fn() -> String,
+            false,
+        ),
+        (
+            SettingsSection::Security,
+            security_label as fn() -> String,
+            true,
+        ),
+    ];
+    if admin {
+        sections.push((SettingsSection::Service, service_status_label, false));
+    }
+    sections
 }
 
 #[derive(Clone)]
@@ -59,6 +83,7 @@ pub fn App() -> impl IntoView {
     let mobile = RwSignal::new(js::is_mobile());
     let menu = RwSignal::new(None::<ItemMenuState>);
     let pinned_collapsed = RwSignal::new(false);
+    let archived_collapsed = RwSignal::new(false);
     let collapsed_folders = RwSignal::new(HashSet::<String>::new());
     let dragged_item_id = RwSignal::new(None::<String>);
     let drop_target = RwSignal::new(None::<String>);
@@ -126,14 +151,21 @@ pub fn App() -> impl IntoView {
         items
             .get()
             .into_iter()
-            .filter(|item| item.pinned)
+            .filter(|item| item.pinned && !item.archived)
             .collect::<Vec<_>>()
     });
     let recent_items = Memo::new(move |_| {
         items
             .get()
             .into_iter()
-            .filter(|item| !item.pinned && item.folder_id.is_none())
+            .filter(|item| !item.pinned && item.folder_id.is_none() && !item.archived)
+            .collect::<Vec<_>>()
+    });
+    let archived_items = Memo::new(move |_| {
+        items
+            .get()
+            .into_iter()
+            .filter(|item| item.archived)
             .collect::<Vec<_>>()
     });
     let sorted_folders = Memo::new(move |_| {
@@ -332,6 +364,10 @@ pub fn App() -> impl IntoView {
         let changes = changes.clone();
         async move { api::update_profile(&changes).await }
     });
+    let timezone = Action::new_local(|zone: &String| {
+        let zone = zone.clone();
+        async move { api::update_timezone(&zone).await }
+    });
     Effect::new(move |_| {
         if let Some(Ok(next)) = avatar_change.value().get() {
             profile.set(Some(next));
@@ -349,6 +385,38 @@ pub fn App() -> impl IntoView {
             }
             profile.set(Some(next));
         }
+    });
+    Effect::new(move |_| {
+        if let Some(Ok(next)) = timezone.value().get() {
+            profile.set(Some(next));
+        }
+    });
+
+    // The first visit from a browser fills the missing time zone from the browser itself. The
+    // profile remembers that it was saved, so later visits keep the person's choice.
+    let timezone_synced = RwSignal::new(None::<String>);
+    Effect::new(move |_| {
+        let Some(person) = profile.get() else {
+            return;
+        };
+        if person.timezone_set || person.role == "guest" {
+            return;
+        }
+        if timezone_synced.get_untracked().as_deref() == Some(person.id.as_str()) {
+            return;
+        }
+        let Some(zone) = js::browser_timezone() else {
+            return;
+        };
+        if !js::timezone_valid(&zone) {
+            return;
+        }
+        timezone_synced.set(Some(person.id.clone()));
+        leptos::task::spawn_local(async move {
+            if let Ok(next) = api::update_timezone(&zone).await {
+                profile.set(Some(next));
+            }
+        });
     });
 
     let adopt_identity = move || {
@@ -443,6 +511,14 @@ pub fn App() -> impl IntoView {
         menu.set(None);
         let changes = api::ItemChangesOwned {
             pinned: Some(!item.pinned),
+            ..Default::default()
+        };
+        patch_item(item, changes);
+    };
+    let toggle_archive = move |item: ChatSummary| {
+        menu.set(None);
+        let changes = api::ItemChangesOwned {
+            archived: Some(!item.archived),
             ..Default::default()
         };
         patch_item(item, changes);
@@ -785,7 +861,12 @@ pub fn App() -> impl IntoView {
                                     aria-label=move || tr("Settings")
                                     hidden=move || !is_settings.get()
                                 >
-                                    {settings_sections()
+                                    {settings_sections(
+                                        profile
+                                            .get()
+                                            .map(|profile| profile.role == "admin")
+                                            .unwrap_or(false),
+                                    )
                                         .into_iter()
                                         .map(|(key, label, soon)| {
                                             view! {
@@ -1055,6 +1136,7 @@ pub fn App() -> impl IntoView {
                                                     .into_iter()
                                                     .filter(|item| {
                                                         !item.pinned
+                                                            && !item.archived
                                                             && item.folder_id.as_ref() == Some(&folder.id)
                                                     })
                                                     .collect();
@@ -1155,6 +1237,33 @@ pub fn App() -> impl IntoView {
                                                     </section>
                                                 }
                                             })
+                                    }}
+                                    {move || {
+                                        if searching.get() {
+                                            return None;
+                                        }
+                                        let archived = archived_items.get();
+                                        if archived.is_empty() {
+                                            return None;
+                                        }
+                                        let _ = menu.get();
+                                        let _ = active_id.get();
+                                        let _ = object_id.get();
+                                        let collapsed = archived_collapsed.get();
+                                        let label = format!("{} ({})", tr("Archive"), archived.len());
+                                        Some(view! {
+                                            <section class="chat-section">
+                                                <SectionHeader
+                                                    label=label
+                                                    collapsed=collapsed
+                                                    on_toggle=Callback::new(move |_| {
+                                                        archived_collapsed.update(|value| *value = !*value)
+                                                    })
+                                                />
+                                                {(!collapsed)
+                                                    .then(|| archived.into_iter().map(row).collect_view())}
+                                            </section>
+                                        })
                                     }}
                                     {move || {
                                         if !searching.get() {
@@ -1389,6 +1498,7 @@ pub fn App() -> impl IntoView {
                                                     on_avatar_change=avatar_change
                                                     on_avatar_clear=avatar_clear
                                                     on_profile_change=profile_change
+                                                    on_timezone_change=timezone
                                                 />
                                             }
                                         }}
@@ -1433,6 +1543,7 @@ pub fn App() -> impl IntoView {
                     let item_for_move = item.clone();
                     let item_for_create = item.clone();
                     let item_for_remove = item.clone();
+                    let item_for_archive = item.clone();
                     view! {
                         <div class="chat-menu-scrim" on:click=move |_| menu.set(None)></div>
                         <ChatMenu
@@ -1449,6 +1560,7 @@ pub fn App() -> impl IntoView {
                                 create_item_folder(item_for_create.clone(), name)
                             })
                             on_remove_from_folder=Callback::new(move |_| remove_from_folder(item_for_remove.clone()))
+                            on_archive=Callback::new(move |_| toggle_archive(item_for_archive.clone()))
                         />
                     }
                         .into_any()

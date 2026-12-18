@@ -505,11 +505,26 @@ impl Surface {
                     .runner
                     .as_ref()
                     .context("the plugin has no extension runner")?;
-                let env = extension_env(self.plugin.manifest(), &self.plugin.settings(), settings);
+                let mut env =
+                    extension_env(self.plugin.manifest(), &self.plugin.settings(), settings);
+                env.push((
+                    "EVAL_CWD".to_owned(),
+                    world.workspace().to_string_lossy().into_owned(),
+                ));
                 runner.call(file, name, &args, &env).await
             }
             ToolKind::Builtin(builtin) => builtin.call(name, &args, world),
         }
+    }
+
+    /// Per-turn volatile text the plugin contributes to the last user message.
+    pub async fn context(&self, settings: &Settings, world: &World) -> Option<String> {
+        if !self.plugin.manifest().has(Capability::Context) {
+            return None;
+        }
+        let text = self.plugin.context(&self.call(settings, world)).await?;
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_owned())
     }
 
     /// Run one event the way the host does: every plugin that declared `Events` gets it.

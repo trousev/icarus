@@ -535,7 +535,15 @@ impl ContainerRuntime for BrokenRuntime {
         Ok(false)
     }
 
-    async fn remove_orphans(&self, _prefix: &str) -> anyhow::Result<()> {
+    async fn list(&self, _prefix: &str) -> anyhow::Result<Vec<icarus::container::ContainerInfo>> {
+        Ok(Vec::new())
+    }
+
+    async fn remove_orphans(&self, _prefix: &str) -> anyhow::Result<usize> {
+        Ok(0)
+    }
+
+    async fn image(&self, _image: &str) -> anyhow::Result<()> {
         Ok(())
     }
 }

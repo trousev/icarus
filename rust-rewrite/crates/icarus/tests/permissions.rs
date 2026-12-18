@@ -1,5 +1,4 @@
-//! Object access: chats and artifacts shared with users, groups, registered people and
-//! anonymous visitors.
+//! Object access: chats and artifacts shared with users, groups and registered people.
 
 mod common;
 
@@ -177,6 +176,15 @@ async fn chats_have_owners_editors_viewers_and_general_access(pool: sqlx::PgPool
     )
     .await;
     assert_eq!(rename.status(), StatusCode::FORBIDDEN);
+    let archive = call(
+        state.clone(),
+        "PATCH",
+        &format!("/api/panel/items/{id}"),
+        Some("bob"),
+        Some(json!({ "archived": true })),
+    )
+    .await;
+    assert_eq!(archive.status(), StatusCode::FORBIDDEN);
 
     // An editor writes, including a message and a title change.
     assert_eq!(
@@ -195,6 +203,15 @@ async fn chats_have_owners_editors_viewers_and_general_access(pool: sqlx::PgPool
     .await;
     assert_eq!(rename.status(), StatusCode::OK);
     assert_eq!(body(rename).await["title"], "Edited title");
+    let archive = call(
+        state.clone(),
+        "PATCH",
+        &format!("/api/panel/items/{id}"),
+        Some("bob"),
+        Some(json!({ "archived": true })),
+    )
+    .await;
+    assert_eq!(archive.status(), StatusCode::FORBIDDEN);
     let send = call(
         state.clone(),
         "POST",
@@ -310,6 +327,8 @@ async fn chats_have_owners_editors_viewers_and_general_access(pool: sqlx::PgPool
         .status(),
         StatusCode::OK
     );
+    // Public links are disabled: neither a public scope nor an anonymous grant is accepted,
+    // and an anonymous visitor never gets access.
     let public = call(
         state.clone(),
         "PUT",
@@ -318,7 +337,9 @@ async fn chats_have_owners_editors_viewers_and_general_access(pool: sqlx::PgPool
         Some(json!({ "scope": "public", "role": "viewer" })),
     )
     .await;
-    assert_eq!(public.status(), StatusCode::OK);
+    assert_eq!(public.status(), StatusCode::BAD_REQUEST);
+    let anonymous_grant = grant(&state, "chat", id, "alice", "anonymous", None, "viewer").await;
+    assert_eq!(anonymous_grant.status(), StatusCode::BAD_REQUEST);
     let anonymous = call(
         state.clone(),
         "GET",
@@ -327,7 +348,7 @@ async fn chats_have_owners_editors_viewers_and_general_access(pool: sqlx::PgPool
         None,
     )
     .await;
-    assert_eq!(anonymous.status(), StatusCode::OK);
+    assert_eq!(anonymous.status(), StatusCode::NOT_FOUND);
 
     // The owner cannot be removed or demoted through a grant.
     let remove_owner = call(
@@ -516,7 +537,9 @@ async fn artifacts_share_their_document_and_chat(pool: sqlx::PgPool) {
         StatusCode::OK
     );
 
-    // Public access serves the published page to an anonymous visitor.
+    // Public links are disabled: only signed-in members can be let in, and even then the
+    // published page is served only to a caller with a role.
+    let page_url = format!("{base}/page");
     let public = call(
         state.clone(),
         "PUT",
@@ -525,17 +548,51 @@ async fn artifacts_share_their_document_and_chat(pool: sqlx::PgPool) {
         Some(json!({ "scope": "public", "role": "viewer" })),
     )
     .await;
-    assert_eq!(public.status(), StatusCode::OK);
-    let page_url = format!("{base}/page");
-    let page = call(state.clone(), "GET", &page_url, None, None).await;
-    assert_eq!(page.status(), StatusCode::OK);
+    assert_eq!(public.status(), StatusCode::BAD_REQUEST);
+    let anonymous_grant = call(
+        state.clone(),
+        "POST",
+        &format!("{base}/access/grants"),
+        Some("alice"),
+        Some(json!({ "subjectKind": "anonymous", "role": "viewer" })),
+    )
+    .await;
+    assert_eq!(anonymous_grant.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        call(state.clone(), "GET", &page_url, None, None)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    signed_in(&fixture, "carol", "user").await;
+    let members = call(
+        state.clone(),
+        "PUT",
+        &format!("{base}/access/general"),
+        Some("alice"),
+        Some(json!({ "scope": "members", "role": "viewer" })),
+    )
+    .await;
+    assert_eq!(members.status(), StatusCode::OK);
+    assert_eq!(
+        call(state.clone(), "GET", &page_url, Some("carol"), None)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(state.clone(), "GET", &page_url, None, None)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
     assert_eq!(
         call(
             state.clone(),
             "PATCH",
             &base,
-            None,
-            Some(json!({ "html": "<p>x</p>" }))
+            Some("carol"),
+            Some(json!({ "html": "<p>member edit</p>" }))
         )
         .await
         .status(),
@@ -546,7 +603,7 @@ async fn artifacts_share_their_document_and_chat(pool: sqlx::PgPool) {
         "PUT",
         &format!("{base}/access/general"),
         Some("alice"),
-        Some(json!({ "scope": "public", "role": "editor" })),
+        Some(json!({ "scope": "members", "role": "editor" })),
     )
     .await;
     assert_eq!(editor.status(), StatusCode::OK);
@@ -555,8 +612,8 @@ async fn artifacts_share_their_document_and_chat(pool: sqlx::PgPool) {
             state.clone(),
             "PATCH",
             &base,
-            None,
-            Some(json!({ "html": "<p>public edit</p>" }))
+            Some("carol"),
+            Some(json!({ "html": "<p>member edit</p>" }))
         )
         .await
         .status(),

@@ -16,7 +16,7 @@ use std::{
 use async_trait::async_trait;
 use icarus::{
     config::{Config, DatabaseSource},
-    container::{ContainerRuntime, ContainerSpec},
+    container::{ContainerInfo, ContainerRuntime, ContainerSpec},
     entity::{ai_provider, app_user},
     http::AppState,
     keys::{Actor, Feature, Owner, Vault},
@@ -49,6 +49,10 @@ pub struct FakeRuntime {
     env: Vec<(String, String)>,
     specs: Mutex<Vec<ContainerSpec>>,
     removed: Mutex<Vec<String>>,
+    containers: Mutex<Vec<ContainerInfo>>,
+    image_error: Mutex<Option<String>>,
+    list_error: Mutex<Option<String>>,
+    remove_orphans_error: Mutex<Option<String>>,
 }
 
 impl FakeRuntime {
@@ -59,6 +63,10 @@ impl FakeRuntime {
             env,
             specs: Mutex::new(Vec::new()),
             removed: Mutex::new(Vec::new()),
+            containers: Mutex::new(Vec::new()),
+            image_error: Mutex::new(None),
+            list_error: Mutex::new(None),
+            remove_orphans_error: Mutex::new(None),
         }
     }
 
@@ -69,12 +77,35 @@ impl FakeRuntime {
     pub fn removed(&self) -> Vec<String> {
         self.removed.lock().unwrap().clone()
     }
+
+    pub fn set_image_error(&self, error: Option<&str>) {
+        *self.image_error.lock().unwrap() = error.map(str::to_owned);
+    }
+
+    pub fn set_list_error(&self, error: Option<&str>) {
+        *self.list_error.lock().unwrap() = error.map(str::to_owned);
+    }
+
+    pub fn set_remove_orphans_error(&self, error: Option<&str>) {
+        *self.remove_orphans_error.lock().unwrap() = error.map(str::to_owned);
+    }
+
+    pub fn add_container(&self, name: &str, running: bool) {
+        self.containers.lock().unwrap().push(ContainerInfo {
+            name: name.to_owned(),
+            running,
+        });
+    }
 }
 
 #[async_trait]
 impl ContainerRuntime for FakeRuntime {
     async fn run(&self, spec: &ContainerSpec) -> anyhow::Result<Child> {
         self.specs.lock().unwrap().push(spec.clone());
+        self.containers.lock().unwrap().push(ContainerInfo {
+            name: spec.name.clone(),
+            running: true,
+        });
         // In the container the sessions live in /sessions; fake_pi works with the host path.
         let sessions = spec.sessions.display().to_string();
         let args: Vec<String> = spec
@@ -105,14 +136,49 @@ impl ContainerRuntime for FakeRuntime {
 
     async fn remove(&self, name: &str) -> anyhow::Result<()> {
         self.removed.lock().unwrap().push(name.to_owned());
+        self.containers.lock().unwrap().retain(|c| c.name != name);
         Ok(())
     }
 
-    async fn running(&self, _name: &str) -> anyhow::Result<bool> {
-        Ok(false)
+    async fn running(&self, name: &str) -> anyhow::Result<bool> {
+        Ok(self
+            .containers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|container| container.name == name && container.running))
     }
 
-    async fn remove_orphans(&self, _prefix: &str) -> anyhow::Result<()> {
+    async fn list(&self, prefix: &str) -> anyhow::Result<Vec<ContainerInfo>> {
+        if let Some(error) = self.list_error.lock().unwrap().clone() {
+            anyhow::bail!(error);
+        }
+        Ok(self
+            .containers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|container| container.name.starts_with(prefix))
+            .cloned()
+            .collect())
+    }
+
+    async fn remove_orphans(&self, prefix: &str) -> anyhow::Result<usize> {
+        if let Some(error) = self.remove_orphans_error.lock().unwrap().clone() {
+            anyhow::bail!(error);
+        }
+        let before = self.containers.lock().unwrap().len();
+        self.containers
+            .lock()
+            .unwrap()
+            .retain(|container| !container.name.starts_with(prefix));
+        Ok(before - self.containers.lock().unwrap().len())
+    }
+
+    async fn image(&self, _image: &str) -> anyhow::Result<()> {
+        if let Some(error) = self.image_error.lock().unwrap().clone() {
+            anyhow::bail!(error);
+        }
         Ok(())
     }
 }
@@ -185,6 +251,7 @@ impl Fixture {
             panel_dev_role: Some("admin".to_owned()),
             // Off by default: a test that checks the bridge turns it on through `with_config`.
             bridge_socket: None,
+            default_timezone: None,
             telegram_token: None,
             telegram_api_base: "http://127.0.0.1:1".to_owned(),
         };

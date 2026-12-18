@@ -1,3 +1,4 @@
-//! The plugin's own table: the agent skills people write and share.
+//! The plugin's own tables, in its own schema.
 
 pub mod skill;
+pub mod skill_version;

@@ -102,8 +102,23 @@ pub async fn set_user_ui_language(
     user.update(db).await
 }
 
-/// Save the Telegram username, bot language and/or interface language in one update. The
-/// Telegram username is stored without `@` and in lower case: Telegram usernames are
+/// Save the time zone chosen in the settings, or clear it back to auto/UTC.
+pub async fn set_user_timezone(
+    db: &DatabaseConnection,
+    user_id: Uuid,
+    timezone: Option<&str>,
+) -> Result<app_user::Model, DbErr> {
+    let mut user: app_user::ActiveModel = app_user::Entity::find_by_id(user_id)
+        .one(db)
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("app_user".to_owned()))?
+        .into();
+    user.timezone = Set(timezone.map(str::to_owned));
+    user.update(db).await
+}
+
+/// Save the Telegram username, bot language, interface language and/or time zone in one
+/// update. The Telegram username is stored without `@` and in lower case: Telegram usernames are
 /// case-insensitive, and a database unique index keeps one username to one person.
 pub async fn update_profile_fields(
     db: &DatabaseConnection,
@@ -111,6 +126,7 @@ pub async fn update_profile_fields(
     telegram: Option<Option<&str>>,
     bot_language: Option<&str>,
     ui_language: Option<&str>,
+    timezone: Option<Option<&str>>,
 ) -> Result<app_user::Model, DbErr> {
     let mut user: app_user::ActiveModel = app_user::Entity::find_by_id(user_id)
         .one(db)
@@ -129,6 +145,9 @@ pub async fn update_profile_fields(
     if let Some(language) = ui_language {
         user.ui_language = Set(language.to_owned());
     }
+    if let Some(timezone) = timezone {
+        user.timezone = Set(timezone.map(str::to_owned));
+    }
     user.update(db).await.map_err(|error| {
         if error.to_string().contains("app_user_telegram_unique") {
             DbErr::Custom("this Telegram username is already linked to another person".into())
@@ -145,7 +164,7 @@ pub async fn update_user_profile(
     telegram: Option<Option<&str>>,
     bot_language: Option<&str>,
 ) -> Result<app_user::Model, DbErr> {
-    update_profile_fields(db, user_id, telegram, bot_language, None).await
+    update_profile_fields(db, user_id, telegram, bot_language, None, None).await
 }
 
 /// Find the person who linked this Telegram username. Case-insensitive, `@` ignored.
@@ -710,6 +729,22 @@ pub async fn set_panel_item_pinned(
         .ok_or_else(|| DbErr::RecordNotFound("panel_item".to_owned()))?
         .into();
     item.pinned = Set(pinned);
+    item.updated_at = Set(Utc::now());
+    item.update(db).await
+}
+
+/// Move an item into or out of the archive. This does not change the "Recent" order.
+pub async fn set_panel_item_archived(
+    db: &DatabaseConnection,
+    id: Uuid,
+    archived: bool,
+) -> Result<panel_item::Model, DbErr> {
+    let mut item: panel_item::ActiveModel = panel_item::Entity::find_by_id(id)
+        .one(db)
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("panel_item".to_owned()))?
+        .into();
+    item.archived = Set(archived);
     item.updated_at = Set(Utc::now());
     item.update(db).await
 }

@@ -64,18 +64,36 @@ impl Service {
         let _ = self.runtime.set(Runtime { pi, host });
     }
 
-    fn user_ref(user: &app_user::Model) -> UserRef {
-        caller(user)
+    fn user_ref(&self, user: &app_user::Model) -> UserRef {
+        caller_with_timezone(user, self.config.default_timezone.as_deref())
     }
 }
 
 /// A signed-in person in plugin terms: the host and the plugin pages both need it.
 pub fn caller(user: &app_user::Model) -> UserRef {
+    caller_with_timezone(user, None)
+}
+
+/// The same, with the old installation-wide timezone as the fallback when the profile has none.
+pub fn caller_with_timezone(user: &app_user::Model, default_timezone: Option<&str>) -> UserRef {
+    let timezone = user
+        .timezone
+        .as_deref()
+        .map(str::trim)
+        .filter(|zone| crate::config::is_valid_timezone(zone))
+        .map(str::to_owned)
+        .or_else(|| {
+            default_timezone
+                .map(str::trim)
+                .filter(|zone| crate::config::is_valid_timezone(zone))
+                .map(str::to_owned)
+        });
     UserRef {
         id: user.id,
         external_id: user.external_id.clone(),
         display_name: user.display_name.clone(),
         language: user.bot_language.clone(),
+        timezone,
         access: access::level(user),
     }
 }
@@ -93,6 +111,7 @@ impl Engine for Service {
             plugin,
             user: user.cloned(),
             access,
+            default_timezone: self.config.default_timezone.clone(),
         })
     }
 
@@ -208,14 +227,14 @@ impl Engine for Service {
     async fn user(&self, id: Uuid) -> anyhow::Result<Option<UserRef>> {
         Ok(repo::find_user(&self.db, id)
             .await?
-            .map(|user| Service::user_ref(&user)))
+            .map(|user| self.user_ref(&user)))
     }
 
     async fn user_for_headers(&self, headers: &HeaderMap) -> Result<UserRef, RouteError> {
         let user = access::person(&self.db, &self.config, headers)
             .await
             .map_err(|error| RouteError::new(error.status(), error.message().to_owned()))?;
-        let user = Service::user_ref(&user);
+        let user = self.user_ref(&user);
         if user.access < Access::User {
             return Err(RouteError::forbidden(
                 "no access yet: an administrator has to grant it",
@@ -234,7 +253,7 @@ impl Engine for Service {
         else {
             return Ok(None);
         };
-        let user = Service::user_ref(&user);
+        let user = self.user_ref(&user);
         if user.access < Access::User {
             return Err(RouteError::forbidden(
                 "no access yet: an administrator has to grant it",
@@ -352,9 +371,14 @@ pub struct ObjectsImpl {
     plugin: &'static str,
     user: Option<UserRef>,
     access: Access,
+    default_timezone: Option<String>,
 }
 
 impl ObjectsImpl {
+    fn user_ref(&self, user: &app_user::Model) -> UserRef {
+        caller_with_timezone(user, self.default_timezone.as_deref())
+    }
+
     fn myself(&self) -> anyhow::Result<&UserRef> {
         self.user
             .as_ref()
@@ -377,7 +401,7 @@ impl ObjectsImpl {
         Ok(permissions::role_for(&self.db, &kind, id, self.viewer()).await?)
     }
 
-    fn item_ref(item: &panel_item::Model) -> ItemRef {
+    fn item_ref(&self, item: &panel_item::Model) -> ItemRef {
         ItemRef {
             id: item.id,
             kind: item.kind.clone(),
@@ -386,6 +410,12 @@ impl ObjectsImpl {
             title: item.title.clone(),
             icon: item.icon.clone(),
             pinned: item.pinned,
+            // Archive belongs to the owner's sidebar, not to a shared object's other viewers.
+            archived: item.archived
+                && self
+                    .user
+                    .as_ref()
+                    .is_some_and(|user| user.id == item.owner_id),
             folder_id: item.folder_id,
         }
     }
@@ -450,7 +480,7 @@ impl Objects for ObjectsImpl {
         )
         .await?;
         permissions::own(&self.db, self.plugin, item.id, user.id).await?;
-        Ok(Self::item_ref(&item))
+        Ok(self.item_ref(&item))
     }
 
     async fn item(&self, id: Uuid) -> anyhow::Result<Option<ItemRef>> {
@@ -458,7 +488,7 @@ impl Objects for ObjectsImpl {
             return Ok(None);
         };
         let role = self.item_role(&item).await?;
-        Ok(role.is_some().then(|| Self::item_ref(&item)))
+        Ok(role.is_some().then(|| self.item_ref(&item)))
     }
 
     async fn rename_item(&self, id: Uuid, title: &str) -> anyhow::Result<()> {
@@ -613,7 +643,7 @@ impl Objects for ObjectsImpl {
         Ok(repo::list_users(&self.db)
             .await?
             .iter()
-            .map(Service::user_ref)
+            .map(|user| self.user_ref(user))
             .collect())
     }
 
@@ -639,7 +669,7 @@ impl Objects for ObjectsImpl {
             anyhow::bail!("this needs the access level `user`");
         }
         let members: Vec<app_user::Model> = repo::group_members(&self.db, group).await?;
-        Ok(members.iter().map(Service::user_ref).collect())
+        Ok(members.iter().map(|user| self.user_ref(user)).collect())
     }
 
     async fn own(&self, kind: &str, id: Uuid) -> anyhow::Result<()> {

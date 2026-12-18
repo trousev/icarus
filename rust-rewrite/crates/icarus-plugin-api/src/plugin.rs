@@ -260,6 +260,12 @@ pub trait Plugin: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// Needs `Context`: per-turn volatile text appended to the last user message, never to the
+    /// system prompt (a clock, a fresh recall). Computed once per turn.
+    async fn context(&self, _call: &Call) -> Option<String> {
+        None
+    }
+
     /// Needs `Tools`.
     fn tools(&self) -> Vec<Tool> {
         Vec::new()
