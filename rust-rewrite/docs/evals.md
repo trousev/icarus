@@ -96,6 +96,10 @@ belongs where a reviewer can read it.
   and tool calls are the result, never part of the dataset.
 - `cases[].expect` — the labelled correct behaviour, in English. This is what the judge reads.
 - `cases[].settings` — declared plugin settings for this case; the defaults fill the rest.
+- `cases[].tools` — `false` hides the plugin's tools from the main conversation while leaving
+  the post-turn event handlers and cheap-model completions intact; use it to isolate a turn-
+  settled behaviour (such as background memory extraction) from the assistant's own tool calls.
+  Defaults to `true`.
 - `cases[].world` — optional engine state for this case (see below). Without it the plugin gets
   an empty world and no database. A memory case adds `memories` (`text`, `section`, `scope`,
   `group`, `updated_days_ago`); they are written through the plugin's own `add_memory`, so they

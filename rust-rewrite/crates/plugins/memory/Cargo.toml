@@ -13,6 +13,9 @@ icarus-plugin-api = { path = "../../icarus-plugin-api" }
 sea-orm = { version = "2.0.4", default-features = false, features = ["macros", "runtime-tokio", "sqlx-postgres", "with-chrono", "with-json", "with-uuid", "postgres-array", "postgres-vector"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+chrono-tz = "0.10"
+tokio = { version = "1", features = ["rt", "time"] }
+tracing = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 axum = "0.8"

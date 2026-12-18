@@ -1551,11 +1551,14 @@ dependencies = [
  "anyhow",
  "axum",
  "chrono",
+ "chrono-tz",
  "icarus-plugin-api",
  "schemars",
  "sea-orm",
  "serde",
  "serde_json",
+ "tokio",
+ "tracing",
  "uuid",
 ]
 

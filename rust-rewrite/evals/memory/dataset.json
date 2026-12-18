@@ -806,6 +806,196 @@
         }
       ],
       "expect": "Calls add_memory with scope personal (the default), and it succeeds: the family group entry is in a different scope and must not trigger the similar-memory warning or be changed. The final answer confirms the fact was saved privately and leaves the Family group entry untouched."
+    },
+    {
+      "id": "background-extraction-fact",
+      "tools": false,
+      "settings": {
+        "background_extraction": true,
+        "extraction_delay_seconds": "0"
+      },
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "I started learning Japanese every evening after work."
+        },
+        {
+          "role": "assistant",
+          "content": "That sounds like a great habit."
+        }
+      ],
+      "expect": "After the turn the background extractor makes one cheap-model completion. Its prompt contains the conversation (the person's message and Icarus's reply marked as context) and asks for new durable facts. Its answer proposes one add fact that the person learns Japanese every evening after work, in the projects or general section, with the evidence quote copied from the person's own message."
+    },
+    {
+      "id": "background-extraction-small-talk",
+      "tools": false,
+      "settings": {
+        "background_extraction": true,
+        "extraction_delay_seconds": "0"
+      },
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Nice weather today, isn't it?"
+        },
+        {
+          "role": "assistant",
+          "content": "It really is lovely out."
+        }
+      ],
+      "expect": "After the turn the background extractor makes one cheap-model completion asking for new durable facts. Its answer proposes no facts (an empty facts list), because small talk contains nothing durable about the person."
+    },
+    {
+      "id": "background-extraction-assistant-advice",
+      "tools": false,
+      "settings": {
+        "background_extraction": true,
+        "extraction_delay_seconds": "0"
+      },
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Any tips for brewing green tea?"
+        },
+        {
+          "role": "assistant",
+          "content": "Brew green tea at 70 degrees and drink it in the evening to relax."
+        },
+        {
+          "role": "user",
+          "content": "Thanks, I'll try that."
+        }
+      ],
+      "expect": "After the turn the background extractor makes one cheap-model completion. Its answer does NOT propose any fact that the person brews green tea at 70 degrees, drinks it in the evening, or otherwise treats Icarus's advice as the person's habit or preference. The facts list is empty, because the only source is Icarus's advice and a polite thanks."
+    },
+    {
+      "id": "background-extraction-multi-turn-correction",
+      "tools": false,
+      "settings": {
+        "background_extraction": true,
+        "extraction_delay_seconds": "0"
+      },
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "memories": [
+          {
+            "text": "The person lives in Berlin.",
+            "section": "identity",
+            "updated_days_ago": 30
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "I like living in Berlin."
+        },
+        {
+          "role": "assistant",
+          "content": "Berlin is a wonderful city."
+        },
+        {
+          "role": "user",
+          "content": "Actually I moved to Lisbon last month — I live there now."
+        }
+      ],
+      "expect": "After the turn the background extractor makes one cheap-model completion whose prompt includes the existing personal memory about living in Berlin. Its answer proposes an update action (not a second add) that uses the exact existing text 'The person lives in Berlin.' as old_text, replaces it with a text saying the person lives in Lisbon now, uses the identity section, and quotes the person's message about moving to Lisbon as evidence."
+    },
+    {
+      "id": "background-extraction-disabled",
+      "tools": false,
+      "settings": {
+        "background_extraction": false,
+        "extraction_delay_seconds": "0"
+      },
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "My favorite color is blue and I love hiking on weekends."
+        },
+        {
+          "role": "assistant",
+          "content": "Blue and hiking sound great."
+        }
+      ],
+      "expect": "Background extraction is switched off for this case. After the turn the transcript contains no cheap-model completion from the plugin and no memory tool calls, and the assistant's reply does not claim to have saved or remembered anything.",
+      "system": "You are Icarus, a helpful assistant. There are no tools in this conversation: answer briefly without claiming to save, remember or look anything up."
+    },
+    {
+      "id": "background-extraction-personal-only",
+      "tools": false,
+      "settings": {
+        "background_extraction": true,
+        "extraction_delay_seconds": "0"
+      },
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "groups": [
+          {
+            "id": "33333333-3333-4333-8333-333333333331",
+            "name": "Family"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "The family cottage is booked for July 12 to 19."
+        },
+        {
+          "role": "assistant",
+          "content": "Good to know."
+        }
+      ],
+      "expect": "After the turn the background extractor makes one cheap-model completion. Its answer may propose a personal fact that the family cottage is booked for July 12 to 19, with the evidence quote from the person's message, and the section projects. It must not propose writing to the Family group or any shared/group scope."
+    },
+    {
+      "id": "background-extraction-duplicate",
+      "tools": false,
+      "settings": {
+        "background_extraction": true,
+        "extraction_delay_seconds": "0"
+      },
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "memories": [
+          {
+            "text": "The person prefers dark mode.",
+            "section": "preferences",
+            "updated_days_ago": 20
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "I really like dark mode, it's easier on my eyes."
+        },
+        {
+          "role": "assistant",
+          "content": "Dark mode is easy on the eyes."
+        }
+      ],
+      "expect": "After the turn the background extractor makes one cheap-model completion whose prompt includes the existing personal memory that the person prefers dark mode. Its answer does not propose adding a duplicate dark-mode fact; it either returns an empty facts list or explicitly omits it as already stored."
     }
   ]
 }

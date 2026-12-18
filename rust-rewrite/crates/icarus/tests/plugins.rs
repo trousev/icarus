@@ -17,7 +17,8 @@ use http_body_util::BodyExt;
 use icarus::http::{AppState, router};
 use icarus::{plugin_engine, repo};
 use icarus_plugin_api::{
-    ABI, Access, Call, Capability, Manifest, Plugin, SettingDef, Tool, ToolOut, schema_of,
+    ABI, Access, Call, Capability, Manifest, Plugin, ScopeKind, SettingDef, Tool, ToolOut,
+    schema_of,
 };
 use icarus_plugin_host::Host;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
@@ -207,6 +208,68 @@ where
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     false
+}
+
+fn chat_completions(mock: &MockModel) -> Vec<Value> {
+    mock.requests()
+        .into_iter()
+        .filter(|request| request.get("messages").is_some())
+        .collect()
+}
+
+fn chat_ref(chat: &icarus::entity::chat::Model) -> icarus_plugin_api::ChatRef {
+    icarus_plugin_api::ChatRef {
+        id: chat.id,
+        owner_id: chat.owner_id,
+        title: chat.title.clone(),
+    }
+}
+
+async fn history(fixture: &Fixture, chat: &icarus::entity::chat::Model, messages: Vec<Value>) {
+    repo::save_history(&fixture.db, chat.id, &messages)
+        .await
+        .unwrap();
+}
+
+async fn memory_rows(fixture: &Fixture) -> Vec<(String, String, String)> {
+    fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select scope, section, text from plugin_memory.memory_entry order by text".to_owned(),
+        ))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            (
+                row.try_get::<String>("", "scope").unwrap(),
+                row.try_get::<String>("", "section").unwrap(),
+                row.try_get::<String>("", "text").unwrap(),
+            )
+        })
+        .collect()
+}
+
+async fn set_extraction_setting(
+    fixture: &Fixture,
+    user: &icarus_plugin_api::UserRef,
+    key: &str,
+    value: Value,
+) {
+    fixture
+        .state
+        .plugins
+        .write_setting(
+            "memory",
+            key,
+            ScopeKind::User,
+            Some(user.id),
+            &value,
+            Some(user.id),
+        )
+        .await
+        .unwrap();
 }
 
 async fn caller(fixture: &Fixture, login: &str) -> icarus_plugin_api::UserRef {
@@ -427,6 +490,7 @@ async fn migrations_deploy_every_compiled_plugin(pool: sqlx::PgPool) {
             "memory__0005_add_embedding_model".to_owned(),
             "memory__0006_normalized_unique".to_owned(),
             "memory__0007_consolidation_state".to_owned(),
+            "memory__0008_memory_extraction_state".to_owned(),
         ]
     );
 
@@ -1569,6 +1633,439 @@ async fn memory_blocks_near_duplicates_and_normalizes_exact_ones(pool: sqlx::PgP
         .await
         .unwrap();
     assert!(!group.is_error, "{group:?}");
+}
+
+#[sqlx::test(migrations = false)]
+async fn memory_background_extraction_adds_a_personal_fact_once(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("unused").await;
+    mock_provider(&fixture, &mock).await;
+    fixture.enable("memory").await;
+    let admin = caller(&fixture, "local").await;
+    set_extraction_setting(&fixture, &admin, "extraction_delay_seconds", json!("0")).await;
+    let chat = new_chat(&fixture).await;
+    history(
+        &fixture,
+        &chat,
+        vec![
+            json!({"role": "user", "content": "I started learning Japanese every evening after work."}),
+            json!({"role": "assistant", "content": "That sounds like a great habit."}),
+        ],
+    )
+    .await;
+    mock.set_answer(
+        json!({
+            "facts": [{
+                "action": "add",
+                "text": "The person is learning Japanese every evening after work.",
+                "section": "projects",
+                "evidence": "I started learning Japanese every evening after work."
+            }]
+        })
+        .to_string(),
+    );
+
+    fixture
+        .state
+        .plugins
+        .emit(
+            &icarus_plugin_api::Event::TurnSettled { chat: chat.id },
+            Some(admin.clone()),
+            Access::User,
+            Some(chat_ref(&chat)),
+        )
+        .await
+        .unwrap();
+
+    let rows = memory_rows(&fixture).await;
+    assert_eq!(
+        rows,
+        vec![(
+            "personal".to_owned(),
+            "projects".to_owned(),
+            "The person is learning Japanese every evening after work.".to_owned()
+        )]
+    );
+    let completions = chat_completions(&mock);
+    assert_eq!(completions.len(), 1);
+    let prompt = completions[0]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["content"].as_str().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        prompt.contains("PERSON: I started learning Japanese"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("ICARUS (context, not a source)"),
+        "{prompt}"
+    );
+
+    // The same settled turn does not send the same messages to the model again.
+    fixture
+        .state
+        .plugins
+        .emit(
+            &icarus_plugin_api::Event::TurnSettled { chat: chat.id },
+            Some(admin),
+            Access::User,
+            Some(chat_ref(&chat)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat_completions(&mock).len(), 1);
+    assert_eq!(memory_rows(&fixture).await.len(), 1);
+}
+
+#[sqlx::test(migrations = false)]
+async fn memory_background_extraction_rejects_advice_and_unsupported_quotes(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("unused").await;
+    mock_provider(&fixture, &mock).await;
+    fixture.enable("memory").await;
+    let admin = caller(&fixture, "local").await;
+    set_extraction_setting(&fixture, &admin, "extraction_delay_seconds", json!("0")).await;
+    let chat = new_chat(&fixture).await;
+    history(
+        &fixture,
+        &chat,
+        vec![
+            json!({"role": "user", "content": "Any tips for brewing green tea?"}),
+            json!({"role": "assistant", "content": "Brew green tea at 70 degrees."}),
+            json!({"role": "user", "content": "Thanks, I'll try that."}),
+        ],
+    )
+    .await;
+    mock.set_answer(
+        json!({
+            "facts": [
+                {
+                    "action": "add",
+                    "text": "The person brews green tea at 70 degrees.",
+                    "section": "preferences",
+                    "evidence": "Brew green tea at 70 degrees."
+                },
+                {
+                    "action": "add",
+                    "text": "The person drinks green tea every day.",
+                    "section": "preferences",
+                    "evidence": "I drink green tea every day."
+                }
+            ]
+        })
+        .to_string(),
+    );
+
+    fixture
+        .state
+        .plugins
+        .emit(
+            &icarus_plugin_api::Event::TurnSettled { chat: chat.id },
+            Some(admin),
+            Access::User,
+            Some(chat_ref(&chat)),
+        )
+        .await
+        .unwrap();
+
+    assert!(memory_rows(&fixture).await.is_empty());
+    let state = fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select last_summary, last_error from plugin_memory.memory_extraction_state".to_owned(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(state.len(), 1);
+    assert!(
+        state[0]
+            .try_get::<String>("", "last_summary")
+            .unwrap()
+            .contains("2 rejected"),
+        "{:?}",
+        state[0].try_get::<String>("", "last_summary")
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn memory_background_extraction_never_writes_groups_and_skips_disabled_and_hidden(
+    pool: sqlx::PgPool,
+) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("unused").await;
+    mock_provider(&fixture, &mock).await;
+    fixture.enable("memory").await;
+    let admin = caller(&fixture, "local").await;
+    let team = repo::create_group(&fixture.db, "Team").await.unwrap();
+    repo::add_group_member(&fixture.db, team.id, admin.id)
+        .await
+        .unwrap();
+    set_extraction_setting(&fixture, &admin, "extraction_delay_seconds", json!("0")).await;
+    mock.set_answer(
+        json!({
+            "facts": [{
+                "action": "add",
+                "text": "The team brand color is orange.",
+                "section": "projects",
+                "evidence": "Our team brand color is orange."
+            }]
+        })
+        .to_string(),
+    );
+
+    // A group is in the world and the conversation mentions it, but background extraction is
+    // personal only.
+    let chat = new_chat(&fixture).await;
+    history(
+        &fixture,
+        &chat,
+        vec![json!({"role": "user", "content": "Our team brand color is orange."})],
+    )
+    .await;
+    fixture
+        .state
+        .plugins
+        .emit(
+            &icarus_plugin_api::Event::TurnSettled { chat: chat.id },
+            Some(admin.clone()),
+            Access::User,
+            Some(chat_ref(&chat)),
+        )
+        .await
+        .unwrap();
+    let rows = memory_rows(&fixture).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "personal");
+    let group_rows = fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select id from plugin_memory.memory_entry where scope = 'group'".to_owned(),
+        ))
+        .await
+        .unwrap();
+    assert!(group_rows.is_empty());
+
+    // The setting switches extraction off for the person.
+    set_extraction_setting(&fixture, &admin, "background_extraction", json!(false)).await;
+    let completions = chat_completions(&mock).len();
+    let off_chat = new_chat(&fixture).await;
+    history(
+        &fixture,
+        &off_chat,
+        vec![json!({"role": "user", "content": "My favorite color is blue."})],
+    )
+    .await;
+    fixture
+        .state
+        .plugins
+        .emit(
+            &icarus_plugin_api::Event::TurnSettled { chat: off_chat.id },
+            Some(admin.clone()),
+            Access::User,
+            Some(chat_ref(&off_chat)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat_completions(&mock).len(), completions);
+    assert_eq!(memory_rows(&fixture).await.len(), 1);
+
+    // A hidden chat (created without a panel item) is not reviewed either.
+    set_extraction_setting(&fixture, &admin, "background_extraction", json!(true)).await;
+    let hidden = repo::create_chat(&fixture.db, admin.id, "hidden", "hidden", None)
+        .await
+        .unwrap();
+    history(
+        &fixture,
+        &hidden,
+        vec![json!({"role": "user", "content": "My favorite color is green."})],
+    )
+    .await;
+    fixture
+        .state
+        .plugins
+        .emit(
+            &icarus_plugin_api::Event::TurnSettled { chat: hidden.id },
+            Some(admin),
+            Access::User,
+            Some(chat_ref(&hidden)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat_completions(&mock).len(), completions);
+    assert_eq!(memory_rows(&fixture).await.len(), 1);
+}
+
+#[sqlx::test(migrations = false)]
+async fn memory_background_extraction_waits_for_quiet_and_restarts_on_a_new_turn(
+    pool: sqlx::PgPool,
+) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("unused").await;
+    mock_provider(&fixture, &mock).await;
+    fixture.enable("memory").await;
+    let admin = caller(&fixture, "local").await;
+    set_extraction_setting(&fixture, &admin, "extraction_delay_seconds", json!("1")).await;
+    let chat = new_chat(&fixture).await;
+    history(
+        &fixture,
+        &chat,
+        vec![json!({"role": "user", "content": "I like strong black coffee in the morning."})],
+    )
+    .await;
+    mock.set_answer(
+        json!({
+            "facts": [{
+                "action": "add",
+                "text": "The person likes strong black coffee in the morning.",
+                "section": "preferences",
+                "evidence": "I like strong black coffee in the morning."
+            }]
+        })
+        .to_string(),
+    );
+
+    let emit = || {
+        let plugins = fixture.state.plugins.clone();
+        let admin = admin.clone();
+        let chat = chat.clone();
+        async move {
+            plugins
+                .emit(
+                    &icarus_plugin_api::Event::TurnSettled { chat: chat.id },
+                    Some(admin),
+                    Access::User,
+                    Some(chat_ref(&chat)),
+                )
+                .await
+                .unwrap();
+        }
+    };
+    emit().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    emit().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(memory_rows(&fixture).await.is_empty());
+    let extracted = eventually(|| async { !memory_rows(&fixture).await.is_empty() }).await;
+    assert!(extracted, "the quiet extraction did not run");
+    assert_eq!(chat_completions(&mock).len(), 1);
+    assert_eq!(memory_rows(&fixture).await.len(), 1);
+}
+
+#[sqlx::test(migrations = false)]
+async fn memory_background_extraction_updates_corrections_and_retries_after_failure(
+    pool: sqlx::PgPool,
+) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("unused").await;
+    mock_provider(&fixture, &mock).await;
+    fixture.enable("memory").await;
+    let admin = caller(&fixture, "local").await;
+    set_extraction_setting(&fixture, &admin, "extraction_delay_seconds", json!("0")).await;
+    fixture
+        .state
+        .plugins
+        .call_tool(
+            "add_memory",
+            json!({"text": "The person lives in Berlin.", "section": "identity"}),
+            Some(admin.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let chat = new_chat(&fixture).await;
+    history(
+        &fixture,
+        &chat,
+        vec![json!({"role": "user", "content": "I moved to Lisbon last month."})],
+    )
+    .await;
+    mock.set_answer("I cannot answer in JSON".to_owned());
+    fixture
+        .state
+        .plugins
+        .emit(
+            &icarus_plugin_api::Event::TurnSettled { chat: chat.id },
+            Some(admin.clone()),
+            Access::User,
+            Some(chat_ref(&chat)),
+        )
+        .await
+        .unwrap();
+    let state = fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select last_message_count, last_error from plugin_memory.memory_extraction_state where chat_id = $1"
+                .replace("$1", &format!("'{}'", chat.id)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(state.len(), 1);
+    assert_eq!(
+        state[0].try_get::<i32>("", "last_message_count").unwrap(),
+        0
+    );
+    assert!(
+        !state[0]
+            .try_get::<String>("", "last_error")
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(memory_rows(&fixture).await.len(), 1);
+
+    // A failed review keeps its watermark, so the next settlement retries the same messages.
+    mock.set_answer(
+        json!({
+            "facts": [{
+                "action": "update",
+                "old_text": "The person lives in Berlin.",
+                "text": "The person lives in Lisbon.",
+                "section": "identity",
+                "evidence": "I moved to Lisbon last month."
+            }]
+        })
+        .to_string(),
+    );
+    fixture
+        .state
+        .plugins
+        .emit(
+            &icarus_plugin_api::Event::TurnSettled { chat: chat.id },
+            Some(admin),
+            Access::User,
+            Some(chat_ref(&chat)),
+        )
+        .await
+        .unwrap();
+    let rows = memory_rows(&fixture).await;
+    assert_eq!(
+        rows,
+        vec![(
+            "personal".to_owned(),
+            "identity".to_owned(),
+            "The person lives in Lisbon.".to_owned()
+        )]
+    );
+    let versions = fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select kind from plugin_memory.memory_version order by created_at".to_owned(),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        versions
+            .iter()
+            .any(|row| row.try_get::<String>("", "kind").unwrap() == "update")
+    );
 }
 
 #[sqlx::test(migrations = false)]
