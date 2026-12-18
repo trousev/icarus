@@ -3,7 +3,8 @@
 This is the short architecture brief for feasibility, design and review. The full sources are
 `AGENTS.md`, `rust-rewrite/docs/plugins.md` (decisions D1–D19), `rust-rewrite/docs/writing-plugins.md`
 and `rust-rewrite/docs/evals.md`. If a request contradicts this file, the request is changed, not
-the architecture.
+the architecture. This file states the target architecture: known implementation gaps are tracked
+as GitHub issues and fixed, never rewritten into rules.
 
 ## Scope
 
@@ -46,22 +47,21 @@ the architecture.
   groups, membership and other people's levels).
 - Enforce with `access::member` / `access::admin` (or an explicit `Access` comparison) in the
   handler. Hiding a control in the panel is not a permission.
-- `PATCH /api/users/{id}` and impersonation are administrator-only. The impersonation middleware
-  rewrites the identity header only for `/api/...` requests (not `/v1` and not static files), so
-  panel API handlers see the target and the target's level applies; starting/stopping
-  impersonation always sees the real person, and stopping needs no identity.
+- `PATCH /api/users/{id}` and impersonation are administrator-only. Impersonation makes every
+  handler see the target, so the target's level and ownership apply across the panel API, `/v1`
+  and channels; starting/stopping impersonation always sees the real person, and stopping needs no
+  identity.
 - Dev config pins the local profile: `panel.devUser` requires `panel.devRole` (`guest`, `user`,
   `admin`), re-applied on every request.
 - Object sharing (chats, artifacts, future objects) uses the shared `object_access` model with
-  roles `owner` / `editor` / `viewer` and subjects `user` / `group` / `registered`. The type also
-  names `anonymous`, but public links are disabled: an anonymous grant is rejected and an
-  anonymous viewer never gets a role. Owner grants are created with the object; the owner cannot
-  be removed or demoted.
-- The OpenAI-compatible `/v1` entry has its own authentication and does not enforce panel access
-  levels: when `api_key` is configured it requires `Authorization: Bearer <key>` (otherwise it is
-  open), it identifies the caller by `x-icarus-user-id` with an `anonymous` fallback, and it
-  identifies a conversation by `x-icarus-conversation-id`. Classify it together with its
-  authentication before relying on it.
+  roles `owner` / `editor` / `viewer` and subjects `user` / `group` / `registered` / `anonymous`,
+  plus general access `restricted` / `members` / `public`. Owner grants are created with the
+  object; the owner cannot be removed or demoted; anonymous access is explicit public sharing,
+  never an implicit fallback.
+- The OpenAI-compatible `/v1` entry is a separate API surface with its own authentication
+  (configured bearer `api_key`, when present). It must resolve identity consistently with the
+  rest of the service — including impersonation — and enforce the target's ownership and access
+  on every call; never assume panel middleware automatically covers it.
 
 ## Prompt, models, tools, events and jobs
 
@@ -73,13 +73,12 @@ the architecture.
 - Prompt delivery is snapshotted into `session.json` at start and refreshed per run only when its
   hash changed (D5); the stock pi bridge returns `{systemPrompt}` every run and adds the host's
   tools next to pi's built-in ones.
-- Plugins never talk to providers directly or see keys. The installation configures four **model
-  roles** — `main`, `cheap`, `embedding`, `transcription` (D6, D11). The plugin `Model` capability
-  exposes `Role::Main`, `Role::Cheap` and `Role::Embedding` (`complete` / `embed`); transcription
-  is used by the engine for voice messages and is not offered through the plugin `Model` trait
-  today. One-shot requests are `Role::Cheap` when a short/background job; structured output uses
-  `.schema(...)`, with a prompt-only/correction/deterministic fallback where the provider may
-  reject it.
+- Plugins never talk to providers directly or see keys. They ask the engine for a **model role**:
+  the installation has `main`, `cheap`, `embedding` and `transcription` roles (D6, D11), and the
+  plugin `Model` capability exposes all of them (completion, embeddings and transcription). A
+  role that is not configured fails clearly; it is never a reason to bypass the engine. One-shot
+  requests are `Role::Cheap` when a short/background job; structured output uses `.schema(...)`,
+  with a prompt-only/correction/deterministic fallback where the provider may reject it.
 - Tools are Rust handlers (or pi extensions declared by a plugin) with `min_access`; names are
   globally unique. `ToolOut::error` is returned to the model, not a crash. Long work belongs in
   `Jobs` and `Events`, because pi's tool `execute` blocks the turn (D2, D18).
