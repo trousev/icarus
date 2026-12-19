@@ -1368,10 +1368,7 @@ impl Plugin for Artifact {
         Some(
             Router::new()
                 .route("/artifacts", get(list).post(create))
-                .route(
-                    "/artifacts/{id}",
-                    get(detail).patch(update_html).delete(remove),
-                )
+                .route("/artifacts/{id}", get(detail).patch(update_html))
                 .route("/artifacts/{id}/page", get(page))
                 .route("/artifacts/{id}/history", get(history))
                 .route("/artifacts/{id}/history/restore", post(restore))
@@ -1918,28 +1915,6 @@ async fn detail(
     let call = env.call_optional("artifact", &headers).await?;
     let (row, role) = route_artifact(&call, id, ObjectRole::Viewer).await?;
     Ok(Json(view_with_role(&call, &row, role).await))
-}
-
-async fn remove(
-    State(env): State<RouteHost>,
-    headers: HeaderMap,
-    AxumPath(id): AxumPath<Uuid>,
-) -> std::result::Result<StatusCode, RouteError> {
-    let call = env.call("artifact", &headers).await?;
-    call.require_page(Access::User)?;
-    let (row, _) = route_artifact(&call, id, ObjectRole::Owner).await?;
-    if let Some(workspace) = &call.workspace {
-        let _ = tokio::fs::remove_dir_all(workspace.join(DIRECTORY).join(row.id.to_string())).await;
-    }
-    call.objects
-        .delete_item(row.item_id)
-        .await
-        .map_err(RouteError::from)?;
-    artifact::Entity::delete_by_id(row.id)
-        .exec(call.db.conn())
-        .await
-        .map_err(RouteError::from)?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
