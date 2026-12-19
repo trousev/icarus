@@ -3,7 +3,9 @@
 //! The panel is one client of this API; a plugin page renders the same conversation with the
 //! same calls, so a chat outside the sidebar behaves exactly like the main one.
 
-use icarus_core::{ChatAttachment, ChatDetail, ChatFolder, ChatMessage, PanelItem};
+use icarus_core::{
+    ChatAttachment, ChatDetail, ChatFolder, ChatMessage, ChatTurnState, PanelItem, StopResult,
+};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
@@ -40,6 +42,7 @@ pub enum StreamEvent {
         details: Option<serde_json::Value>,
     },
     Done,
+    Stopped,
     Error {
         message: String,
     },
@@ -50,6 +53,14 @@ struct SendMessageRequest<'a> {
     text: &'a str,
     #[serde(rename = "attachmentIds")]
     attachment_ids: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<&'a str>,
+}
+
+/// What sending a message did: started a live stream, or joined the waiting queue.
+pub enum SendOutcome {
+    Stream(Option<String>),
+    Queued(ChatTurnState),
 }
 
 #[derive(Serialize)]
@@ -164,9 +175,27 @@ pub async fn stream_message(
     attachment_ids: &[String],
     on_event: impl FnMut(StreamEvent),
 ) -> Result<Option<String>, String> {
+    match send_message(chat_id, text, attachment_ids, None, move || {}, on_event).await? {
+        SendOutcome::Stream(reason) => Ok(reason),
+        SendOutcome::Queued(_) => Ok(None),
+    }
+}
+
+/// Send a message. While a reply runs, the default queues it and answers `202` with the chat
+/// state; `mode: "interrupt"` stops the reply and puts the message next. `on_open` runs as soon
+/// as a live SSE stream is accepted, before its first event.
+pub async fn send_message(
+    chat_id: &str,
+    text: &str,
+    attachment_ids: &[String],
+    mode: Option<&str>,
+    on_open: impl FnOnce(),
+    on_event: impl FnMut(StreamEvent),
+) -> Result<SendOutcome, String> {
     let body = SendMessageRequest {
         text,
         attachment_ids,
+        mode,
     };
     let body = serde_json::to_string(&body).map_err(|error| error.to_string())?;
 
@@ -180,10 +209,43 @@ pub async fn stream_message(
     init.set_body(&JsValue::from_str(&body));
 
     let response = fetch(&format!("/api/chats/{chat_id}/messages"), &init).await?;
+    if response.status() == 202 {
+        let state: ChatTurnState = json(response).await?;
+        return Ok(SendOutcome::Queued(state));
+    }
     if !response.ok() {
         return Err(error_message(response).await);
     }
-    read_events(response, on_event).await
+    on_open();
+    let reason = read_events(response, on_event).await?;
+    Ok(SendOutcome::Stream(reason))
+}
+
+/// Stop the running reply and clear the waiting queue.
+pub async fn stop_chat(chat_id: &str) -> Result<StopResult, String> {
+    post_json::<StopResult, _>(&format!("/api/chats/{chat_id}/stop"), &()).await
+}
+
+/// Remove one queued message.
+pub async fn remove_queued(chat_id: &str, item_id: &str) -> Result<ChatTurnState, String> {
+    let init = RequestInit::new();
+    init.set_method("DELETE");
+    let response = fetch(&format!("/api/chats/{chat_id}/queue/{item_id}"), &init).await?;
+    if !response.ok() {
+        return Err(error_message(response).await);
+    }
+    json(response).await
+}
+
+/// Stop the running reply and run this queued message next.
+pub async fn send_queued_now(chat_id: &str, item_id: &str) -> Result<ChatTurnState, String> {
+    let init = RequestInit::new();
+    init.set_method("POST");
+    let response = fetch(&format!("/api/chats/{chat_id}/queue/{item_id}/now"), &init).await?;
+    if !response.ok() {
+        return Err(error_message(response).await);
+    }
+    json(response).await
 }
 
 /// Join the turn already running in a chat after a reload. `204` means it just ended and the
@@ -250,6 +312,10 @@ async fn read_events(
                 };
                 match event {
                     StreamEvent::Error { message } => return Ok(Some(message)),
+                    StreamEvent::Stopped => {
+                        on_event(StreamEvent::Stopped);
+                        return Ok(None);
+                    }
                     StreamEvent::Done => return Ok(None),
                     event => on_event(event),
                 }
@@ -308,6 +374,7 @@ pub fn assistant_message() -> ChatMessage {
         tools: Vec::new(),
         attachments: Vec::new(),
         error: None,
+        stopped: false,
     }
 }
 

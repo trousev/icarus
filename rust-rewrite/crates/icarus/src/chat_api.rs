@@ -33,7 +33,7 @@ use crate::{
     entity::{app_user, chat, chat_attachment, chat_folder, chat_message, panel_item},
     http::AppState,
     permissions::{self, Viewer},
-    pi::{LiveEvent, TurnEvent, content_text, shorten, tool_arg},
+    pi::{LiveEvent, MAX_QUEUE, QueueFull, TurnEvent, content_text, shorten, tool_arg},
     repo,
     telegram::topics,
 };
@@ -52,6 +52,9 @@ pub struct SendMessageRequest {
     /// Files uploaded before sending; they get attached to this message.
     #[serde(default)]
     attachment_ids: Vec<Uuid>,
+    /// `queue` (the default while busy) or `interrupt` (stop the reply and run this next).
+    #[serde(default)]
+    mode: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -399,7 +402,7 @@ pub async fn detail(
     let chat = chat_for(&state, id, &caller, ObjectRole::Viewer).await?;
     // Before the history: a turn that ends between the two calls has already saved its answer,
     // and a turn that runs gets joined through its live event log.
-    let working = state.pi.is_busy(chat.id).await;
+    let turn_state = state.pi.chat_state(chat.id);
     let rows = repo::chat_history(&state.db, chat.id)
         .await
         .map_err(ApiError::db)?;
@@ -410,7 +413,9 @@ pub async fn detail(
         id: chat.id.to_string(),
         title: title_of_chat(&chat),
         messages: history(&rows, &attachments),
-        working,
+        working: turn_state.working,
+        stopping: turn_state.stopping,
+        queue: turn_state.queue,
     }))
 }
 
@@ -432,7 +437,9 @@ pub async fn events(
     Ok(sse(rx))
 }
 
-/// One turn: text deltas and the final `done` leave as SSE events.
+/// One turn: text deltas and the final `done` leave as SSE events. While a reply is
+/// running the message goes into the queue and the answer is `202` with the new chat state;
+/// `mode: "interrupt"` puts it first and stops the running reply.
 pub async fn send(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -448,22 +455,124 @@ pub async fn send(
     if chat.read_only {
         return Err(ApiError::forbidden("this chat is read-only"));
     }
-    let run = channel::start_turn(
+    let chat_id = chat.id;
+    let interrupt = request.mode.as_deref() == Some("interrupt");
+    match channel::start_turn(
         &state,
         channel::TurnRequest {
             chat,
             channel: channel::WEB,
-            text,
-            attachment_ids: request.attachment_ids,
+            text: text.clone(),
+            attachment_ids: request.attachment_ids.clone(),
         },
         None,
     )
     .await
-    .map_err(turn_error)?;
-    let (tx, rx) = mpsc::unbounded_channel::<ChatEvent>();
-    let (seen, later) = run.live.attach();
-    tokio::spawn(relay(seen, later, tx));
-    Ok(sse(rx))
+    {
+        Ok(run) => {
+            let (tx, rx) = mpsc::unbounded_channel::<ChatEvent>();
+            let (seen, later) = run.live.attach();
+            tokio::spawn(relay(seen, later, tx));
+            Ok(sse(rx))
+        }
+        Err(channel::TurnError::Busy) => {
+            let queued = if interrupt {
+                state
+                    .pi
+                    .enqueue_front(chat_id, text, request.attachment_ids.clone())
+            } else {
+                state
+                    .pi
+                    .enqueue(chat_id, text, request.attachment_ids.clone())
+            };
+            let item = match queued {
+                Ok(item) => item,
+                Err(QueueFull) => {
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        format!("the queue is full ({MAX_QUEUE} messages)"),
+                    ));
+                }
+            };
+            if interrupt && let Err(error) = channel::abort_running(&state, chat_id).await {
+                state.pi.remove_queued(chat_id, item.id);
+                tracing::error!(error = %error, "stopping the turn for an interrupt");
+                return Err(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("could not stop the reply: {error:#}"),
+                ));
+            }
+            channel::drain_queue(&state, chat_id).await;
+            Ok((StatusCode::ACCEPTED, Json(state.pi.chat_state(chat_id))).into_response())
+        }
+        Err(error) => Err(turn_error(error)),
+    }
+}
+
+/// Stop the running reply and clear the chat's queue.
+pub async fn stop(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<icarus_core::StopResult>, ApiError> {
+    let caller = optional_caller(&state, &headers).await?;
+    let chat = chat_for(&state, id, &caller, ObjectRole::Editor).await?;
+    if chat.read_only {
+        return Err(ApiError::forbidden("this chat is read-only"));
+    }
+    channel::stop_chat(&state, chat.id)
+        .await
+        .map(Json)
+        .map_err(|error| {
+            tracing::error!(error = %error, "stopping the reply");
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("could not stop the reply: {error:#}"),
+            )
+        })
+}
+
+/// Remove one queued message.
+pub async fn remove_queued(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, item_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<icarus_core::ChatTurnState>, ApiError> {
+    let caller = optional_caller(&state, &headers).await?;
+    let chat = chat_for(&state, id, &caller, ObjectRole::Editor).await?;
+    if chat.read_only {
+        return Err(ApiError::forbidden("this chat is read-only"));
+    }
+    if state.pi.remove_queued(chat.id, item_id).is_none() {
+        return Err(ApiError::not_found("queued message not found"));
+    }
+    Ok(Json(state.pi.chat_state(chat.id)))
+}
+
+/// Stop the running reply and run this queued message next; the rest of the queue stays.
+pub async fn send_queued_now(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, item_id)): Path<(Uuid, Uuid)>,
+) -> Result<Response, ApiError> {
+    let caller = optional_caller(&state, &headers).await?;
+    let chat = chat_for(&state, id, &caller, ObjectRole::Editor).await?;
+    if chat.read_only {
+        return Err(ApiError::forbidden("this chat is read-only"));
+    }
+    let Some((item, position)) = state.pi.promote_queued(chat.id, item_id) else {
+        return Err(ApiError::not_found("queued message not found"));
+    };
+    if let Err(error) = channel::abort_running(&state, chat.id).await {
+        state.pi.restore_queued_at(chat.id, item.id, position);
+        tracing::error!(error = %error, "stopping the turn for a queued message");
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("could not stop the reply: {error:#}"),
+        ));
+    }
+    channel::drain_queue(&state, chat.id).await;
+    Ok((StatusCode::ACCEPTED, Json(state.pi.chat_state(chat.id))).into_response())
 }
 
 fn turn_error(error: channel::TurnError) -> ApiError {
@@ -545,6 +654,7 @@ fn chat_event(event: LiveEvent) -> ChatEvent {
             details,
         },
         LiveEvent::Done => ChatEvent::Done,
+        LiveEvent::Stopped => ChatEvent::Stopped,
         LiveEvent::Error(message) => ChatEvent::Error { message },
     }
 }
@@ -640,6 +750,7 @@ fn history(
                         tools: Vec::new(),
                         attachments: files,
                         error: None,
+                        stopped: false,
                     });
                 }
             }
@@ -672,6 +783,8 @@ struct Turn {
     tool_index: HashMap<String, usize>,
     /// Why the provider refused the turn, if it did.
     error: Option<String>,
+    /// The person stopped the turn; the answer is partial.
+    stopped: bool,
 }
 
 impl Turn {
@@ -684,6 +797,7 @@ impl Turn {
             tools: Vec::new(),
             tool_index: HashMap::new(),
             error: None,
+            stopped: false,
         }
     }
 
@@ -694,9 +808,17 @@ impl Turn {
 
     fn add_assistant(&mut self, row: &chat_message::Model, ts: i64) {
         self.touch(ts);
-        // A refused turn has no content, only the reason the provider gave.
-        if let Some(error) = row.payload["errorMessage"].as_str() {
+        // `errorMessage` on an aborted row is only pi's "Request was aborted", not a refusal.
+        if row.payload["stopReason"].as_str() == Some("error")
+            && let Some(error) = row.payload["errorMessage"].as_str()
+        {
             self.error = Some(error.to_owned());
+        }
+        if matches!(
+            row.payload["stopReason"].as_str(),
+            Some("aborted" | "cancelled")
+        ) {
+            self.stopped = true;
         }
         let Some(parts) = row.payload["content"].as_array() else {
             return;
@@ -775,6 +897,7 @@ fn flush(messages: &mut Vec<ChatMessage>, turn: Option<Turn>) {
         && turn.thoughts.is_empty()
         && turn.tools.is_empty()
         && turn.error.is_none()
+        && !turn.stopped
     {
         return;
     }
@@ -809,6 +932,7 @@ fn flush(messages: &mut Vec<ChatMessage>, turn: Option<Turn>) {
         tools: turn.tools,
         attachments: Vec::new(),
         error: turn.error,
+        stopped: turn.stopped,
     });
 }
 
@@ -1122,6 +1246,7 @@ enum ChatEvent {
         details: Option<serde_json::Value>,
     },
     Done,
+    Stopped,
     Error {
         message: String,
     },

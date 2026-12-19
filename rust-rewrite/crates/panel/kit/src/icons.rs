@@ -29,6 +29,15 @@ pub fn SendIcon() -> impl IntoView {
 }
 
 #[component]
+pub fn StopIcon() -> impl IntoView {
+    view! {
+        <svg class="od-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="6" y="6" width="8" height="8" rx="1.5" fill="currentColor"/>
+        </svg>
+    }
+}
+
+#[component]
 pub fn MenuIcon() -> impl IntoView {
     view! {
         <svg class="od-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
