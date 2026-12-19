@@ -222,10 +222,7 @@ fn projected_item(
     working: bool,
     viewer: Uuid,
 ) -> PanelItem {
-    let touched = chat
-        .map(|chat| chat.updated_at)
-        .unwrap_or(item.updated_at)
-        .timestamp_millis();
+    let touched = repo::item_touched(item, chat).timestamp_millis();
     let mut shown = item.clone();
     if shown.owner_id != viewer {
         shown.folder_id = None;

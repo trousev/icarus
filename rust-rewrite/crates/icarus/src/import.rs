@@ -1147,12 +1147,18 @@ impl<'a> Importer<'a> {
                 } else {
                     Utc::now().to_rfc3339()
                 };
+                let updated = task
+                    .last_run_at
+                    .clone()
+                    .filter(|value| DateTime::parse_from_rfc3339(value).is_ok())
+                    .unwrap_or_else(|| created.clone());
                 let conversation = format!("task:{}:{}", user.external_id, task.id);
                 exec(
                     self.db,
                     "insert into chat (id, owner_id, conversation_id, pi_session_id, title, last_channel, read_only, private, created_at, updated_at)
-                     values ($1, $2, $3, $4, $5, 'web', false, false, $6::timestamptz, now())
-                     on conflict (conversation_id) do update set title = excluded.title, owner_id = excluded.owner_id",
+                     values ($1, $2, $3, $4, $5, 'web', false, false, $6::timestamptz, $7::timestamptz)
+                     on conflict (conversation_id) do update
+                     set title = excluded.title, owner_id = excluded.owner_id, updated_at = excluded.updated_at",
                     [
                         Value::Uuid(Some(chat_id)),
                         Value::Uuid(Some(user_id)),
@@ -1160,20 +1166,24 @@ impl<'a> Importer<'a> {
                         val(Uuid::new_v4().to_string()),
                         val(&title),
                         val(created.clone()),
+                        val(updated.clone()),
                     ],
                 )
                 .await?;
                 exec(
                     self.db,
                     "insert into panel_item (id, owner_id, kind, plugin, chat_id, title, icon, created_at, updated_at)
-                     values ($1, $2, 'artifact.html', 'artifact', $3, $4, null, $5::timestamptz, now())
-                     on conflict (id) do update set owner_id = excluded.owner_id, chat_id = excluded.chat_id, title = excluded.title",
+                     values ($1, $2, 'artifact.html', 'artifact', $3, $4, null, $5::timestamptz, $6::timestamptz)
+                     on conflict (id) do update
+                     set owner_id = excluded.owner_id, chat_id = excluded.chat_id, title = excluded.title,
+                         created_at = excluded.created_at, updated_at = excluded.updated_at",
                     [
                         Value::Uuid(Some(item_id)),
                         Value::Uuid(Some(user_id)),
                         Value::Uuid(Some(chat_id)),
                         val(&title),
                         val(created.clone()),
+                        val(updated.clone()),
                     ],
                 )
                 .await?;
@@ -1183,10 +1193,12 @@ impl<'a> Importer<'a> {
                     "insert into plugin_artifact.artifact
                      (id, owner_id, item_id, chat_id, title, html, files, created_at, updated_at,
                       schedule_prompt, schedule, schedule_timezone, schedule_enabled, next_run_at)
-                     values ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, now(), $9, $10, $11, $12, $13::timestamptz)
+                     values ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, $9::timestamptz, $10, $11, $12, $13, $14::timestamptz)
                      on conflict (id) do update
-                     set title = excluded.title, html = excluded.html, schedule_prompt = excluded.schedule_prompt,
-                         schedule = excluded.schedule, schedule_timezone = excluded.schedule_timezone,
+                     set title = excluded.title, html = excluded.html,
+                         created_at = excluded.created_at, updated_at = excluded.updated_at,
+                         schedule_prompt = excluded.schedule_prompt, schedule = excluded.schedule,
+                         schedule_timezone = excluded.schedule_timezone,
                          schedule_enabled = excluded.schedule_enabled, next_run_at = excluded.next_run_at",
                     [
                         Value::Uuid(Some(artifact_id)),
@@ -1197,6 +1209,7 @@ impl<'a> Importer<'a> {
                         val(&html),
                         json_val(files.clone()),
                         val(created.clone()),
+                        val(updated),
                         opt_val(Some(task.prompt.clone())),
                         json_val(schedule.clone()),
                         val(&timezone),
@@ -1403,28 +1416,6 @@ impl<'a> Importer<'a> {
             );
             let artifact_id =
                 stable_id("artifact", &format!("{}:{}", artifact.owner, artifact.slug));
-            if legacy_chat_key.is_none() {
-                let conversation = format!("artifact:{}:{}", artifact.owner, artifact.slug);
-                let created = artifact
-                    .created_at
-                    .clone()
-                    .unwrap_or_else(|| Utc::now().to_rfc3339());
-                exec(
-                    self.db,
-                    "insert into chat (id, owner_id, conversation_id, pi_session_id, title, last_channel, read_only, private, created_at, updated_at)
-                     values ($1, $2, $3, $4, $5, 'web', false, false, $6::timestamptz, now())
-                     on conflict (conversation_id) do update set title = excluded.title",
-                    [
-                        Value::Uuid(Some(chat_id)),
-                        Value::Uuid(Some(owner_id)),
-                        val(&conversation),
-                        val(Uuid::new_v4().to_string()),
-                        val(&artifact.title),
-                        val(created),
-                    ],
-                )
-                .await?;
-            }
             let created = artifact
                 .created_at
                 .clone()
@@ -1433,11 +1424,33 @@ impl<'a> Importer<'a> {
                 .updated_at
                 .clone()
                 .unwrap_or_else(|| created.clone());
+            if legacy_chat_key.is_none() {
+                let conversation = format!("artifact:{}:{}", artifact.owner, artifact.slug);
+                exec(
+                    self.db,
+                    "insert into chat (id, owner_id, conversation_id, pi_session_id, title, last_channel, read_only, private, created_at, updated_at)
+                     values ($1, $2, $3, $4, $5, 'web', false, false, $6::timestamptz, $7::timestamptz)
+                     on conflict (conversation_id) do update
+                     set title = excluded.title, created_at = excluded.created_at, updated_at = excluded.updated_at",
+                    [
+                        Value::Uuid(Some(chat_id)),
+                        Value::Uuid(Some(owner_id)),
+                        val(&conversation),
+                        val(Uuid::new_v4().to_string()),
+                        val(&artifact.title),
+                        val(created.clone()),
+                        val(updated.clone()),
+                    ],
+                )
+                .await?;
+            }
             exec(
                 self.db,
                 "insert into panel_item (id, owner_id, kind, plugin, chat_id, title, icon, created_at, updated_at)
                  values ($1, $2, 'artifact.html', 'artifact', $3, $4, null, $5::timestamptz, $6::timestamptz)
-                 on conflict (id) do update set owner_id = excluded.owner_id, chat_id = excluded.chat_id, title = excluded.title",
+                 on conflict (id) do update
+                 set owner_id = excluded.owner_id, chat_id = excluded.chat_id, title = excluded.title,
+                     created_at = excluded.created_at, updated_at = excluded.updated_at",
                 [
                     Value::Uuid(Some(item_id)),
                     Value::Uuid(Some(owner_id)),
@@ -1477,7 +1490,8 @@ impl<'a> Importer<'a> {
                  values ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, $9::timestamptz)
                  on conflict (id) do update
                  set owner_id = excluded.owner_id, item_id = excluded.item_id, chat_id = excluded.chat_id,
-                     title = excluded.title, html = excluded.html, files = excluded.files, updated_at = excluded.updated_at",
+                     title = excluded.title, html = excluded.html, files = excluded.files,
+                     created_at = excluded.created_at, updated_at = excluded.updated_at",
                 [
                     Value::Uuid(Some(artifact_id)),
                     Value::Uuid(Some(owner_id)),

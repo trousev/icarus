@@ -277,8 +277,7 @@ async fn collect_visible(
         if archived.is_some_and(|archived| shown.archived != archived) {
             continue;
         }
-        // A chat item follows its conversation: a turn touches the chat, not the panel row.
-        let touched = chat.map(|chat| chat.updated_at).unwrap_or(item.updated_at);
+        let touched = repo::item_touched(&shown, chat);
         let view = item_view(&shown, chat, working, touched.timestamp_millis());
         let title_matches = repo::normalize_search(&view.title).contains(&needle);
         let message_matches =
@@ -435,10 +434,7 @@ pub async fn item(
         Some(chat) => state.pi.is_busy(chat.id).await,
         None => false,
     };
-    let touched = chat
-        .as_ref()
-        .map(|chat| chat.updated_at)
-        .unwrap_or(item.updated_at);
+    let touched = repo::item_touched(&item, chat.as_ref());
     Ok(Json(item_view(
         &item,
         chat.as_ref(),
@@ -684,10 +680,7 @@ pub async fn update(
         Some(chat) => state.pi.is_busy(chat.id).await,
         None => false,
     };
-    let touched = chat
-        .as_ref()
-        .map(|chat| chat.updated_at)
-        .unwrap_or(item.updated_at);
+    let touched = repo::item_touched(&item, chat.as_ref());
     Ok(Json(item_view(
         &item,
         chat.as_ref(),

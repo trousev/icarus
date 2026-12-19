@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
     DatabaseTransaction, DbErr, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
@@ -885,6 +885,16 @@ pub async fn create_panel_item(
     .await
 }
 
+/// The moment the sidebar sorts an item by. A chat row follows its conversation; any other
+/// object follows its own row, not the hidden chat behind it.
+pub fn item_touched(item: &panel_item::Model, chat: Option<&chat::Model>) -> DateTime<Utc> {
+    if item.kind == "chat" {
+        chat.map(|chat| chat.updated_at).unwrap_or(item.updated_at)
+    } else {
+        item.updated_at
+    }
+}
+
 /// Every item the owner sees in the panel, most recently touched first.
 pub async fn list_panel_items(
     db: &DatabaseConnection,
@@ -932,6 +942,20 @@ pub async fn update_panel_item_title(
         .ok_or_else(|| DbErr::RecordNotFound("panel_item".to_owned()))?
         .into();
     item.title = Set(Some(title.to_owned()));
+    item.updated_at = Set(Utc::now());
+    item.update(db).await
+}
+
+/// Mark a plugin object as changed without renaming it: it moves to the top of the sidebar.
+pub async fn touch_panel_item(
+    db: &DatabaseConnection,
+    id: Uuid,
+) -> Result<panel_item::Model, DbErr> {
+    let mut item: panel_item::ActiveModel = panel_item::Entity::find_by_id(id)
+        .one(db)
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("panel_item".to_owned()))?
+        .into();
     item.updated_at = Set(Utc::now());
     item.update(db).await
 }
