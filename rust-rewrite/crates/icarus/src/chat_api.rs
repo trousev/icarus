@@ -808,8 +808,10 @@ impl Turn {
 
     fn add_assistant(&mut self, row: &chat_message::Model, ts: i64) {
         self.touch(ts);
-        // A refused turn has no content, only the reason the provider gave.
-        if let Some(error) = row.payload["errorMessage"].as_str() {
+        // `errorMessage` on an aborted row is only pi's "Request was aborted", not a refusal.
+        if row.payload["stopReason"].as_str() == Some("error")
+            && let Some(error) = row.payload["errorMessage"].as_str()
+        {
             self.error = Some(error.to_owned());
         }
         if matches!(

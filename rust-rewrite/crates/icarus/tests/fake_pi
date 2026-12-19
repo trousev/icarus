@@ -171,6 +171,7 @@ def run_answer(message, images, timestamp, abort):
             "role": "assistant",
             "content": content,
             "stopReason": "aborted",
+            "errorMessage": "Request was aborted",
             "timestamp": timestamp,
         }
     else:
