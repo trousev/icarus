@@ -24,6 +24,7 @@ use crate::{
     entity::{app_user, chat},
     http::AppState,
     keys::{Actor, Feature, Owner},
+    local_files,
     model_client::ModelClient,
     pi::LiveEvent,
     repo,
@@ -1265,7 +1266,7 @@ impl ReplySink for TelegramSink {
                 reply.set_action("typing").await;
             }
             LiveEvent::Turn(_) => {}
-            LiveEvent::Done => {
+            LiveEvent::Done | LiveEvent::Stopped => {
                 let mut reply = self.reply.lock().await;
                 let answer = reply.full_text().to_owned();
                 let files = format::answer_files(&answer);
@@ -1278,13 +1279,24 @@ impl ReplySink for TelegramSink {
                 drop(reply);
                 if !files.is_empty() {
                     let state = self.state.clone();
-                    let owner = self.user.id;
+                    let user = self.user.clone();
+                    let mut resolved = HashMap::new();
+                    for (_, target) in &files {
+                        if resolved.contains_key(target) {
+                            continue;
+                        }
+                        if let Some(file) =
+                            local_files::resolve_for_user(&state, &user, target).await
+                        {
+                            resolved.insert(target.clone(), (file.name, file.mime, file.bytes));
+                        }
+                    }
                     let errors = reply::deliver_files(
                         &self.api,
                         self.chat_id,
                         self.thread,
                         &files,
-                        |target| resolve_local_file(&state, owner, target),
+                        |target| resolved.get(target).cloned(),
                     )
                     .await;
                     if !errors.is_empty() {
@@ -1372,42 +1384,6 @@ fn safe_name(name: Option<&str>) -> Option<String> {
 fn short_error(error: &str) -> String {
     let clean = error.split_whitespace().collect::<Vec<_>>().join(" ");
     clean.chars().take(300).collect()
-}
-
-fn resolve_local_file(
-    state: &AppState,
-    owner_id: uuid::Uuid,
-    target: &str,
-) -> Option<(String, String, Vec<u8>)> {
-    let target = target.trim();
-    let bare = target.strip_prefix("file://").unwrap_or(target);
-    let rel = bare
-        .strip_prefix("/workspace/")
-        .or_else(|| bare.strip_prefix("workspace/"))
-        .or_else(|| bare.strip_prefix("/workspaces/"))
-        .or_else(|| bare.strip_prefix("workspaces/"))?;
-    let workspace = state
-        .config
-        .data_dir
-        .join("users")
-        .join(owner_id.to_string())
-        .join("workspace");
-    let canonical_workspace = workspace.canonicalize().ok()?;
-    let path = workspace.join(rel);
-    let canonical = path.canonicalize().ok()?;
-    if !canonical.starts_with(&canonical_workspace) || !canonical.is_file() {
-        return None;
-    }
-    let bytes = std::fs::read(&canonical).ok()?;
-    let mime = mime_guess::from_path(&canonical)
-        .first_or_octet_stream()
-        .to_string();
-    let name = canonical
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("file")
-        .to_owned();
-    Some((name, mime, bytes))
 }
 
 fn bot_text(language: &str, key: &str, default: &str) -> String {

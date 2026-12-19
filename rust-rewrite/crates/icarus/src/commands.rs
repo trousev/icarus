@@ -186,19 +186,21 @@ async fn stop(state: &AppState, chat: Option<&chat::Model>, lang: &str) -> Strin
             "Nothing is running right now.",
         );
     };
-    if state.pi.is_busy(chat.id).await {
-        state.pi.abort_chat(chat.id).await;
-        text(
+    match crate::channel::stop_chat(state, chat.id).await {
+        Ok(result) if result.stopped => text(
             lang,
             "command_stopped",
             "Stopped. Tell me if you want it done differently.",
-        )
-    } else {
-        text(
+        ),
+        Ok(_) => text(
             lang,
             "command_nothing_to_stop",
             "Nothing is running right now.",
-        )
+        ),
+        Err(error) => fill(
+            &text(lang, "command_stop_failed", "Could not stop: {reason}"),
+            &[("reason", &short_error(&error.to_string()))],
+        ),
     }
 }
 

@@ -39,6 +39,8 @@ pub enum Capability {
     PromptInspect,
     /// A typed API other plugins may call.
     PluginApi,
+    /// A file the plugin owns, resolved for a local-file path in a chat answer.
+    LocalFiles,
     /// A TypeScript pi extension shipped into the container.
     PiExtension,
     /// Files written into the agent directory before pi starts, for the person the session is

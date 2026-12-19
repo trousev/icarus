@@ -3,7 +3,14 @@
 //! A conversation is identified only by the `x-icarus-conversation-id` header. Of `messages`
 //! only the last user message is taken: the history lives in pi, not in the request.
 
-use std::{convert::Infallible, time::Duration};
+use std::{
+    convert::Infallible,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use axum::{
     Json,
@@ -60,6 +67,7 @@ pub async fn chat_completions(
             .map(|role| role.model)
             .unwrap_or_default(),
     };
+    let chat_id = chat.id;
     let run = channel::start_turn(
         &state,
         channel::TurnRequest {
@@ -79,9 +87,15 @@ pub async fn chat_completions(
     })?;
 
     if request.stream {
-        return Ok(stream(state, run, model));
+        return Ok(stream(state, run, model, chat_id));
     }
 
+    // A client that disconnects mid-completion cancels the turn with it.
+    let mut disconnect = DisconnectGuard {
+        state: state.clone(),
+        chat_id,
+        armed: true,
+    };
     let (seen, mut later) = run.live.attach();
     let mut content = String::new();
     let mut finished = false;
@@ -91,7 +105,10 @@ pub async fn chat_completions(
                 finished = true;
                 break;
             }
-            EventOutcome::Error(message) => return Err(ApiError::pi(anyhow::anyhow!(message))),
+            EventOutcome::Error(message) => {
+                disconnect.disarm();
+                return Err(ApiError::pi(anyhow::anyhow!(message)));
+            }
             EventOutcome::Continue => {}
         }
     }
@@ -101,6 +118,7 @@ pub async fn chat_completions(
                 Ok(event) => match collect_event(&event, &mut content) {
                     EventOutcome::Done => break,
                     EventOutcome::Error(message) => {
+                        disconnect.disarm();
                         return Err(ApiError::pi(anyhow::anyhow!(message)));
                     }
                     EventOutcome::Continue => {}
@@ -112,8 +130,39 @@ pub async fn chat_completions(
             }
         }
     }
+    disconnect.disarm();
     let usage = run.usage.await.unwrap_or_default();
     Ok(Json(completion(model, content, usage)).into_response())
+}
+
+/// Cancels the chat's turn when the HTTP client goes away before the answer ends.
+struct DisconnectGuard {
+    state: AppState,
+    chat_id: Uuid,
+    armed: bool,
+}
+
+impl DisconnectGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DisconnectGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let state = self.state.clone();
+        let chat_id = self.chat_id;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Err(error) = channel::abort_running(&state, chat_id).await {
+                    tracing::warn!(error = %error, "cancelling the turn of a disconnected client");
+                }
+            });
+        }
+    }
 }
 
 enum EventOutcome {
@@ -128,7 +177,7 @@ fn collect_event(event: &LiveEvent, content: &mut String) -> EventOutcome {
             content.push_str(delta);
             EventOutcome::Continue
         }
-        LiveEvent::Done => EventOutcome::Done,
+        LiveEvent::Done | LiveEvent::Stopped => EventOutcome::Done,
         LiveEvent::Error(message) => EventOutcome::Error(message.clone()),
         LiveEvent::Turn(_) => EventOutcome::Continue,
     }
@@ -166,13 +215,30 @@ pub async fn models(
 }
 
 /// SSE: the role, `text_delta` deltas from pi, the final chunk with `finish_reason: "stop"` and usage.
-fn stream(state: AppState, run: channel::TurnRun, model: String) -> Response {
+fn stream(state: AppState, run: channel::TurnRun, model: String, chat_id: Uuid) -> Response {
     let (tx, rx) = mpsc::unbounded_channel::<String>();
     tokio::spawn(async move {
-        let _ = state;
         let id = completion_id();
         let timestamp = created();
         let deltas = tx.clone();
+        let finished = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let watch_state = state.clone();
+        let watch_tx = tx.clone();
+        let watch_finished = finished.clone();
+        // The SSE body is dropped on client disconnect: cancel the turn it was watching.
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = watch_tx.closed() => {
+                    if !watch_finished.load(Ordering::SeqCst)
+                        && let Err(error) = channel::abort_running(&watch_state, chat_id).await
+                    {
+                        tracing::warn!(error = %error, "cancelling the turn of a disconnected client");
+                    }
+                }
+                _ = done_rx => {}
+            }
+        });
         let _ = tx.send(
             chunk(
                 &id,
@@ -213,6 +279,7 @@ fn stream(state: AppState, run: channel::TurnRun, model: String) -> Response {
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
+        finished.store(true, Ordering::SeqCst);
         match failure {
             Some(message) => {
                 let _ = tx.send(
@@ -232,6 +299,7 @@ fn stream(state: AppState, run: channel::TurnRun, model: String) -> Response {
                 let _ = tx.send("[DONE]".to_owned());
             }
         }
+        let _ = done_tx.send(());
     });
 
     let stream = UnboundedReceiverStream::new(rx)
@@ -254,7 +322,7 @@ fn process_stream_event(
                 .send(chunk(id, timestamp, model, json!({"content": delta}), None).to_string());
             EventOutcome::Continue
         }
-        LiveEvent::Done => EventOutcome::Done,
+        LiveEvent::Done | LiveEvent::Stopped => EventOutcome::Done,
         LiveEvent::Error(message) => EventOutcome::Error(message.clone()),
         LiveEvent::Turn(_) => EventOutcome::Continue,
     }

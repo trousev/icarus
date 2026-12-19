@@ -22,6 +22,7 @@ pub mod entity;
 pub mod http;
 pub mod impersonation;
 pub mod keys;
+pub mod local_files;
 pub mod maintenance_api;
 pub mod migration;
 pub mod model_client;

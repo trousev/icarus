@@ -38,5 +38,6 @@
   "command_unknown": "Такой команды не знаю.",
   "command_unavailable": "Эта команда сейчас недоступна.",
   "command_failed": "Команда не выполнилась: {reason}",
-  "command_topic_removed": "Команд /topic и /topics больше нет: топики заводятся в клиенте Telegram."
+  "command_topic_removed": "Команд /topic и /topics больше нет: топики заводятся в клиенте Telegram.",
+  "command_stop_failed": "Не получилось остановиться: {reason}"
 }

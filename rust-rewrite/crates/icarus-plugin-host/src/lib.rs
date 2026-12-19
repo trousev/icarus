@@ -1373,6 +1373,29 @@ impl Host {
             .collect())
     }
 
+    /// Resolve a local file through the enabled plugins that own local-file paths. The caller's
+    /// `Call` is read-only so a lookup never writes settings, files or database rows.
+    pub async fn resolve_local_file(
+        &self,
+        user: Option<UserRef>,
+        access: Access,
+        path: &str,
+    ) -> anyhow::Result<Option<icarus_plugin_api::LocalFile>> {
+        for index in self.registry.order.clone() {
+            let plugin = &self.registry.plugins[index];
+            if !self.enabled(plugin.id()) || !plugin.manifest().has(Capability::LocalFiles) {
+                continue;
+            }
+            let call = self
+                .call_index(index, user.clone(), access, None, true)
+                .await?;
+            if let Some(file) = plugin.plugin.local_file(&call, path).await? {
+                return Ok(Some(file));
+            }
+        }
+        Ok(None)
+    }
+
     /// The plugin routers, already stated: the service nests each at
     /// `/api/plugins/<id>/data`, so the engine keeps `/api/plugins/<id>/settings` for itself.
     pub fn plugin_routes(host: &Arc<Host>) -> Vec<(String, Router<()>)> {
@@ -1424,6 +1447,7 @@ fn capability_label(capability: Capability) -> String {
             Capability::Context => "context",
             Capability::PromptInspect => "promptInspect",
             Capability::PluginApi => "pluginApi",
+            Capability::LocalFiles => "localFiles",
             Capability::PiExtension => "piExtension",
             Capability::Session => "session",
             Capability::Prompt(_) => unreachable!(),

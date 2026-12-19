@@ -422,6 +422,39 @@ pub struct ChatDetail {
     pub messages: Vec<ChatMessage>,
     /// pi is still answering: the panel joins the live turn instead of waiting for a reload.
     pub working: bool,
+    /// The reply is being stopped; controls must not start a second stop.
+    pub stopping: bool,
+    /// Messages waiting for the running turn to end, in order.
+    pub queue: Vec<QueuedMessage>,
+}
+
+/// A message waiting in a chat's turn queue.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedMessage {
+    pub id: String,
+    pub text: String,
+    pub attachment_ids: Vec<String>,
+    /// Unix milliseconds when the message was queued.
+    pub created_at: i64,
+}
+
+/// The live turn and queue state of a chat.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatTurnState {
+    pub working: bool,
+    pub stopping: bool,
+    pub queue: Vec<QueuedMessage>,
+}
+
+/// What stopping a reply changed: the turn was asked to stop and the queue was cleared.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopResult {
+    pub stopped: bool,
+    pub dropped: usize,
+    pub state: ChatTurnState,
 }
 
 /// One message in the feed. `ts` is Unix milliseconds.
@@ -444,6 +477,9 @@ pub struct ChatMessage {
     /// The slash command a service chip answers, e.g. `/compact`; `None` for ordinary messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// The person stopped the turn; the answer is partial and stays visibly marked.
+    #[serde(default)]
+    pub stopped: bool,
 }
 
 /// One command the chat palette offers: a built-in command or one declared by an enabled plugin.

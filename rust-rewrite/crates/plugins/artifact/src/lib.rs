@@ -65,6 +65,7 @@ static MANIFEST: Manifest = Manifest {
         Capability::Jobs,
         Capability::Turns,
         Capability::Ui,
+        Capability::LocalFiles,
     ],
 };
 
@@ -1516,6 +1517,86 @@ impl Plugin for Artifact {
         sections.push(Section::rules("Artifacts", RULES));
         sections
     }
+
+    async fn local_file(
+        &self,
+        call: &Call,
+        path: &str,
+    ) -> Result<Option<icarus_plugin_api::LocalFile>> {
+        let Some((id, relative)) = artifact_local_path(path) else {
+            return Ok(None);
+        };
+        let Some(row) = by_id(call, id).await? else {
+            return Ok(None);
+        };
+        if role_of(call, &row).await?.is_none() {
+            return Ok(None);
+        }
+        let relative = relative_path(&relative)
+            .ok_or_else(|| anyhow::anyhow!("`{path}` must be a path inside the artifact"))?;
+        let relative_text = relative
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        let name = relative
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("file")
+            .to_owned();
+        let mime = if relative_text == "index.html" {
+            "text/html".to_owned()
+        } else {
+            mime_guess::from_path(&relative)
+                .first_or_octet_stream()
+                .to_string()
+        };
+        let bytes = if relative_text == "index.html" {
+            Some(row.html.into_bytes())
+        } else if let Some(content) = row.files.get(&relative_text).and_then(Value::as_str) {
+            Some(content.as_bytes().to_vec())
+        } else if let Some(workspace) = &call.workspace {
+            let dir = workspace.join(DIRECTORY).join(row.id.to_string());
+            let Ok(canonical_dir) = tokio::fs::canonicalize(&dir).await else {
+                return Ok(None);
+            };
+            let target = dir.join(&relative);
+            let Ok(canonical) = tokio::fs::canonicalize(&target).await else {
+                return Ok(None);
+            };
+            if !canonical.starts_with(&canonical_dir) || !canonical.is_file() {
+                return Ok(None);
+            }
+            tokio::fs::read(&canonical).await.ok()
+        } else {
+            None
+        };
+        Ok(bytes.map(|bytes| icarus_plugin_api::LocalFile { name, mime, bytes }))
+    }
+}
+
+/// An artifact file path in the forms the model writes: `/workspace/artifacts/<id>/...`,
+/// `workspace/artifacts/<id>/...` or `artifacts/<id>/...`. Returns the artifact id and the
+/// path inside its bundle.
+fn artifact_local_path(raw: &str) -> Option<(Uuid, String)> {
+    let mut path = raw.trim();
+    if let Some(rest) = path.strip_prefix("file://") {
+        path = rest;
+    }
+    let path = path
+        .strip_prefix("/workspace/")
+        .or_else(|| path.strip_prefix("workspace/"))
+        .or_else(|| path.strip_prefix("/artifacts/"))
+        .or_else(|| path.strip_prefix("artifacts/"))
+        .or_else(|| path.strip_prefix("/workspace"))
+        .or_else(|| path.strip_prefix("workspace"))
+        .unwrap_or(path);
+    let path = path.strip_prefix('/').unwrap_or(path);
+    let path = path.strip_prefix("artifacts/").unwrap_or(path);
+    let (id, rest) = path.split_once('/')?;
+    let id = Uuid::parse_str(id.trim()).ok()?;
+    if rest.trim().is_empty() {
+        return None;
+    }
+    Some((id, rest.to_owned()))
 }
 
 // ---------------------------------------------------------------- schedule API
