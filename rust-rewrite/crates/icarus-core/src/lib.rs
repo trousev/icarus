@@ -405,6 +405,8 @@ pub struct PanelItem {
     pub channel: Option<String>,
     /// A private conversation: files and memory are read-only.
     pub private: bool,
+    /// When the row was last touched, as Unix milliseconds; the sidebar sorts by it.
+    pub updated_at: i64,
 }
 
 /// The old name of [`PanelItem`], kept for the chat-only callers.
@@ -432,6 +434,123 @@ pub struct PanelItemPage {
     pub pinned_count: usize,
     /// How many visible archived items exist (not just the loaded page).
     pub archived_count: usize,
+}
+
+/// The sidebar state at one point in the event stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelSnapshot {
+    pub items: Vec<PanelItem>,
+    pub folders: Vec<ChatFolder>,
+    /// Opaque cursor: pass it back as `since` or `Last-Event-ID` to resume.
+    pub cursor: String,
+}
+
+/// One event of the sidebar bulletin across all of a person's conversations.
+/// Item events carry the whole row as the receiver is allowed to see it, so applying one
+/// is an idempotent upsert. `seq` is the resident stream position; the SSE `id` is the cursor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PanelEvent {
+    /// Full state: the first event on an open, or the answer when a cursor cannot be replayed.
+    Snapshot {
+        seq: u64,
+        cursor: String,
+        items: Vec<PanelItem>,
+        folders: Vec<ChatFolder>,
+    },
+    Created {
+        seq: u64,
+        item: PanelItem,
+    },
+    Title {
+        seq: u64,
+        item: PanelItem,
+    },
+    Working {
+        seq: u64,
+        item: PanelItem,
+    },
+    Unread {
+        seq: u64,
+        item: PanelItem,
+    },
+    Archived {
+        seq: u64,
+        item: PanelItem,
+    },
+    Folder {
+        seq: u64,
+        item: PanelItem,
+    },
+    Pinned {
+        seq: u64,
+        item: PanelItem,
+    },
+    Object {
+        seq: u64,
+        item: PanelItem,
+    },
+    Removed {
+        seq: u64,
+        id: String,
+    },
+    FolderCreated {
+        seq: u64,
+        folder: ChatFolder,
+    },
+    FolderUpdated {
+        seq: u64,
+        folder: ChatFolder,
+    },
+    FolderRemoved {
+        seq: u64,
+        id: String,
+    },
+    /// The person's visible set changed (access or group membership): re-read `/api/panel/status`.
+    Resync {
+        seq: u64,
+    },
+}
+
+impl PanelEvent {
+    pub fn seq(&self) -> u64 {
+        match self {
+            Self::Snapshot { seq, .. }
+            | Self::Created { seq, .. }
+            | Self::Title { seq, .. }
+            | Self::Working { seq, .. }
+            | Self::Unread { seq, .. }
+            | Self::Archived { seq, .. }
+            | Self::Folder { seq, .. }
+            | Self::Pinned { seq, .. }
+            | Self::Object { seq, .. }
+            | Self::Removed { seq, .. }
+            | Self::FolderCreated { seq, .. }
+            | Self::FolderUpdated { seq, .. }
+            | Self::FolderRemoved { seq, .. }
+            | Self::Resync { seq } => *seq,
+        }
+    }
+
+    pub fn with_seq(&mut self, next: u64) {
+        match self {
+            Self::Snapshot { seq, .. }
+            | Self::Created { seq, .. }
+            | Self::Title { seq, .. }
+            | Self::Working { seq, .. }
+            | Self::Unread { seq, .. }
+            | Self::Archived { seq, .. }
+            | Self::Folder { seq, .. }
+            | Self::Pinned { seq, .. }
+            | Self::Object { seq, .. }
+            | Self::Removed { seq, .. }
+            | Self::FolderCreated { seq, .. }
+            | Self::FolderUpdated { seq, .. }
+            | Self::FolderRemoved { seq, .. }
+            | Self::Resync { seq } => *seq = next,
+        }
+    }
 }
 /// A conversation with its feed, as the panel shows it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

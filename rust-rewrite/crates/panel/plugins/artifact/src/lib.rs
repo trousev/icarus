@@ -87,7 +87,6 @@ fn artifact_card(
                             Ok(_) => {
                                 error.set(None);
                                 version.update(|value| *value += 1);
-                                js::announce_items_changed();
                             }
                             Err(cause) => error.set(Some(cause)),
                         }
@@ -497,7 +496,6 @@ pub fn object(item: PanelItem) -> AnyView {
     let refresh = Callback::new(move |_| {
         version.update(|value| *value += 1);
         history_reload.update(|value| *value += 1);
-        js::announce_items_changed();
     });
 
     let select_version = Callback::new(move |entry: HistoryVersion| {
@@ -536,7 +534,6 @@ pub fn object(item: PanelItem) -> AnyView {
                     data.set(Some(restored));
                     version.update(|value| *value += 1);
                     history_reload.update(|value| *value += 1);
-                    js::announce_items_changed();
                     toast.set(Some(tr("Version restored")));
                     let seq = toast_seq.get_untracked() + 1;
                     toast_seq.set(seq);

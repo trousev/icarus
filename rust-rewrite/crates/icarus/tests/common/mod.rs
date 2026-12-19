@@ -296,6 +296,7 @@ impl Fixture {
                 keys,
                 plugins: host,
                 telegram: Arc::new(icarus::telegram::Controller::new()),
+                panel: engine.panel.clone(),
             },
             db,
             data_dir,

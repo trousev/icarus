@@ -1095,6 +1095,12 @@ impl TelegramBot {
                 return;
             }
             let _ = repo::update_chat_title(&self.state.db, chat.id, Some(&name)).await;
+            let _ = crate::panel_events::emit_chat(
+                &self.state,
+                chat.id,
+                crate::panel_events::ItemChange::Title,
+            )
+            .await;
             let metadata = topics::with_topic_title(&existing.metadata, &name);
             let _ =
                 repo::update_channel_place_metadata(&self.state.db, existing.id, metadata).await;

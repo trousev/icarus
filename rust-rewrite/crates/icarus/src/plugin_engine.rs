@@ -27,6 +27,7 @@ use crate::{
     http::AppState,
     keys::{Actor, Feature, Module, Owner, Vault},
     model_client::ModelClient,
+    panel_events::{self, ItemChange, PanelBus},
     permissions::{self, PermissionError},
     pi::{Pi, content_text},
     repo,
@@ -47,6 +48,7 @@ pub struct Service {
     pub config: Config,
     pub keys: Arc<Vault>,
     pub model: ModelClient,
+    pub panel: Arc<PanelBus>,
     runtime: OnceLock<Runtime>,
 }
 
@@ -58,6 +60,7 @@ impl Service {
             config,
             keys,
             model,
+            panel: Arc::new(PanelBus::new()),
             runtime: OnceLock::new(),
         }
     }
@@ -120,6 +123,8 @@ impl Engine for Service {
             user: user.cloned(),
             access,
             default_timezone: self.config.default_timezone.clone(),
+            panel: self.panel.clone(),
+            pi: self.runtime.get().and_then(|runtime| runtime.pi.upgrade()),
         })
     }
 
@@ -331,6 +336,7 @@ impl Engine for Service {
             keys: self.keys.clone(),
             plugins: host,
             telegram: Arc::new(crate::telegram::Controller::new()),
+            panel: self.panel.clone(),
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let sink = Arc::new(RunSink { tx });
@@ -399,6 +405,8 @@ pub struct ObjectsImpl {
     user: Option<UserRef>,
     access: Access,
     default_timezone: Option<String>,
+    panel: Arc<PanelBus>,
+    pi: Option<Arc<Pi>>,
 }
 
 impl ObjectsImpl {
@@ -461,7 +469,15 @@ impl Objects for ObjectsImpl {
         )
         .await?;
         if visible {
-            repo::create_chat_item(&self.db, &chat).await?;
+            let item = repo::create_chat_item(&self.db, &chat).await?;
+            announce_item(
+                &self.db,
+                self.pi.as_deref(),
+                &self.panel,
+                item.id,
+                ItemChange::Created,
+            )
+            .await;
         }
         Ok(ChatRef {
             id: chat.id,
@@ -508,6 +524,14 @@ impl Objects for ObjectsImpl {
         )
         .await?;
         permissions::own(&self.db, self.plugin, item.id, user.id).await?;
+        announce_item(
+            &self.db,
+            self.pi.as_deref(),
+            &self.panel,
+            item.id,
+            ItemChange::Created,
+        )
+        .await;
         Ok(self.item_ref(&item))
     }
 
@@ -538,6 +562,14 @@ impl Objects for ObjectsImpl {
             anyhow::bail!("an empty title");
         }
         repo::update_panel_item_title(&self.db, id, title).await?;
+        announce_item(
+            &self.db,
+            self.pi.as_deref(),
+            &self.panel,
+            id,
+            ItemChange::Object,
+        )
+        .await;
         Ok(())
     }
 
@@ -609,6 +641,16 @@ impl Objects for ObjectsImpl {
             anyhow::bail!("an empty title");
         }
         repo::update_chat_title(&self.db, chat.id, Some(title)).await?;
+        if let Some(item) = repo::panel_item_for_chat(&self.db, chat.id).await? {
+            announce_item(
+                &self.db,
+                self.pi.as_deref(),
+                &self.panel,
+                item.id,
+                ItemChange::Title,
+            )
+            .await;
+        }
         crate::telegram::topics::spawn_title_change(
             &self.config,
             &self.keys,
@@ -629,6 +671,14 @@ impl Objects for ObjectsImpl {
             .await?
             .ok_or_else(|| anyhow::anyhow!("this chat has no panel item"))?;
         repo::set_panel_item_folder(&self.db, item.id, folder).await?;
+        announce_item(
+            &self.db,
+            self.pi.as_deref(),
+            &self.panel,
+            item.id,
+            ItemChange::Folder,
+        )
+        .await;
         Ok(())
     }
 
@@ -641,6 +691,14 @@ impl Objects for ObjectsImpl {
             .await?
             .ok_or_else(|| anyhow::anyhow!("this chat has no panel item"))?;
         repo::set_panel_item_pinned(&self.db, item.id, pinned).await?;
+        announce_item(
+            &self.db,
+            self.pi.as_deref(),
+            &self.panel,
+            item.id,
+            ItemChange::Pinned,
+        )
+        .await;
         Ok(())
     }
 
@@ -718,9 +776,12 @@ impl Objects for ObjectsImpl {
         role: ObjectRole,
     ) -> anyhow::Result<()> {
         let user = self.myself()?;
+        let before = panel_events::current_audience(&self.db, kind, id).await?;
         permissions::grant(&self.db, kind, id, subject_kind, subject_id, role, user.id)
             .await
-            .map_err(permission_error)
+            .map_err(permission_error)?;
+        panel_events::announce_audience_change(&self.db, &self.panel, kind, id, before).await;
+        Ok(())
     }
 
     async fn revoke(
@@ -731,9 +792,12 @@ impl Objects for ObjectsImpl {
         subject_id: Option<Uuid>,
     ) -> anyhow::Result<()> {
         let user = self.myself()?;
+        let before = panel_events::current_audience(&self.db, kind, id).await?;
         permissions::revoke(&self.db, kind, id, subject_kind, subject_id, user.id)
             .await
-            .map_err(permission_error)
+            .map_err(permission_error)?;
+        panel_events::announce_audience_change(&self.db, &self.panel, kind, id, before).await;
+        Ok(())
     }
 
     async fn set_general(
@@ -744,9 +808,25 @@ impl Objects for ObjectsImpl {
         role: ObjectRole,
     ) -> anyhow::Result<()> {
         let user = self.myself()?;
+        let before = panel_events::current_audience(&self.db, kind, id).await?;
         permissions::set_general(&self.db, kind, id, scope, role, user.id)
             .await
-            .map_err(permission_error)
+            .map_err(permission_error)?;
+        panel_events::announce_audience_change(&self.db, &self.panel, kind, id, before).await;
+        Ok(())
+    }
+}
+
+/// Announce a sidebar change; a bulletin failure is logged, never returned after the write.
+async fn announce_item(
+    db: &DatabaseConnection,
+    pi: Option<&Pi>,
+    bus: &PanelBus,
+    item_id: Uuid,
+    change: ItemChange,
+) {
+    if let Err(error) = panel_events::emit_item_with(db, pi, bus, item_id, change).await {
+        tracing::error!(error = %error, "panel bulletin");
     }
 }
 

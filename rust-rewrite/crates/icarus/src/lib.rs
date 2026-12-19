@@ -27,6 +27,7 @@ pub mod maintenance_api;
 pub mod migration;
 pub mod model_client;
 pub mod openai;
+pub mod panel_events;
 pub mod permissions;
 pub mod pi;
 pub mod plugin_engine;
@@ -120,6 +121,7 @@ impl App {
             keys: self.keys,
             plugins: host,
             telegram: telegram.clone(),
+            panel: engine.panel.clone(),
         };
         // A provider saved before its catalog was stored gets one refresh at boot.
         providers_api::spawn_refresh(state.clone());

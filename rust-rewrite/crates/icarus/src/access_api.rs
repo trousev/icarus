@@ -12,6 +12,7 @@ use crate::{
     access,
     api_error::ApiError,
     http::AppState,
+    panel_events,
     permissions::{self, PermissionError},
 };
 
@@ -78,6 +79,9 @@ pub async fn grant(
     let user = access::member(&state, &headers).await?;
     let kind = clean_kind(&kind)?;
     let subject_id = grant_subject(&input)?;
+    let before = panel_events::current_audience(&state.db, &kind, id)
+        .await
+        .map_err(ApiError::db)?;
     permissions::grant(
         &state.db,
         &kind,
@@ -89,6 +93,7 @@ pub async fn grant(
     )
     .await
     .map_err(map_error)?;
+    panel_events::announce_audience_change(&state.db, &state.panel, &kind, id, before).await;
     let view = permissions::access_view(&state.db, &kind, id, user.id)
         .await
         .map_err(map_error)?;
@@ -108,9 +113,13 @@ pub async fn revoke(
         SubjectKind::User | SubjectKind::Group => Some(parse_id(Some(&subject_id))?),
         SubjectKind::Registered | SubjectKind::Anonymous => None,
     };
+    let before = panel_events::current_audience(&state.db, &kind, id)
+        .await
+        .map_err(ApiError::db)?;
     permissions::revoke(&state.db, &kind, id, subject_kind, subject_id, user.id)
         .await
         .map_err(map_error)?;
+    panel_events::announce_audience_change(&state.db, &state.panel, &kind, id, before).await;
     let view = permissions::access_view(&state.db, &kind, id, user.id)
         .await
         .map_err(map_error)?;
@@ -125,9 +134,13 @@ pub async fn set_general(
 ) -> Result<Json<ObjectAccess>, ApiError> {
     let user = access::member(&state, &headers).await?;
     let kind = clean_kind(&kind)?;
+    let before = panel_events::current_audience(&state.db, &kind, id)
+        .await
+        .map_err(ApiError::db)?;
     permissions::set_general(&state.db, &kind, id, input.scope, input.role, user.id)
         .await
         .map_err(map_error)?;
+    panel_events::announce_audience_change(&state.db, &state.panel, &kind, id, before).await;
     let view = permissions::access_view(&state.db, &kind, id, user.id)
         .await
         .map_err(map_error)?;
