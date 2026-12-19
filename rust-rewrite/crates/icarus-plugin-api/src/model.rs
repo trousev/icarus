@@ -16,6 +16,8 @@ pub enum Role {
     Cheap,
     /// The model that turns text into vectors for search.
     Embedding,
+    /// The model that turns speech into text (Whisper and the like).
+    Transcription,
 }
 
 impl Role {
@@ -24,6 +26,7 @@ impl Role {
             Self::Main => "main",
             Self::Cheap => "cheap",
             Self::Embedding => "embedding",
+            Self::Transcription => "transcription",
         }
     }
 }
@@ -64,6 +67,41 @@ impl ModelRequest {
     }
 }
 
+/// One speech-to-text request. The engine sends the bytes to the configured `transcription`
+/// role's `/audio/transcriptions` endpoint and returns the transcript.
+#[derive(Clone, Debug)]
+pub struct TranscriptionRequest {
+    /// The audio bytes in the format `mime` names.
+    pub audio: Vec<u8>,
+    /// MIME type such as `audio/ogg`; the provider needs it to pick a decoder.
+    pub mime: String,
+    /// The filename sent with the upload; its extension can also help the provider.
+    pub filename: String,
+    /// Optional ISO-639-1 language hint.
+    pub language: Option<String>,
+}
+
+impl TranscriptionRequest {
+    pub fn new(
+        audio: impl Into<Vec<u8>>,
+        mime: impl Into<String>,
+        filename: impl Into<String>,
+    ) -> Self {
+        Self {
+            audio: audio.into(),
+            mime: mime.into(),
+            filename: filename.into(),
+            language: None,
+        }
+    }
+
+    /// Tell the model what language the audio is in.
+    pub fn language(mut self, language: impl Into<String>) -> Self {
+        self.language = Some(language.into());
+        self
+    }
+}
+
 /// The engine's transport and key: audited with the plugin as the module.
 #[async_trait]
 pub trait Model: Send + Sync {
@@ -75,4 +113,7 @@ pub trait Model: Send + Sync {
     /// The identity of the model behind `embed`: provider slug and model id. A vector is only
     /// comparable with a vector from the same identity, even when the dimensions happen to match.
     async fn embedding_model(&self) -> Result<String>;
+
+    /// Turn speech into text with the `transcription` role.
+    async fn transcribe(&self, request: TranscriptionRequest) -> Result<String>;
 }
