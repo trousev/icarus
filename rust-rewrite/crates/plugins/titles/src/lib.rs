@@ -61,7 +61,7 @@ impl Plugin for Titles {
 
     fn tools(&self) -> Vec<Tool> {
         vec![
-            Tool::new(
+            Tool::write(
                 "rename_chat",
                 "Rename the current chat, only when the person asks for a new name",
             )
@@ -82,7 +82,7 @@ impl Plugin for Titles {
         let Event::TurnSettled { chat } = event else {
             return Ok(());
         };
-        if call.boolean("auto") == Some(false) {
+        if call.private || call.boolean("auto") == Some(false) {
             return Ok(());
         }
         let Some(chat) = call.objects.chat(*chat).await? else {

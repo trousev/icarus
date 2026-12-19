@@ -30,8 +30,11 @@ pub const BRIDGE_SOCKET_PATH: &str = "/tmp/icarus-bridge.sock";
 pub struct ContainerSpec {
     pub name: String,
     pub image: String,
-    /// The owner's workspace. Mounted read-write into `/workspace`.
+    /// The owner's workspace. Mounted read-write into `/workspace`, or read-only for a private
+    /// conversation.
     pub workspace: PathBuf,
+    /// A private conversation mounts `/workspace` read-only.
+    pub workspace_read_only: bool,
     /// Host session directory. Mounted read-write into `/sessions`.
     pub sessions: PathBuf,
     /// pi configuration directory: `models.json` for the custom provider and the settings.
@@ -85,7 +88,11 @@ impl ContainerSpec {
             args.push(memory);
         }
         args.push("-v".to_owned());
-        args.push(format!("{}:/workspace:rw", self.workspace.display()));
+        args.push(format!(
+            "{}:/workspace:{}",
+            self.workspace.display(),
+            if self.workspace_read_only { "ro" } else { "rw" }
+        ));
         args.push("-v".to_owned());
         args.push(format!("{}:/sessions", self.sessions.display()));
         args.push("-v".to_owned());

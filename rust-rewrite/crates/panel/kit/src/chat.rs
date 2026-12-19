@@ -10,8 +10,8 @@ use crate::chat_api::{self, PersonaChoice, StreamEvent};
 use crate::i18n::{format_bytes, format_time, tr, trn, trp};
 use crate::icons::{
     AgentIcon, ArchiveIcon, AttachIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon,
-    ChevronRightIcon, DotsIcon, DownloadIcon, FileIcon, FolderIcon, FolderMinusIcon, PencilIcon,
-    PinIcon, PlusIcon, ReasonIcon, RestoreIcon, SendIcon, SpinnerIcon, StopIcon, XIcon,
+    ChevronRightIcon, DotsIcon, DownloadIcon, FileIcon, FolderIcon, FolderMinusIcon, LockIcon,
+    PencilIcon, PinIcon, PlusIcon, ReasonIcon, RestoreIcon, SendIcon, SpinnerIcon, StopIcon, XIcon,
 };
 use crate::logo::IcarusMark;
 use crate::markdown;
@@ -61,6 +61,7 @@ pub fn ChatRow(
         (false, false) => "chat-item is-object",
     };
     let archived = chat.archived;
+    let private = chat.private;
     view! {
         <div class=row_class data-chat-id=id>
             <button
@@ -97,6 +98,19 @@ pub fn ChatRow(
                         }
                     })}
                 <span class="chat-name od-truncate">{title.clone()}</span>
+                {private
+                    .then(|| {
+                        view! {
+                            <span
+                                class="chat-private"
+                                role="img"
+                                aria-label=move || tr("Private chat")
+                                title=move || tr("Private chat")
+                            >
+                                <LockIcon />
+                            </span>
+                        }
+                    })}
                 {chat
                     .channel
                     .as_deref()
@@ -407,14 +421,38 @@ pub fn Composer(
     on_remove_queue: Callback<String>,
     on_send_now: Callback<String>,
     #[prop(optional)] hero: bool,
+    #[prop(optional)] private: Option<Signal<bool>>,
 ) -> impl IntoView {
+    let private = private.unwrap_or_else(|| Signal::derive(|| false));
     let file_input = NodeRef::<leptos::html::Input>::new();
-    let class = if hero { "composer hero" } else { "composer" };
+    let class = Signal::derive(move || {
+        let mut class = if hero {
+            "composer hero".to_owned()
+        } else {
+            "composer".to_owned()
+        };
+        if private.get() {
+            class.push_str(" is-private");
+        }
+        class
+    });
     let empty =
         Signal::derive(move || value.get().trim().is_empty() && attachments.get().is_empty());
     view! {
-        <footer class=class id="composer">
+        <footer class=move || class.get() id="composer">
             <div class="composer-inner">
+                {move || {
+                    private
+                        .get()
+                        .then(|| {
+                            view! {
+                                <div class="composer-private">
+                                    <LockIcon />
+                                    <span>{move || tr("Private chat")}</span>
+                                </div>
+                            }
+                        })
+                }}
                 {move || {
                     notice
                         .get()
@@ -555,7 +593,9 @@ pub fn Composer(
                         id="prompt"
                         rows="1"
                         placeholder=move || {
-                            if working.get() {
+                            if private.get() {
+                                tr("Write a private message…")
+                            } else if working.get() {
                                 tr("Write a message — it will be queued")
                             } else {
                                 tr("Write a message… Shift + Enter for a new line")
@@ -1914,6 +1954,7 @@ struct ChatSignals {
     queue: RwSignal<Vec<QueuedMessage>>,
     stopping: RwSignal<bool>,
     pending_chat_id: RwSignal<Option<String>>,
+    is_private: RwSignal<bool>,
 }
 
 /// Fetch the chat's state and follow its live turn until the chat is idle. A turn that ends
@@ -1930,6 +1971,7 @@ async fn follow_chat(
         queue,
         stopping,
         pending_chat_id,
+        is_private,
     } = signals;
     loop {
         if !alive.is_alive() || active_ref.get_untracked().as_deref() != Some(id.as_str()) {
@@ -1942,6 +1984,7 @@ async fn follow_chat(
         messages.set(detail.messages);
         queue.set(detail.queue);
         stopping.set(detail.stopping);
+        is_private.set(detail.private);
         if detail.working {
             pending_chat_id.set(Some(id.clone()));
             let stream_alive = alive.clone();
@@ -1995,13 +2038,19 @@ pub fn Conversation(
     /// A viewer reads the history but cannot write: the composer is hidden.
     #[prop(optional)]
     read_only: Option<Signal<bool>>,
+    /// The new-chat screen was opened to start a private conversation.
+    #[prop(optional)]
+    private_new: Option<Signal<bool>>,
     /// Whether the conversation is currently shown; a hidden composer has no layout to
     /// measure, so its height is computed again once it becomes visible.
     #[prop(optional)]
     visible: Option<Signal<bool>>,
 ) -> impl IntoView {
     let read_only = read_only.unwrap_or_else(|| Signal::derive(|| false));
+    let private_new = private_new.unwrap_or_else(|| Signal::derive(|| false));
     let visible = visible.unwrap_or_else(|| Signal::derive(|| true));
+    let is_private = RwSignal::new(false);
+    let private_signal = Signal::derive(move || is_private.get());
     let messages = RwSignal::new(Vec::<ChatMessage>::new());
     let draft = RwSignal::new(String::new());
     let drafts = RwSignal::new(Vec::<DraftAttachment>::new());
@@ -2080,12 +2129,14 @@ pub fn Conversation(
             uploading.set(false);
             notice.set(None);
             error.set(None);
+            is_private.set(private_new.get());
             return;
         };
         if active_ref.get_untracked().as_deref() == Some(id.as_str()) {
             return;
         }
         active_ref.set(Some(id.clone()));
+        is_private.set(false);
         let request = load_ref.get_untracked() + 1;
         load_ref.set(request);
         pending_chat_id.set(None);
@@ -2106,6 +2157,7 @@ pub fn Conversation(
                     queue,
                     stopping,
                     pending_chat_id,
+                    is_private,
                 },
                 on_changed,
             )
@@ -2337,7 +2389,7 @@ pub fn Conversation(
                         .get_untracked()
                         .and_then(|data| data.active.map(|persona| persona.id))
                 });
-                let created = chat_api::create_chat(&title).await;
+                let created = chat_api::create_chat(&title, is_private.get_untracked()).await;
                 if !alive.is_alive() || active_ref.get_untracked() != origin_active {
                     return;
                 }
@@ -2508,6 +2560,7 @@ pub fn Conversation(
                                     queue,
                                     stopping,
                                     pending_chat_id,
+                                    is_private,
                                 },
                                 on_changed,
                             )
@@ -2527,6 +2580,7 @@ pub fn Conversation(
                             queue,
                             stopping,
                             pending_chat_id,
+                            is_private,
                         },
                         on_changed,
                     )
@@ -2642,6 +2696,7 @@ pub fn Conversation(
                                     queue,
                                     stopping,
                                     pending_chat_id,
+                                    is_private,
                                 },
                                 on_changed,
                             )
@@ -2727,6 +2782,7 @@ pub fn Conversation(
                                     queue,
                                     stopping,
                                     pending_chat_id,
+                                    is_private,
                                 },
                                 on_changed,
                             )
@@ -2777,6 +2833,25 @@ pub fn Conversation(
                         }
                     })
             }}
+            {move || {
+                is_private
+                    .get()
+                    .then(|| {
+                        view! {
+                            <div class="private-bar" role="status">
+                                <div class="private-bar-inner">
+                                    <LockIcon />
+                                    <span class="private-bar-title">
+                                        {move || tr("Private chat")}
+                                    </span>
+                                    <span class="private-bar-note">
+                                        {move || tr("Files and memory are read-only")}
+                                    </span>
+                                </div>
+                            </div>
+                        }
+                    })
+            }}
             <section
                 class="thread"
                 id=if side { "discussThread" } else { "thread" }
@@ -2813,6 +2888,7 @@ pub fn Conversation(
                                                             on_stop=Callback::new(|_| {})
                                                             on_remove_queue=Callback::new(|_| {})
                                                             on_send_now=Callback::new(|_| {})
+                                                            private=private_signal
                                                             hero=true
                                                         />
                                                     </div>
@@ -2936,6 +3012,7 @@ pub fn Conversation(
                                 on_stop=stop
                                 on_remove_queue=remove_queue
                                 on_send_now=send_now
+                                private=private_signal
                             />
                         }
                     })

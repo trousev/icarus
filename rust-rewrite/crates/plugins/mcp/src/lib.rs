@@ -234,7 +234,7 @@ impl Plugin for Mcp {
         let list_env = self.env.clone();
         let call_env = self.env.clone();
         vec![
-            Tool::new(
+            Tool::write(
                 "mcp_tools",
                 "List the tools of an MCP server. Call it before `mcp_call` when the server's tools are not in the prompt.",
             )
@@ -262,7 +262,7 @@ impl Plugin for Mcp {
                     }
                 }
             }),
-            Tool::new(
+            Tool::write(
                 "mcp_call",
                 "Call a tool on an MCP server. Use the server name from the MCP list and the tool name `mcp_tools` returned.",
             )
@@ -298,7 +298,7 @@ impl Plugin for Mcp {
     }
 
     async fn prompt(&self, call: &Call) -> Vec<Section> {
-        if call.access < Access::User || call.user.is_none() {
+        if call.private || call.access < Access::User || call.user.is_none() {
             return Vec::new();
         }
         let Ok((rows, _)) = servers::visible_servers(call).await else {
@@ -332,6 +332,9 @@ impl Plugin for Mcp {
     }
 
     async fn session_files(&self, call: &Call) -> Result<Vec<SessionFile>> {
+        if call.private {
+            return Ok(Vec::new());
+        }
         let Ok((rows, _)) = servers::visible_servers(call).await else {
             return Ok(Vec::new());
         };

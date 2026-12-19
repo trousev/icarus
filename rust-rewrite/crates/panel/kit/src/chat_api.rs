@@ -67,6 +67,7 @@ pub enum SendOutcome {
 #[derive(Serialize)]
 struct CreateChatRequest<'a> {
     title: &'a str,
+    private: bool,
 }
 
 #[derive(Serialize)]
@@ -162,8 +163,8 @@ pub async fn delete_folder(id: &str) -> Result<(), String> {
     send("DELETE", &format!("/api/folders/{id}")).await
 }
 
-pub async fn create_chat(title: &str) -> Result<PanelItem, String> {
-    post_json("/api/panel/items", &CreateChatRequest { title }).await
+pub async fn create_chat(title: &str, private: bool) -> Result<PanelItem, String> {
+    post_json("/api/panel/items", &CreateChatRequest { title, private }).await
 }
 
 pub async fn update_item(id: &str, changes: &ItemChangesOwned) -> Result<PanelItem, String> {

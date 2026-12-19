@@ -238,16 +238,17 @@ impl Plugin for Hybrid {
 
     fn tools(&self) -> Vec<Tool> {
         vec![
-            Tool::new("hybrid_rust", "A Rust tool from the hybrid plugin")
+            Tool::read("hybrid_rust", "A Rust tool from the hybrid plugin")
                 .handle(|_args: Value, _call: Call| async move { Ok(ToolOut::text("ok")) }),
         ]
     }
 
     fn extensions(&self) -> Vec<Extension> {
-        vec![
-            Extension::new("hybrid.ts", "export {};")
-                .tools(&[("hybrid_ext", "An extension tool from the hybrid plugin")]),
-        ]
+        vec![Extension::new("hybrid.ts", "export {};").tools(&[(
+            "hybrid_ext",
+            "An extension tool from the hybrid plugin",
+            icarus_plugin_api::ToolMode::ReadOnly,
+        )])]
     }
 }
 
@@ -402,6 +403,7 @@ async fn context_report_matches_session_and_never_mutates(pool: sqlx::PgPool) {
         id: chat.id,
         owner_id: chat.owner_id,
         title: chat.title.clone(),
+        private: chat.private,
     };
 
     let memory = Uuid::new_v4();

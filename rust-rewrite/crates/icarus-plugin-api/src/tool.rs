@@ -34,21 +34,41 @@ impl ToolOut {
 type Handler =
     Arc<dyn Fn(Value, Call) -> Pin<Box<dyn Future<Output = Result<ToolOut>> + Send>> + Send + Sync>;
 
+/// Whether a tool can change files, memory or other durable state on the person's behalf.
+/// Private conversations only get read-only tools, so every declaration has to say which it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolMode {
+    ReadOnly,
+    Writes,
+}
+
 /// One tool. The name is what the model calls; the schema is what it may send.
 pub struct Tool {
     pub name: &'static str,
     pub description: &'static str,
     pub min_access: Access,
+    pub mode: ToolMode,
     pub schema: Value,
     handler: Option<Handler>,
 }
 
 impl Tool {
-    pub fn new(name: &'static str, description: &'static str) -> Self {
+    /// A tool that only reads or searches; it stays available in a private conversation.
+    pub fn read(name: &'static str, description: &'static str) -> Self {
+        Self::with_mode(name, description, ToolMode::ReadOnly)
+    }
+
+    /// A tool that writes files, memory or other state; it is absent in a private conversation.
+    pub fn write(name: &'static str, description: &'static str) -> Self {
+        Self::with_mode(name, description, ToolMode::Writes)
+    }
+
+    fn with_mode(name: &'static str, description: &'static str, mode: ToolMode) -> Self {
         Self {
             name,
             description,
             min_access: Access::User,
+            mode,
             schema: json_object(),
             handler: None,
         }

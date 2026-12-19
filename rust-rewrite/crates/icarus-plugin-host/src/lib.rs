@@ -25,7 +25,7 @@ use icarus_core::Access;
 use icarus_plugin_api::{
     Call, Capability, ChatRef, Db, Event, Extension, Job, JobLog, JobSchedule, Manifest, Model,
     Prompt, PromptPart, PromptReport, Result, RouteError, RouteHost, Secrets, Section, SessionFile,
-    SettingDef, Settings, Tool, ToolInfo, ToolOut, Turns, UserRef,
+    SettingDef, Settings, Tool, ToolInfo, ToolMode, ToolOut, Turns, UserRef,
 };
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 use serde_json::{Value, json};
@@ -369,6 +369,7 @@ impl Host {
                 .join(owner.to_string())
                 .join("workspace")
         });
+        let private = chat.as_ref().is_some_and(|chat| chat.private);
         Ok(Call {
             plugin: manifest.id,
             user: user.clone(),
@@ -383,6 +384,7 @@ impl Host {
             model,
             turns,
             read_only,
+            private,
         })
     }
 
@@ -499,12 +501,15 @@ impl Host {
                 PromptPart::Rules => prompt.rules.push(section),
             }
         }
+        if chat.as_ref().is_some_and(|chat| chat.private) {
+            prompt.rules.push(private_rule());
+        }
         // The language is a profile setting the engine owns. Its contract goes last so it is the
         // final thing the model reads, after every persona and plugin rule.
         if let Some(user) = &user {
             prompt.rules.push(language_rule(&user.language));
         }
-        prompt.tools = self.tool_catalog(access);
+        prompt.tools = self.tool_catalog(access, chat.as_ref().is_some_and(|chat| chat.private));
         Ok(prompt)
     }
 
@@ -517,14 +522,15 @@ impl Host {
         chat: Option<ChatRef>,
         read_only: bool,
     ) -> anyhow::Result<Prompt> {
+        let private = chat.as_ref().is_some_and(|chat| chat.private);
         let mut prompt = self.base_prompt(user, access, chat, read_only).await?;
         let mut tools = prompt.tool_names();
         for plugin in &self.registry.plugins {
-            if !self.enabled(plugin.id()) {
+            if !self.enabled(plugin.id()) || !extensions_allowed(plugin, private) {
                 continue;
             }
             for extension in &plugin.extensions {
-                for (name, description) in extension.tools {
+                for (name, description, _) in extension.tools {
                     if tools.iter().any(|known| known == name) {
                         continue;
                     }
@@ -542,14 +548,15 @@ impl Host {
     }
 
     /// The tools this level may call: the prompt says what they do, the bridge declares them.
-    fn tool_catalog(&self, access: Access) -> Vec<ToolInfo> {
+    /// A private conversation only gets read-only tools.
+    fn tool_catalog(&self, access: Access, private: bool) -> Vec<ToolInfo> {
         let mut tools = Vec::new();
         for plugin in &self.registry.plugins {
             if !self.enabled(plugin.id()) {
                 continue;
             }
             for tool in &plugin.tools {
-                if tool.min_access > access {
+                if tool.min_access > access || (private && tool.mode == ToolMode::Writes) {
                     continue;
                 }
                 tools.push(ToolInfo {
@@ -596,6 +603,11 @@ impl Host {
                 "`{name}` needs the access level `{}`",
                 tool.min_access.role()
             );
+        }
+        if chat.as_ref().is_some_and(|chat| chat.private) && tool.mode == ToolMode::Writes {
+            return Ok(ToolOut::error(format!(
+                "This is a private conversation: files and memory are read-only, so `{name}` is unavailable. Nothing was changed."
+            )));
         }
         let call = self
             .call_index(plugin.index, user, access, chat, false)
@@ -672,7 +684,8 @@ impl Host {
             if !self.enabled(plugin.id()) {
                 continue;
             }
-            if !plugin.extensions.is_empty() {
+            let private = chat.as_ref().is_some_and(|chat| chat.private);
+            if !plugin.extensions.is_empty() && extensions_allowed(plugin, private) {
                 extensions.extend(
                     plugin
                         .extensions
@@ -1129,6 +1142,34 @@ fn reaches(registry: &Registry, from: usize, target: &str) -> bool {
     false
 }
 
+/// An extension plugin with a writing tool is left out of a private session entirely: pi
+/// registers an extension's tools itself, so a per-tool filter would not hold.
+fn extensions_allowed(plugin: &crate::registry::Registered, private: bool) -> bool {
+    !private
+        || plugin.extensions.iter().all(|extension| {
+            extension
+                .tools
+                .iter()
+                .all(|(_, _, mode)| *mode == ToolMode::ReadOnly)
+        })
+}
+
+/// The engine's contract for a private conversation: read and search work, writes do not, and
+/// the answer must say so honestly instead of promising to remember or save something.
+fn private_rule() -> Section {
+    let mut section = Section::rules(
+        "Private mode",
+        "This is a private conversation: the person's workspace files and memory are read-only. \
+         You may read and search them, but you cannot create or change files, remember, update or \
+         remove memories, publish or change artifacts, write skills, use MCP tools or delegate to \
+         subagents. If the person asks you to save, change, remember or forget something, say \
+         plainly that this private conversation cannot change files or memory and suggest starting \
+         a regular chat. Never claim that something was saved or changed.",
+    );
+    section.source = "engine";
+    section
+}
+
 pub fn language_rule(language: &str) -> Section {
     let name = if language == "ru" {
         "Russian"
@@ -1268,7 +1309,9 @@ impl Host {
                             plugin
                                 .extensions
                                 .iter()
-                                .flat_map(|extension| extension.tools.iter().map(|(name, _)| *name))
+                                .flat_map(|extension| {
+                                    extension.tools.iter().map(|(name, _, _)| *name)
+                                })
                                 .map(str::to_owned),
                         )
                         .collect(),

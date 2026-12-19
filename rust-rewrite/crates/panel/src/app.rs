@@ -13,7 +13,8 @@ use crate::api::{self, PluginSummary};
 use crate::folder_menu::FolderMenu;
 use crate::i18n::{has_locale_override, is_locale, set_locale, tr};
 use crate::icons::{
-    ArrowLeftIcon, ChevronLeftIcon, ChevronUpIcon, MenuIcon, PlusIcon, SearchIcon, XIcon,
+    ArrowLeftIcon, ChevronDownIcon, ChevronLeftIcon, ChevronUpIcon, LockIcon, MenuIcon, PlusIcon,
+    SearchIcon, XIcon,
 };
 use crate::js;
 use crate::maintenance::Maintenance;
@@ -23,7 +24,7 @@ use crate::plugins::Plugins as PluginsScreen;
 use crate::providers::Providers;
 use crate::route::{
     self, plugin_page_path, Route, SettingsSection, ADMIN_PATH, MAINTENANCE_PATH, NEW_CHAT_PATH,
-    PLUGINS_PATH, PROVIDERS_PATH,
+    NEW_PRIVATE_CHAT_PATH, PLUGINS_PATH, PROVIDERS_PATH,
 };
 use crate::section_header::SectionHeader;
 use crate::settings::Settings;
@@ -128,6 +129,7 @@ pub fn App() -> impl IntoView {
     let drawer = RwSignal::new(false);
     let mobile = RwSignal::new(js::is_mobile());
     let menu = RwSignal::new(None::<MenuState>);
+    let new_chat_menu = RwSignal::new(false);
     let pinned_collapsed = RwSignal::new(false);
     let archived_collapsed = RwSignal::new(false);
     let dragged_item_id = RwSignal::new(None::<String>);
@@ -159,8 +161,17 @@ pub fn App() -> impl IntoView {
 
     let route = Memo::new(move |_| route::parse(&path.get()));
     let active_id = Memo::new(move |_| match route.get() {
-        Route::Chat { chat_id } => chat_id,
+        Route::Chat { chat_id, .. } => chat_id,
         _ => None,
+    });
+    let new_private = Memo::new(move |_| {
+        matches!(
+            route.get(),
+            Route::Chat {
+                chat_id: None,
+                private: true
+            }
+        )
     });
     let object_id = Memo::new(move |_| match route.get() {
         Route::Object { id } => Some(id),
@@ -407,6 +418,11 @@ pub fn App() -> impl IntoView {
         });
     });
 
+    Effect::new(move |_| {
+        let _ = path.get();
+        new_chat_menu.set(false);
+    });
+
     // A path the panel does not know is not worth keeping in the address bar.
     Effect::new(move |_| {
         if matches!(route.get(), Route::Unknown) {
@@ -462,19 +478,23 @@ pub fn App() -> impl IntoView {
         handler.forget();
     }
 
-    // The item menu closes on Escape and on a viewport resize.
+    // The item menu and the new-chat menu close on Escape and on a viewport resize.
     Effect::new(move |_| {
-        if menu.get().is_none() {
+        if menu.get().is_none() && !new_chat_menu.get() {
             return;
         }
         let key = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(
             move |event: web_sys::KeyboardEvent| {
                 if event.key() == "Escape" {
                     menu.set(None);
+                    new_chat_menu.set(false);
                 }
             },
         );
-        let resize = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| menu.set(None));
+        let resize = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+            menu.set(None);
+            new_chat_menu.set(false);
+        });
         let document = js::document();
         let _ = document.add_event_listener_with_callback("keydown", key.as_ref().unchecked_ref());
         let _ = js::window()
@@ -639,6 +659,12 @@ pub fn App() -> impl IntoView {
     let new_chat = move || {
         navigate(NEW_CHAT_PATH);
         error.set(None);
+        drawer.set(false);
+    };
+    let new_private_chat = move || {
+        navigate(NEW_PRIVATE_CHAT_PATH);
+        error.set(None);
+        new_chat_menu.set(false);
         drawer.set(false);
     };
 
@@ -1031,16 +1057,54 @@ pub fn App() -> impl IntoView {
                                     </button>
                                 </div>
 
-                                <button
-                                    class="new-chat"
-                                    type="button"
-                                    id="newChatBtn"
-                                    hidden=move || !is_chat.get()
-                                    on:click=move |_| new_chat()
-                                >
-                                    <PlusIcon />
-                                    {move || tr("New chat")}
-                                </button>
+                                <div class="new-chat-wrap" hidden=move || !is_chat.get()>
+                                    <button
+                                        class="new-chat"
+                                        type="button"
+                                        id="newChatBtn"
+                                        on:click=move |_| new_chat()
+                                    >
+                                        <PlusIcon />
+                                        {move || tr("New chat")}
+                                    </button>
+                                    <button
+                                        class="new-chat-more"
+                                        type="button"
+                                        aria-label=move || tr("New chat options")
+                                        aria-haspopup="menu"
+                                        aria-expanded=move || new_chat_menu.get().to_string()
+                                        on:click=move |_| new_chat_menu.update(|open| *open = !*open)
+                                    >
+                                        <ChevronDownIcon />
+                                    </button>
+                                    {move || {
+                                        new_chat_menu
+                                            .get()
+                                            .then(|| {
+                                                view! {
+                                                    <button
+                                                        class="new-chat-option"
+                                                        type="button"
+                                                        role="menuitem"
+                                                        on:click=move |_| new_private_chat()
+                                                    >
+                                                        <span class="new-chat-option-ic" aria-hidden="true">
+                                                            <LockIcon />
+                                                        </span>
+                                                        <span class="new-chat-option-text">
+                                                            <span class="new-chat-option-title">
+                                                                {move || tr("Private chat")}
+                                                            </span>
+                                                            <span class="new-chat-option-note">
+                                                                {move || tr("Files and memory stay read-only")}
+                                                            </span>
+                                                        </span>
+                                                    </button>
+                                                }
+                                            })
+                                    }}
+                                </div>
+
                                 <button
                                     class="new-chat admin-back"
                                     type="button"
@@ -1829,6 +1893,7 @@ pub fn App() -> impl IntoView {
                                 >
                                     <Conversation
                                         chat_id=Signal::derive(move || active_id.get())
+                                        private_new=Signal::derive(move || new_private.get())
                                         visible=Signal::derive(move || is_chat.get())
                                         on_changed=Callback::new(move |_| {
                                             items_version.update(|value| *value += 1)
@@ -1844,6 +1909,18 @@ pub fn App() -> impl IntoView {
                         .into_any()
                 }
             }
+        }}
+        {move || {
+            new_chat_menu
+                .get()
+                .then(|| {
+                    view! {
+                        <div
+                            class="chat-menu-scrim"
+                            on:click=move |_| new_chat_menu.set(false)
+                        ></div>
+                    }
+                })
         }}
         {move || {
             let state = menu.get()?;

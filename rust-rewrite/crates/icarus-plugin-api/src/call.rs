@@ -36,6 +36,9 @@ pub struct Call {
     pub turns: Option<Arc<dyn Turns>>,
     /// Inspection prompt assembly: no writes to the database, workspace or plugin files.
     pub read_only: bool,
+    /// A private conversation: files and memory are read-only. Plugins must not write on its
+    /// behalf even when a handler is reached directly.
+    pub private: bool,
 }
 
 impl std::fmt::Debug for Call {
@@ -46,6 +49,7 @@ impl std::fmt::Debug for Call {
             .field("access", &self.access)
             .field("chat", &self.chat.as_ref().map(|chat| chat.id))
             .field("read_only", &self.read_only)
+            .field("private", &self.private)
             .finish_non_exhaustive()
     }
 }

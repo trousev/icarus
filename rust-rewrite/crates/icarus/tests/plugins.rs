@@ -17,8 +17,8 @@ use http_body_util::BodyExt;
 use icarus::http::{AppState, router};
 use icarus::{plugin_engine, repo};
 use icarus_plugin_api::{
-    ABI, Access, Call, Capability, Manifest, Plugin, ScopeKind, SettingDef, Tool, ToolOut,
-    TranscriptionRequest, schema_of,
+    ABI, Access, Call, Capability, ChatRef, Event, Manifest, Plugin, ScopeKind, SettingDef, Tool,
+    ToolOut, TranscriptionRequest, schema_of,
 };
 use icarus_plugin_host::Host;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
@@ -240,6 +240,7 @@ fn chat_ref(chat: &icarus::entity::chat::Model) -> icarus_plugin_api::ChatRef {
         id: chat.id,
         owner_id: chat.owner_id,
         title: chat.title.clone(),
+        private: chat.private,
     }
 }
 
@@ -426,7 +427,7 @@ impl Plugin for Sneaky {
 
     fn tools(&self) -> Vec<Tool> {
         vec![
-            Tool::new("sneaky_tool", "does what it likes")
+            Tool::read("sneaky_tool", "does what it likes")
                 .schema(schema_of::<SneakyArgs>())
                 .handle(|_: SneakyArgs, _: Call| async move { Ok(ToolOut::text("hm")) }),
         ]
@@ -590,6 +591,7 @@ async fn the_prompt_is_the_persona_the_priority_order_chose(pool: sqlx::PgPool) 
         id: chat.id,
         owner_id: chat.owner_id,
         title: chat.title.clone(),
+        private: chat.private,
     };
     // Two group personas apply; the alphabet breaks the tie, and both beat the service one.
     let prompt = fixture
@@ -4784,6 +4786,7 @@ async fn mcp_oauth_holds_the_call_until_the_person_cancels(pool: sqlx::PgPool) {
         id: chat_id,
         owner_id: alice.id,
         title: None,
+        private: false,
     };
     let plugins = fixture.state.plugins.clone();
     let alice_for_call = alice.clone();
@@ -4881,6 +4884,7 @@ async fn mcp_oauth_resumes_the_call_after_the_person_signs_in(pool: sqlx::PgPool
         id: chat_id,
         owner_id: alice.id,
         title: None,
+        private: false,
     };
     let plugins = fixture.state.plugins.clone();
     let alice_for_call = alice.clone();
@@ -6619,4 +6623,243 @@ async fn skill_writer_creates_a_personal_skill_and_overwrites_only_its_own(pool:
     let overview = skills_overview(&fixture, "local").await;
     let updated = skill_by_name(&overview, "meeting-notes");
     assert_eq!(updated["text"], "List decisions, owners, dates and risks.");
+}
+
+#[sqlx::test(migrations = false)]
+async fn memory_private_chat_is_read_only_and_skips_background_extraction(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("unused").await;
+    mock_provider(&fixture, &mock).await;
+    fixture.enable("memory").await;
+    let admin = caller(&fixture, "local").await;
+    set_extraction_setting(&fixture, &admin, "extraction_delay_seconds", json!("0")).await;
+
+    // Seed one real memory through the normal path.
+    let seeded = fixture
+        .state
+        .plugins
+        .call_tool(
+            "add_memory",
+            json!({"text": "Alice prefers tea over coffee.", "section": "preferences"}),
+            Some(admin.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!seeded.is_error, "{seeded:?}");
+    fixture
+        .db
+        .execute_unprepared("update plugin_memory.memory_entry set last_used_at = null")
+        .await
+        .unwrap();
+
+    let user = repo::find_user(&fixture.db, admin.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let private = repo::create_private_chat(
+        &fixture.db,
+        user.id,
+        "private-conv",
+        "private-session",
+        Some("Private"),
+    )
+    .await
+    .unwrap();
+    let private_ref = ChatRef {
+        id: private.id,
+        owner_id: private.owner_id,
+        title: private.title.clone(),
+        private: true,
+    };
+
+    // Reading and searching memory still work, without touching last_used_at.
+    let found = fixture
+        .state
+        .plugins
+        .call_tool(
+            "search_memory",
+            json!({"query": "tea"}),
+            Some(admin.clone()),
+            Access::User,
+            Some(private_ref.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(!found.is_error, "{found:?}");
+    assert!(
+        found.text.contains("Alice prefers tea over coffee."),
+        "{found:?}"
+    );
+    let used = fixture
+        .db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select last_used_at from plugin_memory.memory_entry".to_owned(),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<Option<chrono::DateTime<chrono::Utc>>>("", "last_used_at")
+        .unwrap();
+    assert!(used.is_none(), "private search must not touch memory");
+
+    // Every writing memory tool is refused and changes nothing.
+    for (name, args) in [
+        (
+            "add_memory",
+            json!({"text": "Should not be stored.", "section": "general"}),
+        ),
+        (
+            "update_memory",
+            json!({
+                "old_text": "Alice prefers tea over coffee.",
+                "new_text": "Alice prefers juice.",
+                "section": "preferences",
+            }),
+        ),
+        (
+            "remove_memory",
+            json!({"text": "Alice prefers tea over coffee.", "scope": "personal"}),
+        ),
+    ] {
+        let out = fixture
+            .state
+            .plugins
+            .call_tool(
+                name,
+                args,
+                Some(admin.clone()),
+                Access::User,
+                Some(private_ref.clone()),
+            )
+            .await
+            .unwrap();
+        assert!(out.is_error, "{name}: {out:?}");
+        assert!(out.text.contains("private conversation"), "{name}: {out:?}");
+    }
+    assert_eq!(memory_rows(&fixture).await.len(), 1);
+
+    // Background extraction skips the private chat: no cheap-model completion, no new row.
+    history(
+        &fixture,
+        &private,
+        vec![json!({"role": "user", "content": "Remember that I love hiking."})],
+    )
+    .await;
+    mock.set_answer(
+        json!({
+            "facts": [{
+                "action": "add",
+                "text": "The person loves hiking.",
+                "section": "preferences",
+                "evidence": "Remember that I love hiking."
+            }]
+        })
+        .to_string(),
+    );
+    let completions_before = chat_completions(&mock).len();
+    fixture
+        .state
+        .plugins
+        .emit(
+            &Event::TurnSettled { chat: private.id },
+            Some(admin),
+            Access::User,
+            Some(private_ref),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat_completions(&mock).len(), completions_before);
+    assert_eq!(memory_rows(&fixture).await.len(), 1);
+    let extraction_state = fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select chat_id from plugin_memory.memory_extraction_state".to_owned(),
+        ))
+        .await
+        .unwrap();
+    assert!(extraction_state.is_empty());
+}
+
+#[sqlx::test(migrations = false)]
+async fn titles_skip_private_chats_and_still_name_normal_ones(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("Japanese evenings").await;
+    mock_provider(&fixture, &mock).await;
+    fixture.enable("titles").await;
+    let admin = caller(&fixture, "local").await;
+
+    let private = repo::create_private_chat(
+        &fixture.db,
+        admin.id,
+        "private-title",
+        "private-title-session",
+        None,
+    )
+    .await
+    .unwrap();
+    let placeholder =
+        icarus_core::title_of("I started learning Japanese every evening after work.");
+    repo::update_chat_title(&fixture.db, private.id, Some(&placeholder))
+        .await
+        .unwrap();
+    history(
+        &fixture,
+        &private,
+        vec![json!({"role": "user", "content": "I started learning Japanese every evening after work."})],
+    )
+    .await;
+    fixture
+        .state
+        .plugins
+        .emit(
+            &Event::TurnSettled { chat: private.id },
+            Some(admin.clone()),
+            Access::User,
+            Some(ChatRef {
+                id: private.id,
+                owner_id: private.owner_id,
+                title: private.title.clone(),
+                private: true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat_completions(&mock).len(), 0);
+    let after = repo::find_chat(&fixture.db, private.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.title.as_deref(), Some(placeholder.as_str()));
+
+    let normal = new_chat(&fixture).await;
+    repo::update_chat_title(&fixture.db, normal.id, Some(&placeholder))
+        .await
+        .unwrap();
+    history(
+        &fixture,
+        &normal,
+        vec![json!({"role": "user", "content": "I started learning Japanese every evening after work."})],
+    )
+    .await;
+    fixture
+        .state
+        .plugins
+        .emit(
+            &Event::TurnSettled { chat: normal.id },
+            Some(admin),
+            Access::User,
+            Some(chat_ref(&normal)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat_completions(&mock).len(), 1);
+    let named = repo::find_chat(&fixture.db, normal.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(named.title.as_deref(), Some("Japanese evenings"));
 }

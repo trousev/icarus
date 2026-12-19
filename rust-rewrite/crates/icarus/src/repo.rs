@@ -204,7 +204,16 @@ pub async fn create_chat(
     pi_session_id: &str,
     title: Option<&str>,
 ) -> Result<chat::Model, DbErr> {
-    create_chat_marked(db, owner_id, conversation_id, pi_session_id, title, false).await
+    create_chat_marked(
+        db,
+        owner_id,
+        conversation_id,
+        pi_session_id,
+        title,
+        false,
+        false,
+    )
+    .await
 }
 
 /// A hidden chat the owner may read but not write: a scheduled task's run conversation.
@@ -215,9 +224,39 @@ pub async fn create_read_only_chat(
     pi_session_id: &str,
     title: Option<&str>,
 ) -> Result<chat::Model, DbErr> {
-    create_chat_marked(db, owner_id, conversation_id, pi_session_id, title, true).await
+    create_chat_marked(
+        db,
+        owner_id,
+        conversation_id,
+        pi_session_id,
+        title,
+        true,
+        false,
+    )
+    .await
 }
 
+/// A private conversation: a normal chat whose workspace and memory are read-only.
+pub async fn create_private_chat(
+    db: &DatabaseConnection,
+    owner_id: Uuid,
+    conversation_id: &str,
+    pi_session_id: &str,
+    title: Option<&str>,
+) -> Result<chat::Model, DbErr> {
+    create_chat_marked(
+        db,
+        owner_id,
+        conversation_id,
+        pi_session_id,
+        title,
+        false,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn create_chat_marked(
     db: &DatabaseConnection,
     owner_id: Uuid,
@@ -225,6 +264,7 @@ async fn create_chat_marked(
     pi_session_id: &str,
     title: Option<&str>,
     read_only: bool,
+    private: bool,
 ) -> Result<chat::Model, DbErr> {
     let chat = chat::ActiveModel {
         id: Set(Uuid::new_v4()),
@@ -233,6 +273,7 @@ async fn create_chat_marked(
         pi_session_id: Set(pi_session_id.to_owned()),
         title: Set(title.map(str::to_owned)),
         read_only: Set(read_only),
+        private: Set(private),
         ..Default::default()
     }
     .insert(db)
