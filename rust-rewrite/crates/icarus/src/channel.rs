@@ -9,10 +9,11 @@ use std::{sync::Arc, time::Duration};
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use sea_orm::{DatabaseConnection, ModelTrait};
+use std::sync::atomic::Ordering;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use icarus_core::title_of;
+use icarus_core::{StopResult, title_of};
 use icarus_plugin_api::ChatRef;
 
 use crate::{
@@ -20,7 +21,7 @@ use crate::{
     entity::{app_user, chat, chat_attachment},
     http::AppState,
     permissions,
-    pi::{ImageInput, LiveEvent, LiveTurn, TurnEvent},
+    pi::{ImageInput, LiveEvent, LiveTurn, TurnEvent, TurnGuard, TurnResult},
     plugin_engine, repo,
 };
 
@@ -185,13 +186,17 @@ pub struct TurnRequest {
     pub attachment_ids: Vec<Uuid>,
 }
 
-/// Run one turn through the shared engine path. The caller gets the live log immediately and
-/// may await the task when it needs the sink to finish (Telegram), or drop it (web SSE).
-pub async fn start_turn(
-    state: &AppState,
-    request: TurnRequest,
-    sink: Option<Arc<dyn ReplySink>>,
-) -> Result<TurnRun, TurnError> {
+/// Everything a turn needs after validation, before it takes the chat lock.
+struct PreparedTurn {
+    chat: chat::Model,
+    channel: &'static str,
+    prompt: String,
+    attachment_ids: Vec<Uuid>,
+    images: Vec<ImageInput>,
+}
+
+/// Validate a request, read its attachments, name an empty chat and build the prompt.
+async fn prepare_turn(state: &AppState, request: TurnRequest) -> Result<PreparedTurn, TurnError> {
     let TurnRequest {
         chat,
         channel,
@@ -221,7 +226,14 @@ pub async fn start_turn(
         };
         let title = title_of(title);
         repo::update_chat_title(&state.db, chat.id, Some(&title)).await?;
-        crate::telegram::topics::spawn_title_change(&state.config, &state.db, chat.id, &title);
+        crate::telegram::topics::spawn_title_change(
+            &state.config,
+            &state.keys,
+            &state.db,
+            chat.id,
+            &title,
+        )
+        .await;
     }
 
     let mut images = Vec::new();
@@ -253,7 +265,42 @@ pub async fn start_turn(
         prompt.push_str(&files.join("\n"));
     }
 
-    let turn = state.pi.try_turn(chat.id).await.ok_or(TurnError::Busy)?;
+    Ok(PreparedTurn {
+        chat,
+        channel,
+        prompt,
+        attachment_ids: ids,
+        images,
+    })
+}
+
+/// Run one turn through the shared engine path. The caller gets the live log immediately and
+/// may await the task when it needs the sink to finish (Telegram), or drop it (web SSE).
+pub async fn start_turn(
+    state: &AppState,
+    request: TurnRequest,
+    sink: Option<Arc<dyn ReplySink>>,
+) -> Result<TurnRun, TurnError> {
+    let prepared = prepare_turn(state, request).await?;
+    let id = prepared.chat.id;
+    let turn = state.pi.try_turn(id).await.ok_or(TurnError::Busy)?;
+    spawn_turn(state, prepared, turn, sink).await
+}
+
+/// Start a turn whose chat lock was already taken from the queue.
+async fn spawn_turn(
+    state: &AppState,
+    prepared: PreparedTurn,
+    turn: TurnGuard,
+    sink: Option<Arc<dyn ReplySink>>,
+) -> Result<TurnRun, TurnError> {
+    let PreparedTurn {
+        chat,
+        channel,
+        prompt,
+        attachment_ids: ids,
+        images,
+    } = prepared;
     let live = state.pi.open_live_turn(chat.id).await;
     let previous_channel = chat.last_channel.clone();
     if previous_channel != channel
@@ -295,10 +342,12 @@ pub async fn start_turn(
     let state = state.clone();
     let chat_id = chat.id;
     let events = live.clone();
+    let cancel = turn.cancel_flag();
+    let turn_cancel = cancel.clone();
     let task = tokio::spawn(async move {
         let _turn = turn;
         let result = session
-            .run_turn(&state.db, &prompt, &images, |event| {
+            .run_turn(&state.db, &prompt, &images, turn_cancel, |event| {
                 let event = LiveEvent::Turn(event);
                 events.publish(event.clone());
                 if let Some(tx) = &sink_tx {
@@ -306,7 +355,17 @@ pub async fn start_turn(
                 }
             })
             .await;
-        if result.is_ok() && !ids.is_empty() {
+        let started = match &result {
+            Ok(turn) => turn.started,
+            Err(_) => true,
+        };
+        if let Ok(TurnResult { started: false, .. }) = &result {
+            // The turn was cancelled before pi accepted the prompt: drop the optimistic row.
+            if let Err(error) = repo::remove_last_message(&state.db, chat_id).await {
+                tracing::error!(error = %error, "rolling back a cancelled user message");
+            }
+        }
+        if result.is_ok() && started && !ids.is_empty() {
             match repo::last_user_seq(&state.db, chat_id).await {
                 Ok(Some(seq)) => {
                     if let Err(error) = repo::bind_attachments(&state.db, chat_id, &ids, seq).await
@@ -321,22 +380,26 @@ pub async fn start_turn(
             }
         }
         let usage = match &result {
-            Ok(usage) => *usage,
+            Ok(turn) => turn.usage,
             Err(_) => crate::pi::Usage::default(),
         };
         let _ = usage_tx.send(usage);
-        let finished = result.is_ok();
-        let event = match result {
-            Ok(_) => LiveEvent::Done,
+        let (event, finished) = match result {
+            Ok(TurnResult { aborted: true, .. }) => (LiveEvent::Stopped, false),
+            Ok(TurnResult { aborted: false, .. }) => (LiveEvent::Done, true),
             Err(error) => {
                 tracing::error!(error = %error, "pi turn");
-                LiveEvent::Error(format!("{error:#}"))
+                (LiveEvent::Error(format!("{error:#}")), false)
             }
         };
         // Release the chat before slow delivery (Telegram edits and file uploads can take
         // minutes): the panel must stop showing the chat busy as soon as pi has settled.
         state.pi.finish_live_turn(chat_id).await;
+        state.pi.clear_stopping(chat_id, &cancel);
         drop(_turn);
+        // Start the next queued message before telling the old stream it ended, so a panel
+        // that refreshes on `done` sees the new turn instead of a gap with a stale queue.
+        drain_queue(&state, chat_id).await;
         events.publish(event.clone());
         if let Some(tx) = &sink_tx {
             let _ = tx.send(event);
@@ -355,6 +418,98 @@ pub async fn start_turn(
         task,
         usage: usage_rx,
     })
+}
+
+/// Start the next queued message of a chat when it is free. A no-op when idle or busy.
+pub fn drain_queue<'a>(
+    state: &'a AppState,
+    chat_id: Uuid,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
+        loop {
+            let Some((turn, item)) = state.pi.start_queued(chat_id) else {
+                return;
+            };
+            let chat = match repo::find_chat(&state.db, chat_id).await {
+                Ok(Some(chat)) => chat,
+                Ok(None) => return,
+                Err(error) => {
+                    tracing::error!(error = %error, "loading the chat of a queued turn");
+                    return;
+                }
+            };
+            let item_text = item.text.clone();
+            let request = TurnRequest {
+                chat,
+                channel: WEB,
+                text: item.text,
+                attachment_ids: item.attachment_ids,
+            };
+            let prepared = match prepare_turn(state, request).await {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    let reason = match error {
+                        TurnError::BadRequest(message) => message,
+                        TurnError::Database(error) => error.to_string(),
+                        TurnError::Pi(error) => format!("{error:#}"),
+                        TurnError::Busy => "busy".to_owned(),
+                    };
+                    tracing::error!(chat = %chat_id, error = %reason, "queued turn could not start");
+                    if let Err(error) =
+                        repo::append_failed_turn(&state.db, chat_id, &item_text, &reason).await
+                    {
+                        tracing::error!(error = %error, "recording a failed queued turn");
+                    }
+                    continue;
+                }
+            };
+            match spawn_turn(state, prepared, turn, None).await {
+                Ok(_) => return,
+                Err(error) => {
+                    let reason = match error {
+                        TurnError::BadRequest(message) => message,
+                        TurnError::Database(error) => error.to_string(),
+                        TurnError::Pi(error) => format!("{error:#}"),
+                        TurnError::Busy => "busy".to_owned(),
+                    };
+                    tracing::error!(chat = %chat_id, error = %reason, "queued turn could not start");
+                }
+            }
+        }
+    })
+}
+
+/// Ask the running turn to stop, keeping the queue. Returns whether a stop was newly requested.
+pub async fn abort_running(state: &AppState, chat_id: Uuid) -> anyhow::Result<bool> {
+    let Some(flag) = state.pi.try_mark_stopping(chat_id) else {
+        return Ok(false);
+    };
+    flag.store(true, Ordering::SeqCst);
+    match state.pi.abort_chat(chat_id, &flag).await {
+        Ok(()) => Ok(true),
+        Err(error) => {
+            flag.store(false, Ordering::SeqCst);
+            state.pi.clear_stopping(chat_id, &flag);
+            Err(error)
+        }
+    }
+}
+
+/// Stop the running reply and clear the chat's queue. A failed abort keeps the queue.
+pub async fn stop_chat(state: &AppState, chat_id: Uuid) -> anyhow::Result<StopResult> {
+    let removed = state.pi.take_queue(chat_id);
+    let dropped = removed.len();
+    match abort_running(state, chat_id).await {
+        Ok(stopped) => Ok(StopResult {
+            stopped,
+            dropped,
+            state: state.pi.chat_state(chat_id),
+        }),
+        Err(error) => {
+            state.pi.restore_queue_front(chat_id, removed);
+            Err(error)
+        }
+    }
 }
 
 /// Give a channel some time between edits of a live message.

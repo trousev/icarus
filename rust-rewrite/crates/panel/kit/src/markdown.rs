@@ -1,10 +1,52 @@
 //! Markdown of the assistant answer. HTML is off: the model cannot smuggle a tag in,
 //! while links and tables stay clickable and do not break the feed.
+//!
+//! Local file links (`/workspace/...`, `/workspaces/...`, `/artifacts/...`,
+//! `/sessions/uploads/...`) become file cards instead of raw paths, and local raster images
+//! become clickable image blocks served by the safe local-file endpoint. The panel's effect
+//! then validates every local target against `/api/chat/file/meta` and replaces broken or
+//! forbidden images/files with an unavailable chip.
 
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
-/// Renders one message the way the panel shows it.
+/// Localized strings the generated file cards need. The caller builds them with `tr()`.
+#[derive(Clone, Debug)]
+pub struct Labels {
+    pub download: String,
+    pub open_image: String,
+    pub unavailable: String,
+    pub active_file: String,
+}
+
+impl Labels {
+    pub fn english() -> Self {
+        Self {
+            download: "Download {name}".to_owned(),
+            open_image: "Open image: {name}".to_owned(),
+            unavailable: "Unavailable".to_owned(),
+            active_file: "Active file — download only".to_owned(),
+        }
+    }
+
+    fn download_name(&self, name: &str) -> String {
+        self.download.replace("{name}", name)
+    }
+
+    fn open_image_name(&self, name: &str) -> String {
+        self.open_image.replace("{name}", name)
+    }
+}
+
+const FILE_ICON: &str = r#"<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>"#;
+const DOWNLOAD_ICON: &str = r#"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v10"/><path d="M8 11l4 4 4-4"/><path d="M5 19h14"/></svg>"#;
+
+/// Renders one message with English labels (tests and plain callers).
 pub fn render(text: &str) -> String {
+    render_with(text, &Labels::english())
+}
+
+/// Renders one message with the labels of the active catalog.
+pub fn render_with(text: &str, labels: &Labels) -> String {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_STRIKETHROUGH);
@@ -12,6 +54,8 @@ pub fn render(text: &str) -> String {
     let mut html = String::new();
     let mut in_link = 0usize;
     let mut in_image = false;
+    let mut local_link: Option<(String, String)> = None;
+    let mut local_image: Option<(String, String)> = None;
     let mut table: Vec<pulldown_cmark::Alignment> = Vec::new();
     let mut cell = 0usize;
     let mut head = false;
@@ -19,131 +63,179 @@ pub fn render(text: &str) -> String {
 
     for event in Parser::new_ext(text, options) {
         match event {
-            Event::Start(tag) => match tag {
-                Tag::Paragraph => html.push_str("<p>"),
-                Tag::Heading { level, .. } => {
-                    html.push_str(&format!("<{}>", heading(level)));
+            Event::Start(tag) => {
+                if local_image.is_some() || local_link.is_some() {
+                    continue;
                 }
-                Tag::BlockQuote(_) => html.push_str("<blockquote>\n"),
-                Tag::CodeBlock(kind) => match kind {
-                    CodeBlockKind::Fenced(language) if !language.is_empty() => {
+                match tag {
+                    Tag::Paragraph => html.push_str("<p>"),
+                    Tag::Heading { level, .. } => {
+                        html.push_str(&format!("<{}>", heading(level)));
+                    }
+                    Tag::BlockQuote(_) => html.push_str("<blockquote>\n"),
+                    Tag::CodeBlock(kind) => match kind {
+                        CodeBlockKind::Fenced(language) if !language.is_empty() => {
+                            html.push_str(&format!(
+                                "<pre><code class=\"language-{}\">",
+                                escape(&language)
+                            ));
+                        }
+                        _ => html.push_str("<pre><code>"),
+                    },
+                    Tag::List(start) => match start {
+                        Some(first) if first != 1 => {
+                            html.push_str(&format!("<ol start=\"{first}\">\n"));
+                        }
+                        Some(_) => html.push_str("<ol>\n"),
+                        None => html.push_str("<ul>\n"),
+                    },
+                    Tag::Item => html.push_str("<li>"),
+                    Tag::Table(alignments) => {
+                        table = alignments;
+                        cell = 0;
+                        html.push_str("<div class=\"md-table-wrap\"><table>\n");
+                    }
+                    Tag::TableHead => {
+                        head = true;
+                        cell = 0;
+                        html.push_str("<thead>\n<tr>\n");
+                    }
+                    Tag::TableRow => html.push_str("<tr>\n"),
+                    Tag::TableCell => {
+                        let alignment = table
+                            .get(cell)
+                            .copied()
+                            .unwrap_or(pulldown_cmark::Alignment::None);
+                        let tag = if head { "th" } else { "td" };
+                        match alignment {
+                            pulldown_cmark::Alignment::None => html.push_str(&format!("<{tag}>")),
+                            pulldown_cmark::Alignment::Left => {
+                                html.push_str(&format!("<{tag} style=\"text-align:left\">"))
+                            }
+                            pulldown_cmark::Alignment::Center => {
+                                html.push_str(&format!("<{tag} style=\"text-align:center\">"))
+                            }
+                            pulldown_cmark::Alignment::Right => {
+                                html.push_str(&format!("<{tag} style=\"text-align:right\">"))
+                            }
+                        }
+                        cell += 1;
+                    }
+                    Tag::Emphasis => html.push_str("<em>"),
+                    Tag::Strong => html.push_str("<strong>"),
+                    Tag::Strikethrough => html.push_str("<s>"),
+                    Tag::Link { dest_url, .. } if is_local_target(&dest_url) => {
+                        local_link = Some((dest_url.to_string(), String::new()));
+                    }
+                    Tag::Image { dest_url, .. } if is_local_target(&dest_url) => {
+                        local_image = Some((dest_url.to_string(), String::new()));
+                    }
+                    Tag::Link { dest_url, .. } => {
+                        in_link += 1;
                         html.push_str(&format!(
-                            "<pre><code class=\"language-{}\">",
-                            escape(&language)
+                            "<a href=\"{}\" target=\"_blank\" rel=\"noreferrer\">",
+                            escape(&dest_url)
                         ));
                     }
-                    _ => html.push_str("<pre><code>"),
-                },
-                Tag::List(start) => match start {
-                    Some(first) if first != 1 => {
-                        html.push_str(&format!("<ol start=\"{first}\">\n"));
+                    Tag::Image { dest_url, .. } => {
+                        in_image = true;
+                        html.push_str(&format!("<img src=\"{}\" alt=\"", escape(&dest_url)));
                     }
-                    Some(_) => html.push_str("<ol>\n"),
-                    None => html.push_str("<ul>\n"),
-                },
-                Tag::Item => html.push_str("<li>"),
-                Tag::Table(alignments) => {
-                    table = alignments;
-                    cell = 0;
-                    html.push_str("<div class=\"md-table-wrap\"><table>\n");
+                    _ => {}
                 }
-                Tag::TableHead => {
-                    head = true;
-                    cell = 0;
-                    html.push_str("<thead>\n<tr>\n");
-                }
-                Tag::TableRow => html.push_str("<tr>\n"),
-                Tag::TableCell => {
-                    let alignment = table
-                        .get(cell)
-                        .copied()
-                        .unwrap_or(pulldown_cmark::Alignment::None);
-                    let tag = if head { "th" } else { "td" };
-                    match alignment {
-                        pulldown_cmark::Alignment::None => html.push_str(&format!("<{tag}>")),
-                        pulldown_cmark::Alignment::Left => {
-                            html.push_str(&format!("<{tag} style=\"text-align:left\">"))
-                        }
-                        pulldown_cmark::Alignment::Center => {
-                            html.push_str(&format!("<{tag} style=\"text-align:center\">"))
-                        }
-                        pulldown_cmark::Alignment::Right => {
-                            html.push_str(&format!("<{tag} style=\"text-align:right\">"))
-                        }
+            }
+            Event::End(tag) => {
+                if let TagEnd::Link = tag {
+                    if let Some((target, label)) = local_link.take() {
+                        html.push_str(&local_link_html(&target, label.trim(), labels));
+                        continue;
                     }
-                    cell += 1;
                 }
-                Tag::Emphasis => html.push_str("<em>"),
-                Tag::Strong => html.push_str("<strong>"),
-                Tag::Strikethrough => html.push_str("<s>"),
-                Tag::Link { dest_url, .. } => {
-                    in_link += 1;
-                    html.push_str(&format!(
-                        "<a href=\"{}\" target=\"_blank\" rel=\"noreferrer\">",
-                        escape(&dest_url)
-                    ));
-                }
-                Tag::Image { dest_url, .. } => {
-                    in_image = true;
-                    html.push_str(&format!("<img src=\"{}\" alt=\"", escape(&dest_url)));
-                }
-                _ => {}
-            },
-            Event::End(tag) => match tag {
-                TagEnd::Paragraph => html.push_str("</p>\n"),
-                TagEnd::Heading(level) => {
-                    html.push_str(&format!("</{}>\n", heading(level)));
-                }
-                TagEnd::BlockQuote(_) => html.push_str("</blockquote>\n"),
-                TagEnd::CodeBlock => html.push_str("</code></pre>\n"),
-                TagEnd::List(ordered) => {
-                    html.push_str(if ordered { "</ol>\n" } else { "</ul>\n" });
-                }
-                TagEnd::Item => html.push_str("</li>\n"),
-                TagEnd::Table => {
-                    if body {
-                        html.push_str("</tbody>\n");
-                        body = false;
+                if let TagEnd::Image = tag {
+                    if let Some((target, alt)) = local_image.take() {
+                        html.push_str(&local_image_html(&target, alt.trim(), labels));
+                        continue;
                     }
-                    html.push_str("</table></div>\n");
                 }
-                TagEnd::TableHead => {
-                    head = false;
-                    body = true;
-                    html.push_str("</tr>\n</thead>\n<tbody>\n");
+                if local_image.is_some() || local_link.is_some() {
+                    continue;
                 }
-                TagEnd::TableRow => html.push_str("</tr>\n"),
-                TagEnd::TableCell => {
-                    let tag = if head { "th" } else { "td" };
-                    html.push_str(&format!("</{tag}>\n"));
+                match tag {
+                    TagEnd::Paragraph => html.push_str("</p>\n"),
+                    TagEnd::Heading(level) => {
+                        html.push_str(&format!("</{}>\n", heading(level)));
+                    }
+                    TagEnd::BlockQuote(_) => html.push_str("</blockquote>\n"),
+                    TagEnd::CodeBlock => html.push_str("</code></pre>\n"),
+                    TagEnd::List(ordered) => {
+                        html.push_str(if ordered { "</ol>\n" } else { "</ul>\n" });
+                    }
+                    TagEnd::Item => html.push_str("</li>\n"),
+                    TagEnd::Table => {
+                        if body {
+                            html.push_str("</tbody>\n");
+                            body = false;
+                        }
+                        html.push_str("</table></div>\n");
+                    }
+                    TagEnd::TableHead => {
+                        head = false;
+                        body = true;
+                        html.push_str("</tr>\n</thead>\n<tbody>\n");
+                    }
+                    TagEnd::TableRow => html.push_str("</tr>\n"),
+                    TagEnd::TableCell => {
+                        let tag = if head { "th" } else { "td" };
+                        html.push_str(&format!("</{tag}>\n"));
+                    }
+                    TagEnd::Emphasis => html.push_str("</em>"),
+                    TagEnd::Strong => html.push_str("</strong>"),
+                    TagEnd::Strikethrough => html.push_str("</s>"),
+                    TagEnd::Link => {
+                        in_link = in_link.saturating_sub(1);
+                        html.push_str("</a>");
+                    }
+                    TagEnd::Image => {
+                        in_image = false;
+                        html.push_str("\">");
+                    }
+                    _ => {}
                 }
-                TagEnd::Emphasis => html.push_str("</em>"),
-                TagEnd::Strong => html.push_str("</strong>"),
-                TagEnd::Strikethrough => html.push_str("</s>"),
-                TagEnd::Link => {
-                    in_link = in_link.saturating_sub(1);
-                    html.push_str("</a>");
-                }
-                TagEnd::Image => {
-                    in_image = false;
-                    html.push_str("\">");
-                }
-                _ => {}
-            },
+            }
             Event::Text(text) => {
-                if in_image || in_link > 0 {
+                if let Some((_, label)) = local_link.as_mut() {
+                    label.push_str(&text);
+                } else if let Some((_, alt)) = local_image.as_mut() {
+                    alt.push_str(&text);
+                } else if in_image || in_link > 0 {
                     html.push_str(&escape(&text));
                 } else {
                     html.push_str(&linkify(&text));
                 }
             }
             Event::Code(text) => {
-                html.push_str("<code>");
-                html.push_str(&escape(&text));
-                html.push_str("</code>");
+                if let Some((_, label)) = local_link.as_mut() {
+                    label.push_str(&text);
+                } else if let Some((_, alt)) = local_image.as_mut() {
+                    alt.push_str(&text);
+                } else {
+                    html.push_str("<code>");
+                    html.push_str(&escape(&text));
+                    html.push_str("</code>");
+                }
             }
-            Event::SoftBreak => html.push_str("<br>\n"),
-            Event::HardBreak => html.push_str("<br>\n"),
+            Event::SoftBreak | Event::HardBreak => {
+                if local_link.is_some() || local_image.is_some() {
+                    if let Some((_, label)) = local_link.as_mut() {
+                        label.push(' ');
+                    }
+                    if let Some((_, alt)) = local_image.as_mut() {
+                        alt.push(' ');
+                    }
+                } else {
+                    html.push_str("<br>\n");
+                }
+            }
             Event::Rule => html.push_str("<hr>\n"),
             // markdown-it runs with `html: false`: a raw block becomes escaped text in a
             // paragraph instead of markup.
@@ -158,6 +250,217 @@ pub fn render(text: &str) -> String {
     }
 
     html
+}
+
+/// Paths from an answer that count as local files. This mirrors the server's resolver.
+pub fn is_local_target(target: &str) -> bool {
+    let target = target.trim();
+    [
+        "file://",
+        "/workspace/",
+        "workspace/",
+        "/workspaces/",
+        "workspaces/",
+        "/artifacts/",
+        "artifacts/",
+        "/sessions/uploads/",
+        "sessions/uploads/",
+    ]
+    .iter()
+    .any(|prefix| target.starts_with(prefix))
+}
+
+fn is_active_target(target: &str) -> bool {
+    let path = target
+        .trim()
+        .trim_start_matches("file://")
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(target);
+    let path = percent_decode(path);
+    let extension = path
+        .rsplit('.')
+        .next()
+        .filter(|extension| !extension.contains('/'))
+        .map(str::to_ascii_lowercase);
+    extension.is_some_and(|extension| {
+        matches!(extension.as_str(), "html" | "htm" | "xhtml" | "svg" | "xml")
+    })
+}
+
+/// The human name of a local file: a readable link label when it is not a path, otherwise the
+/// file name from the target path.
+pub fn display_name(target: &str, label: &str) -> String {
+    let label = label.trim();
+    if !label.is_empty() && !label.contains('/') && !label.contains('\\') && label != target.trim()
+    {
+        return label.chars().take(180).collect();
+    }
+    file_name_of(target)
+}
+
+pub fn file_name_of(target: &str) -> String {
+    let clean = target
+        .trim()
+        .trim_start_matches("file://")
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(target);
+    let clean = percent_decode(clean);
+    let clean = clean.trim_end_matches('/');
+    let name = clean.rsplit('/').next().unwrap_or(clean).trim();
+    if name.is_empty() || name == "." || name == ".." {
+        "file".to_owned()
+    } else {
+        name.chars().take(180).collect()
+    }
+}
+
+fn local_link_html(target: &str, label: &str, labels: &Labels) -> String {
+    let name = display_name(target, label);
+    let active = is_active_target(target);
+    format!(
+        "<span class=\"msg-local-file\" data-local-file data-path=\"{}\" data-name=\"{}\">{}</span>",
+        escape(target),
+        escape(&name),
+        file_card_inner(target, &name, None, active, labels)
+    )
+}
+
+fn local_image_html(target: &str, alt: &str, labels: &Labels) -> String {
+    let name = display_name(target, alt);
+    let alt_text = if alt.trim().is_empty() {
+        name.clone()
+    } else {
+        alt.trim().to_owned()
+    };
+    if is_active_target(target) {
+        return format!(
+            "<span class=\"msg-local-file\" data-local-file data-path=\"{}\" data-name=\"{}\">{}</span>",
+            escape(target),
+            escape(&name),
+            file_card_inner(target, &name, None, true, labels)
+        );
+    }
+    let url = format!("/api/chat/image?path={}", percent_encode(target.as_bytes()));
+    format!(
+        "<span class=\"msg-local-media\" data-local-media data-path=\"{}\" data-name=\"{}\"><button type=\"button\" class=\"msg-md-image\" data-path=\"{}\" data-name=\"{}\" aria-label=\"{}\"><img src=\"{}\" alt=\"{}\" loading=\"lazy\"></button><span class=\"msg-local-media-fallback\" hidden>{}</span></span>",
+        escape(target),
+        escape(&name),
+        escape(target),
+        escape(&name),
+        escape(&labels.open_image_name(&name)),
+        escape(&url),
+        escape(&alt_text),
+        file_card_inner(target, &name, None, false, labels)
+    )
+}
+
+fn file_card_inner(
+    target: &str,
+    name: &str,
+    size: Option<&str>,
+    active: bool,
+    labels: &Labels,
+) -> String {
+    let href = format!("/api/chat/file?path={}", percent_encode(target.as_bytes()));
+    let class = if active {
+        "msg-file-card is-active"
+    } else {
+        "msg-file-card"
+    };
+    let size = size.unwrap_or_default();
+    let note = if active {
+        format!(
+            "<span class=\"msg-file-note\">{}</span>",
+            escape(&labels.active_file)
+        )
+    } else {
+        "<span class=\"msg-file-note\" hidden></span>".to_owned()
+    };
+    format!(
+        "<a class=\"{class}\" href=\"{href}\" download=\"{download}\" aria-label=\"{label}\"><span class=\"msg-file-ic\" aria-hidden=\"true\">{FILE_ICON}</span><span class=\"msg-file-main\"><span class=\"msg-file-name\">{name}</span><span class=\"msg-file-meta\"><span class=\"msg-file-size\">{size}</span>{note}</span></span><span class=\"msg-file-action\" aria-hidden=\"true\">{DOWNLOAD_ICON}</span></a>",
+        class = class,
+        href = escape(&href),
+        download = escape(name),
+        label = escape(&labels.download_name(name)),
+        name = escape(name),
+        size = escape(size),
+        note = note,
+    )
+}
+
+/// All local images in an answer, in document order, for the chat lightbox.
+pub fn local_images(text: &str) -> Vec<(String, String)> {
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    let mut out = Vec::new();
+    let mut current: Option<(String, String)> = None;
+    for event in Parser::new_ext(text, options) {
+        match event {
+            Event::Start(Tag::Image { dest_url, .. })
+                if is_local_target(&dest_url) && !is_active_target(&dest_url) =>
+            {
+                current = Some((dest_url.to_string(), String::new()));
+            }
+            Event::End(TagEnd::Image) => {
+                if let Some((target, alt)) = current.take() {
+                    if !out.iter().any(|(known, _)| known == &target) {
+                        out.push((target, alt.trim().to_owned()));
+                    }
+                }
+            }
+            Event::Text(text) => {
+                if let Some((_, alt)) = current.as_mut() {
+                    alt.push_str(&text);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn percent_encode(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for byte in bytes {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let high = hex(bytes[index + 1]);
+            let low = hex(bytes[index + 2]);
+            if let (Some(high), Some(low)) = (high, low) {
+                out.push(high * 16 + low);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn heading(level: pulldown_cmark::HeadingLevel) -> &'static str {
@@ -267,5 +570,43 @@ mod tests {
             render("3. a\n4. b"),
             "<ol start=\"3\">\n<li>a</li>\n<li>b</li>\n</ol>\n"
         );
+    }
+
+    #[test]
+    fn local_files_become_cards_and_raster_images_a_lightbox_block() {
+        let card = render("[Report](/workspace/report.pdf)");
+        assert!(card.contains("msg-local-file"), "{card}");
+        assert!(
+            card.contains("/api/chat/file?path=%2Fworkspace%2Freport.pdf"),
+            "{card}"
+        );
+        assert!(card.contains("msg-file-name\">Report"), "{card}");
+
+        let image = render("![chart](/workspace/chart.png)");
+        assert!(image.contains("msg-local-media"), "{image}");
+        assert!(
+            image.contains("/api/chat/image?path=%2Fworkspace%2Fchart.png"),
+            "{image}"
+        );
+        assert!(image.contains("alt=\"chart\""), "{image}");
+    }
+
+    #[test]
+    fn active_local_image_is_a_download_card_not_inline() {
+        let html = render("![logo](/workspace/logo.svg)");
+        assert!(!html.contains("<img"), "{html}");
+        assert!(html.contains("msg-local-file"), "{html}");
+        assert!(html.contains("Active file"), "{html}");
+        assert!(html.contains("/api/chat/file?path="), "{html}");
+    }
+
+    #[test]
+    fn local_images_are_collected_for_the_lightbox() {
+        let images = super::local_images(
+            "![one](/workspace/one.png)\n\n[report](/workspace/report.pdf)\n![two](/workspace/two.svg)",
+        );
+        assert_eq!(images.len(), 1, "{images:?}");
+        assert_eq!(images[0].0, "/workspace/one.png");
+        assert_eq!(images[0].1, "one");
     }
 }

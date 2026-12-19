@@ -56,13 +56,75 @@ async fn create_id(state: AppState, title: &str) -> Uuid {
 }
 
 async fn send(state: AppState, id: Uuid, message: &str) -> Response {
+    send_with_mode(state, id, message, None).await
+}
+
+async fn send_with_mode(state: AppState, id: Uuid, message: &str, mode: Option<&str>) -> Response {
+    let mut body = json!({ "text": message });
+    if let Some(mode) = mode {
+        body["mode"] = json!(mode);
+    }
     let request = Request::builder()
         .method("POST")
         .uri(format!("/api/chats/{id}/messages"))
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "text": message }).to_string()))
+        .body(Body::from(body.to_string()))
         .unwrap();
     call(state, request).await
+}
+
+async fn stop(state: AppState, id: Uuid) -> Response {
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/api/chats/{id}/stop"))
+        .body(Body::empty())
+        .unwrap();
+    call(state, request).await
+}
+
+async fn remove_queued(state: AppState, id: Uuid, item: &str) -> Response {
+    let request = Request::builder()
+        .method("DELETE")
+        .uri(format!("/api/chats/{id}/queue/{item}"))
+        .body(Body::empty())
+        .unwrap();
+    call(state, request).await
+}
+
+async fn send_queued_now(state: AppState, id: Uuid, item: &str) -> Response {
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/api/chats/{id}/queue/{item}/now"))
+        .body(Body::empty())
+        .unwrap();
+    call(state, request).await
+}
+
+async fn wait_for_prompt(fixture: &Fixture, text: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if fixture.prompts().iter().any(|prompt| prompt == text) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for prompt {text}"));
+}
+
+async fn wait_until_idle(fixture: &Fixture, id: Uuid) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let chat = detail(fixture.state.clone(), id).await;
+            if chat["working"] == false && chat["stopping"] == false {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("chat became idle");
 }
 
 /// Join the turn that is still running in a chat, as a reloaded panel does.
@@ -630,13 +692,15 @@ async fn working_is_true_while_the_turn_runs(pool: sqlx::PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn reload_keeps_the_question_and_joins_the_running_turn(pool: sqlx::PgPool) {
-    let fixture = Fixture::with_env(pool, vec![("FAKE_PI_DELAY".to_owned(), "1".to_owned())]).await;
+    let fixture =
+        Fixture::with_env(pool, vec![("FAKE_PI_DELAY".to_owned(), "0.3".to_owned())]).await;
     let id = create_id(fixture.state.clone(), "Reload").await;
 
     let response = send(fixture.state.clone(), id, "slow").await;
     assert_eq!(response.status(), StatusCode::OK);
     // The browser closed the first stream: the turn keeps running on the server.
     drop(response);
+    wait_for_prompt(&fixture, "slow").await;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let chat = loop {
@@ -651,18 +715,16 @@ async fn reload_keeps_the_question_and_joins_the_running_turn(pool: sqlx::PgPool
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0]["text"], "slow");
 
-    // A second message waits for the turn instead of being stored twice.
-    assert_eq!(
-        send(fixture.state.clone(), id, "again").await.status(),
-        StatusCode::CONFLICT
-    );
-    assert_eq!(
-        detail(fixture.state.clone(), id).await["messages"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    // A message sent while the turn runs waits in the queue and is visible after a reload.
+    let queued = send(fixture.state.clone(), id, "again").await;
+    assert_eq!(queued.status(), StatusCode::ACCEPTED);
+    let state = body(queued).await;
+    assert_eq!(state["working"], true);
+    assert_eq!(state["queue"][0]["text"], "again");
+    let chat = detail(fixture.state.clone(), id).await;
+    assert_eq!(chat["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(chat["queue"].as_array().unwrap().len(), 1);
+    assert_eq!(chat["queue"][0]["text"], "again");
 
     // The reloaded panel replays what it missed and follows the rest of the answer.
     let response = events_of(fixture.state.clone(), id).await;
@@ -671,12 +733,183 @@ async fn reload_keeps_the_question_and_joins_the_running_turn(pool: sqlx::PgPool
     assert_eq!(content(&streamed), "echo: slow");
     assert_eq!(streamed.last().unwrap()["type"], "done");
 
+    // The queued message starts right after and the chat settles empty.
+    wait_until_idle(&fixture, id).await;
     let chat = detail(fixture.state.clone(), id).await;
     assert_eq!(chat["working"], false);
+    assert_eq!(chat["queue"], json!([]));
     let messages = chat["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 2);
+    assert_eq!(messages.len(), 4);
     assert_eq!(messages[1]["role"], "assistant");
     assert_eq!(messages[1]["text"], "echo: slow");
+    assert_eq!(messages[2]["role"], "user");
+    assert_eq!(messages[2]["text"], "again");
+    assert_eq!(messages[3]["text"], "echo: again");
+}
+
+#[sqlx::test(migrations = false)]
+async fn queued_messages_run_in_order_and_can_be_removed(pool: sqlx::PgPool) {
+    let fixture =
+        Fixture::with_env(pool, vec![("FAKE_PI_DELAY".to_owned(), "0.2".to_owned())]).await;
+    let id = create_id(fixture.state.clone(), "Queue").await;
+
+    let response = send(fixture.state.clone(), id, "first").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(response);
+    wait_for_prompt(&fixture, "first").await;
+
+    let second = send(fixture.state.clone(), id, "second").await;
+    assert_eq!(second.status(), StatusCode::ACCEPTED);
+    let state = body(second).await;
+    let second_id = state["queue"][0]["id"].as_str().unwrap().to_owned();
+    let third = send(fixture.state.clone(), id, "third").await;
+    assert_eq!(third.status(), StatusCode::ACCEPTED);
+    let state = body(third).await;
+    assert_eq!(state["queue"].as_array().unwrap().len(), 2);
+    assert_eq!(state["queue"][0]["text"], "second");
+    assert_eq!(state["queue"][1]["text"], "third");
+
+    let removed = remove_queued(fixture.state.clone(), id, &second_id).await;
+    assert_eq!(removed.status(), StatusCode::OK);
+    let state = body(removed).await;
+    assert_eq!(state["queue"].as_array().unwrap().len(), 1);
+    assert_eq!(state["queue"][0]["text"], "third");
+
+    wait_until_idle(&fixture, id).await;
+    assert_eq!(fixture.prompts(), vec!["first", "third"]);
+    let chat = detail(fixture.state.clone(), id).await;
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[2]["text"], "third");
+    assert_eq!(messages[3]["text"], "echo: third");
+}
+
+#[sqlx::test(migrations = false)]
+async fn stop_aborts_the_reply_clears_the_queue_and_marks_the_partial_answer(pool: sqlx::PgPool) {
+    let fixture =
+        Fixture::with_env(pool, vec![("FAKE_PI_DELAY".to_owned(), "0.4".to_owned())]).await;
+    let id = create_id(fixture.state.clone(), "Stop").await;
+
+    let response = send(fixture.state.clone(), id, "slow").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(response);
+    wait_for_prompt(&fixture, "slow").await;
+    let queued = send(fixture.state.clone(), id, "later").await;
+    assert_eq!(queued.status(), StatusCode::ACCEPTED);
+    let _ = text(queued).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let stopped = stop(fixture.state.clone(), id).await;
+    assert_eq!(stopped.status(), StatusCode::OK);
+    let outcome = body(stopped).await;
+    assert_eq!(outcome["stopped"], true);
+    assert_eq!(outcome["dropped"], 1);
+    assert_eq!(outcome["state"]["queue"], json!([]));
+
+    wait_until_idle(&fixture, id).await;
+    let chat = detail(fixture.state.clone(), id).await;
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["text"], "slow");
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(messages[1]["stopped"], true);
+    assert_eq!(messages[1]["text"], "echo: ");
+    assert!(messages[1]["error"].is_null());
+    assert_eq!(fixture.prompts(), vec!["slow"]);
+
+    // Stopping an idle chat changes nothing and says so.
+    let idle = stop(fixture.state.clone(), id).await;
+    assert_eq!(idle.status(), StatusCode::OK);
+    let outcome = body(idle).await;
+    assert_eq!(outcome["stopped"], false);
+    assert_eq!(outcome["dropped"], 0);
+}
+
+#[sqlx::test(migrations = false)]
+async fn send_now_interrupts_and_moves_the_item_to_the_front(pool: sqlx::PgPool) {
+    let fixture =
+        Fixture::with_env(pool, vec![("FAKE_PI_DELAY".to_owned(), "0.25".to_owned())]).await;
+    let id = create_id(fixture.state.clone(), "Interrupt").await;
+
+    let response = send(fixture.state.clone(), id, "first").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(response);
+    wait_for_prompt(&fixture, "first").await;
+    for text in ["second", "third"] {
+        let queued = send(fixture.state.clone(), id, text).await;
+        assert_eq!(queued.status(), StatusCode::ACCEPTED);
+        let _ = body(queued).await;
+    }
+    let chat = detail(fixture.state.clone(), id).await;
+    let third_id = chat["queue"][1]["id"].as_str().unwrap().to_owned();
+
+    let promoted = send_queued_now(fixture.state.clone(), id, &third_id).await;
+    assert_eq!(promoted.status(), StatusCode::ACCEPTED);
+    let state = body(promoted).await;
+    assert_eq!(state["queue"][0]["text"], "third");
+    assert_eq!(state["queue"][1]["text"], "second");
+
+    wait_until_idle(&fixture, id).await;
+    assert_eq!(fixture.prompts(), vec!["first", "third", "second"]);
+    let chat = detail(fixture.state.clone(), id).await;
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 6);
+    assert_eq!(messages[1]["stopped"], true);
+    assert_eq!(messages[2]["text"], "third");
+    assert_eq!(messages[4]["text"], "second");
+}
+
+#[sqlx::test(migrations = false)]
+async fn interrupt_mode_stops_the_running_reply_and_runs_the_new_message(pool: sqlx::PgPool) {
+    let fixture =
+        Fixture::with_env(pool, vec![("FAKE_PI_DELAY".to_owned(), "0.25".to_owned())]).await;
+    let id = create_id(fixture.state.clone(), "Interrupt mode").await;
+
+    let response = send(fixture.state.clone(), id, "slow").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(response);
+    wait_for_prompt(&fixture, "slow").await;
+
+    let urgent = send_with_mode(fixture.state.clone(), id, "urgent", Some("interrupt")).await;
+    assert_eq!(urgent.status(), StatusCode::ACCEPTED);
+    let state = body(urgent).await;
+    assert_eq!(state["queue"][0]["text"], "urgent");
+
+    wait_until_idle(&fixture, id).await;
+    assert_eq!(fixture.prompts(), vec!["slow", "urgent"]);
+    let chat = detail(fixture.state.clone(), id).await;
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(messages[1]["stopped"], true);
+    assert_eq!(messages[3]["text"], "echo: urgent");
+}
+
+#[sqlx::test(migrations = false)]
+async fn queue_full_is_rejected_while_the_reply_keeps_running(pool: sqlx::PgPool) {
+    let fixture = Fixture::with_env(pool, vec![("FAKE_PI_DELAY".to_owned(), "1".to_owned())]).await;
+    let id = create_id(fixture.state.clone(), "Full").await;
+
+    let response = send(fixture.state.clone(), id, "slow").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(response);
+    wait_for_prompt(&fixture, "slow").await;
+    for index in 0..10 {
+        let queued = send(fixture.state.clone(), id, &format!("queued {index}")).await;
+        assert_eq!(queued.status(), StatusCode::ACCEPTED);
+        let _ = body(queued).await;
+    }
+    let full = send(fixture.state.clone(), id, "one too many").await;
+    assert_eq!(full.status(), StatusCode::CONFLICT);
+    let error = body(full).await;
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("queue is full")
+    );
+    let stopped = stop(fixture.state.clone(), id).await;
+    assert_eq!(stopped.status(), StatusCode::OK);
+    let outcome = body(stopped).await;
+    assert_eq!(outcome["dropped"], 10);
 }
 
 #[sqlx::test(migrations = false)]

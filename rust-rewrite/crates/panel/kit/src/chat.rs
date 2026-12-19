@@ -1,6 +1,6 @@
 //! The pieces of the chat screen: the sidebar rows, the composer, the feed and the overlays.
 
-use icarus_core::{ChatAttachment, ChatFolder, ChatMessage, ChatSummary, ChatTool};
+use icarus_core::{ChatAttachment, ChatFolder, ChatMessage, ChatSummary, ChatTool, QueuedMessage};
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -11,7 +11,7 @@ use crate::i18n::{format_bytes, format_time, tr, trn, trp};
 use crate::icons::{
     AgentIcon, ArchiveIcon, AttachIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon,
     ChevronRightIcon, DotsIcon, DownloadIcon, FileIcon, FolderIcon, FolderMinusIcon, PencilIcon,
-    PinIcon, PlusIcon, ReasonIcon, RestoreIcon, SendIcon, SpinnerIcon, XIcon,
+    PinIcon, PlusIcon, ReasonIcon, RestoreIcon, SendIcon, SpinnerIcon, StopIcon, XIcon,
 };
 use crate::logo::IcarusMark;
 use crate::markdown;
@@ -395,10 +395,17 @@ pub fn Composer(
     disabled: Signal<bool>,
     attachments: Signal<Vec<DraftAttachment>>,
     textarea_ref: NodeRef<leptos::html::Textarea>,
+    queue: Signal<Vec<QueuedMessage>>,
+    working: Signal<bool>,
+    stopping: Signal<bool>,
+    notice: Signal<Option<String>>,
     on_change: Callback<String>,
     on_files: Callback<Vec<web_sys::File>>,
     on_remove_attachment: Callback<usize>,
     on_send: Callback<()>,
+    on_stop: Callback<()>,
+    on_remove_queue: Callback<String>,
+    on_send_now: Callback<String>,
     #[prop(optional)] hero: bool,
 ) -> impl IntoView {
     let file_input = NodeRef::<leptos::html::Input>::new();
@@ -408,6 +415,101 @@ pub fn Composer(
     view! {
         <footer class=class id="composer">
             <div class="composer-inner">
+                {move || {
+                    notice
+                        .get()
+                        .map(|text| {
+                            view! {
+                                <div class="composer-notice" role="status" aria-live="polite">
+                                    {text}
+                                </div>
+                            }
+                        })
+                }}
+                {move || {
+                    let items = queue.get();
+                    (!items.is_empty())
+                        .then(|| {
+                            let count = items.len();
+                            view! {
+                                <div class="composer-queue">
+                                    <div class="composer-queue-head">
+                                        {move || {
+                                            trn(
+                                                "{count} queued message",
+                                                "{count} queued messages",
+                                                count,
+                                            )
+                                        }}
+                                    </div>
+                                    <div class="composer-queue-list" role="list">
+                                        {items
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(index, item)| {
+                                                let id = item.id.clone();
+                                                let preview = queue_preview(&item);
+                                                let preview_title = preview.clone();
+                                                let preview_send = preview.clone();
+                                                let preview_remove = preview.clone();
+                                                let id_send = id.clone();
+                                                let id_remove = id;
+                                                view! {
+                                                    <div class="composer-queue-row" role="listitem">
+                                                        <span class="composer-queue-pos" aria-hidden="true">
+                                                            {index + 1}
+                                                        </span>
+                                                        <span
+                                                            class="composer-queue-text od-truncate"
+                                                            title=preview_title.clone()
+                                                        >
+                                                            {preview_title.clone()}
+                                                        </span>
+                                                        <button
+                                                            class="queue-now"
+                                                            type="button"
+                                                            disabled=move || stopping.get()
+                                                            aria-label=move || {
+                                                                trp(
+                                                                    "Stop and send now: {preview}",
+                                                                    &[("preview", &preview_send)],
+                                                                )
+                                                            }
+                                                            title=move || {
+                                                                tr("Stop the reply and send this message now")
+                                                            }
+                                                            on:click=move |_| {
+                                                                on_send_now.run(id_send.clone())
+                                                            }
+                                                        >
+                                                            {move || tr("Send now")}
+                                                        </button>
+                                                        <button
+                                                            class="queue-remove"
+                                                            type="button"
+                                                            disabled=move || stopping.get()
+                                                            aria-label=move || {
+                                                                trp(
+                                                                    "Remove queued message: {preview}",
+                                                                    &[("preview", &preview_remove)],
+                                                                )
+                                                            }
+                                                            title=move || tr("Remove from queue")
+                                                            on:click=move |_| {
+                                                                on_remove_queue.run(id_remove.clone())
+                                                            }
+                                                        >
+                                                            <XIcon />
+                                                        </button>
+                                                    </div>
+                                                }
+                                            })
+                                            .collect_view()}
+                                    </div>
+                                </div>
+                            }
+                        })
+                }}
                 {move || {
                     let list = attachments.get();
                     (!list.is_empty())
@@ -452,7 +554,13 @@ pub fn Composer(
                         node_ref=textarea_ref
                         id="prompt"
                         rows="1"
-                        placeholder=move || tr("Write a message… Shift + Enter for a new line")
+                        placeholder=move || {
+                            if working.get() {
+                                tr("Write a message — it will be queued")
+                            } else {
+                                tr("Write a message… Shift + Enter for a new line")
+                            }
+                        }
                         autocomplete="off"
                         prop:value=move || value.get()
                         on:input=move |event| on_change.run(event_target_value(&event))
@@ -463,6 +571,42 @@ pub fn Composer(
                             }
                         }
                     ></textarea>
+                    {move || {
+                        working
+                            .get()
+                            .then(|| {
+                                view! {
+                                    <button
+                                        class="stop-btn"
+                                        type="button"
+                                        aria-label=move || {
+                                            if stopping.get() {
+                                                tr("Stopping…")
+                                            } else {
+                                                tr("Stop reply")
+                                            }
+                                        }
+                                        title=move || {
+                                            if stopping.get() {
+                                                tr("Stopping…")
+                                            } else {
+                                                tr("Stop reply")
+                                            }
+                                        }
+                                        disabled=move || stopping.get()
+                                        on:click=move |_| on_stop.run(())
+                                    >
+                                        {move || {
+                                            if stopping.get() {
+                                                view! { <SpinnerIcon /> }.into_any()
+                                            } else {
+                                                view! { <StopIcon /> }.into_any()
+                                            }
+                                        }}
+                                    </button>
+                                }
+                            })
+                    }}
                     <button
                         class="send-btn"
                         type="button"
@@ -495,6 +639,20 @@ pub fn Composer(
                 />
             </div>
         </footer>
+    }
+}
+
+/// One line of a queued message: its text, or the count of attachment-only messages.
+fn queue_preview(item: &QueuedMessage) -> String {
+    let text = item.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        trn(
+            "{count} attachment",
+            "{count} attachments",
+            item.attachment_ids.len(),
+        )
+    } else {
+        text
     }
 }
 
@@ -545,6 +703,7 @@ pub fn MessageView(
     #[prop(into)]
     assistant_name: Signal<String>,
     on_image_click: Callback<ChatAttachment>,
+    on_local_image_click: Callback<(String, String)>,
 ) -> impl IntoView {
     let message = messages.with(|list| list.get(index).cloned());
     let Some(message) = message else {
@@ -579,9 +738,24 @@ pub fn MessageView(
                 .unwrap_or_default()
         })
     });
+    let stopped = Signal::derive(move || {
+        messages.with(|list| {
+            list.get(index)
+                .map(|message| message.stopped)
+                .unwrap_or(false)
+        })
+    });
     let article = if user { "msg user" } else { "msg assistant" };
     view! {
-        <article class=article>
+        <article class=move || {
+            if user {
+                article.to_owned()
+            } else if stopped.get() {
+                "msg assistant is-stopped".to_owned()
+            } else {
+                article.to_owned()
+            }
+        }>
             <div class="msg-head">
                 {(!user)
                     .then(|| {
@@ -618,9 +792,20 @@ pub fn MessageView(
                         if user {
                             view! { <div class="msg-body">{value.clone()}</div> }.into_any()
                         } else {
-                            view! { <Markdown text=text /> }.into_any()
+                            view! {
+                                <Markdown
+                                    text=text
+                                    on_local_image_click=on_local_image_click
+                                />
+                            }
+                                .into_any()
                         }
                     })
+            }}
+            {move || {
+                stopped
+                    .get()
+                    .then(|| view! { <div class="msg-stopped">{tr("Stopped")}</div> })
             }}
             {move || {
                 messages
@@ -632,10 +817,69 @@ pub fn MessageView(
     .into_any()
 }
 
+fn markdown_labels() -> markdown::Labels {
+    markdown::Labels {
+        download: tr("Download {name}"),
+        open_image: tr("Open image: {name}"),
+        unavailable: tr("Unavailable"),
+        active_file: tr("Active file — download only"),
+    }
+}
+
+fn closest_class(mut node: Option<web_sys::Node>, class: &str) -> Option<web_sys::Element> {
+    while let Some(current) = node {
+        node = current.parent_node();
+        if let Ok(element) = current.dyn_into::<web_sys::Element>() {
+            if element
+                .class_name()
+                .split_whitespace()
+                .any(|name| name == class)
+            {
+                return Some(element);
+            }
+        }
+    }
+    None
+}
+
 #[component]
-pub fn Markdown(text: Signal<String>) -> impl IntoView {
+pub fn Markdown(
+    text: Signal<String>,
+    #[prop(optional)] on_local_image_click: Option<Callback<(String, String)>>,
+) -> impl IntoView {
+    let root = NodeRef::<leptos::html::Div>::new();
+    let click = on_local_image_click.unwrap_or_else(|| Callback::new(|_| {}));
+    Effect::new(move |_| {
+        let html = markdown::render_with(&text.get(), &markdown_labels());
+        let _ = crate::i18n::current();
+        let Some(root) = root.get_untracked() else {
+            return;
+        };
+        root.set_inner_html(&html);
+        let labels = serde_json::json!({
+            "lang": crate::i18n::current(),
+            "unavailable": tr("Unavailable"),
+            "activeFile": tr("Active file — download only"),
+            "units": [tr("B"), tr("KB"), tr("MB"), tr("GB")],
+        });
+        crate::js::decorate_local_files(&root, &labels);
+    });
     view! {
-        <div class="msg-body markdown" inner_html=move || markdown::render(&text.get())></div>
+        <div
+            node_ref=root
+            class="msg-body markdown"
+            on:click=move |event: web_sys::MouseEvent| {
+                let target = event.target().and_then(|target| target.dyn_into::<web_sys::Node>().ok());
+                let Some(button) = closest_class(target, "msg-md-image") else {
+                    return;
+                };
+                let path = button.get_attribute("data-path").unwrap_or_default();
+                let name = button.get_attribute("data-name").unwrap_or_default();
+                if !path.is_empty() {
+                    click.run((path, name));
+                }
+            }
+        ></div>
     }
 }
 
@@ -1428,6 +1672,7 @@ pub fn apply_stream_event(messages: &mut Vec<ChatMessage>, event: StreamEvent) {
                 }
             }
         }
+        StreamEvent::Stopped => message.stopped = true,
         StreamEvent::Done | StreamEvent::Error { .. } => {}
     }
 }
@@ -1448,7 +1693,22 @@ mod tests {
             tools: Vec::new(),
             attachments: Vec::new(),
             error: None,
+            stopped: false,
         }
+    }
+
+    #[test]
+    fn a_stopped_event_marks_the_partial_answer() {
+        let mut messages = vec![assistant()];
+        apply_stream_event(
+            &mut messages,
+            StreamEvent::Delta {
+                text: "half".to_owned(),
+            },
+        );
+        apply_stream_event(&mut messages, StreamEvent::Stopped);
+        assert_eq!(messages[0].text, "half");
+        assert!(messages[0].stopped);
     }
 
     #[test]
@@ -1610,10 +1870,115 @@ mod tests {
     }
 }
 
+fn chat_images(messages: &[ChatMessage]) -> Vec<ChatAttachment> {
+    let mut images = Vec::new();
+    for message in messages {
+        for attachment in &message.attachments {
+            if attachment.kind == "image" {
+                images.push(attachment.clone());
+            }
+        }
+        if message.role == "user" {
+            continue;
+        }
+        for (target, alt) in markdown::local_images(&message.text) {
+            let name = if alt.trim().is_empty() {
+                markdown::file_name_of(&target)
+            } else {
+                alt.trim().to_owned()
+            };
+            images.push(ChatAttachment {
+                id: format!("local:{target}"),
+                kind: "image".to_owned(),
+                name,
+                size: 0,
+                mime: String::new(),
+                url: format!(
+                    "/api/chat/image?path={}",
+                    markdown::percent_encode(target.as_bytes())
+                ),
+            });
+        }
+    }
+    images
+}
+
 /// One conversation, rendered whole: the feed, the composer, the persona picker and the stream.
 ///
 /// The main screen and a plugin's own page mount this same component. `side` only narrows the
 /// column — the interface, the state and the transport are one implementation.
+/// The per-chat signals the live follow loop updates.
+#[derive(Clone, Copy)]
+struct ChatSignals {
+    messages: RwSignal<Vec<ChatMessage>>,
+    queue: RwSignal<Vec<QueuedMessage>>,
+    stopping: RwSignal<bool>,
+    pending_chat_id: RwSignal<Option<String>>,
+}
+
+/// Fetch the chat's state and follow its live turn until the chat is idle. A turn that ends
+/// starts the next queued message, so the loop picks the new turn up instead of stopping early.
+async fn follow_chat(
+    id: String,
+    alive: Alive,
+    active_ref: RwSignal<Option<String>>,
+    signals: ChatSignals,
+    on_changed: Callback<()>,
+) -> Result<(), String> {
+    let ChatSignals {
+        messages,
+        queue,
+        stopping,
+        pending_chat_id,
+    } = signals;
+    loop {
+        if !alive.is_alive() || active_ref.get_untracked().as_deref() != Some(id.as_str()) {
+            return Ok(());
+        }
+        let detail = chat_api::get_chat(&id).await?;
+        if !alive.is_alive() || active_ref.get_untracked().as_deref() != Some(id.as_str()) {
+            return Ok(());
+        }
+        messages.set(detail.messages);
+        queue.set(detail.queue);
+        stopping.set(detail.stopping);
+        if detail.working {
+            pending_chat_id.set(Some(id.clone()));
+            let stream_alive = alive.clone();
+            let current = id.clone();
+            let result = chat_api::stream_events(&id, move |event| {
+                if !stream_alive.is_alive()
+                    || active_ref.get_untracked().as_deref() != Some(current.as_str())
+                {
+                    return;
+                }
+                messages.update(|list| apply_stream_event(list, event));
+            })
+            .await;
+            if !alive.is_alive() || active_ref.get_untracked().as_deref() != Some(id.as_str()) {
+                return Ok(());
+            }
+            if let Err(cause) = result {
+                pending_chat_id.update(|pending| {
+                    if pending.as_deref() == Some(id.as_str()) {
+                        *pending = None;
+                    }
+                });
+                return Err(cause);
+            }
+            continue;
+        }
+        pending_chat_id.update(|pending| {
+            if pending.as_deref() == Some(id.as_str()) {
+                *pending = None;
+            }
+        });
+        let _ = chat_api::mark_chat_read(&id).await;
+        on_changed.run(());
+        return Ok(());
+    }
+}
+
 #[component]
 pub fn Conversation(
     /// The conversation to show; `None` is the "new chat" screen.
@@ -1641,6 +2006,10 @@ pub fn Conversation(
     let draft = RwSignal::new(String::new());
     let drafts = RwSignal::new(Vec::<DraftAttachment>::new());
     let pending_chat_id = RwSignal::new(None::<String>);
+    let queue = RwSignal::new(Vec::<QueuedMessage>::new());
+    let stopping = RwSignal::new(false);
+    let requesting = RwSignal::new(false);
+    let notice = RwSignal::new(None::<String>);
     let uploading = RwSignal::new(false);
     let persona_picker = RwSignal::new(None::<chat_api::PersonaPicker>);
     let persona_choice = RwSignal::new(None::<String>);
@@ -1649,8 +2018,8 @@ pub fn Conversation(
     let lightbox = RwSignal::new(None::<(Vec<ChatAttachment>, usize)>);
     let thread_ref = NodeRef::<leptos::html::Section>::new();
     let textarea_ref = NodeRef::<leptos::html::Textarea>::new();
-    let active_ref = StoredValue::new(None::<String>);
-    let load_ref = StoredValue::new(0u64);
+    let active_ref = RwSignal::new(None::<String>);
+    let load_ref = RwSignal::new(0u64);
     // The conversation may unmount while a request or a turn is still running.
     let alive = Alive::new();
     {
@@ -1659,9 +2028,11 @@ pub fn Conversation(
     }
 
     let welcome = Memo::new(move |_| chat_id.get().is_none() || messages.get().is_empty());
-    let sending = Memo::new(move |_| pending_chat_id.get().is_some());
-    let busy = Memo::new(move |_| sending.get() || uploading.get());
+    let blocked = Memo::new(move |_| uploading.get() || requesting.get());
     let typing = Memo::new(move |_| {
+        pending_chat_id.get().is_some() && pending_chat_id.get() == chat_id.get()
+    });
+    let working = Memo::new(move |_| {
         pending_chat_id.get().is_some() && pending_chat_id.get() == chat_id.get()
     });
     let active_persona = Memo::new(move |_| {
@@ -1697,77 +2068,55 @@ pub fn Conversation(
     let alive_load = alive.clone();
     Effect::new(move |_| {
         let Some(id) = chat_id.get() else {
-            active_ref.set_value(None);
-            load_ref.update_value(|value| *value += 1);
+            active_ref.set(None);
+            load_ref.update(|value| *value += 1);
             messages.set(Vec::new());
             draft.set(String::new());
             drafts.set(Vec::new());
+            queue.set(Vec::new());
+            stopping.set(false);
+            pending_chat_id.set(None);
+            requesting.set(false);
+            uploading.set(false);
+            notice.set(None);
+            error.set(None);
             return;
         };
-        if active_ref.get_value().as_deref() == Some(id.as_str()) {
+        if active_ref.get_untracked().as_deref() == Some(id.as_str()) {
             return;
         }
-        active_ref.set_value(Some(id.clone()));
-        let request = load_ref.get_value() + 1;
-        load_ref.set_value(request);
+        active_ref.set(Some(id.clone()));
+        let request = load_ref.get_untracked() + 1;
+        load_ref.set(request);
+        pending_chat_id.set(None);
+        queue.set(Vec::new());
+        stopping.set(false);
+        requesting.set(false);
+        uploading.set(false);
+        notice.set(None);
+        error.set(None);
         let alive = alive_load.clone();
         leptos::task::spawn_local(async move {
-            match chat_api::get_chat(&id).await {
-                Ok(chat) => {
-                    if !alive.is_alive() || load_ref.get_value() != request {
-                        return;
-                    }
-                    let running = chat.working;
-                    messages.set(chat.messages);
-                    let read_id = chat.id.clone();
-                    leptos::task::spawn_local(async move {
-                        let _ = chat_api::mark_chat_read(&read_id).await;
-                    });
-                    error.set(None);
-                    if !running {
-                        return;
-                    }
-                    // A reload during an answer: join the turn that already streams in this chat.
-                    pending_chat_id.set(Some(id.clone()));
-                    let live = alive.clone();
-                    let stream_id = id.clone();
-                    let current = id.clone();
-                    leptos::task::spawn_local(async move {
-                        let result = chat_api::stream_events(&stream_id, move |event| {
-                            if !live.is_alive()
-                                || active_ref.get_value().as_deref() != Some(current.as_str())
-                            {
-                                return;
-                            }
-                            messages.update(|list| apply_stream_event(list, event));
-                        })
-                        .await;
-                        if !alive.is_alive() {
-                            return;
-                        }
-                        pending_chat_id.update(|pending| {
-                            if pending.as_deref() == Some(id.as_str()) {
-                                *pending = None;
-                            }
-                        });
-                        if let Err(cause) = result {
-                            error.set(Some(cause));
-                        }
-                        if active_ref.get_value().as_deref() == Some(id.as_str()) {
-                            let _ = chat_api::mark_chat_read(&id).await;
-                            if let Ok(detail) = chat_api::get_chat(&id).await {
-                                if alive.is_alive()
-                                    && active_ref.get_value().as_deref() == Some(id.as_str())
-                                {
-                                    messages.set(detail.messages);
-                                }
-                            }
-                        }
-                        on_changed.run(());
-                    });
-                }
+            match follow_chat(
+                id.clone(),
+                alive.clone(),
+                active_ref,
+                ChatSignals {
+                    messages,
+                    queue,
+                    stopping,
+                    pending_chat_id,
+                },
+                on_changed,
+            )
+            .await
+            {
+                Ok(()) => {}
                 Err(cause) => {
-                    if alive.is_alive() && load_ref.get_value() == request {
+                    if alive.is_alive()
+                        && load_ref.get_untracked() == request
+                        && active_ref.get_untracked().as_deref() == Some(id.as_str())
+                    {
                         error.set(Some(cause));
                     }
                 }
@@ -1914,16 +2263,17 @@ pub fn Conversation(
     };
 
     let open_image = move |attachment: ChatAttachment| {
-        let images: Vec<ChatAttachment> = messages
-            .get()
-            .into_iter()
-            .flat_map(|message| message.attachments)
-            .filter(|item| item.kind == "image")
-            .collect();
+        let images = chat_images(&messages.get_untracked());
         let index = images
             .iter()
             .position(|item| item.id == attachment.id)
             .unwrap_or(0);
+        lightbox.set(Some((images, index)));
+    };
+    let open_local_image = move |path: String, _name: String| {
+        let images = chat_images(&messages.get_untracked());
+        let id = format!("local:{path}");
+        let index = images.iter().position(|item| item.id == id).unwrap_or(0);
         lightbox.set(Some((images, index)));
     };
 
@@ -1951,16 +2301,25 @@ pub fn Conversation(
 
     let alive_send = alive.clone();
     let send = Callback::new(move |raw: Option<String>| {
-        if read_only.get_untracked() {
+        if read_only.get_untracked() || blocked.get_untracked() || stopping.get_untracked() {
             return;
         }
-        let text = raw.unwrap_or_else(|| draft.get()).trim().to_owned();
-        let initial_drafts = drafts.get();
-        if (text.is_empty() && initial_drafts.is_empty()) || busy.get() {
+        let text = raw
+            .unwrap_or_else(|| draft.get_untracked())
+            .trim()
+            .to_owned();
+        let initial_drafts = drafts.get_untracked();
+        if text.is_empty() && initial_drafts.is_empty() {
             return;
         }
+        let origin_active = active_ref.get_untracked();
+        requesting.set(true);
+        notice.set(None);
         let alive = alive_send.clone();
         leptos::task::spawn_local(async move {
+            if !alive.is_alive() || active_ref.get_untracked() != origin_active {
+                return;
+            }
             error.set(None);
             let mut chat = chat_id.get_untracked();
             if chat.is_none() {
@@ -1979,13 +2338,16 @@ pub fn Conversation(
                         .and_then(|data| data.active.map(|persona| persona.id))
                 });
                 let created = chat_api::create_chat(&title).await;
-                if !alive.is_alive() {
+                if !alive.is_alive() || active_ref.get_untracked() != origin_active {
                     return;
                 }
                 match created {
                     Ok(created) => {
                         if let Some(persona) = chosen {
                             let _ = chat_api::bind_persona(&created.id, &persona).await;
+                            if !alive.is_alive() || active_ref.get_untracked() != origin_active {
+                                return;
+                            }
                             let active = persona_picker.with_untracked(|data| {
                                 data.as_ref().and_then(|data| {
                                     data.choices
@@ -2000,7 +2362,7 @@ pub fn Conversation(
                                 }
                             });
                         }
-                        active_ref.set_value(Some(created.id.clone()));
+                        active_ref.set(Some(created.id.clone()));
                         chat = Some(created.id.clone());
                         messages.set(Vec::new());
                         if let Some(on_created) = on_created {
@@ -2009,12 +2371,18 @@ pub fn Conversation(
                         on_changed.run(());
                     }
                     Err(cause) => {
-                        error.set(Some(cause));
+                        if active_ref.get_untracked() == origin_active {
+                            requesting.set(false);
+                            error.set(Some(cause));
+                        }
                         return;
                     }
                 }
             }
             let Some(id) = chat else {
+                if active_ref.get_untracked() == origin_active {
+                    requesting.set(false);
+                }
                 return;
             };
 
@@ -2026,17 +2394,23 @@ pub fn Conversation(
                     .map(|draft| draft.file.clone())
                     .collect();
                 let result = chat_api::upload_attachments(&id, &files).await;
-                if !alive.is_alive() {
+                if !alive.is_alive() || active_ref.get_untracked().as_deref() != Some(id.as_str()) {
                     return;
                 }
                 uploading.set(false);
                 match result {
                     Ok(list) => uploaded = list,
                     Err(cause) => {
-                        error.set(Some(cause));
+                        if active_ref.get_untracked().as_deref() == Some(id.as_str()) {
+                            requesting.set(false);
+                            error.set(Some(cause));
+                        }
                         return;
                     }
                 }
+            }
+            if !alive.is_alive() || active_ref.get_untracked().as_deref() != Some(id.as_str()) {
+                return;
             }
 
             for item in &initial_drafts {
@@ -2044,18 +2418,21 @@ pub fn Conversation(
             }
             drafts.set(Vec::new());
             draft.set(String::new());
+            let optimistic_ts = crate::js::now_millis();
             messages.update(|list| {
                 list.push(ChatMessage {
                     role: "user".to_owned(),
                     text: text.clone(),
-                    ts: crate::js::now_millis(),
+                    ts: optimistic_ts,
                     thinking: None,
                     thinking_seconds: None,
                     tools: Vec::new(),
                     attachments: uploaded.clone(),
                     error: None,
+                    stopped: false,
                 })
             });
+            let had_active = pending_chat_id.get_untracked().as_deref() == Some(id.as_str());
             pending_chat_id.set(Some(id.clone()));
             on_changed.run(());
             crate::js::request_animation_frame(move || {
@@ -2064,63 +2441,307 @@ pub fn Conversation(
                 }
             });
 
-            let mut finished = false;
-            let mut failure: Option<String> = None;
             let attachment_ids: Vec<String> = uploaded.iter().map(|item| item.id.clone()).collect();
-            {
+            let streamed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let streamed_open = streamed.clone();
+            let result = {
                 let stream_id = id.clone();
                 let stream_alive = alive.clone();
-                let result = chat_api::stream_message(&id, &text, &attachment_ids, move |event| {
-                    if !stream_alive.is_alive()
-                        || active_ref.get_value().as_deref() != Some(stream_id.as_str())
-                    {
-                        return;
-                    }
-                    messages.update(|list| apply_stream_event(list, event));
-                })
-                .await;
-                if !alive.is_alive() {
-                    return;
-                }
-                match result {
-                    Ok(reason) => {
-                        finished = true;
-                        failure = reason;
-                    }
-                    Err(cause) => error.set(Some(cause)),
-                }
-            }
-            pending_chat_id.update(|pending| {
-                if pending.as_deref() == Some(id.as_str()) {
-                    *pending = None;
-                }
-            });
-
-            if finished {
-                if active_ref.get_value().as_deref() == Some(id.as_str()) {
-                    let _ = chat_api::mark_chat_read(&id).await;
-                    if let Ok(detail) = chat_api::get_chat(&id).await {
-                        if !alive.is_alive() {
+                let open_id = id.clone();
+                let open_alive = alive.clone();
+                chat_api::send_message(
+                    &id,
+                    &text,
+                    &attachment_ids,
+                    None,
+                    move || {
+                        if open_alive.is_alive()
+                            && active_ref.get_untracked().as_deref() == Some(open_id.as_str())
+                        {
+                            requesting.set(false);
+                        }
+                        streamed_open.set(true);
+                    },
+                    move |event| {
+                        if !stream_alive.is_alive()
+                            || active_ref.get_untracked().as_deref() != Some(stream_id.as_str())
+                        {
                             return;
                         }
-                        if active_ref.get_value().as_deref() == Some(id.as_str()) {
-                            // A turn that died before its history was saved has no message to show it.
-                            let shown = detail
-                                .messages
-                                .iter()
-                                .any(|message| message.error.is_some());
-                            messages.set(detail.messages);
-                            if let Some(reason) = failure.take() {
-                                if !shown {
-                                    error.set(Some(reason));
+                        messages.update(|list| apply_stream_event(list, event));
+                    },
+                )
+                .await
+            };
+            if !alive.is_alive() || active_ref.get_untracked().as_deref() != Some(id.as_str()) {
+                return;
+            }
+            match result {
+                Ok(chat_api::SendOutcome::Queued(state)) => {
+                    requesting.set(false);
+                    messages.update(|list| {
+                        if list.last().is_some_and(|message| {
+                            message.role == "user" && message.ts == optimistic_ts
+                        }) {
+                            list.pop();
+                        }
+                    });
+                    queue.set(state.queue);
+                    stopping.set(state.stopping);
+                    if !state.working && !had_active {
+                        pending_chat_id.update(|pending| {
+                            if pending.as_deref() == Some(id.as_str()) {
+                                *pending = None;
+                            }
+                        });
+                    }
+                    if state.working && !had_active {
+                        let follow_alive = alive.clone();
+                        let follow_id = id.clone();
+                        leptos::task::spawn_local(async move {
+                            let _ = follow_chat(
+                                follow_id,
+                                follow_alive,
+                                active_ref,
+                                ChatSignals {
+                                    messages,
+                                    queue,
+                                    stopping,
+                                    pending_chat_id,
+                                },
+                                on_changed,
+                            )
+                            .await;
+                        });
+                    }
+                    on_changed.run(());
+                }
+                Ok(chat_api::SendOutcome::Stream(failure)) => {
+                    requesting.set(false);
+                    let followed = follow_chat(
+                        id.clone(),
+                        alive.clone(),
+                        active_ref,
+                        ChatSignals {
+                            messages,
+                            queue,
+                            stopping,
+                            pending_chat_id,
+                        },
+                        on_changed,
+                    )
+                    .await;
+                    if !alive.is_alive() {
+                        return;
+                    }
+                    match followed {
+                        Err(cause) => {
+                            if active_ref.get_untracked().as_deref() == Some(id.as_str()) {
+                                error.set(Some(cause));
+                            }
+                            on_changed.run(());
+                        }
+                        Ok(()) => {
+                            if let Some(reason) = failure {
+                                if active_ref.get_untracked().as_deref() == Some(id.as_str()) {
+                                    let shown = messages
+                                        .get_untracked()
+                                        .iter()
+                                        .any(|message| message.error.is_some());
+                                    if !shown {
+                                        error.set(Some(reason));
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                on_changed.run(());
-            } else {
-                on_changed.run(());
+                Err(cause) => {
+                    requesting.set(false);
+                    if !streamed.get() {
+                        messages.update(|list| {
+                            if list.last().is_some_and(|message| {
+                                message.role == "user" && message.ts == optimistic_ts
+                            }) {
+                                list.pop();
+                            }
+                        });
+                        if !had_active {
+                            pending_chat_id.update(|pending| {
+                                if pending.as_deref() == Some(id.as_str()) {
+                                    *pending = None;
+                                }
+                            });
+                        }
+                        if draft.get_untracked().is_empty() && !text.is_empty() {
+                            draft.set(text.clone());
+                        }
+                    }
+                    error.set(Some(cause));
+                    on_changed.run(());
+                }
+            }
+        });
+    });
+
+    let alive_stop = alive.clone();
+    let stop = Callback::new(move |_: ()| {
+        if stopping.get_untracked() {
+            return;
+        }
+        let Some(id) = chat_id
+            .get_untracked()
+            .or_else(|| active_ref.get_untracked())
+        else {
+            return;
+        };
+        let alive = alive_stop.clone();
+        stopping.set(true);
+        notice.set(None);
+        leptos::task::spawn_local(async move {
+            let result = chat_api::stop_chat(&id).await;
+            if !alive.is_alive() || active_ref.get_untracked().as_deref() != Some(id.as_str()) {
+                return;
+            }
+            match result {
+                Ok(outcome) => {
+                    queue.set(outcome.state.queue);
+                    stopping.set(outcome.state.stopping);
+                    let base = if outcome.stopped {
+                        tr("Reply stopped")
+                    } else if outcome.dropped > 0 {
+                        tr("Queue cleared")
+                    } else {
+                        tr("Nothing to stop")
+                    };
+                    let message = if outcome.dropped > 0 {
+                        format!(
+                            "{} · {}",
+                            base,
+                            trn(
+                                "{count} queued message removed",
+                                "{count} queued messages removed",
+                                outcome.dropped,
+                            )
+                        )
+                    } else {
+                        base
+                    };
+                    notice.set(Some(message));
+                    let active = pending_chat_id.get_untracked().as_deref() == Some(id.as_str());
+                    if outcome.state.working && !active {
+                        let follow_alive = alive.clone();
+                        let follow_id = id.clone();
+                        leptos::task::spawn_local(async move {
+                            let _ = follow_chat(
+                                follow_id,
+                                follow_alive,
+                                active_ref,
+                                ChatSignals {
+                                    messages,
+                                    queue,
+                                    stopping,
+                                    pending_chat_id,
+                                },
+                                on_changed,
+                            )
+                            .await;
+                        });
+                    }
+                    on_changed.run(());
+                }
+                Err(cause) => {
+                    stopping.set(false);
+                    notice.set(Some(format!(
+                        "{}: {}",
+                        tr("Could not stop the reply"),
+                        cause
+                    )));
+                }
+            }
+        });
+    });
+
+    let alive_remove = alive.clone();
+    let remove_queue = Callback::new(move |item_id: String| {
+        let Some(id) = chat_id
+            .get_untracked()
+            .or_else(|| active_ref.get_untracked())
+        else {
+            return;
+        };
+        let alive = alive_remove.clone();
+        leptos::task::spawn_local(async move {
+            match chat_api::remove_queued(&id, &item_id).await {
+                Ok(state) => {
+                    if !alive.is_alive()
+                        || active_ref.get_untracked().as_deref() != Some(id.as_str())
+                    {
+                        return;
+                    }
+                    queue.set(state.queue);
+                    stopping.set(state.stopping);
+                }
+                Err(cause) => {
+                    if alive.is_alive()
+                        && active_ref.get_untracked().as_deref() == Some(id.as_str())
+                    {
+                        notice.set(Some(cause));
+                    }
+                }
+            }
+        });
+    });
+
+    let alive_now = alive.clone();
+    let send_now = Callback::new(move |item_id: String| {
+        let Some(id) = chat_id
+            .get_untracked()
+            .or_else(|| active_ref.get_untracked())
+        else {
+            return;
+        };
+        let alive = alive_now.clone();
+        notice.set(None);
+        leptos::task::spawn_local(async move {
+            match chat_api::send_queued_now(&id, &item_id).await {
+                Ok(state) => {
+                    if !alive.is_alive()
+                        || active_ref.get_untracked().as_deref() != Some(id.as_str())
+                    {
+                        return;
+                    }
+                    queue.set(state.queue);
+                    stopping.set(state.stopping);
+                    let active = pending_chat_id.get_untracked().as_deref() == Some(id.as_str());
+                    if !active {
+                        let follow_alive = alive.clone();
+                        let follow_id = id.clone();
+                        leptos::task::spawn_local(async move {
+                            let _ = follow_chat(
+                                follow_id,
+                                follow_alive,
+                                active_ref,
+                                ChatSignals {
+                                    messages,
+                                    queue,
+                                    stopping,
+                                    pending_chat_id,
+                                },
+                                on_changed,
+                            )
+                            .await;
+                        });
+                    }
+                    on_changed.run(());
+                }
+                Err(cause) => {
+                    if alive.is_alive()
+                        && active_ref.get_untracked().as_deref() == Some(id.as_str())
+                    {
+                        notice.set(Some(cause));
+                    }
+                }
             }
         });
     });
@@ -2178,13 +2799,20 @@ pub fn Conversation(
                                                     <div class="hero-composer" id="heroComposer">
                                                         <Composer
                                                             value=Signal::derive(move || draft.get())
-                                                            disabled=Signal::derive(move || busy.get())
+                                                            disabled=Signal::derive(move || blocked.get())
                                                             attachments=Signal::derive(move || drafts.get())
                                                             textarea_ref=textarea_ref
+                                                            queue=Signal::derive(Vec::new)
+                                                            working=Signal::derive(|| false)
+                                                            stopping=Signal::derive(|| false)
+                                                            notice=Signal::derive(|| None)
                                                             on_change=Callback::new(move |value| draft.set(value))
                                                             on_files=Callback::new(add_files)
                                                             on_remove_attachment=Callback::new(remove_draft)
                                                             on_send=Callback::new(move |_| send_hero.run(None))
+                                                            on_stop=Callback::new(|_| {})
+                                                            on_remove_queue=Callback::new(|_| {})
+                                                            on_send_now=Callback::new(|_| {})
                                                             hero=true
                                                         />
                                                     </div>
@@ -2240,6 +2868,9 @@ pub fn Conversation(
                                             on_image_click=Callback::new(move |attachment: ChatAttachment| {
                                                 open_image(attachment)
                                             })
+                                            on_local_image_click=Callback::new(move |(path, name): (String, String)| {
+                                                open_local_image(path, name)
+                                            })
                                         />
                                     </For>
                                 </div>
@@ -2291,13 +2922,20 @@ pub fn Conversation(
                         view! {
                             <Composer
                                 value=Signal::derive(move || draft.get())
-                                disabled=Signal::derive(move || busy.get())
+                                disabled=Signal::derive(move || blocked.get() || stopping.get())
                                 attachments=Signal::derive(move || drafts.get())
                                 textarea_ref=textarea_ref
+                                queue=Signal::derive(move || queue.get())
+                                working=Signal::derive(move || working.get())
+                                stopping=Signal::derive(move || stopping.get())
+                                notice=Signal::derive(move || notice.get())
                                 on_change=Callback::new(move |value| draft.set(value))
                                 on_files=Callback::new(add_files)
                                 on_remove_attachment=Callback::new(remove_draft)
                                 on_send=Callback::new(move |_| send_footer.run(None))
+                                on_stop=stop
+                                on_remove_queue=remove_queue
+                                on_send_now=send_now
                             />
                         }
                     })

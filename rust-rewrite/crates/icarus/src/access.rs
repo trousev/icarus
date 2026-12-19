@@ -31,6 +31,10 @@ pub async fn person(
     })
 }
 
+/// The OpenAI-compatible entry names its caller with this header when the panel identity header
+/// is absent. Impersonation rewrites both headers to the target.
+pub const API_USER_HEADER: &str = "x-icarus-user-id";
+
 /// The signed-in person, or `None` when the request carries no identity at all. Plugins use
 /// this for routes that also refuse anonymous callers themselves while public links are off.
 pub async fn person_optional(
@@ -38,14 +42,39 @@ pub async fn person_optional(
     config: &Config,
     headers: &HeaderMap,
 ) -> Result<Option<app_user::Model>, ApiError> {
-    let Some(external_id) = headers
-        .get(config.panel_user_header.as_str())
+    let external_id =
+        header_value(headers, &config.panel_user_header).or_else(|| config.panel_dev_user.clone());
+    person_for_external(db, config, external_id).await
+}
+
+/// The `/v1` caller: the panel identity header first, then `x-icarus-user-id`, then
+/// `panel.devUser`. The anonymous fallback stays in the OpenAI entry itself.
+pub async fn api_person_optional(
+    db: &sea_orm::DatabaseConnection,
+    config: &Config,
+    headers: &HeaderMap,
+) -> Result<Option<app_user::Model>, ApiError> {
+    let external_id = header_value(headers, &config.panel_user_header)
+        .or_else(|| header_value(headers, API_USER_HEADER))
+        .or_else(|| config.panel_dev_user.clone());
+    person_for_external(db, config, external_id).await
+}
+
+fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
-        .or_else(|| config.panel_dev_user.clone())
-    else {
+}
+
+async fn person_for_external(
+    db: &sea_orm::DatabaseConnection,
+    config: &Config,
+    external_id: Option<String>,
+) -> Result<Option<app_user::Model>, ApiError> {
+    let Some(external_id) = external_id else {
         return Ok(None);
     };
     let user = repo::find_or_create_user(db, &external_id, &external_id)

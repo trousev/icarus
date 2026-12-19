@@ -231,11 +231,39 @@ pub const MIN_PI_MEMORY_MB: u64 = 128;
 pub const MAX_PI_MEMORY_MB: u64 = 65536;
 
 /// The installation-wide settings an administrator edits on the service settings screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceSettings {
     /// Memory cap of one pi container, in megabytes.
     pub pi_memory_mb: u64,
+    /// The Telegram channel as the service sees it now.
+    pub telegram: TelegramSettings,
+}
+
+/// The Telegram channel state shown on the service settings screen. The token itself is never
+/// returned: the panel sees whether one is stored and its last four characters.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramSettings {
+    pub configured: bool,
+    pub token_hint: Option<String>,
+    pub bot_id: Option<i64>,
+    pub bot_username: Option<String>,
+    pub error: Option<String>,
+}
+
+/// A service settings edit; missing fields stay unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceSettingsUpdate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_memory_mb: Option<u64>,
+    /// A new Telegram bot token, validated with Telegram before it is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telegram_token: Option<String>,
+    /// Remove the stored Telegram bot token and stop the bot.
+    #[serde(default)]
+    pub clear_telegram_token: bool,
 }
 
 /// A component check in the admin diagnostics payload.
@@ -408,6 +436,39 @@ pub struct ChatDetail {
     pub messages: Vec<ChatMessage>,
     /// pi is still answering: the panel joins the live turn instead of waiting for a reload.
     pub working: bool,
+    /// The reply is being stopped; controls must not start a second stop.
+    pub stopping: bool,
+    /// Messages waiting for the running turn to end, in order.
+    pub queue: Vec<QueuedMessage>,
+}
+
+/// A message waiting in a chat's turn queue.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedMessage {
+    pub id: String,
+    pub text: String,
+    pub attachment_ids: Vec<String>,
+    /// Unix milliseconds when the message was queued.
+    pub created_at: i64,
+}
+
+/// The live turn and queue state of a chat.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatTurnState {
+    pub working: bool,
+    pub stopping: bool,
+    pub queue: Vec<QueuedMessage>,
+}
+
+/// What stopping a reply changed: the turn was asked to stop and the queue was cleared.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopResult {
+    pub stopped: bool,
+    pub dropped: usize,
+    pub state: ChatTurnState,
 }
 
 /// One message in the feed. `ts` is Unix milliseconds.
@@ -427,6 +488,9 @@ pub struct ChatMessage {
     pub attachments: Vec<ChatAttachment>,
     /// Why the provider refused the turn; the panel shows it instead of an answer.
     pub error: Option<String>,
+    /// The person stopped the turn; the answer is partial and stays visibly marked.
+    #[serde(default)]
+    pub stopped: bool,
 }
 
 /// A file attached to a message. `url` is the address the service serves it at.

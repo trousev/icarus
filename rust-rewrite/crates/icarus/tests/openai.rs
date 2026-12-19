@@ -246,15 +246,18 @@ async fn empty_chat_title_is_filled_from_last_user_message(pool: sqlx::PgPool) {
     let user = icarus::repo::find_or_create_user(&fixture.db, "alice", "Alice")
         .await
         .unwrap();
+    icarus::repo::set_user_role(&fixture.db, user.id, "user")
+        .await
+        .unwrap();
     let existing = icarus::repo::create_chat(&fixture.db, user.id, "conv-1", "pi-1", None)
         .await
         .unwrap();
 
-    let response = send(
-        fixture.state.clone(),
-        post(Some("conv-1"), completion(false, only_user("hello"))),
-    )
-    .await;
+    let mut request = post(Some("conv-1"), completion(false, only_user("hello")));
+    request
+        .headers_mut()
+        .insert("x-icarus-user-id", "alice".parse().unwrap());
+    let response = send(fixture.state.clone(), request).await;
     assert_eq!(response.status(), StatusCode::OK);
 
     let chat = chat_by_conversation(&fixture, "conv-1").await;
@@ -296,6 +299,79 @@ async fn second_request_while_answer_is_running_is_409(pool: sqlx::PgPool) {
     let raw = text_body(first).await;
     assert!(raw.contains("[DONE]"));
     assert_eq!(fixture.prompts(), vec!["slow"]);
+}
+
+async fn wait_for_prompt(fixture: &Fixture, text: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if fixture.prompts().iter().any(|prompt| prompt == text) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for prompt {text}"));
+}
+
+async fn wait_for_idle(fixture: &Fixture, chat_id: Uuid) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture.state.pi.is_busy(chat_id).await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("chat became idle");
+}
+
+#[sqlx::test(migrations = false)]
+async fn disconnected_stream_client_cancels_the_turn(pool: sqlx::PgPool) {
+    let fixture =
+        Fixture::with_env(pool, vec![("FAKE_PI_DELAY".to_owned(), "0.4".to_owned())]).await;
+    let response = send(
+        fixture.state.clone(),
+        post(
+            Some("conv-cancel-stream"),
+            completion(true, only_user("slow")),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    wait_for_prompt(&fixture, "slow").await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    drop(response);
+
+    let chat = chat_by_conversation(&fixture, "conv-cancel-stream").await;
+    wait_for_idle(&fixture, chat.id).await;
+    let rows = snapshot(&fixture, chat.id).await;
+    let last = rows.last().expect("saved history");
+    assert_eq!(last.role, "assistant");
+    assert_eq!(last.payload["stopReason"], "aborted");
+    assert_eq!(last.payload["content"][0]["text"], "echo: ");
+}
+
+#[sqlx::test(migrations = false)]
+async fn disconnected_non_stream_client_cancels_the_turn(pool: sqlx::PgPool) {
+    let fixture =
+        Fixture::with_env(pool, vec![("FAKE_PI_DELAY".to_owned(), "0.4".to_owned())]).await;
+    let state = fixture.state.clone();
+    let request = post(
+        Some("conv-cancel-plain"),
+        completion(false, only_user("slow")),
+    );
+    let task = tokio::spawn(async move { send(state, request).await });
+    wait_for_prompt(&fixture, "slow").await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    task.abort();
+    let _ = task.await;
+
+    let chat = chat_by_conversation(&fixture, "conv-cancel-plain").await;
+    wait_for_idle(&fixture, chat.id).await;
+    let rows = snapshot(&fixture, chat.id).await;
+    let last = rows.last().expect("saved history");
+    assert_eq!(last.role, "assistant");
+    assert_eq!(last.payload["stopReason"], "aborted");
+    assert_eq!(last.payload["content"][0]["text"], "echo: ");
 }
 
 #[sqlx::test(migrations = false)]

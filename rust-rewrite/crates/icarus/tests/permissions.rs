@@ -670,17 +670,11 @@ async fn artifacts_share_their_document_and_chat(pool: sqlx::PgPool) {
         StatusCode::NOT_FOUND
     );
 
-    // Only the owner deletes the artifact.
-    assert_eq!(
-        call(state.clone(), "DELETE", &base, Some("bob"), None)
-            .await
-            .status(),
-        StatusCode::NOT_FOUND
-    );
+    // There is no hard delete: an artifact is removed from the list by archiving it.
     assert_eq!(
         call(state.clone(), "DELETE", &base, Some("alice"), None)
             .await
             .status(),
-        StatusCode::NO_CONTENT
+        StatusCode::METHOD_NOT_ALLOWED
     );
 }

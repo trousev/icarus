@@ -3,7 +3,14 @@
 //! A conversation is identified only by the `x-icarus-conversation-id` header. Of `messages`
 //! only the last user message is taken: the history lives in pi, not in the request.
 
-use std::{convert::Infallible, time::Duration};
+use std::{
+    convert::Infallible,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use axum::{
     Json,
@@ -14,6 +21,7 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
     },
 };
+use icarus_core::ObjectRole;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
@@ -21,9 +29,11 @@ use tokio_stream::{StreamExt, wrappers::UnboundedReceiverStream};
 use uuid::Uuid;
 
 use crate::{
+    access::{self, Access},
     channel,
-    entity::chat,
+    entity::{app_user, chat},
     http::AppState,
+    permissions::{self, Viewer},
     pi::{self, LiveEvent, TurnEvent},
     repo,
 };
@@ -46,8 +56,9 @@ pub async fn chat_completions(
     Json(request): Json<CompletionRequest>,
 ) -> Result<Response, ApiError> {
     authorize(&state, &headers)?;
+    let caller = caller(&state, &headers).await?;
     let prompt = last_user_message(&request.messages).ok_or_else(ApiError::missing_user_message)?;
-    let chat = resolve_chat(&state, &headers, &prompt).await?;
+    let chat = resolve_chat(&state, &headers, &prompt, caller.as_ref()).await?;
     let model = match request.model.clone() {
         Some(model) => model,
         None => repo::model_role(&state.db, repo::MAIN_ROLE)
@@ -56,6 +67,7 @@ pub async fn chat_completions(
             .map(|role| role.model)
             .unwrap_or_default(),
     };
+    let chat_id = chat.id;
     let run = channel::start_turn(
         &state,
         channel::TurnRequest {
@@ -75,9 +87,15 @@ pub async fn chat_completions(
     })?;
 
     if request.stream {
-        return Ok(stream(state, run, model));
+        return Ok(stream(state, run, model, chat_id));
     }
 
+    // A client that disconnects mid-completion cancels the turn with it.
+    let mut disconnect = DisconnectGuard {
+        state: state.clone(),
+        chat_id,
+        armed: true,
+    };
     let (seen, mut later) = run.live.attach();
     let mut content = String::new();
     let mut finished = false;
@@ -87,7 +105,10 @@ pub async fn chat_completions(
                 finished = true;
                 break;
             }
-            EventOutcome::Error(message) => return Err(ApiError::pi(anyhow::anyhow!(message))),
+            EventOutcome::Error(message) => {
+                disconnect.disarm();
+                return Err(ApiError::pi(anyhow::anyhow!(message)));
+            }
             EventOutcome::Continue => {}
         }
     }
@@ -97,6 +118,7 @@ pub async fn chat_completions(
                 Ok(event) => match collect_event(&event, &mut content) {
                     EventOutcome::Done => break,
                     EventOutcome::Error(message) => {
+                        disconnect.disarm();
                         return Err(ApiError::pi(anyhow::anyhow!(message)));
                     }
                     EventOutcome::Continue => {}
@@ -108,8 +130,39 @@ pub async fn chat_completions(
             }
         }
     }
+    disconnect.disarm();
     let usage = run.usage.await.unwrap_or_default();
     Ok(Json(completion(model, content, usage)).into_response())
+}
+
+/// Cancels the chat's turn when the HTTP client goes away before the answer ends.
+struct DisconnectGuard {
+    state: AppState,
+    chat_id: Uuid,
+    armed: bool,
+}
+
+impl DisconnectGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DisconnectGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let state = self.state.clone();
+        let chat_id = self.chat_id;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Err(error) = channel::abort_running(&state, chat_id).await {
+                    tracing::warn!(error = %error, "cancelling the turn of a disconnected client");
+                }
+            });
+        }
+    }
 }
 
 enum EventOutcome {
@@ -124,7 +177,7 @@ fn collect_event(event: &LiveEvent, content: &mut String) -> EventOutcome {
             content.push_str(delta);
             EventOutcome::Continue
         }
-        LiveEvent::Done => EventOutcome::Done,
+        LiveEvent::Done | LiveEvent::Stopped => EventOutcome::Done,
         LiveEvent::Error(message) => EventOutcome::Error(message.clone()),
         LiveEvent::Turn(_) => EventOutcome::Continue,
     }
@@ -135,6 +188,7 @@ pub async fn models(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     authorize(&state, &headers)?;
+    caller(&state, &headers).await?;
     let providers = repo::list_providers(&state.db)
         .await
         .map_err(ApiError::db)?;
@@ -161,13 +215,30 @@ pub async fn models(
 }
 
 /// SSE: the role, `text_delta` deltas from pi, the final chunk with `finish_reason: "stop"` and usage.
-fn stream(state: AppState, run: channel::TurnRun, model: String) -> Response {
+fn stream(state: AppState, run: channel::TurnRun, model: String, chat_id: Uuid) -> Response {
     let (tx, rx) = mpsc::unbounded_channel::<String>();
     tokio::spawn(async move {
-        let _ = state;
         let id = completion_id();
         let timestamp = created();
         let deltas = tx.clone();
+        let finished = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let watch_state = state.clone();
+        let watch_tx = tx.clone();
+        let watch_finished = finished.clone();
+        // The SSE body is dropped on client disconnect: cancel the turn it was watching.
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = watch_tx.closed() => {
+                    if !watch_finished.load(Ordering::SeqCst)
+                        && let Err(error) = channel::abort_running(&watch_state, chat_id).await
+                    {
+                        tracing::warn!(error = %error, "cancelling the turn of a disconnected client");
+                    }
+                }
+                _ = done_rx => {}
+            }
+        });
         let _ = tx.send(
             chunk(
                 &id,
@@ -208,6 +279,7 @@ fn stream(state: AppState, run: channel::TurnRun, model: String) -> Response {
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
+        finished.store(true, Ordering::SeqCst);
         match failure {
             Some(message) => {
                 let _ = tx.send(
@@ -227,6 +299,7 @@ fn stream(state: AppState, run: channel::TurnRun, model: String) -> Response {
                 let _ = tx.send("[DONE]".to_owned());
             }
         }
+        let _ = done_tx.send(());
     });
 
     let stream = UnboundedReceiverStream::new(rx)
@@ -249,7 +322,7 @@ fn process_stream_event(
                 .send(chunk(id, timestamp, model, json!({"content": delta}), None).to_string());
             EventOutcome::Continue
         }
-        LiveEvent::Done => EventOutcome::Done,
+        LiveEvent::Done | LiveEvent::Stopped => EventOutcome::Done,
         LiveEvent::Error(message) => EventOutcome::Error(message.clone()),
         LiveEvent::Turn(_) => EventOutcome::Continue,
     }
@@ -296,11 +369,27 @@ fn completion_id() -> String {
     format!("chatcmpl-{}", Uuid::new_v4().simple())
 }
 
+/// The effective `/v1` caller: a person with at least `user` access, or `None` for the legacy
+/// anonymous fallback when the request carries no identity at all (and no `panel.devUser`).
+async fn caller(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<app_user::Model>, ApiError> {
+    match access::api_person_optional(&state.db, &state.config, headers).await? {
+        Some(user) if access::level(&user) >= Access::User => Ok(Some(user)),
+        Some(_) => Err(ApiError::forbidden(
+            "no access yet: an administrator has to grant it",
+        )),
+        None => Ok(None),
+    }
+}
+
 /// Find the chat by the conversation header or create it (the first message sets the title).
 async fn resolve_chat(
     state: &AppState,
     headers: &HeaderMap,
     prompt: &str,
+    caller: Option<&app_user::Model>,
 ) -> Result<chat::Model, ApiError> {
     let conversation_id = headers
         .get(CONVERSATION_HEADER)
@@ -310,35 +399,56 @@ async fn resolve_chat(
         .ok_or_else(ApiError::missing_conversation_id)?
         .to_owned();
     let title = title_of(prompt);
+    let user = match caller {
+        Some(user) => user.clone(),
+        None => repo::find_or_create_user(&state.db, "anonymous", "anonymous")
+            .await
+            .map_err(ApiError::db)?,
+    };
 
     if let Some(chat) = repo::find_chat_by_conversation_id(&state.db, &conversation_id)
         .await
         .map_err(ApiError::db)?
     {
+        if caller.is_none() {
+            // The legacy anonymous caller only continues its own conversations. Object grants to
+            // "registered people" match every real user, so anonymous must not go through them.
+            if chat.owner_id != user.id {
+                return Err(ApiError::not_found("chat not found"));
+            }
+        } else {
+            let role =
+                permissions::role_for(&state.db, permissions::CHAT, chat.id, Viewer::User(user.id))
+                    .await
+                    .map_err(ApiError::db)?;
+            match role {
+                Some(role) if role >= ObjectRole::Editor => {}
+                Some(_) => {
+                    return Err(ApiError::forbidden("this chat needs the `editor` access"));
+                }
+                None => return Err(ApiError::not_found("chat not found")),
+            }
+        }
+        if chat.read_only {
+            return Err(ApiError::forbidden("this chat is read-only"));
+        }
         if chat.title.as_deref().is_none_or(str::is_empty) {
             let updated = repo::update_chat_title(&state.db, chat.id, Some(&title))
                 .await
                 .map_err(ApiError::db)?;
             crate::telegram::topics::spawn_title_change(
                 &state.config,
+                &state.keys,
                 &state.db,
                 updated.id,
                 &title,
-            );
+            )
+            .await;
             return Ok(updated);
         }
         return Ok(chat);
     }
 
-    let external_id = headers
-        .get("x-icarus-user-id")
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("anonymous");
-    let user = repo::find_or_create_user(&state.db, external_id, external_id)
-        .await
-        .map_err(ApiError::db)?;
     repo::create_chat(
         &state.db,
         user.id,
@@ -424,6 +534,24 @@ impl ApiError {
         }
     }
 
+    fn forbidden(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            kind: "permission_error",
+            message: message.into(),
+            code: Some("forbidden"),
+        }
+    }
+
+    fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            kind: "invalid_request_error",
+            message: message.into(),
+            code: Some("chat_not_found"),
+        }
+    }
+
     fn missing_user_message() -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
@@ -471,6 +599,22 @@ impl ApiError {
             kind: "server_error",
             message: format!("{error:#}"),
             code: Some("pi_unavailable"),
+        }
+    }
+}
+
+impl From<crate::api_error::ApiError> for ApiError {
+    fn from(error: crate::api_error::ApiError) -> Self {
+        let status = error.status();
+        Self {
+            status,
+            kind: if status.is_client_error() {
+                "invalid_request_error"
+            } else {
+                "server_error"
+            },
+            message: error.message().to_owned(),
+            code: None,
         }
     }
 }

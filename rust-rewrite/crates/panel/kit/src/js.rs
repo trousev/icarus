@@ -246,3 +246,111 @@ pub fn timezone_preview(zone: &str, locale: &str, now_ms: f64) -> String {
         .and_then(|value| value.as_string())
         .unwrap_or_default()
 }
+
+/// Validate and decorate local-file cards and local images inside a rendered markdown block:
+/// fetch metadata for each path, fill the size/type, turn non-raster image references into
+/// download cards and replace missing/forbidden/broken targets with an unavailable chip.
+pub fn decorate_local_files(root: &web_sys::Element, labels: &serde_json::Value) {
+    const SCRIPT: &str = r#"(function(root, labels) {
+        if (!root) return;
+        const cache = window.__icarusLocalFileCache || (window.__icarusLocalFileCache = new Map());
+        const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+        const fileIcon = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>';
+        const formatBytes = (bytes) => {
+            let value = Number(bytes) || 0;
+            let index = 0;
+            while (value >= 1024 && index < 3) { value /= 1024; index += 1; }
+            const digits = value < 10 ? 1 : 0;
+            let number;
+            try {
+                number = new Intl.NumberFormat(labels.lang === 'ru' ? 'ru-RU' : 'en-US', {
+                    minimumFractionDigits: digits,
+                    maximumFractionDigits: digits,
+                }).format(value);
+            } catch (_) {
+                number = value.toFixed(digits);
+            }
+            return number + ' ' + (labels.units[index] || 'B');
+        };
+        const meta = (path) => {
+            if (cache.has(path)) return cache.get(path);
+            const promise = fetch('/api/chat/file/meta?path=' + encodeURIComponent(path))
+                .then((response) => response.ok ? response.json() : null)
+                .catch(() => null);
+            cache.set(path, promise);
+            return promise;
+        };
+        const unavailable = (name) =>
+            '<span class="msg-file-card is-unavailable" role="status">'
+            + '<span class="msg-file-ic" aria-hidden="true">' + fileIcon + '</span>'
+            + '<span class="msg-file-main"><span class="msg-file-name">' + esc(name) + '</span>'
+            + '<span class="msg-file-meta">' + esc(labels.unavailable) + '</span></span></span>';
+        const updateCard = (slot, info, name) => {
+            const card = slot.querySelector('.msg-file-card');
+            if (!card) return;
+            const active = !!info.active;
+            if (active) card.classList.add('is-active');
+            const size = card.querySelector('.msg-file-size');
+            if (size) size.textContent = formatBytes(info.size);
+            const note = card.querySelector('.msg-file-note');
+            if (note) {
+                if (active) {
+                    note.hidden = false;
+                    note.textContent = labels.activeFile;
+                } else {
+                    note.hidden = true;
+                    note.textContent = '';
+                }
+            }
+            const fileName = card.querySelector('.msg-file-name');
+            if (fileName && !fileName.textContent) fileName.textContent = info.name || name;
+        };
+        root.querySelectorAll('[data-local-file]').forEach((slot) => {
+            if (slot.dataset.localDecorated === '1') return;
+            slot.dataset.localDecorated = '1';
+            const path = slot.dataset.path || '';
+            const name = slot.dataset.name || 'file';
+            meta(path).then((info) => {
+                if (!info) {
+                    slot.innerHTML = unavailable(name);
+                    slot.classList.add('is-unavailable');
+                    return;
+                }
+                updateCard(slot, info, name);
+            });
+        });
+        root.querySelectorAll('[data-local-media]').forEach((wrap) => {
+            if (wrap.dataset.localDecorated === '1') return;
+            wrap.dataset.localDecorated = '1';
+            const path = wrap.dataset.path || '';
+            const name = wrap.dataset.name || 'image';
+            const img = wrap.querySelector('img');
+            const fail = () => {
+                if (wrap.dataset.failed === '1' || wrap.classList.contains('is-file')) return;
+                wrap.dataset.failed = '1';
+                wrap.classList.add('is-unavailable');
+                wrap.innerHTML = unavailable(name);
+            };
+            if (img) {
+                if (img.complete && img.naturalWidth > 0) wrap.classList.add('is-ready');
+                img.addEventListener('load', () => wrap.classList.add('is-ready'));
+                img.addEventListener('error', fail);
+            }
+            meta(path).then((info) => {
+                if (wrap.dataset.failed === '1') return;
+                if (!info) { fail(); return; }
+                if (info.kind === 'image' && !info.active) return;
+                wrap.classList.add('is-file');
+                const fallback = wrap.querySelector('.msg-local-media-fallback');
+                if (!fallback) return;
+                fallback.hidden = false;
+                updateCard(fallback, info, name);
+            });
+        });
+    })(root, labels)"#;
+    let Ok(labels) = js_sys::JSON::parse(&labels.to_string()) else {
+        return;
+    };
+    let function = js_sys::Function::new_with_args("root, labels", SCRIPT);
+    let _ = function.call2(&JsValue::NULL, root.as_ref(), &labels);
+}
