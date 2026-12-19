@@ -33,6 +33,14 @@ the background jobs with their Maintenance screen, and the page routes; a plugin
 `docs/plugins.md` is the design and the map of what exists, `docs/writing-plugins.md` is the guide
 for writing one, and `crates/plugins/*` are the six example plugins they describe.
 
+## Legacy data migration
+
+The old TypeScript installation is moved in two stages through a versioned folder of JSON and
+Markdown files: `./script/export` on the old server packs it, and
+`icarus [--embedded] import <folder> [--dry-run]` unpacks it into the new database and data
+directory. The format, mapping, backups, checkpoints, unsupported items and rollback procedure are
+documented in [`docs/data-migration.md`](docs/data-migration.md).
+
 ## ORM and migrations
 
 **SeaORM 2.0.4 + sea-orm-migration 2.0.4** was chosen. The ideal is a Django ORM with migrations

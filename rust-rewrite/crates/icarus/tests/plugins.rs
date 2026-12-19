@@ -758,12 +758,12 @@ async fn personas_respect_visibility_and_edit_rights(pool: sqlx::PgPool) {
     let alice_view = overview_as(&fixture, Some("alice")).await;
     assert_eq!(
         names(&alice_view),
-        vec!["Draft", "Group", "Personal", "System"]
+        vec!["Draft", "Group", "Icarus", "Personal", "System"]
     );
     let bob_view = overview_as(&fixture, Some("bob")).await;
-    assert_eq!(names(&bob_view), vec!["Group", "System"]);
+    assert_eq!(names(&bob_view), vec!["Group", "Icarus", "System"]);
     let carol_view = overview_as(&fixture, Some("carol")).await;
-    assert_eq!(names(&carol_view), vec!["System"]);
+    assert_eq!(names(&carol_view), vec!["Icarus", "System"]);
 
     let can_edit = |view: &Value, name: &str| {
         view["personas"]
@@ -823,7 +823,7 @@ async fn personas_respect_visibility_and_edit_rights(pool: sqlx::PgPool) {
     // ... an administrator does, but still may not change who it is for: that is the author's.
     user_with_role(&fixture, "bob", "admin").await;
     let bob_admin = overview_as(&fixture, Some("bob")).await;
-    assert_eq!(names(&bob_admin), vec!["Group edited", "System"]);
+    assert_eq!(names(&bob_admin), vec!["Group edited", "Icarus", "System"]);
     assert_eq!(can_edit(&bob_admin, "System"), json!(true));
     let response = update_persona(
         &fixture,
@@ -909,17 +909,17 @@ async fn the_picker_offers_only_a_real_choice(pool: sqlx::PgPool) {
     let chat = body(response).await;
     let chat_id = chat["id"].as_str().unwrap().to_owned();
 
-    // Nothing to choose from: no personas, no active voice.
+    // The bundled Icarus persona is the default even with no authored personas.
     let view = picker(fixture.state.clone(), "alice", None).await;
-    assert_eq!(view["choices"], json!([]));
-    assert_eq!(view["active"], Value::Null);
+    assert_eq!(view["choices"].as_array().unwrap().len(), 1);
+    assert_eq!(view["choices"][0]["name"], json!("Icarus"));
+    assert_eq!(view["active"]["name"], json!("Icarus"));
 
     // A draft is not offered: it is nobody's voice yet.
     create_persona(&fixture, Some("alice"), "Draft", "Not yet.", "draft", None).await;
-    assert_eq!(
-        picker(fixture.state.clone(), "alice", None).await["choices"],
-        json!([])
-    );
+    let view = picker(fixture.state.clone(), "alice", None).await;
+    assert_eq!(view["choices"].as_array().unwrap().len(), 1);
+    assert_eq!(view["choices"][0]["name"], json!("Icarus"));
 
     let service = create_persona(
         &fixture,
@@ -931,7 +931,7 @@ async fn the_picker_offers_only_a_real_choice(pool: sqlx::PgPool) {
     )
     .await;
     let view = picker(fixture.state.clone(), "alice", None).await;
-    assert_eq!(view["choices"].as_array().unwrap().len(), 1);
+    assert_eq!(view["choices"].as_array().unwrap().len(), 2);
     assert_eq!(view["active"]["id"], json!(service));
 
     let personal = create_persona(
@@ -950,7 +950,7 @@ async fn the_picker_offers_only_a_real_choice(pool: sqlx::PgPool) {
         .iter()
         .map(|choice| choice["name"].as_str().unwrap())
         .collect();
-    assert_eq!(choices, vec!["Service", "Zeta"]);
+    assert_eq!(choices, vec!["Icarus", "Service", "Zeta"]);
     // Personal outranks the service one, even alphabetically later.
     assert_eq!(view["active"]["id"], json!(personal));
 
@@ -3691,8 +3691,8 @@ async fn a_plugin_page_declares_its_level_and_serves_its_own_data(pool: sqlx::Pg
             .contains(&json!("schema"))
     );
 
-    // The page's data comes from the plugin's own route: no personas yet, the administrator flag
-    // and the groups the caller may assign to.
+    // The page's data comes from the plugin's own route: the built-in Icarus persona is there
+    // from the first start, plus the administrator flag and the caller's groups.
     let overview = call(
         fixture.state.clone(),
         "GET",
@@ -3702,7 +3702,9 @@ async fn a_plugin_page_declares_its_level_and_serves_its_own_data(pool: sqlx::Pg
     .await;
     assert_eq!(overview.status(), StatusCode::OK);
     let overview = body(overview).await;
-    assert_eq!(overview["personas"], json!([]));
+    assert_eq!(overview["personas"].as_array().unwrap().len(), 1);
+    assert_eq!(overview["personas"][0]["name"], json!("Icarus"));
+    assert_eq!(overview["personas"][0]["builtin"], json!(true));
     assert_eq!(overview["admin"], true);
 
     create_persona(
@@ -3722,9 +3724,13 @@ async fn a_plugin_page_declares_its_level_and_serves_its_own_data(pool: sqlx::Pg
     )
     .await;
     let overview = body(overview).await;
-    assert_eq!(overview["personas"].as_array().unwrap().len(), 1);
-    let persona = &overview["personas"][0];
-    assert_eq!(persona["name"], "Engineer");
+    assert_eq!(overview["personas"].as_array().unwrap().len(), 2);
+    let persona = overview["personas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|persona| persona["name"] == "Engineer")
+        .expect("the created persona is listed");
     assert_eq!(persona["instruction"], "Speak like an engineer.");
     assert_eq!(persona["target"], json!({"kind": "user", "id": null}));
     assert_eq!(persona["canEdit"], true);
@@ -7197,4 +7203,113 @@ async fn titles_skip_private_chats_and_still_name_normal_ones(pool: sqlx::PgPool
         .unwrap()
         .unwrap();
     assert_eq!(named.title.as_deref(), Some("Japanese evenings"));
+}
+
+#[sqlx::test(migrations = false)]
+async fn builtin_icarus_persona_is_default_locked_and_off_with_the_plugin(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    // Personalities ships on by default, and its bundled Icarus soul is active without setup.
+    assert!(fixture.state.plugins.enabled("personas"));
+    let alice = user_with_role(&fixture, "alice", "user").await;
+    let _ = alice;
+    let local = caller(&fixture, "local").await;
+    let prompt = fixture
+        .state
+        .plugins
+        .prompt(Some(local.clone()), Access::User, None)
+        .await
+        .unwrap();
+    let text = prompt.render();
+    assert!(
+        text.contains("Icarus"),
+        "the base character is in the soul: {text}"
+    );
+    assert!(text.contains("Your name is Icarus."), "{text}");
+
+    let builtin_id = "00000000-0000-4000-8000-000000000001";
+    let alice_view = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "GET",
+        "/api/plugins/personas/data/overview",
+        None,
+    )
+    .await;
+    assert_eq!(alice_view.status(), StatusCode::OK);
+    let alice_view = body(alice_view).await;
+    let builtin = alice_view["personas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|persona| persona["id"] == builtin_id)
+        .expect("the built-in persona is visible");
+    assert_eq!(builtin["builtin"], json!(true));
+    assert_eq!(builtin["canEdit"], json!(false));
+    assert_eq!(builtin["canDelete"], json!(false));
+
+    // A plain user cannot edit or delete it; an administrator may adjust its text but not delete it.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "PUT",
+        &format!("/api/plugins/personas/data/personas/{builtin_id}"),
+        Some(json!({"name": "Icarus", "instruction": "Hijacked.", "target": {"kind": "system"}})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "DELETE",
+        &format!("/api/plugins/personas/data/personas/{builtin_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let response = call(
+        fixture.state.clone(),
+        "PUT",
+        &format!("/api/plugins/personas/data/personas/{builtin_id}"),
+        Some(json!({"name": "Icarus", "instruction": "Edited base character.", "target": {"kind": "system"}})),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let response = call(
+        fixture.state.clone(),
+        "DELETE",
+        &format!("/api/plugins/personas/data/personas/{builtin_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = call(
+        fixture.state.clone(),
+        "PUT",
+        &format!("/api/plugins/personas/data/personas/{builtin_id}"),
+        Some(json!({"name": "Icarus", "instruction": "Edited base character.", "target": {"kind": "user"}})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // Switching the plugin off removes the persona contribution: the soul is empty (D7).
+    fixture
+        .state
+        .plugins
+        .set_enabled("personas", false, None)
+        .await
+        .unwrap();
+    let off = fixture
+        .state
+        .plugins
+        .prompt(Some(local), Access::User, None)
+        .await
+        .unwrap();
+    assert!(!off.render().contains("Edited base character."));
+    assert!(!off.soul.iter().any(|section| section.source == "personas"));
 }

@@ -21,6 +21,7 @@ pub mod diagnostics;
 pub mod entity;
 pub mod http;
 pub mod impersonation;
+pub mod import;
 pub mod keys;
 pub mod local_files;
 pub mod maintenance_api;
@@ -66,6 +67,14 @@ impl App {
             keys,
             embedded: connected.embedded,
         })
+    }
+
+    /// Stop the embedded PostgreSQL server after a one-shot command (import).
+    pub async fn shutdown(self) -> anyhow::Result<()> {
+        if let Some(embedded) = &self.embedded {
+            embedded.shutdown().await?;
+        }
+        Ok(())
     }
 
     pub async fn serve(self) -> anyhow::Result<()> {

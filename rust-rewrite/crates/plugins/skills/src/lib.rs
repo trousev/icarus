@@ -12,8 +12,8 @@ pub mod skills;
 
 use axum::Router;
 use icarus_plugin_api::{
-    ABI, Access, Call, Capability, JsonSchema, Manifest, Migration, PageDef, Plugin, Result,
-    RouteHost, SessionFile, Tool, ToolOut, schema_of,
+    ABI, Access, Call, Capability, JsonSchema, Manifest, Migration, PageDef, Plugin, PromptPart,
+    Result, RouteHost, Section, SessionFile, Tool, ToolOut, schema_of,
 };
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde::Deserialize;
@@ -33,6 +33,7 @@ static MANIFEST: Manifest = Manifest {
         Capability::Schema,
         Capability::Objects,
         Capability::Tools,
+        Capability::Prompt(PromptPart::Context),
         Capability::Ui,
         Capability::Session,
     ],
@@ -200,5 +201,28 @@ impl Plugin for Skills {
 
     async fn session_files(&self, call: &Call) -> Result<Vec<SessionFile>> {
         skills::session_files(call).await
+    }
+
+    async fn prompt(&self, call: &Call) -> Vec<Section> {
+        if call.access < Access::User || call.user.is_none() {
+            return Vec::new();
+        }
+        let Ok((rows, _)) = skills::visible_skills(call).await else {
+            return Vec::new();
+        };
+        let enabled: Vec<_> = rows.into_iter().filter(|row| row.enabled).collect();
+        if enabled.is_empty() {
+            return Vec::new();
+        }
+        let mut text = String::from(
+            "Available skills — reusable instructions for recurring tasks. When the person's request matches a skill's trigger, open its file with the read tool before answering, then follow the instructions in it:\n",
+        );
+        for row in enabled {
+            text.push_str(&format!(
+                "- `{}` — {} (read `/agent/skills/{}/SKILL.md`)\n",
+                row.name, row.description, row.name
+            ));
+        }
+        vec![Section::context("Skills", text).order(40)]
     }
 }
