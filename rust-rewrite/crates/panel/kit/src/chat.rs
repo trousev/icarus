@@ -545,6 +545,7 @@ pub fn MessageView(
     #[prop(into)]
     assistant_name: Signal<String>,
     on_image_click: Callback<ChatAttachment>,
+    on_local_image_click: Callback<(String, String)>,
 ) -> impl IntoView {
     let message = messages.with(|list| list.get(index).cloned());
     let Some(message) = message else {
@@ -618,7 +619,13 @@ pub fn MessageView(
                         if user {
                             view! { <div class="msg-body">{value.clone()}</div> }.into_any()
                         } else {
-                            view! { <Markdown text=text /> }.into_any()
+                            view! {
+                                <Markdown
+                                    text=text
+                                    on_local_image_click=on_local_image_click
+                                />
+                            }
+                                .into_any()
                         }
                     })
             }}
@@ -632,10 +639,69 @@ pub fn MessageView(
     .into_any()
 }
 
+fn markdown_labels() -> markdown::Labels {
+    markdown::Labels {
+        download: tr("Download {name}"),
+        open_image: tr("Open image: {name}"),
+        unavailable: tr("Unavailable"),
+        active_file: tr("Active file — download only"),
+    }
+}
+
+fn closest_class(mut node: Option<web_sys::Node>, class: &str) -> Option<web_sys::Element> {
+    while let Some(current) = node {
+        node = current.parent_node();
+        if let Ok(element) = current.dyn_into::<web_sys::Element>() {
+            if element
+                .class_name()
+                .split_whitespace()
+                .any(|name| name == class)
+            {
+                return Some(element);
+            }
+        }
+    }
+    None
+}
+
 #[component]
-pub fn Markdown(text: Signal<String>) -> impl IntoView {
+pub fn Markdown(
+    text: Signal<String>,
+    #[prop(optional)] on_local_image_click: Option<Callback<(String, String)>>,
+) -> impl IntoView {
+    let root = NodeRef::<leptos::html::Div>::new();
+    let click = on_local_image_click.unwrap_or_else(|| Callback::new(|_| {}));
+    Effect::new(move |_| {
+        let html = markdown::render_with(&text.get(), &markdown_labels());
+        let _ = crate::i18n::current();
+        let Some(root) = root.get_untracked() else {
+            return;
+        };
+        root.set_inner_html(&html);
+        let labels = serde_json::json!({
+            "lang": crate::i18n::current(),
+            "unavailable": tr("Unavailable"),
+            "activeFile": tr("Active file — download only"),
+            "units": [tr("B"), tr("KB"), tr("MB"), tr("GB")],
+        });
+        crate::js::decorate_local_files(&root, &labels);
+    });
     view! {
-        <div class="msg-body markdown" inner_html=move || markdown::render(&text.get())></div>
+        <div
+            node_ref=root
+            class="msg-body markdown"
+            on:click=move |event: web_sys::MouseEvent| {
+                let target = event.target().and_then(|target| target.dyn_into::<web_sys::Node>().ok());
+                let Some(button) = closest_class(target, "msg-md-image") else {
+                    return;
+                };
+                let path = button.get_attribute("data-path").unwrap_or_default();
+                let name = button.get_attribute("data-name").unwrap_or_default();
+                if !path.is_empty() {
+                    click.run((path, name));
+                }
+            }
+        ></div>
     }
 }
 
@@ -1610,6 +1676,39 @@ mod tests {
     }
 }
 
+fn chat_images(messages: &[ChatMessage]) -> Vec<ChatAttachment> {
+    let mut images = Vec::new();
+    for message in messages {
+        for attachment in &message.attachments {
+            if attachment.kind == "image" {
+                images.push(attachment.clone());
+            }
+        }
+        if message.role == "user" {
+            continue;
+        }
+        for (target, alt) in markdown::local_images(&message.text) {
+            let name = if alt.trim().is_empty() {
+                markdown::file_name_of(&target)
+            } else {
+                alt.trim().to_owned()
+            };
+            images.push(ChatAttachment {
+                id: format!("local:{target}"),
+                kind: "image".to_owned(),
+                name,
+                size: 0,
+                mime: String::new(),
+                url: format!(
+                    "/api/chat/image?path={}",
+                    markdown::percent_encode(target.as_bytes())
+                ),
+            });
+        }
+    }
+    images
+}
+
 /// One conversation, rendered whole: the feed, the composer, the persona picker and the stream.
 ///
 /// The main screen and a plugin's own page mount this same component. `side` only narrows the
@@ -1914,16 +2013,17 @@ pub fn Conversation(
     };
 
     let open_image = move |attachment: ChatAttachment| {
-        let images: Vec<ChatAttachment> = messages
-            .get()
-            .into_iter()
-            .flat_map(|message| message.attachments)
-            .filter(|item| item.kind == "image")
-            .collect();
+        let images = chat_images(&messages.get_untracked());
         let index = images
             .iter()
             .position(|item| item.id == attachment.id)
             .unwrap_or(0);
+        lightbox.set(Some((images, index)));
+    };
+    let open_local_image = move |path: String, _name: String| {
+        let images = chat_images(&messages.get_untracked());
+        let id = format!("local:{path}");
+        let index = images.iter().position(|item| item.id == id).unwrap_or(0);
         lightbox.set(Some((images, index)));
     };
 
@@ -2239,6 +2339,9 @@ pub fn Conversation(
                                             assistant_name=assistant_name
                                             on_image_click=Callback::new(move |attachment: ChatAttachment| {
                                                 open_image(attachment)
+                                            })
+                                            on_local_image_click=Callback::new(move |(path, name): (String, String)| {
+                                                open_local_image(path, name)
                                             })
                                         />
                                     </For>
