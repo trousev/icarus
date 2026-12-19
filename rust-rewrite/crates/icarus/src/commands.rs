@@ -336,6 +336,7 @@ async fn plugin_command(
         id: chat.id,
         owner_id: chat.owner_id,
         title: chat.title.clone(),
+        private: chat.private,
     });
     match state
         .plugins

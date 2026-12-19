@@ -430,6 +430,11 @@ impl Memory {
     }
 
     async fn add(call: &Call, args: AddArgs) -> Result<ToolOut> {
+        if call.private {
+            return Ok(ToolOut::error(
+                "This is a private conversation: memory is read-only, so nothing was saved. Start a regular chat to remember this.",
+            ));
+        }
         let text = match Self::text(&args.text) {
             Ok(text) => text,
             Err(error) => return Ok(ToolOut::error(error)),
@@ -685,7 +690,7 @@ impl Memory {
     }
 
     async fn touch_ids(call: &Call, ids: &[Uuid]) -> Result<()> {
-        if ids.is_empty() || call.read_only {
+        if ids.is_empty() || call.read_only || call.private {
             return Ok(());
         }
         let ids: Vec<Value> = ids.iter().map(|id| Value::Uuid(Some(*id))).collect();
@@ -702,6 +707,11 @@ impl Memory {
     }
 
     async fn update(call: &Call, args: UpdateArgs) -> Result<ToolOut> {
+        if call.private {
+            return Ok(ToolOut::error(
+                "This is a private conversation: memory is read-only, so nothing was changed. Start a regular chat to edit this memory.",
+            ));
+        }
         let new_text = match Self::text(&args.new_text) {
             Ok(text) => text,
             Err(error) => return Ok(ToolOut::error(error)),
@@ -797,6 +807,11 @@ impl Memory {
     }
 
     async fn remove(call: &Call, args: RemoveArgs) -> Result<ToolOut> {
+        if call.private {
+            return Ok(ToolOut::error(
+                "This is a private conversation: memory is read-only, so nothing was removed. Start a regular chat to forget this memory.",
+            ));
+        }
         let target = match Self::target(call, args.scope, args.group.as_deref()).await {
             Ok(target) => target,
             Err(error) => return Ok(ToolOut::error(error)),
@@ -1007,13 +1022,31 @@ impl Memory {
             .await?;
         let id_of = |row: &sea_orm::QueryResult| row.try_get::<Uuid>("", "id").ok();
         let ids = rows.iter().filter_map(id_of).collect::<Vec<_>>();
-        if !call.read_only {
+        if !call.read_only && !call.private {
             Self::touch_ids(call, &ids).await?;
         }
         Ok(rows
             .into_iter()
             .filter_map(|row| row.try_get::<String>("", "text").ok())
             .collect())
+    }
+
+    /// Private mode: memory can be searched and read, never written; the answer must say so.
+    fn private_rules_impl() -> PromptSection {
+        PromptSection::context(
+            "Memory",
+            "You keep a durable memory about this person, but this is a private conversation: \
+             memory is read-only.\n\
+             - You may call search_memory when the answer depends on what you remember about the \
+             person, their preferences, people or projects.\n\
+             - You cannot add, update or remove memories in this conversation, and the write tools \
+             are unavailable. Do not promise to remember, save, correct or forget anything. If the \
+             person asks you to, say plainly that this private conversation cannot change memory \
+             and suggest starting a regular chat.\n\
+             - If search results contradict each other, say which one is newer and that the old \
+             entry needs cleaning up in a regular chat; do not claim it was changed.",
+        )
+        .order(10)
     }
 
     /// The prompt rules. Contradictions are the interesting part: the later edit wins, and the
@@ -1214,7 +1247,7 @@ impl Plugin for Memory {
 
     fn tools(&self) -> Vec<Tool> {
         vec![
-            Tool::new(
+            Tool::write(
                 "add_memory",
                 "Remember a durable fact about the person: their identity, a preference, a person \
                  they know, or a project. One self-contained sentence. It goes to personal memory \
@@ -1225,7 +1258,7 @@ impl Plugin for Memory {
             .min_access(Access::User)
             .schema(schema_of::<AddArgs>())
             .handle(|args: AddArgs, call: Call| async move { Memory::add(&call, args).await }),
-            Tool::new(
+            Tool::read(
                 "search_memory",
                 "Find stored memories relevant to a question, ranked by meaning and freshness. \
                  Returns each memory's shelf, scope and the date it was last updated. Search \
@@ -1237,7 +1270,7 @@ impl Plugin for Memory {
             .min_access(Access::User)
             .schema(schema_of::<SearchArgs>())
             .handle(|args: SearchArgs, call: Call| async move { Memory::search(&call, args).await }),
-            Tool::new(
+            Tool::write(
                 "update_memory",
                 "Replace a stored memory with corrected text. Needs the exact current text, copied \
                  from search_memory. Fails when no entry has exactly that text: search, copy the \
@@ -1247,7 +1280,7 @@ impl Plugin for Memory {
             .min_access(Access::User)
             .schema(schema_of::<UpdateArgs>())
             .handle(|args: UpdateArgs, call: Call| async move { Memory::update(&call, args).await }),
-            Tool::new(
+            Tool::write(
                 "remove_memory",
                 "Delete a stored memory. Needs the exact current text. Fails when no entry matches: \
                  search, copy the stored text verbatim, and call again. Use it when the person asks \
@@ -1266,6 +1299,9 @@ impl Plugin for Memory {
     async fn prompt(&self, call: &Call) -> Vec<PromptSection> {
         if call.user.is_none() {
             return Vec::new();
+        }
+        if call.private {
+            return vec![Memory::private_rules_impl()];
         }
         let groups = Memory::groups(call).await;
         vec![Memory::rules(&groups)]

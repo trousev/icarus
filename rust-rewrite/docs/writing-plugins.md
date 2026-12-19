@@ -57,7 +57,7 @@ impl Plugin for WordCount {
 
     fn tools(&self) -> Vec<Tool> {
         vec![
-            Tool::new("count_words", "Count the words in a piece of text")
+            Tool::read("count_words", "Count the words in a piece of text")
                 .min_access(Access::User)
                 .schema(schema_of::<CountArgs>())
                 .handle(|args: CountArgs, call: Call| async move {
@@ -194,11 +194,19 @@ Rules of the road:
 
 ## Tools
 
-`Tool::new(name, description)` + `.schema(...)` + `.handle(...)`.
-`min_access` defaults to `Access::User`; below it the tool is neither in the prompt nor callable.
+`Tool::read(name, description)` or `Tool::write(name, description)` + `.schema(...)` +
+`.handle(...)`. The choice is mandatory: `read` tools only read or search, `write` tools can
+change files, memory, artifacts or other durable state. A private conversation receives only the
+read tools (and refuses a direct call to a write tool in the host), so a plugin never needs a
+hard-coded tool-name list in the engine. `min_access` defaults to `Access::User`; below it the tool
+is neither in the prompt nor callable.
 
 - Arguments are deserialized before the handler runs; a mismatch is a tool error the model sees.
 - Return `ToolOut::text(..)` or `ToolOut::error(..)` — an error is not a crash, the model reads it.
+- Check `call.private` in handlers and prompts that mutate state: the host removes write tools and
+  returns a friendly refusal, and the prompt must not tell the model to call a tool it does not
+  have. Memory, artifacts, MCP and subagents all have a private-mode branch; copy that pattern for
+  new writing plugins.
 - Keep it short: pi's `execute` blocks the turn. Long work belongs in `Jobs` and `Events`.
 
 The host puts every declared tool into the prompt's catalog and the bridge registers it in pi;
@@ -505,14 +513,21 @@ const SAMPLE_TS: &str = include_str!("sample.ts");
 fn extensions(&self) -> Vec<Extension> {
     vec![
         Extension::new("sample.ts", SAMPLE_TS)
-            .tools(&[("sample_tool", "What the extension's tool does")]),
+            .tools(&[(
+                "sample_tool",
+                "What the extension's tool does",
+                ToolMode::ReadOnly,
+            )]),
     ]
 }
 ```
 
 - The service writes the source into `/agent/extensions/` and passes `-e` explicitly, in dependency
   order; file names are global and unique.
-- `Extension::tools` names the tools the extension registers itself. The host adds their names to
+- `Extension::tools` names the tools the extension registers itself, with their descriptions and
+  `ToolMode` (`ReadOnly` or `Writes`). A plugin whose extensions include any writing tool is left out
+  of a private conversation entirely, because pi registers an extension's tools as a unit. The host
+  adds their names to
   the active set, next to pi's own tools, and their descriptions go into the prompt catalog. Do
   **not** also declare them as Rust tools.
 - Settings arrive as environment variables fixed at session start (D14):
@@ -520,6 +535,18 @@ fn extensions(&self) -> Vec<Extension> {
   `ICARUS_PLUGIN_SAMPLE_SETTINGS` as one JSON object. A change applies to the next session; there
   is no hot path. A tool that must react to profile changes immediately (the clock) is a Rust tool
   instead, reading `Call.user` and resolved settings on every call.
+
+## Private conversations
+
+A chat can be created with `private: true` (panel or `x-icarus-private: 1` on the OpenAI entry);
+the flag is immutable. In a private chat the engine mounts the person's workspace read-only,
+excludes pi's `write`/`edit`/`bash` built-ins and asks the host for a read-only surface:
+`Call.private` is `true`, `Tool::write` tools are left out of the prompt and the bridge refuses
+them server-side. An extension that registers any writing tool is left out of the private session
+entirely, and `prompt()` / `session_files()` / event handlers must honour `call.private` (memory
+skips extraction and `last_used_at`, MCP writes no session file, artifact adds no editing rules).
+The engine adds a private-mode rule that tells the model files and memory are read-only and that it
+must refuse write requests honestly instead of claiming something was saved.
 
 ## Scheduled turns
 

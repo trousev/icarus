@@ -535,6 +535,7 @@ pub fn emit_turn_settled(state: &AppState, chat_id: Uuid) {
             id: chat.id,
             owner_id: chat.owner_id,
             title: chat.title.clone(),
+            private: chat.private,
         };
         if let Err(error) = state
             .plugins
@@ -560,6 +561,7 @@ pub fn emit_chat_created(state: &AppState, user: &app_user::Model, chat: &chat::
         id: chat.id,
         owner_id: chat.owner_id,
         title: chat.title.clone(),
+        private: chat.private,
     };
     let chat_id = chat.id;
     tokio::spawn(async move {

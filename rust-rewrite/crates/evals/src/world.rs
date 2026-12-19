@@ -106,6 +106,7 @@ impl Embedded {
             id,
             owner_id: spec.user.unwrap_or(id),
             title: spec.title.clone(),
+            private: spec.private,
         });
         Ok(World {
             user,
@@ -216,6 +217,10 @@ impl World {
     /// The chat with its current title, or `None` when the case declares no chat.
     pub fn chat(&self) -> Option<ChatRef> {
         self.state().chat.clone()
+    }
+
+    pub fn private(&self) -> bool {
+        self.state().chat.as_ref().is_some_and(|chat| chat.private)
     }
 
     pub fn db(&self) -> &Db {
@@ -427,6 +432,7 @@ impl Objects for WorldObjects {
             id,
             owner_id: user.id,
             title: title.map(str::to_owned),
+            private: false,
         };
         let mut created = self
             .created

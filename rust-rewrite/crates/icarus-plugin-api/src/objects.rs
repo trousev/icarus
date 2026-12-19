@@ -25,6 +25,8 @@ pub struct ChatRef {
     pub id: Uuid,
     pub owner_id: Uuid,
     pub title: Option<String>,
+    /// The conversation is private: files and memory are read-only.
+    pub private: bool,
 }
 
 /// A row in the left panel. The item owns what the sidebar shows; a chat item points at its

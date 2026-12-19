@@ -403,6 +403,8 @@ pub struct PanelItem {
     pub folder_id: Option<String>,
     /// The channel of the last turn of a chat (`web`, `telegram`, `api`).
     pub channel: Option<String>,
+    /// A private conversation: files and memory are read-only.
+    pub private: bool,
 }
 
 /// The old name of [`PanelItem`], kept for the chat-only callers.
@@ -443,6 +445,8 @@ pub struct ChatDetail {
     pub stopping: bool,
     /// Messages waiting for the running turn to end, in order.
     pub queue: Vec<QueuedMessage>,
+    /// A private conversation: files and memory are read-only.
+    pub private: bool,
 }
 
 /// A message waiting in a chat's turn queue.

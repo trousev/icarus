@@ -61,6 +61,9 @@ pub struct WorldSpec {
     /// The title the chat already has, as when a person renamed it themselves.
     #[serde(default)]
     pub title: Option<String>,
+    /// The chat is a private conversation: files and memory are read-only.
+    #[serde(default)]
+    pub private: bool,
     /// The person's IANA time zone; `None` lets the clock fall back to UTC.
     #[serde(default)]
     pub timezone: Option<String>,
