@@ -399,6 +399,9 @@ pub struct PanelItem {
     pub pinned: bool,
     /// The item is in the "Archive" section: out of the daily list, not deleted.
     pub archived: bool,
+    /// The item is a recurring task: without a pin or a folder it lives in the virtual
+    /// "Tasks" section instead of "Recent".
+    pub scheduled: bool,
     /// The item's folder; `None` means "Recent" for the owner and "Shared With Me" for a
     /// shared object.
     pub folder_id: Option<String>,

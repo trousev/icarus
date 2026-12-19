@@ -23,6 +23,8 @@ pub struct Model {
     pub title: Option<String>,
     /// A custom icon: the SVG markup a plugin asked for.
     pub icon: Option<String>,
+    /// The item is a recurring task; the sidebar keeps it out of "Recent".
+    pub scheduled: bool,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
 }

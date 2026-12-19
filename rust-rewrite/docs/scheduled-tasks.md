@@ -11,6 +11,8 @@ prompt and a schedule**:
 
 - one row in the left panel, like every artifact, with its own clock icon so a recurring task is
   distinct from a static document;
+- a recurring task lives either in a pin, in a user folder, or in the virtual **Tasks** sidebar
+  section — never in **Recent**;
 - the row opens the artifact itself;
 - the right-hand panel keeps the existing Artifact chat and History and, only for a scheduled
   task, adds **Schedule** (the prompt and repeat rule) and **Runs** (chats started by the

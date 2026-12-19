@@ -450,6 +450,7 @@ impl ObjectsImpl {
             icon: item.icon.clone(),
             pinned: layout.as_ref().is_some_and(|state| state.pinned),
             archived: layout.as_ref().is_some_and(|state| state.archived),
+            scheduled: item.scheduled,
             folder_id: layout.and_then(|state| state.folder_id),
         })
     }
@@ -590,6 +591,32 @@ impl Objects for ObjectsImpl {
             anyhow::bail!("this item is read-only for you");
         }
         repo::touch_panel_item(&self.db, id).await?;
+        announce_item(
+            &self.db,
+            self.pi.as_deref(),
+            &self.panel,
+            id,
+            ItemChange::Object,
+        )
+        .await;
+        Ok(())
+    }
+
+    async fn set_scheduled(&self, id: Uuid, scheduled: bool) -> anyhow::Result<()> {
+        let item = repo::find_panel_item(&self.db, id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("this item is not yours"))?;
+        if item.plugin.as_deref() != Some(self.plugin) {
+            anyhow::bail!("this item belongs to another plugin");
+        }
+        if !self
+            .item_role(&item)
+            .await?
+            .is_some_and(ObjectRole::can_write)
+        {
+            anyhow::bail!("this item is read-only for you");
+        }
+        repo::set_panel_item_scheduled(&self.db, id, scheduled).await?;
         announce_item(
             &self.db,
             self.pi.as_deref(),

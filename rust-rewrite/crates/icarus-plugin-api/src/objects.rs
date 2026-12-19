@@ -42,6 +42,7 @@ pub struct ItemRef {
     pub icon: Option<String>,
     pub pinned: bool,
     pub archived: bool,
+    pub scheduled: bool,
     pub folder_id: Option<Uuid>,
 }
 
@@ -88,6 +89,9 @@ pub trait Objects: Send + Sync {
     async fn rename_item(&self, id: Uuid, title: &str) -> Result<()>;
     /// Mark an item of this plugin's own kind as changed, moving it to the top of the sidebar.
     async fn touch_item(&self, id: Uuid) -> Result<()>;
+    /// Mark an item of this plugin's own kind as a recurring task. Unpinned tasks without a
+    /// folder are grouped into the virtual "Tasks" sidebar section instead of "Recent".
+    async fn set_scheduled(&self, id: Uuid, scheduled: bool) -> Result<()>;
     async fn history(&self, chat: Uuid) -> Result<Vec<MessageRef>>;
     async fn rename_chat(&self, chat: Uuid, title: &str) -> Result<()>;
     async fn set_folder(&self, chat: Uuid, folder: Option<Uuid>) -> Result<()>;

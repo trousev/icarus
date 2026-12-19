@@ -924,6 +924,10 @@ async fn create_scheduled_artifact(
     .insert(call.db.conn())
     .await?;
     call.objects.own(OBJECT_KIND, row.item_id).await?;
+    call.objects
+        .set_scheduled(item.id, true)
+        .await
+        .context("marking the panel item as a scheduled task")?;
     if call.workspace.is_some() {
         materialize(call, &row).await?;
     }
@@ -1316,7 +1320,8 @@ impl Plugin for Artifact {
             [message.into()],
         ))
         .await?;
-        // Scheduled tasks created before their own icon existed get the clock on startup.
+        // Scheduled tasks created before their own icon and sidebar flag existed get them on
+        // startup.
         db.execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "update public.panel_item
@@ -1327,6 +1332,21 @@ impl Plugin for Artifact {
                    where schedule_prompt is not null
                )",
             [TASK_ICON.into()],
+        ))
+        .await?;
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "update public.panel_item pi
+             set scheduled = exists (
+                 select 1 from plugin_artifact.artifact a
+                 where a.item_id = pi.id and a.schedule_prompt is not null
+             )
+             where pi.kind = 'artifact.html'
+               and exists (
+                   select 1 from plugin_artifact.artifact a
+                   where a.item_id = pi.id
+               )",
+            [],
         ))
         .await?;
         Ok(())

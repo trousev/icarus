@@ -617,6 +617,14 @@ async fn import_maps_every_entity_and_is_idempotent(pool: sqlx::PgPool) {
     assert_eq!(
         count(
             &fixture.db,
+            "select count(*) as value from panel_item where scheduled"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &fixture.db,
             "select count(*) as value from plugin_artifact.artifact_run where status='succeeded'"
         )
         .await,

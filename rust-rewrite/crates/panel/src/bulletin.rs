@@ -343,6 +343,7 @@ mod tests {
             working: false,
             pinned: false,
             archived: false,
+            scheduled: false,
             folder_id: None,
             shared_with_me: false,
             channel: Some("web".to_owned()),

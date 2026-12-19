@@ -1133,6 +1133,7 @@ pub(crate) fn item_view(
         working: working && from_chat,
         pinned: layout.is_some_and(|state| state.pinned),
         archived: layout.is_some_and(|state| state.archived),
+        scheduled: item.scheduled,
         folder_id: layout
             .and_then(|state| state.folder_id)
             .map(|id| id.to_string()),

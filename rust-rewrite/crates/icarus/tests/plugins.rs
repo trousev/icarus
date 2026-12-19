@@ -5549,6 +5549,7 @@ async fn artifact_schedule_crud_validates_and_computes_the_next_run(pool: sqlx::
             .is_some_and(|icon| icon.contains("M14 2.5")),
         "an ordinary artifact keeps the document icon"
     );
+    assert!(!ordinary_panel_item.scheduled);
 
     // An ordinary artifact has no schedule or saved prompt: every schedule endpoint refuses it.
     let schedule_url = format!("/api/plugins/artifact/data/artifacts/{ordinary_item}/schedule");
@@ -5627,6 +5628,10 @@ async fn artifact_schedule_crud_validates_and_computes_the_next_run(pool: sqlx::
             .as_deref()
             .is_some_and(|icon| icon.contains(r#"<circle cx="12" cy="12" r="9">"#)),
         "a scheduled artifact has the task clock icon"
+    );
+    assert!(
+        task_item.scheduled,
+        "a scheduled artifact is marked as a task"
     );
     let detail = call(
         fixture.state.clone(),
