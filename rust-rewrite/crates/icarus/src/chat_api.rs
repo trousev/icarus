@@ -995,15 +995,7 @@ pub(crate) fn attachment_path(state: &AppState, chat_id: Uuid, id: Uuid) -> Path
 /// SVG and other active content does not go into `image`: it is served as a file.
 /// Otherwise a direct link to the attachment would be an XSS in the panel origin.
 pub(crate) fn safe_image_mime(mime: &str) -> bool {
-    matches!(
-        mime.split(';')
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif"
-    )
+    crate::local_files::is_raster_image_mime(mime)
 }
 
 fn clean_file_name(name: &str) -> String {
