@@ -131,6 +131,7 @@ working. The check covers:
 | anything from `Call.file()` | `Files` |
 | `Call.objects` | `Objects` |
 | `event()` | `Events` |
+| `local_file()` | `LocalFiles` |
 
 `Call` already gives you only the doors you declared: an undeclared door is `None`, and a section
 whose part you did not declare is dropped with a warning.
@@ -138,6 +139,15 @@ whose part you did not declare is dropped with a warning.
 At startup the host also refuses duplicate plugin ids, tool names (global namespace — the model
 calls them by name), page ids, job names and extension file names, an `abi` other than `ABI`,
 and a `requires` naming a plugin that is not installed or forming a cycle.
+
+### Local files in chat
+
+If a plugin owns files the model may link in an answer (the artifact plugin owns
+`/workspace/artifacts/<id>/`), declare `Capability::LocalFiles` and implement
+`local_file(&self, call, path) -> Result<Option<LocalFile>>`. The host asks enabled
+`LocalFiles` plugins before serving `/api/chat/image`, `/api/chat/file` and
+`/api/chat/file/meta`; the plugin must do its own ACL check and return `None` for anything
+missing or forbidden. The engine keeps the single resolver, safe headers and Telegram reuse.
 
 ## Data: your own schema
 
@@ -344,6 +354,22 @@ Add `.schema(schema_of::<Answer>())` when the answer is JSON: the engine sends i
 OpenAI-compatible `response_format` (`json_schema`, strict). A provider that rejects structured
 output or returns invalid JSON is the plugin's to handle — the artifact plugin retries without the
 schema and with one correction, then falls back to a deterministic note.
+
+For speech-to-text, call `transcribe` with the audio bytes, its MIME type and a filename. It uses
+the installation's `transcription` role and the same OpenAI-compatible `/audio/transcriptions`
+endpoint as the Telegram voice path; an unset role answers with a clear error:
+
+```rust
+let transcript = call
+    .model()?
+    .transcribe(
+        TranscriptionRequest::new(audio_bytes, "audio/ogg", "voice.ogg").language("en"),
+    )
+    .await?;
+```
+
+The engine owns the provider, URL and key here too, and the key read is journaled with your plugin
+id as the module.
 
 ## Events
 

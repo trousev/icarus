@@ -8,7 +8,9 @@ use std::{path::PathBuf, sync::Arc};
 use async_trait::async_trait;
 use axum::http::HeaderMap;
 use icarus_core::Access;
-use icarus_plugin_api::{ChatRef, ModelRequest, Objects, Role, RouteError, Turns, UserRef};
+use icarus_plugin_api::{
+    ChatRef, ModelRequest, Objects, Role, RouteError, TranscriptionRequest, Turns, UserRef,
+};
 use uuid::Uuid;
 
 #[async_trait]
@@ -65,6 +67,13 @@ pub trait Engine: Send + Sync {
 
     /// Which model the `embedding` role resolves to, as `provider/model`.
     async fn embedding_model(&self, plugin: &'static str) -> anyhow::Result<String>;
+
+    /// Speech-to-text by the `transcription` role: the engine owns the provider, the URL and the key.
+    async fn transcribe(
+        &self,
+        plugin: &'static str,
+        request: TranscriptionRequest,
+    ) -> anyhow::Result<String>;
 
     /// Where the installation keeps its data (plugin directories live in `plugins/<id>`).
     fn data_dir(&self) -> PathBuf;
@@ -146,6 +155,10 @@ impl icarus_plugin_api::Model for ModelDoor {
 
     async fn embedding_model(&self) -> anyhow::Result<String> {
         self.engine.embedding_model(self.plugin).await
+    }
+
+    async fn transcribe(&self, request: TranscriptionRequest) -> anyhow::Result<String> {
+        self.engine.transcribe(self.plugin, request).await
     }
 }
 

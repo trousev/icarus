@@ -14,6 +14,7 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
     },
 };
+use icarus_core::ObjectRole;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
@@ -21,9 +22,11 @@ use tokio_stream::{StreamExt, wrappers::UnboundedReceiverStream};
 use uuid::Uuid;
 
 use crate::{
+    access::{self, Access},
     channel,
-    entity::chat,
+    entity::{app_user, chat},
     http::AppState,
+    permissions::{self, Viewer},
     pi::{self, LiveEvent, TurnEvent},
     repo,
 };
@@ -47,8 +50,9 @@ pub async fn chat_completions(
     Json(request): Json<CompletionRequest>,
 ) -> Result<Response, ApiError> {
     authorize(&state, &headers)?;
+    let caller = caller(&state, &headers).await?;
     let prompt = last_user_message(&request.messages).ok_or_else(ApiError::missing_user_message)?;
-    let chat = resolve_chat(&state, &headers, &prompt).await?;
+    let chat = resolve_chat(&state, &headers, &prompt, caller.as_ref()).await?;
     let model = match request.model.clone() {
         Some(model) => model,
         None => repo::model_role(&state.db, repo::MAIN_ROLE)
@@ -136,6 +140,7 @@ pub async fn models(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     authorize(&state, &headers)?;
+    caller(&state, &headers).await?;
     let providers = repo::list_providers(&state.db)
         .await
         .map_err(ApiError::db)?;
@@ -297,11 +302,27 @@ fn completion_id() -> String {
     format!("chatcmpl-{}", Uuid::new_v4().simple())
 }
 
+/// The effective `/v1` caller: a person with at least `user` access, or `None` for the legacy
+/// anonymous fallback when the request carries no identity at all (and no `panel.devUser`).
+async fn caller(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<app_user::Model>, ApiError> {
+    match access::api_person_optional(&state.db, &state.config, headers).await? {
+        Some(user) if access::level(&user) >= Access::User => Ok(Some(user)),
+        Some(_) => Err(ApiError::forbidden(
+            "no access yet: an administrator has to grant it",
+        )),
+        None => Ok(None),
+    }
+}
+
 /// Find the chat by the conversation header or create it (the first message sets the title).
 async fn resolve_chat(
     state: &AppState,
     headers: &HeaderMap,
     prompt: &str,
+    caller: Option<&app_user::Model>,
 ) -> Result<chat::Model, ApiError> {
     let conversation_id = headers
         .get(CONVERSATION_HEADER)
@@ -311,35 +332,56 @@ async fn resolve_chat(
         .ok_or_else(ApiError::missing_conversation_id)?
         .to_owned();
     let title = title_of(prompt);
+    let user = match caller {
+        Some(user) => user.clone(),
+        None => repo::find_or_create_user(&state.db, "anonymous", "anonymous")
+            .await
+            .map_err(ApiError::db)?,
+    };
 
     if let Some(chat) = repo::find_chat_by_conversation_id(&state.db, &conversation_id)
         .await
         .map_err(ApiError::db)?
     {
+        if caller.is_none() {
+            // The legacy anonymous caller only continues its own conversations. Object grants to
+            // "registered people" match every real user, so anonymous must not go through them.
+            if chat.owner_id != user.id {
+                return Err(ApiError::not_found("chat not found"));
+            }
+        } else {
+            let role =
+                permissions::role_for(&state.db, permissions::CHAT, chat.id, Viewer::User(user.id))
+                    .await
+                    .map_err(ApiError::db)?;
+            match role {
+                Some(role) if role >= ObjectRole::Editor => {}
+                Some(_) => {
+                    return Err(ApiError::forbidden("this chat needs the `editor` access"));
+                }
+                None => return Err(ApiError::not_found("chat not found")),
+            }
+        }
+        if chat.read_only {
+            return Err(ApiError::forbidden("this chat is read-only"));
+        }
         if chat.title.as_deref().is_none_or(str::is_empty) {
             let updated = repo::update_chat_title(&state.db, chat.id, Some(&title))
                 .await
                 .map_err(ApiError::db)?;
             crate::telegram::topics::spawn_title_change(
                 &state.config,
+                &state.keys,
                 &state.db,
                 updated.id,
                 &title,
-            );
+            )
+            .await;
             return Ok(updated);
         }
         return Ok(chat);
     }
 
-    let external_id = headers
-        .get("x-icarus-user-id")
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("anonymous");
-    let user = repo::find_or_create_user(&state.db, external_id, external_id)
-        .await
-        .map_err(ApiError::db)?;
     let private = headers
         .get(PRIVATE_HEADER)
         .and_then(|value| value.to_str().ok())
@@ -434,6 +476,24 @@ impl ApiError {
         }
     }
 
+    fn forbidden(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            kind: "permission_error",
+            message: message.into(),
+            code: Some("forbidden"),
+        }
+    }
+
+    fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            kind: "invalid_request_error",
+            message: message.into(),
+            code: Some("chat_not_found"),
+        }
+    }
+
     fn missing_user_message() -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
@@ -481,6 +541,22 @@ impl ApiError {
             kind: "server_error",
             message: format!("{error:#}"),
             code: Some("pi_unavailable"),
+        }
+    }
+}
+
+impl From<crate::api_error::ApiError> for ApiError {
+    fn from(error: crate::api_error::ApiError) -> Self {
+        let status = error.status();
+        Self {
+            status,
+            kind: if status.is_client_error() {
+                "invalid_request_error"
+            } else {
+                "server_error"
+            },
+            message: error.message().to_owned(),
+            code: None,
         }
     }
 }

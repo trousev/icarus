@@ -14,7 +14,8 @@ use std::{
 use anyhow::Context;
 use icarus_plugin_api::{
     ChatRef, Db, FolderRef, GeneralScope, GroupRef, ItemRef, MessageRef, Model, ModelRequest,
-    ObjectAccess, ObjectRole, Objects, Plugin, Result, Role, SubjectKind, UserRef, async_trait,
+    ObjectAccess, ObjectRole, Objects, Plugin, Result, Role, SubjectKind, TranscriptionRequest,
+    UserRef, async_trait,
 };
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection,
@@ -383,6 +384,10 @@ impl Model for ModelDoor {
     async fn embedding_model(&self) -> Result<String> {
         self.model.embedding_model().await
     }
+
+    async fn transcribe(&self, request: TranscriptionRequest) -> Result<String> {
+        self.model.transcribe(request).await
+    }
 }
 
 /// Chats and panel items a tool created during one call; the world's database keeps the rows.
@@ -502,15 +507,6 @@ impl Objects for WorldObjects {
             archived: false,
             folder_id: None,
         }))
-    }
-
-    async fn delete_item(&self, id: Uuid) -> Result<()> {
-        self.created
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .items
-            .remove(&id);
-        Ok(())
     }
 
     async fn chat(&self, id: Uuid) -> Result<Option<ChatRef>> {

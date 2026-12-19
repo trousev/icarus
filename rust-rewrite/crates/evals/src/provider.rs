@@ -3,7 +3,9 @@
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use icarus_plugin_api::{Model as PluginModel, ModelRequest, Role as PluginRole, async_trait};
+use icarus_plugin_api::{
+    Model as PluginModel, ModelRequest, Role as PluginRole, TranscriptionRequest, async_trait,
+};
 use reqwest::Client;
 use serde_json::{Value, json};
 
@@ -249,5 +251,9 @@ impl PluginModel for Model {
 
     async fn embedding_model(&self) -> anyhow::Result<String> {
         Ok(format!("eval/{}", self.embedding_model))
+    }
+
+    async fn transcribe(&self, _request: TranscriptionRequest) -> anyhow::Result<String> {
+        bail!("evals do not provide a transcription model")
     }
 }

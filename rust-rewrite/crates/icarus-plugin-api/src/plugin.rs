@@ -8,7 +8,8 @@ use icarus_core::Access;
 use sea_orm::DatabaseConnection;
 
 use crate::{
-    Call, Event, Manifest, Migration, Result, RouteHost, Section, SettingDef, Tool, ToolMode,
+    Call, Event, LocalFile, Manifest, Migration, Result, RouteHost, Section, SettingDef, Tool,
+    ToolMode,
 };
 
 /// A page in "AI capabilities". The markup is the panel crate's (D3); the service declares the id
@@ -310,5 +311,11 @@ pub trait Plugin: Send + Sync + 'static {
     /// Needs `Events`. A failure is logged and never fails the turn.
     async fn event(&self, _event: &Event, _call: &Call) -> Result<()> {
         Ok(())
+    }
+
+    /// Resolve a local-file reference owned by this plugin (for example an artifact workspace
+    /// path) after the plugin's own access check. Needs `LocalFiles`.
+    async fn local_file(&self, _call: &Call, _path: &str) -> Result<Option<LocalFile>> {
+        Ok(None)
     }
 }

@@ -1,6 +1,7 @@
-# Parallel worktrees build at the same time, so one build must stay small. At the
-# default (one job per core) a cold `cargo test --workspace` peaked at 2 GB of
-# anonymous memory; at four jobs it is under 1 GB and the build is barely slower.
-# ./script/limit adds a 2 GB cgroup on top: the two numbers are chosen together.
+# Parallel worktrees build at the same time, so one build must stay small. A cold
+# `cargo test --workspace` at four jobs spawned enough rustc and rust-lld to hit
+# the old 2 GB cgroup cap; two jobs keep it well below the cap and match the two
+# CPUs of the agent sandbox. ./script/limit adds a 3 GB cgroup on top: the two
+# numbers are chosen together, leaving 1 GB of the 4 GB sandbox for pi.
 [build]
-jobs = 4
+jobs = 2

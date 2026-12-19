@@ -15,8 +15,13 @@ use sea_orm::DatabaseConnection;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{PlaceLocks, PlaceQueues, api::TelegramApi};
-use crate::{channel, config::Config, repo};
+use super::{PlaceLocks, PlaceQueues, TOKEN_OBJECT, api::TelegramApi};
+use crate::{
+    channel,
+    config::Config,
+    keys::{Actor, Feature, Owner, Vault},
+    repo,
+};
 
 /// Per the Bot API: topic names are limited to 128 characters.
 pub const TOPIC_NAME_LIMIT: usize = 128;
@@ -57,13 +62,13 @@ pub(super) fn metadata_for_topic(title: &str) -> Value {
 
 enum TopicTask {
     Title {
-        config: Config,
+        api: TelegramApi,
         db: DatabaseConnection,
         chat_id: Uuid,
         title: String,
     },
     Delete {
-        config: Config,
+        api: TelegramApi,
         db: DatabaseConnection,
         chat_id: Uuid,
     },
@@ -100,11 +105,30 @@ fn enqueue(chat_id: Uuid, task: TopicTask) {
     }
 }
 
+async fn api_for(config: &Config, keys: &Vault) -> Option<TelegramApi> {
+    let token = keys
+        .peek(
+            Actor::Service,
+            Feature::Telegram,
+            TOKEN_OBJECT,
+            Owner::System,
+        )
+        .await
+        .ok()?;
+    Some(TelegramApi::new(&config.telegram_api_base, token.expose()))
+}
+
 /// A chat title changed outside Telegram: rename its topic, if the chat has one.
-pub fn spawn_title_change(config: &Config, db: &DatabaseConnection, chat_id: Uuid, title: &str) {
-    if config.telegram_token.is_none() {
+pub async fn spawn_title_change(
+    config: &Config,
+    keys: &Vault,
+    db: &DatabaseConnection,
+    chat_id: Uuid,
+    title: &str,
+) {
+    let Some(api) = api_for(config, keys).await else {
         return;
-    }
+    };
     let title = normalize_topic_name(title);
     if title.is_empty() {
         return;
@@ -112,7 +136,7 @@ pub fn spawn_title_change(config: &Config, db: &DatabaseConnection, chat_id: Uui
     enqueue(
         chat_id,
         TopicTask::Title {
-            config: config.clone(),
+            api,
             db: db.clone(),
             chat_id,
             title,
@@ -121,14 +145,14 @@ pub fn spawn_title_change(config: &Config, db: &DatabaseConnection, chat_id: Uui
 }
 
 /// A chat moved into the archive: delete its Telegram topic together with the messages.
-pub fn spawn_archive(config: &Config, db: &DatabaseConnection, chat_id: Uuid) {
-    if config.telegram_token.is_none() {
+pub async fn spawn_archive(config: &Config, keys: &Vault, db: &DatabaseConnection, chat_id: Uuid) {
+    let Some(api) = api_for(config, keys).await else {
         return;
-    }
+    };
     enqueue(
         chat_id,
         TopicTask::Delete {
-            config: config.clone(),
+            api,
             db: db.clone(),
             chat_id,
         },
@@ -138,30 +162,16 @@ pub fn spawn_archive(config: &Config, db: &DatabaseConnection, chat_id: Uuid) {
 async fn apply(task: TopicTask) {
     match task {
         TopicTask::Title {
-            config,
+            api,
             db,
             chat_id,
             title,
-        } => apply_title(&config, &db, chat_id, &title).await,
-        TopicTask::Delete {
-            config,
-            db,
-            chat_id,
-        } => apply_delete(&config, &db, chat_id).await,
+        } => apply_title(api, &db, chat_id, &title).await,
+        TopicTask::Delete { api, db, chat_id } => apply_delete(api, &db, chat_id).await,
     }
 }
 
-fn api_for(config: &Config) -> Option<TelegramApi> {
-    config
-        .telegram_token
-        .as_deref()
-        .map(|token| TelegramApi::new(&config.telegram_api_base, token))
-}
-
-async fn apply_title(config: &Config, db: &DatabaseConnection, chat_id: Uuid, title: &str) {
-    let Some(api) = api_for(config) else {
-        return;
-    };
+async fn apply_title(api: TelegramApi, db: &DatabaseConnection, chat_id: Uuid, title: &str) {
     let title = title.to_owned();
     with_chat_lock(chat_id, || {
         let api = api.clone();
@@ -232,10 +242,7 @@ async fn apply_title(config: &Config, db: &DatabaseConnection, chat_id: Uuid, ti
     .await;
 }
 
-async fn apply_delete(config: &Config, db: &DatabaseConnection, chat_id: Uuid) {
-    let Some(api) = api_for(config) else {
-        return;
-    };
+async fn apply_delete(api: TelegramApi, db: &DatabaseConnection, chat_id: Uuid) {
     with_chat_lock(chat_id, || {
         let api = api.clone();
         let db = db.clone();

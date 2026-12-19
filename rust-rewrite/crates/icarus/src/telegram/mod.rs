@@ -18,10 +18,13 @@ use tokio::sync::{Mutex, watch};
 
 use crate::{
     access,
+    api_error::ApiError,
     channel::{self, PlaceKey, ReplySink, TurnError, TurnRequest},
     chat_api,
     entity::{app_user, chat},
     http::AppState,
+    keys::{Actor, Feature, Owner},
+    local_files,
     model_client::ModelClient,
     pi::LiveEvent,
     repo,
@@ -41,34 +44,250 @@ const COMMANDS: &[(&str, &str)] = &[
     ("stop", "stop the current answer"),
 ];
 
-/// Start the bot when a token is configured. The rest of the service runs without it.
-///
-/// The returned task stops when `shutdown` flips: polling and retries wake up, new updates are no
-/// longer accepted, and the already queued updates get a bounded grace period to finish.
-pub fn spawn(
-    state: AppState,
-    shutdown: watch::Receiver<bool>,
-) -> Option<tokio::task::JoinHandle<()>> {
-    let token = state.config.telegram_token.clone()?;
-    let api = TelegramApi::new(&state.config.telegram_api_base, &token);
-    Some(tokio::spawn(async move {
-        let bot = TelegramBot::new(state, api);
-        let mut startup_shutdown = shutdown.clone();
-        tokio::select! {
-            _ = wait_stopped(&mut startup_shutdown) => {}
-            _ = async {
-                let commands: Vec<(&str, &str)> = COMMANDS.to_vec();
-                let _ = bot.api.set_my_commands(&commands).await;
-                match bot.api.get_me().await {
-                    Ok(me) => {
-                        tracing::info!(username = ?me.username, id = me.id, "telegram bot is running")
-                    }
-                    Err(error) => tracing::warn!(error = %error, "telegram getMe failed"),
-                }
-            } => {}
+/// The vault object that holds the installation's Telegram bot token.
+pub const TOKEN_OBJECT: &str = "bot";
+
+/// What the running Telegram channel knows about itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BotStatus {
+    pub bot_id: Option<i64>,
+    pub bot_username: Option<String>,
+    pub error: Option<String>,
+}
+
+/// The Telegram channel's lifetime: one bot task that can be stopped and restarted when the
+/// administrator saves or removes the token in the panel.
+#[derive(Default)]
+pub struct Controller {
+    inner: Mutex<Inner>,
+    /// Serializes start/stop so a quick save-clear-save cannot leave two bots polling.
+    operations: Mutex<()>,
+}
+
+#[derive(Default)]
+struct Inner {
+    shutdown: Option<watch::Sender<bool>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    status: BotStatus,
+}
+
+impl Controller {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn status(&self) -> BotStatus {
+        self.inner.lock().await.status.clone()
+    }
+
+    async fn set_identity(&self, user: &TelegramUser) {
+        let mut inner = self.inner.lock().await;
+        inner.status.bot_id = Some(user.id);
+        inner.status.bot_username = user.username.clone();
+        inner.status.error = None;
+    }
+
+    async fn set_error(&self, error: &str) {
+        let mut inner = self.inner.lock().await;
+        inner.status.error = Some(error.to_owned());
+    }
+
+    async fn clear_error(&self) {
+        let mut inner = self.inner.lock().await;
+        if inner.status.error.is_some() {
+            inner.status.error = None;
         }
-        bot.poll(shutdown).await;
-    }))
+    }
+
+    async fn stop_locked(&self) {
+        let (shutdown, task) = {
+            let mut inner = self.inner.lock().await;
+            (inner.shutdown.take(), inner.task.take())
+        };
+        if let Some(shutdown) = shutdown {
+            let _ = shutdown.send(true);
+        }
+        if let Some(task) = task {
+            let _ = task.await;
+        }
+        self.inner.lock().await.status = BotStatus::default();
+    }
+
+    /// Stop the bot and wait until polling and queued updates have drained.
+    pub async fn stop(&self) {
+        let _guard = self.operations.lock().await;
+        self.stop_locked().await;
+    }
+
+    /// Replace any running bot with a new token. `identity` is the result of the validation
+    /// already done by the caller; without it the task asks Telegram for `getMe` at startup.
+    pub async fn run(
+        self: &Arc<Self>,
+        state: AppState,
+        token: String,
+        identity: Option<TelegramUser>,
+    ) {
+        let _guard = self.operations.lock().await;
+        self.run_locked(state, token, identity).await;
+    }
+
+    async fn run_locked(
+        self: &Arc<Self>,
+        state: AppState,
+        token: String,
+        identity: Option<TelegramUser>,
+    ) {
+        self.stop_locked().await;
+        let api = TelegramApi::new(&state.config.telegram_api_base, &token);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        {
+            let mut inner = self.inner.lock().await;
+            inner.shutdown = Some(shutdown_tx);
+            inner.status = BotStatus {
+                bot_id: identity.as_ref().map(|user| user.id),
+                bot_username: identity.as_ref().and_then(|user| user.username.clone()),
+                error: None,
+            };
+        }
+        let controller = Arc::clone(self);
+        let task = tokio::spawn(async move {
+            let bot = TelegramBot::new(state, api);
+            let mut startup_shutdown = shutdown_rx.clone();
+            let mut identity = identity;
+            tokio::select! {
+                _ = wait_stopped(&mut startup_shutdown) => {}
+                _ = async {
+                    let commands: Vec<(&str, &str)> = COMMANDS.to_vec();
+                    let _ = bot.api.set_my_commands(&commands).await;
+                    if identity.is_none() {
+                        match bot.api.get_me().await {
+                            Ok(me) => {
+                                tracing::info!(
+                                    username = ?me.username,
+                                    id = me.id,
+                                    "telegram bot is running"
+                                );
+                                controller.set_identity(&me).await;
+                                identity = Some(me);
+                            }
+                            Err(error) => {
+                                tracing::warn!(error = %error, "telegram getMe failed");
+                                controller
+                                    .set_error(&format!("Telegram: {}", error.description))
+                                    .await;
+                            }
+                        }
+                    }
+                } => {}
+            }
+            if !*shutdown_rx.borrow()
+                && let Some(error) = bot.poll(shutdown_rx).await
+            {
+                controller.set_error(&error).await;
+            }
+        });
+        self.inner.lock().await.task = Some(task);
+    }
+
+    /// Change the stored token and the running bot as one serialized operation. The work runs in
+    /// its own task so a client disconnect cannot cancel it between the vault write and the bot
+    /// restart; concurrent saves and removals are ordered by `operations`.
+    pub async fn apply(
+        self: &Arc<Self>,
+        state: AppState,
+        actor: app_user::Model,
+        change: TokenChange,
+    ) -> Result<(), ApiError> {
+        let controller = Arc::clone(self);
+        let task = tokio::spawn(async move {
+            let _guard = controller.operations.lock().await;
+            match change {
+                TokenChange::Set { token, identity } => {
+                    state
+                        .keys
+                        .put(
+                            Actor::Person(&actor),
+                            Feature::Telegram,
+                            TOKEN_OBJECT,
+                            Owner::System,
+                            &token,
+                        )
+                        .await?;
+                    controller.run_locked(state, token, identity).await;
+                }
+                TokenChange::Clear => {
+                    state
+                        .keys
+                        .revoke(
+                            Actor::Person(&actor),
+                            Feature::Telegram,
+                            TOKEN_OBJECT,
+                            Owner::System,
+                        )
+                        .await?;
+                    controller.stop_locked().await;
+                }
+            }
+            Ok::<(), ApiError>(())
+        });
+        task.await.map_err(|error| {
+            ApiError::new(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                format!("the Telegram update task stopped: {error}"),
+            )
+        })?
+    }
+}
+
+/// A token change requested by the administrator.
+pub enum TokenChange {
+    Set {
+        token: String,
+        identity: Option<TelegramUser>,
+    },
+    Clear,
+}
+
+/// Check a token with Telegram before the service stores it; returns the bot identity.
+pub async fn check_token(base: &str, token: &str) -> Result<TelegramUser, TelegramError> {
+    let api = TelegramApi::new(base, token);
+    match tokio::time::timeout(Duration::from_secs(15), api.get_me()).await {
+        Ok(result) => result,
+        Err(_) => Err(TelegramError {
+            code: 0,
+            description: "the request to Telegram timed out".to_owned(),
+            retry_after: None,
+        }),
+    }
+}
+
+/// Start the bot saved in the vault at service boot. No token means the channel stays off.
+pub async fn start_saved(state: AppState) {
+    match state
+        .keys
+        .peek(
+            Actor::Service,
+            Feature::Telegram,
+            TOKEN_OBJECT,
+            Owner::System,
+        )
+        .await
+    {
+        Ok(token) => {
+            state
+                .telegram
+                .run(state.clone(), token.expose().to_owned(), None)
+                .await;
+        }
+        Err(crate::keys::Error::NotFound) => {}
+        Err(error) => {
+            tracing::error!(error = %error, "could not read the saved Telegram token");
+            state
+                .telegram
+                .set_error(&format!("Could not read the saved Telegram token: {error}"))
+                .await;
+        }
+    }
 }
 
 /// Per-place mutexes, removed from the map as soon as the last waiter releases them.
@@ -321,9 +540,10 @@ impl TelegramBot {
         })
     }
 
-    async fn poll(self: &Arc<Self>, mut shutdown: watch::Receiver<bool>) {
+    async fn poll(self: &Arc<Self>, mut shutdown: watch::Receiver<bool>) -> Option<String> {
         let mut offset: Option<i64> = None;
         let mut backoff = RETRY_AFTER_FAILURE;
+        let mut fatal = None;
         loop {
             if *shutdown.borrow() {
                 break;
@@ -335,6 +555,7 @@ impl TelegramBot {
             match result {
                 Ok(updates) => {
                     backoff = RETRY_AFTER_FAILURE;
+                    self.state.telegram.clear_error().await;
                     for update in updates {
                         offset = Some(update.update_id + 1);
                         self.enqueue(update).await;
@@ -343,6 +564,7 @@ impl TelegramBot {
                 Err(error) => {
                     if is_fatal_poll_error(&error) {
                         tracing::error!(error = %error, "telegram poll stopped: the bot token was refused");
+                        fatal = Some(format!("Telegram: {}", error.description));
                         break;
                     }
                     let delay = retry_delay(&error, backoff);
@@ -362,6 +584,7 @@ impl TelegramBot {
         }
         self.drain().await;
         topics::drain(SHUTDOWN_DRAIN_TIMEOUT).await;
+        fatal
     }
 
     async fn drain(&self) {
@@ -599,8 +822,15 @@ impl TelegramBot {
                         .clone()
                         .unwrap_or_else(|| "audio/ogg".to_owned());
                     let client = ModelClient::new(self.state.db.clone(), self.state.keys.clone());
+                    let request =
+                        icarus_plugin_api::TranscriptionRequest::new(bytes, mime, "voice.ogg")
+                            .language(&language);
                     match client
-                        .transcribe(&bytes, &mime, "voice.ogg", Some(&language))
+                        .transcribe(
+                            crate::keys::Module::Chat,
+                            "transcribing a Telegram voice message",
+                            &request,
+                        )
                         .await
                     {
                         Ok(spoken) if spoken.trim().is_empty() => {
@@ -1131,13 +1361,24 @@ impl ReplySink for TelegramSink {
                 drop(reply);
                 if !files.is_empty() {
                     let state = self.state.clone();
-                    let owner = self.user.id;
+                    let user = self.user.clone();
+                    let mut resolved = HashMap::new();
+                    for (_, target) in &files {
+                        if resolved.contains_key(target) {
+                            continue;
+                        }
+                        if let Some(file) =
+                            local_files::resolve_for_user(&state, &user, target).await
+                        {
+                            resolved.insert(target.clone(), (file.name, file.mime, file.bytes));
+                        }
+                    }
                     let errors = reply::deliver_files(
                         &self.api,
                         self.chat_id,
                         self.thread,
                         &files,
-                        |target| resolve_local_file(&state, owner, target),
+                        |target| resolved.get(target).cloned(),
                     )
                     .await;
                     if !errors.is_empty() {
@@ -1248,42 +1489,6 @@ fn safe_name(name: Option<&str>) -> Option<String> {
 fn short_error(error: &str) -> String {
     let clean = error.split_whitespace().collect::<Vec<_>>().join(" ");
     clean.chars().take(300).collect()
-}
-
-fn resolve_local_file(
-    state: &AppState,
-    owner_id: uuid::Uuid,
-    target: &str,
-) -> Option<(String, String, Vec<u8>)> {
-    let target = target.trim();
-    let bare = target.strip_prefix("file://").unwrap_or(target);
-    let rel = bare
-        .strip_prefix("/workspace/")
-        .or_else(|| bare.strip_prefix("workspace/"))
-        .or_else(|| bare.strip_prefix("/workspaces/"))
-        .or_else(|| bare.strip_prefix("workspaces/"))?;
-    let workspace = state
-        .config
-        .data_dir
-        .join("users")
-        .join(owner_id.to_string())
-        .join("workspace");
-    let canonical_workspace = workspace.canonicalize().ok()?;
-    let path = workspace.join(rel);
-    let canonical = path.canonicalize().ok()?;
-    if !canonical.starts_with(&canonical_workspace) || !canonical.is_file() {
-        return None;
-    }
-    let bytes = std::fs::read(&canonical).ok()?;
-    let mime = mime_guess::from_path(&canonical)
-        .first_or_octet_stream()
-        .to_string();
-    let name = canonical
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("file")
-        .to_owned();
-    Some((name, mime, bytes))
 }
 
 fn bot_text(language: &str, key: &str, default: &str) -> String {

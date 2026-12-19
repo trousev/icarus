@@ -33,7 +33,7 @@ pub use db::Db;
 pub use event::Event;
 pub use manifest::{Capability, Manifest, PromptPart};
 pub use migration::Migration;
-pub use model::{Model, ModelRequest, Role};
+pub use model::{Model, ModelRequest, Role, TranscriptionRequest};
 pub use objects::{
     ChatRef, FolderRef, GroupRef, ItemRef, MessageRef, Objects, Secrets, Turns, UserRef,
 };
@@ -46,6 +46,15 @@ pub use report::{
 pub use route::{RouteEnv, RouteError, RouteHost};
 pub use settings::{ScopeKind, SettingDef, SettingKind, Settings};
 pub use tool::{Tool, ToolMode, ToolOut, schema_of};
+
+/// A local file a plugin resolves for the panel or Telegram: the public name, the MIME type and
+/// the bytes. The service owns the HTTP headers, size checks and image/download policy.
+#[derive(Clone, Debug)]
+pub struct LocalFile {
+    pub name: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
 
 /// The version of this contract. A plugin that declares another one is refused at startup:
 /// a compiled-in crate cannot be linked against a different API, but a stale `abi` in a manifest

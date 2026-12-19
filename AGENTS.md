@@ -23,13 +23,15 @@ the panel is not a permission.
 
 - `PATCH /api/users/{id}` is the only way to change a level, and it is administrator-only.
 - Impersonation (`POST /api/impersonation/{id}`) is administrator-only. The middleware honors the
-  cookie only when the real person is an administrator and makes every handler see the target, so
-  the target's level applies; stopping needs no identity so a guest can leave the view.
+  cookie only when the real person is an administrator and makes every handler see the target,
+  including `/api` and `/v1`, so the target's level and ownership apply; stopping needs no identity
+  so a guest can leave the view.
 - The development config pins the local profile: `panel.devUser` requires `panel.devRole`
   (`guest`, `user` or `admin`), and the service re-applies it on every request.
-- The OpenAI-compatible `/v1` entry does not enforce panel levels yet: it has its own identity
-  header and an `anonymous` fallback. Classify it together with its authentication before
-  relying on it.
+- The OpenAI-compatible `/v1` entry resolves identity as panel identity header, then
+  `x-icarus-user-id`, then `panel.devUser`, and requires at least `user` access for a named
+  person; only a request with no identity at all keeps the legacy `anonymous` fallback (own
+  conversations only). Its separate bearer `api_key` check stays.
 
 ## Plugins and AI behaviour
 
@@ -87,10 +89,11 @@ build that matches the question:
 
 ## Builds
 
-Every Rust build is capped: `jobs = 4` in `rust-rewrite/.cargo/config.toml` and the 2 GB cgroup
+Every Rust build is capped: `jobs = 2` in `rust-rewrite/.cargo/config.toml` and the 3 GB cgroup
 `./script/limit` adds, which `./script/lint`, `./script/test`, `./script/panel`, `./script/server`
 and `./script/bundle` use. Parallel worktrees build at once, and an uncapped build takes the
-machine down with it. A bare `cargo build` keeps the jobs limit but not the cgroup — wrap it when
+machine down with it; the agent sandbox gives pi and all its children 4 GB, so the build cap
+leaves 1 GB for pi. A bare `cargo build` keeps the jobs limit but not the cgroup — wrap it when
 it is a full workspace build: `./script/limit cargo build --release`.
 
 ## Language

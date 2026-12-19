@@ -18,7 +18,7 @@ use icarus::http::{AppState, router};
 use icarus::{plugin_engine, repo};
 use icarus_plugin_api::{
     ABI, Access, Call, Capability, ChatRef, Event, Manifest, Plugin, ScopeKind, SettingDef, Tool,
-    ToolOut, schema_of,
+    ToolOut, TranscriptionRequest, schema_of,
 };
 use icarus_plugin_host::Host;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
@@ -84,12 +84,15 @@ async fn internal(state: AppState, uri: &str, payload: Value) -> (StatusCode, Va
 struct MockModel {
     url: String,
     requests: Arc<Mutex<Vec<Value>>>,
+    transcriptions: Arc<Mutex<Vec<Vec<u8>>>>,
     answer: Arc<Mutex<String>>,
 }
 
 async fn mock_model(answer: &'static str) -> MockModel {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = requests.clone();
+    let transcriptions = Arc::new(Mutex::new(Vec::new()));
+    let heard = transcriptions.clone();
     let reply = Arc::new(Mutex::new(answer.to_owned()));
     let response = reply.clone();
     let app = Router::new()
@@ -125,6 +128,16 @@ async fn mock_model(answer: &'static str) -> MockModel {
                     .collect();
                 Json(json!({"object": "list", "data": data}))
             }),
+        )
+        .route(
+            "/v1/audio/transcriptions",
+            post(move |body: axum::body::Bytes| {
+                let heard = heard.clone();
+                async move {
+                    heard.lock().unwrap().push(body.to_vec());
+                    Json(json!({"text": "hello from a plugin"}))
+                }
+            }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -134,6 +147,7 @@ async fn mock_model(answer: &'static str) -> MockModel {
     MockModel {
         url: format!("http://127.0.0.1:{port}/v1"),
         requests,
+        transcriptions,
         answer: reply,
     }
 }
@@ -141,6 +155,10 @@ async fn mock_model(answer: &'static str) -> MockModel {
 impl MockModel {
     fn requests(&self) -> Vec<Value> {
         self.requests.lock().unwrap().clone()
+    }
+
+    fn transcriptions(&self) -> Vec<Vec<u8>> {
+        self.transcriptions.lock().unwrap().clone()
     }
 
     fn set_answer(&self, answer: impl Into<String>) {
@@ -1353,6 +1371,133 @@ async fn a_title_is_refined_by_the_cheap_model(pool: sqlx::PgPool) {
         .await
         .unwrap();
     assert_eq!(used[0].try_get::<String>("", "used_by").unwrap(), "titles");
+}
+
+/// A plugin that declares the Model capability; its `model()` door is open.
+struct Transcriber;
+
+static TRANSCRIBER: Manifest = Manifest {
+    id: "transcriber",
+    name: "Transcriber",
+    description: "A plugin that asks the engine for a transcription.",
+    version: "0.1.0",
+    abi: ABI,
+    requires: &[],
+    capabilities: &[Capability::Model],
+};
+
+#[icarus_plugin_api::async_trait]
+impl Plugin for Transcriber {
+    fn manifest(&self) -> &'static Manifest {
+        &TRANSCRIBER
+    }
+}
+
+/// A plugin with no capabilities; it must not receive a model door at all.
+struct NoModel;
+
+static NO_MODEL: Manifest = Manifest {
+    id: "no_model",
+    name: "No Model",
+    description: "A plugin without the Model capability.",
+    version: "0.1.0",
+    abi: ABI,
+    requires: &[],
+    capabilities: &[],
+};
+
+#[icarus_plugin_api::async_trait]
+impl Plugin for NoModel {
+    fn manifest(&self) -> &'static Manifest {
+        &NO_MODEL
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_plugin_transcribes_with_the_transcription_role(pool: sqlx::PgPool) {
+    let fixture = Fixture::with_plugins(pool, vec![Box::new(Transcriber), Box::new(NoModel)]).await;
+    let mock = mock_model("unused").await;
+    let provider = fixture
+        .add_provider("custom", "Mock", &mock.url, &["whisper"])
+        .await;
+    let admin = caller(&fixture, "local").await;
+
+    let call = fixture
+        .state
+        .plugins
+        .call("transcriber", Some(admin.clone()), Access::User, None)
+        .await
+        .unwrap();
+    let model = call.model().unwrap();
+
+    // No transcription role yet: clear error, no request sent.
+    let request = TranscriptionRequest::new(b"OggS fake audio".to_vec(), "audio/ogg", "voice.ogg")
+        .language("en");
+    let error = model.transcribe(request.clone()).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("`transcription` model role is not configured"),
+        "{error:#}"
+    );
+    assert!(mock.transcriptions().is_empty());
+
+    repo::set_model_role(
+        &fixture.db,
+        repo::TRANSCRIPTION_ROLE,
+        &provider.slug,
+        "whisper",
+        "off",
+    )
+    .await
+    .unwrap();
+    let transcript = model.transcribe(request).await.unwrap();
+    assert_eq!(transcript, "hello from a plugin");
+
+    let uploads = mock.transcriptions();
+    assert_eq!(uploads.len(), 1);
+    let body = String::from_utf8_lossy(&uploads[0]);
+    assert!(body.contains("name=\"model\""), "{body}");
+    assert!(body.contains("whisper"), "{body}");
+    assert!(body.contains("name=\"language\""), "{body}");
+    assert!(body.contains("name=\"file\""), "{body}");
+    assert!(body.contains("filename=\"voice.ogg\""), "{body}");
+
+    // The key read is audited with the plugin as the module (D11).
+    let used = fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select used_by, reason from key_use order by created_at desc".to_owned(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        used[0].try_get::<String>("", "used_by").unwrap(),
+        "transcriber"
+    );
+    assert!(
+        used[0]
+            .try_get::<String>("", "reason")
+            .unwrap()
+            .contains("plugin transcriber")
+    );
+
+    // A plugin without the Model capability gets no model door.
+    let denied = fixture
+        .state
+        .plugins
+        .call("no_model", Some(admin), Access::User, None)
+        .await
+        .unwrap();
+    let error = denied
+        .model()
+        .err()
+        .expect("a plugin without Model gets no door");
+    assert!(
+        error.to_string().contains("declares no Model capability"),
+        "{error:#}"
+    );
 }
 
 #[sqlx::test(migrations = false)]

@@ -18,7 +18,8 @@ use icarus_plugin_host::Host;
 
 use crate::{
     access_api, admin_api, chat_api, config::Config, diagnostics, impersonation, keys::Vault,
-    maintenance_api, openai, pi::Pi, plugins_api, profile_api, providers_api, service_settings_api,
+    local_files, maintenance_api, openai, pi::Pi, plugins_api, profile_api, providers_api,
+    service_settings_api,
 };
 
 #[derive(Clone)]
@@ -28,6 +29,7 @@ pub struct AppState {
     pub pi: Arc<Pi>,
     pub keys: Arc<Vault>,
     pub plugins: Arc<Host>,
+    pub telegram: Arc<crate::telegram::Controller>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -36,7 +38,11 @@ pub fn router(state: AppState) -> Router {
     for (path, plugin) in Host::plugin_routes(&state.plugins) {
         app = app.nest_service(&path, plugin);
     }
-    app
+    // The layer sits on the outer router so nested plugin page routes pass through it too.
+    app.layer(middleware::from_fn_with_state(
+        state,
+        impersonation::middleware,
+    ))
 }
 
 /// The bridge: served on a unix socket only the pi containers mount, never on the public port.
@@ -82,6 +88,9 @@ fn api(state: AppState) -> Router {
         .route("/api/chats/{id}/messages", post(chat_api::send))
         .route("/api/chats/{id}/events", get(chat_api::events))
         .route("/api/attachments/{id}", get(chat_api::download))
+        .route("/api/chat/image", get(local_files::image))
+        .route("/api/chat/file", get(local_files::file))
+        .route("/api/chat/file/meta", get(local_files::meta))
         .route("/api/access/{kind}/{id}", get(access_api::get))
         .route("/api/access/{kind}/{id}/grants", post(access_api::grant))
         .route(
@@ -149,10 +158,6 @@ fn api(state: AppState) -> Router {
         .route("/v1/models", get(openai::models))
         .route("/v1/chat/completions", post(openai::chat_completions))
         .merge(panel)
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            impersonation::middleware,
-        ))
         .with_state(state)
 }
 

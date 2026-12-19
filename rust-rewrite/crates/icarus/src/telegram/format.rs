@@ -593,6 +593,10 @@ pub fn is_local_target(target: &str) -> bool {
         "/workspace/",
         "workspaces/",
         "workspace/",
+        "/artifacts/",
+        "artifacts/",
+        "/sessions/uploads/",
+        "sessions/uploads/",
     ]
     .iter()
     .any(|prefix| target.starts_with(prefix))

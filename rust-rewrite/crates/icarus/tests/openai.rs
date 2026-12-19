@@ -246,15 +246,18 @@ async fn empty_chat_title_is_filled_from_last_user_message(pool: sqlx::PgPool) {
     let user = icarus::repo::find_or_create_user(&fixture.db, "alice", "Alice")
         .await
         .unwrap();
+    icarus::repo::set_user_role(&fixture.db, user.id, "user")
+        .await
+        .unwrap();
     let existing = icarus::repo::create_chat(&fixture.db, user.id, "conv-1", "pi-1", None)
         .await
         .unwrap();
 
-    let response = send(
-        fixture.state.clone(),
-        post(Some("conv-1"), completion(false, only_user("hello"))),
-    )
-    .await;
+    let mut request = post(Some("conv-1"), completion(false, only_user("hello")));
+    request
+        .headers_mut()
+        .insert("x-icarus-user-id", "alice".parse().unwrap());
+    let response = send(fixture.state.clone(), request).await;
     assert_eq!(response.status(), StatusCode::OK);
 
     let chat = chat_by_conversation(&fixture, "conv-1").await;

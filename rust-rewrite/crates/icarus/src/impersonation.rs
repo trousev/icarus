@@ -54,9 +54,11 @@ pub async fn middleware(
 }
 
 async fn resolve(state: &AppState, request: &mut Request) -> Option<Impersonating> {
-    // The API is what the panel reads; the start and stop endpoints always see the real person.
-    if !request.uri().path().starts_with("/api/")
-        || request.uri().path().starts_with("/api/impersonation")
+    // The panel API and the OpenAI-compatible entry both act as the signed-in person; the start
+    // and stop endpoints always see the real person.
+    let path = request.uri().path();
+    if !(path.starts_with("/api/") || path.starts_with("/v1/"))
+        || path.starts_with("/api/impersonation")
     {
         return None;
     }
@@ -69,7 +71,10 @@ async fn resolve(state: &AppState, request: &mut Request) -> Option<Impersonatin
     let target = repo::find_user(&state.db, target_id).await.ok()??;
     let name = HeaderName::from_bytes(state.config.panel_user_header.as_bytes()).ok()?;
     let value = HeaderValue::from_str(&target.external_id).ok()?;
-    request.headers_mut().insert(name, value);
+    request.headers_mut().insert(name, value.clone());
+    request
+        .headers_mut()
+        .insert(HeaderName::from_static(access::API_USER_HEADER), value);
     Some(Impersonating {
         id: target.id,
         login: target.external_id.clone(),
