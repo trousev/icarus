@@ -1,20 +1,19 @@
 # Icarus design system
 
-This is the distilled design system extracted from the Icarus design prototype
-(`~/src/icarus/design/index.html`, snapshot of 2026-12-18) and checked against the actual panel
-implementation (`rust-rewrite/crates/panel/styles.css`, `index.html` and the panel/plugin crates),
-which is the code ground truth where they differ (for example the display font is Fraunces in the
-panel). The external prototype is the designer's reference and is not
-required or referenced by the development workflow: this file, [`VISUALS.md`](VISUALS.md) and the
-existing panel implementation are the working sources of truth. Do not copy the prototype HTML;
-reuse the tokens, patterns and components already present in `rust-rewrite/crates/panel/`.
+This is the target design system distilled from the Icarus design prototype
+(`~/src/icarus/design/index.html`, snapshot of 2026-12-18). The external prototype is the
+designer's reference and is not required or referenced by the development workflow: this file,
+[`VISUALS.md`](VISUALS.md) and the existing panel components are the working sources of truth.
+Where the current panel deviates from this system, that is a bug to fix (tracked as an issue),
+not a new design rule. Do not copy the prototype HTML; reuse the tokens, patterns and components
+already present in `rust-rewrite/crates/panel/`.
 
 ## 1. Visual identity
 
-- Calm, warm, paper-like light theme and a warm dark theme. The theme is applied with
-  `data-theme="light" | "dark"` on the root element; the profile menu has a menuitemcheckbox switch
-  for the dark theme. The first visit follows `prefers-color-scheme` without storing it; an explicit switch
-  choice is saved in `localStorage["icarus-theme"]`.
+- Calm, warm, paper-like light theme and a dark variant sharing the same accent and geometry
+  (`data-theme="light" | "dark"`, with a theme switch in the profile menu). The first visit
+  follows `prefers-color-scheme` without storing it; an explicit switch choice is saved in
+  `localStorage["icarus-theme"]`.
 - Large rounding (`24px` base), flat surfaces, no nested cards, no decorative dividers, no
   explanatory microcopy.
 - One content column: the chat column is `780px`; every screen (settings, memory, admin, plugin
@@ -49,14 +48,18 @@ Dark (`[data-theme="dark"]`):
 |---|---|
 | `--bg` | `#16130f` |
 | `--surface` | `color-mix(in srgb, #fbf8f3 7%, #16130f)` |
+| `--surface-strong` | `color-mix(in srgb, #fbf8f3 13%, #16130f)` |
 | `--ink` | `#fbf8f3` |
 | `--muted` | `color-mix(in srgb, #fbf8f3 62%, #16130f)` |
 | `--border` | `color-mix(in srgb, #fbf8f3 16%, #16130f)` |
 | `--accent` | `#ff8a00` |
 | `--accent-ink` | `#16130f` |
-| `--surface-strong` | `color-mix(in srgb, #fbf8f3 13%, #16130f)` |
 | `--hover` | `color-mix(in srgb, #fbf8f3 8%, #16130f)` |
 | `--shadow-soft` | `0 1px 2px color-mix(in srgb, #16130f 40%, transparent), 0 22px 50px color-mix(in srgb, #16130f 55%, transparent)` |
+
+`color-scheme` follows the active theme (`light` / `dark`). Theme choice defaults to
+`prefers-color-scheme` and persists across reloads. Every component must use the tokens so both
+themes remain legible, including plugin pages, dialogs, menus, lightbox and toasts.
 
 Both themes also define semantic tokens (`--danger`, `--ok`, `--warn`, `--info`), context chart
 colors (`--chart-*`), `--scrim` and `--shadow-modal`, so every screen stays legible without
@@ -136,13 +139,14 @@ Rules:
 - Inputs/selects/comboboxes: 44 px height, 1 px border, `--border`, radius 24, background `--bg` or
   `--surface`, 14 px UI text. Focus/open border becomes `--ink`; focus ring is a soft 3 px ink mix
   or the global focus-visible outline.
-- Custom combobox: search icon at left, input text, rotating chevron at right (existing exception:
-  the share dialog's compact role/scope controls are `.share-select` native selects styled to
-  match); menu is absolute
+- Custom combobox: search icon at left, input text, rotating chevron at right; menu is absolute
   below with 6 px gap, radius 24, `--bg`, soft shadow, max-height `min(264px, 60vh)`, scrollable,
   options 8 px 10 px with 12 px radius, hover `--hover`, selected check in accent. Long lists
   (users, models, timezones, chats) always have search; the search field can be sticky at the top
-  of the menu.
+  of the menu. No unstyled native `<select>` controls: a native control counts as a custom
+  control only after a heavy restyle that removes its default appearance and matches the Icarus
+  height/border/rounding/chevron (the share dialog's `.share-select` is such a heavily restyled
+  native select).
 - Small choices (2–4 options: access level, language, status) use a segmented control with the
   selected segment filled, not a dropdown.
 - Checkbox/multi-select lists use the same row rhythm as member lists; checkboxes start the row.
@@ -194,9 +198,10 @@ Rules:
   `0 24px 80px` ink mix).
 - Modal overlay: fixed inset, centered panel, backdrop `ink 42%`; dialogs are not nested cards.
 - Share dialog: header with title and round close button; owner/member rows; role/scope controls
-  are compact styled native selects (`.share-select`, 32 px, `appearance: none`, radius 10),
-  not comboboxes; "general access" block with icon, copy and scope/role controls; link row with
-  copy button and toast; permissions for owner/editor/viewer are reflected in available controls.
+  are compact custom selects/segmented controls; a heavily restyled native select such as
+  `.share-select` counts as custom; "general access" block with icon, copy and scope/role
+  controls; link row with copy button and toast; permissions for owner/editor/viewer are
+  reflected in available controls.
 - Toasts are short and polite; errors are human-readable without blame or invented facts.
 
 ## 4. Copy and localization
@@ -229,12 +234,14 @@ Rules:
 - [ ] Uses the shared tokens, fonts and 24 px radius; no new palette or rounded-card hierarchy.
 - [ ] Content sits in the 780 px column; screen padding follows admin/thread rules.
 - [ ] No extra panels, toolbars, divider lines, gray setting cards, badges or subtitles.
-- [ ] Forms: 44 px custom controls, searchable combobox for long lists, segmented for 2–4 choices,
-      edit in place, add at the tail, dangerous action confirmed in the editor.
+- [ ] Forms: 44 px custom or heavily restyled controls, searchable combobox for long lists,
+      segmented for 2–4 choices, edit in place, add at the tail, dangerous action confirmed in
+      the editor.
 - [ ] Nothing jumps or clips: hover/active states, long words, icons, appearing buttons, table
       columns; all icons from one family with tooltips where needed.
 - [ ] Loading, empty, error and disabled states exist and are polite/localized.
 - [ ] At 375 px: no horizontal page scroll, header clears the floating menu button, touch targets
       usable, tables scroll internally.
 - [ ] `prefers-reduced-motion` and hover-less touch devices are handled.
-- [ ] Works in both light and dark themes using tokens; no hardcoded light-only colors.
+- [ ] Both light and dark themes remain legible using tokens only; no hardcoded light/dark
+      colors that bypass the token set.

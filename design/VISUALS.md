@@ -26,9 +26,11 @@ when it carries meaning.**
   stretch over ten screens: name + purpose on one line, description on the next full-width line.
 - **One content width.** The reference is the chat column (`--content-w: 780px`). Chats,
   settings, memory, admin — all use the same width. New screens are built in this column.
-- **Custom Icarus controls.** No native `<select>` or ugly browser widgets. Dropdowns, comboboxes
-  and multi-select are custom, with the same 44 px height, border, rounding and chevron. A long
-  list gets search; multi-select uses checkboxes in the list.
+- **Custom Icarus controls.** No unstyled native `<select>` or ugly browser widgets. Dropdowns,
+  comboboxes and multi-select are custom — or a native control with a heavy restyle that removes
+  the default browser look and matches Icarus (same 44 px height, border, rounding and chevron;
+  for example the share dialog's `.share-select` counts as a custom control). A long list gets
+  search; multi-select uses checkboxes in the list.
 - **Segmented controls for small choices.** Access level, status, language — a compact
   "filled selected" switch instead of a dropdown when there are 2–4 options.
 - **Smoothness without showing off.** Appearance/disappearance, hover highlights, lightbox with
@@ -88,23 +90,25 @@ when it carries meaning.**
 
 ### Controls and text
 
-- **Native selects and "ugly by default" widgets.** Only custom Icarus controls.
+- **Unstyled native selects and "ugly by default" widgets.** Native controls are allowed only
+  after a heavy restyle to the Icarus look; default browser widgets are not.
 - **A combobox without search for long lists.** If there can be many items (users, models, files),
   search is mandatory.
 - **A combobox that barely fits and clips a word.** Text must be readable in full; do not add width
   as a crutch — use z-index/absolute for decorative elements.
 - **Words that break composition.** "Streamable" -> "SSE"; word headings like "Memory"/"Entries" —
   remove them.
-- **Inconsistent font weight.** If Cyrillic falls back to Georgia while Latin uses Fraunces and
-  looks heavier, that is a bug, not "intentional". One heading font, one weight.
+- **Inconsistent font weight.** If one script falls back to a different serif while the other
+  uses the heading face and looks heavier, that is a bug, not "intentional". One heading family,
+  one weight, consistent fallback across scripts.
 - **A "wrong" dotted line.** For a dashed link underline on a combobox heading: a thin 1 px line
   lifted 4 px from the bottom, 2 px dashes with a 4 px gap, near-ink color
   (`rgba(22,19,15,.82)`), feeling like part of the word. Not dots, not long dashes, not gray.
 - **An icon that is clipped or "does not fit".** The glyph must fit the slot completely, without
   old safety padding that gets in the way.
-- **Ugly/noisy icons.** One family of thin-stroke prototype icons (the panel kit's icons, viewBox
-  20/24 with ~1.7–1.8 stroke), one thickness. A terminal icon on a tool
-  -> a status icon (spinner/cross). No emoji. Icons next to memory files are unnecessary.
+- **Ugly/noisy icons.** One family of thin-stroke icons, one thickness; reuse the existing panel
+  kit icon set rather than mixing families. A terminal icon on a tool -> a status icon
+  (spinner/cross). No emoji. Icons next to memory files are unnecessary.
 - **An empty ring dot on an unread chat.** Ugly. A solid dot of the same size as the active one.
 
 ### Chat and tools
@@ -121,8 +125,8 @@ when it carries meaning.**
   through all chat images, keyboard support, close on Esc/backdrop.
 - **Non-square attachments.** Previews are 1:1 square tiles in a wrapping row; images are the image
   only (`object-fit: cover`), files are icon + name + size. Nice corners.
-- **A broken chat after edits.** After any render change, verify that demo chats open without
-  console errors (a `ReferenceError` on a missing icon means a broken chat).
+- **A broken screen after edits.** After any render change, verify that screens and chats open
+  without console errors (a `ReferenceError` on a missing icon means a broken UI).
 
 ### Copy and errors
 
@@ -154,12 +158,12 @@ when it carries meaning.**
 - [ ] All text carries meaning, no bureaucratic wording or duplication?
 - [ ] Large rounding (24 px), buttons/fields/menus in one style?
 - [ ] Content width matches the reference chat column (780 px)?
-- [ ] Controls are custom, with search where the list is long?
+- [ ] Controls are custom or heavily restyled, with search where the list is long?
 - [ ] Nothing jumps or clips: active states, icons, long words, appearing buttons?
 - [ ] Semantics: addition at the tail, editing in place, access on a concrete entity?
 - [ ] All icons from one family, meaningful, with tooltips where needed?
-- [ ] Errors are polite, prototype state is in-memory without false persistence promises?
-- [ ] Demo data opens without console errors?
+- [ ] Errors are polite, and the UI does not promise persistence or behaviour it does not implement?
+- [ ] Every affected screen and chat opens without console errors?
 - [ ] At 375 px there is no horizontal scroll and key content is not overlapped?
 
 ## Real nitpicks from practice
