@@ -374,23 +374,14 @@ a { color: inherit; }
 @media (hover: none) {
   .section-more { opacity: 1; pointer-events: auto; }
 }
-.chat-load-more {
-  display: block;
-  width: 100%;
-  margin: 8px 0 2px;
-  padding: 8px 12px;
-  border: 1px solid transparent;
-  border-radius: var(--radius);
-  background: transparent;
+.chat-loading {
+  padding: 10px 12px 6px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: .04em;
   color: var(--muted);
-  font-family: var(--font-ui);
-  font-weight: 500;
-  font-size: 13px;
-  cursor: pointer;
-  transition: background .15s var(--ease), color .15s var(--ease);
 }
-.chat-load-more:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
-.chat-load-more:disabled { opacity: .55; cursor: default; }
 .chat-menu-scrim {
   position: fixed;
   inset: 0;

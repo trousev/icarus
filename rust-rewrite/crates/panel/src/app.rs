@@ -365,6 +365,33 @@ pub fn App() -> impl IntoView {
         });
     };
 
+    // If the first page does not fill the sidebar there is nothing to scroll yet: top it up
+    // until the list scrolls or there are no more pages.
+    Effect::new(move |_| {
+        let _ = items.get().len();
+        let _ = search_results.get().map(|results| results.len());
+        let _ = next_cursor.get();
+        let _ = search_next_cursor.get();
+        let _ = loading_more.get();
+        let _ = search_loading_more.get();
+        crate::js::request_animation_frame(move || {
+            let Some(nav) = web_sys::window()
+                .and_then(|window| window.document())
+                .and_then(|document| document.get_element_by_id("chatNav"))
+            else {
+                return;
+            };
+            if nav.client_height() == 0 || nav.scroll_height() > nav.client_height() + 24 {
+                return;
+            }
+            if chat_query.get_untracked().trim().is_empty() {
+                load_more_items();
+            } else {
+                load_more_search();
+            }
+        });
+    });
+
     // The plugin list decides what "AI capabilities" shows; it is reloaded on every navigation
     // so a switch on the Plugins screen is visible in the sidebar at once.
     Effect::new(move |_| {
@@ -1252,6 +1279,25 @@ pub fn App() -> impl IntoView {
                                     id="chatNav"
                                     aria-label=move || tr("Chat history")
                                     hidden=move || !(is_chat.get() || is_object.get())
+                                    on:scroll=move |event: web_sys::Event| {
+                                        let Some(target) = event
+                                            .current_target()
+                                            .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+                                        else {
+                                            return;
+                                        };
+                                        let remaining = target.scroll_height()
+                                            - target.scroll_top()
+                                            - target.client_height();
+                                        if remaining > 160 {
+                                            return;
+                                        }
+                                        if searching.get_untracked() {
+                                            load_more_search();
+                                        } else {
+                                            load_more_items();
+                                        }
+                                    }
                                 >
                                     {move || {
                                         if searching.get() {
@@ -1298,14 +1344,9 @@ pub fn App() -> impl IntoView {
                                                             .then(|| {
                                                                 if unloaded {
                                                                     view! {
-                                                                        <button
-                                                                            class="chat-load-more"
-                                                                            type="button"
-                                                                            disabled=move || loading_more.get()
-                                                                            on:click=move |_| load_more_items()
-                                                                        >
-                                                                            {move || tr("Load more")}
-                                                                        </button>
+                                                                        <div class="folder-empty">
+                                                                            {move || tr("Loading…")}
+                                                                        </div>
                                                                     }
                                                                         .into_any()
                                                                 } else {
@@ -1394,14 +1435,9 @@ pub fn App() -> impl IntoView {
                                                                 if loaded == 0 {
                                                                     if more {
                                                                         view! {
-                                                                            <button
-                                                                                class="chat-load-more"
-                                                                                type="button"
-                                                                                disabled=move || loading_more.get()
-                                                                                on:click=move |_| load_more_items()
-                                                                            >
-                                                                                {move || tr("Load more")}
-                                                                            </button>
+                                                                            <div class="folder-empty">
+                                                                                {move || tr("Loading…")}
+                                                                            </div>
                                                                         }
                                                                             .into_any()
                                                                     } else {
@@ -1413,24 +1449,10 @@ pub fn App() -> impl IntoView {
                                                                             .into_any()
                                                                     }
                                                                 } else {
-                                                                    view! {
-                                                                        {folder_items
-                                                                            .into_iter()
-                                                                            .map(row)
-                                                                            .collect_view()}
-                                                                        {more.then(|| {
-                                                                            view! {
-                                                                                <button
-                                                                                    class="chat-load-more"
-                                                                                    type="button"
-                                                                                    disabled=move || loading_more.get()
-                                                                                    on:click=move |_| load_more_items()
-                                                                                >
-                                                                                    {move || tr("Load more")}
-                                                                                </button>
-                                                                            }
-                                                                        })}
-                                                                    }
+                                                                    folder_items
+                                                                        .into_iter()
+                                                                        .map(row)
+                                                                        .collect_view()
                                                                         .into_any()
                                                                 }
                                                             })}
@@ -1516,14 +1538,9 @@ pub fn App() -> impl IntoView {
                                                     .then(|| {
                                                         if unloaded {
                                                             view! {
-                                                                <button
-                                                                    class="chat-load-more"
-                                                                    type="button"
-                                                                    disabled=move || loading_more.get()
-                                                                    on:click=move |_| load_more_items()
-                                                                >
-                                                                    {move || tr("Load more")}
-                                                                </button>
+                                                                <div class="folder-empty">
+                                                                    {move || tr("Loading…")}
+                                                                </div>
                                                             }
                                                                 .into_any()
                                                         } else {
@@ -1550,36 +1567,21 @@ pub fn App() -> impl IntoView {
                                                 }
                                                 None => None,
                                             }}
-                                            {move || {
-                                                search_next_cursor.get().is_some().then(|| {
-                                                        view! {
-                                                            <button
-                                                                class="chat-load-more"
-                                                                type="button"
-                                                                disabled=move || search_loading_more.get()
-                                                                on:click=move |_| load_more_search()
-                                                            >
-                                                                {move || tr("Load more")}
-                                                            </button>
-                                                        }
-                                                    })
-                                            }}
                                         })
                                     }}
                                     {move || {
-                                        (!searching.get() && next_cursor.get().is_some())
-                                            .then(|| {
-                                                view! {
-                                                    <button
-                                                        class="chat-load-more"
-                                                        type="button"
-                                                        disabled=move || loading_more.get()
-                                                        on:click=move |_| load_more_items()
-                                                    >
-                                                        {move || tr("Load more")}
-                                                    </button>
-                                                }
-                                            })
+                                        let loading = if searching.get() {
+                                            search_loading_more.get()
+                                        } else {
+                                            loading_more.get()
+                                        };
+                                        loading.then(|| {
+                                            view! {
+                                                <div class="chat-loading" role="status">
+                                                    {move || tr("Loading…")}
+                                                </div>
+                                            }
+                                        })
                                     }}
                                 </nav>
 
