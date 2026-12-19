@@ -22,8 +22,9 @@ use axum::{
 use http_body_util::BodyExt;
 use icarus::{
     http::{AppState, router},
+    keys::{Feature, Owner},
     repo,
-    telegram::{TelegramBot, api::TelegramApi, spawn},
+    telegram::{TelegramBot, api::TelegramApi},
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -565,10 +566,10 @@ async fn topic_title_and_archive_follow_panel_and_plugin_changes(pool: sqlx::PgP
     let fake = FakeBot::start().await;
     let base = fake.base.clone();
     let fixture = Fixture::with_config(pool, Vec::new(), |config| {
-        config.telegram_token = Some("test-token".to_owned());
         config.telegram_api_base = base;
     })
     .await;
+    fixture.set_telegram_token("test-token").await;
     person(&fixture, "alice", "alice_tg").await;
     fixture.enable("titles").await;
     let bot = TelegramBot::new(
@@ -729,10 +730,10 @@ async fn telegram_topic_failures_do_not_break_panel_changes(pool: sqlx::PgPool) 
     fake.fail("deleteForumTopic");
     let base = fake.base.clone();
     let fixture = Fixture::with_config(pool, Vec::new(), |config| {
-        config.telegram_token = Some("test-token".to_owned());
         config.telegram_api_base = base;
     })
     .await;
+    fixture.set_telegram_token("test-token").await;
     person(&fixture, "alice", "alice_tg").await;
     let bot = TelegramBot::new(
         fixture.state.clone(),
@@ -773,17 +774,27 @@ async fn poll_stops_on_auth_failure(pool: sqlx::PgPool) {
     let fake = FakeBot::start().await;
     let base = fake.base.clone();
     let fixture = Fixture::with_config(pool, Vec::new(), |config| {
-        config.telegram_token = Some("test-token".to_owned());
         config.telegram_api_base = base;
     })
     .await;
+    fixture.set_telegram_token("test-token").await;
     fake.fail_with("getUpdates", 401, None);
-    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let handle = spawn(fixture.state.clone(), shutdown_rx).expect("a token starts the bot");
-    tokio::time::timeout(Duration::from_secs(2), handle)
-        .await
-        .expect("the bot did not stop after 401")
-        .unwrap();
+    fixture
+        .state
+        .telegram
+        .run(fixture.state.clone(), "test-token".to_owned(), None)
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(error) = fixture.state.telegram.status().await.error {
+                assert!(error.contains("getUpdates failed"), "{error}");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the bot did not stop after 401");
     assert!(fake.call_count("getUpdates") >= 1);
 }
 
@@ -792,22 +803,23 @@ async fn shutdown_interrupts_retry_after_sleep(pool: sqlx::PgPool) {
     let fake = FakeBot::start().await;
     let base = fake.base.clone();
     let fixture = Fixture::with_config(pool, Vec::new(), |config| {
-        config.telegram_token = Some("test-token".to_owned());
         config.telegram_api_base = base;
     })
     .await;
+    fixture.set_telegram_token("test-token").await;
     fake.fail_with("getUpdates", 429, Some(30));
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let handle = spawn(fixture.state.clone(), shutdown_rx).expect("a token starts the bot");
+    fixture
+        .state
+        .telegram
+        .run(fixture.state.clone(), "test-token".to_owned(), None)
+        .await;
     wait_for_count(&fake, "getUpdates", 1).await;
     // Let the 429 response arrive and the bot enter the 30-second retry sleep.
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(fake.call_count("getUpdates"), 1);
-    shutdown_tx.send(true).unwrap();
-    tokio::time::timeout(Duration::from_secs(2), handle)
+    tokio::time::timeout(Duration::from_secs(2), fixture.state.telegram.stop())
         .await
-        .expect("shutdown did not interrupt the retry sleep")
-        .unwrap();
+        .expect("shutdown did not interrupt the retry sleep");
 }
 
 #[sqlx::test(migrations = false)]
@@ -838,10 +850,10 @@ async fn openai_title_fills_an_empty_chat_and_renames_the_topic(pool: sqlx::PgPo
     let fake = FakeBot::start().await;
     let base = fake.base.clone();
     let fixture = Fixture::with_config(pool, Vec::new(), |config| {
-        config.telegram_token = Some("test-token".to_owned());
         config.telegram_api_base = base;
     })
     .await;
+    fixture.set_telegram_token("test-token").await;
     let alice_id = person(&fixture, "alice", "alice_tg").await;
     let chat = repo::create_chat(&fixture.db, alice_id, "conv-openai", "sess", None)
         .await
@@ -885,4 +897,144 @@ async fn openai_title_fills_an_empty_chat_and_renames_the_topic(pool: sqlx::PgPo
     })
     .await;
     wait_for_place_title(&fixture.db, chat.id, &title).await;
+}
+
+async fn service_settings(
+    fixture: &Fixture,
+    method: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri("/api/settings/service")
+        .header("Remote-User", "local");
+    let body = match body {
+        Some(value) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            axum::body::Body::from(value.to_string())
+        }
+        None => axum::body::Body::empty(),
+    };
+    let response = call(fixture.state.clone(), builder.body(body).unwrap()).await;
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[sqlx::test(migrations = false)]
+async fn service_settings_saves_validates_and_clears_the_bot_token(pool: sqlx::PgPool) {
+    let fake = FakeBot::start().await;
+    let base = fake.base.clone();
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.telegram_api_base = base;
+    })
+    .await;
+
+    let (status, value) = service_settings(&fixture, "GET", None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["telegram"]["configured"], false);
+    assert!(value["telegram"]["tokenHint"].is_null());
+
+    let (status, value) = service_settings(
+        &fixture,
+        "PATCH",
+        Some(json!({"telegramToken": "  test-token  "})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["telegram"]["configured"], true);
+    assert_eq!(value["telegram"]["tokenHint"], "oken");
+    assert_eq!(value["telegram"]["botId"], 1);
+    assert_eq!(value["telegram"]["botUsername"], "test_bot");
+    assert!(!value.to_string().contains("test-token"));
+    wait_for_call(&fake, "getUpdates", |_| true).await;
+
+    // The token lives in the vault, not in service_setting.
+    let hints = fixture
+        .state
+        .keys
+        .hints(Feature::Telegram, Owner::System)
+        .await
+        .unwrap();
+    assert_eq!(hints.get("bot").map(String::as_str), Some("oken"));
+
+    // A refused token is not stored and leaves the working bot in place.
+    fake.fail_with("getMe", 401, None);
+    let (status, value) = service_settings(
+        &fixture,
+        "PATCH",
+        Some(json!({"telegramToken": "other-token"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Telegram refused the token"),
+        "{value}"
+    );
+    // A Telegram outage is not a bad token: it answers 502 and keeps the old token too.
+    fake.fail("getMe");
+    let (status, value) = service_settings(
+        &fixture,
+        "PATCH",
+        Some(json!({"telegramToken": "other-token"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{value}");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Could not check the token"),
+        "{value}"
+    );
+    let (status, value) = service_settings(&fixture, "GET", None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["telegram"]["configured"], true);
+    assert_eq!(value["telegram"]["tokenHint"], "oken");
+    assert_eq!(value["telegram"]["botUsername"], "test_bot");
+
+    let (status, value) =
+        service_settings(&fixture, "PATCH", Some(json!({"clearTelegramToken": true}))).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["telegram"]["configured"], false);
+    assert!(value["telegram"]["tokenHint"].is_null());
+    assert!(value["telegram"]["botUsername"].is_null());
+    let hints = fixture
+        .state
+        .keys
+        .hints(Feature::Telegram, Owner::System)
+        .await
+        .unwrap();
+    assert!(hints.is_empty());
+
+    // Polling stopped with the token: no further getUpdates calls arrive.
+    let stopped_at = fake.call_count("getUpdates");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(fake.call_count("getUpdates"), stopped_at);
+}
+
+#[sqlx::test(migrations = false)]
+async fn saved_token_starts_the_bot_at_boot(pool: sqlx::PgPool) {
+    let fake = FakeBot::start().await;
+    let base = fake.base.clone();
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.telegram_api_base = base;
+    })
+    .await;
+    fixture.set_telegram_token("test-token").await;
+
+    icarus::telegram::start_saved(fixture.state.clone()).await;
+    wait_for_call(&fake, "getUpdates", |_| true).await;
+    let (status, value) = service_settings(&fixture, "GET", None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["telegram"]["configured"], true);
+    assert_eq!(value["telegram"]["botId"], 1);
+    assert_eq!(value["telegram"]["botUsername"], "test_bot");
+    fixture.state.telegram.stop().await;
 }

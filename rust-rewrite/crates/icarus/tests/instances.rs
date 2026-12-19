@@ -882,6 +882,28 @@ async fn service_settings_api_is_admin_only_and_validates(pool: sqlx::PgPool) {
         .status(),
         StatusCode::FORBIDDEN
     );
+    assert_eq!(
+        service_settings_call(
+            &fixture,
+            Some("member"),
+            "PATCH",
+            Some(json!({"telegramToken": "test-token"})),
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        service_settings_call(
+            &fixture,
+            Some("member"),
+            "PATCH",
+            Some(json!({"clearTelegramToken": true})),
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
 
     // Out of range values are refused without touching the stored value.
     assert_eq!(

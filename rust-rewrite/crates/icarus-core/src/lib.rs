@@ -231,11 +231,39 @@ pub const MIN_PI_MEMORY_MB: u64 = 128;
 pub const MAX_PI_MEMORY_MB: u64 = 65536;
 
 /// The installation-wide settings an administrator edits on the service settings screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceSettings {
     /// Memory cap of one pi container, in megabytes.
     pub pi_memory_mb: u64,
+    /// The Telegram channel as the service sees it now.
+    pub telegram: TelegramSettings,
+}
+
+/// The Telegram channel state shown on the service settings screen. The token itself is never
+/// returned: the panel sees whether one is stored and its last four characters.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramSettings {
+    pub configured: bool,
+    pub token_hint: Option<String>,
+    pub bot_id: Option<i64>,
+    pub bot_username: Option<String>,
+    pub error: Option<String>,
+}
+
+/// A service settings edit; missing fields stay unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceSettingsUpdate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_memory_mb: Option<u64>,
+    /// A new Telegram bot token, validated with Telegram before it is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telegram_token: Option<String>,
+    /// Remove the stored Telegram bot token and stop the bot.
+    #[serde(default)]
+    pub clear_telegram_token: bool,
 }
 
 /// A component check in the admin diagnostics payload.

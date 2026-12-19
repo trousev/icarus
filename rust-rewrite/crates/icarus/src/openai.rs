@@ -321,10 +321,12 @@ async fn resolve_chat(
                 .map_err(ApiError::db)?;
             crate::telegram::topics::spawn_title_change(
                 &state.config,
+                &state.keys,
                 &state.db,
                 updated.id,
                 &title,
-            );
+            )
+            .await;
             return Ok(updated);
         }
         return Ok(chat);

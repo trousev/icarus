@@ -110,17 +110,18 @@ impl App {
         host.spawn_jobs();
         pi.attach(host.clone()).await;
 
+        let telegram = Arc::new(telegram::Controller::new());
         let state = http::AppState {
             db: self.db.clone(),
             config: self.config,
             pi: pi.clone(),
             keys: self.keys,
             plugins: host,
+            telegram: telegram.clone(),
         };
         // A provider saved before its catalog was stored gets one refresh at boot.
         providers_api::spawn_refresh(state.clone());
-        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let telegram_task = telegram::spawn(state.clone(), shutdown_rx);
+        telegram::start_saved(state.clone()).await;
         if let Some(path) = state.config.bridge_socket.clone() {
             let bridge = state.clone();
             tokio::spawn(async move {
@@ -135,10 +136,7 @@ impl App {
             .await?;
         // Stop accepting Telegram updates and let the queued messages finish before the database
         // and the pi containers are torn down.
-        let _ = shutdown_tx.send(true);
-        if let Some(task) = telegram_task {
-            let _ = task.await;
-        }
+        telegram.stop().await;
         // Stop the pi containers while the database is still reachable; leftover containers would
         // only wait for the next startup cleanup otherwise.
         if let Err(error) = pi.shutdown(&self.db).await {

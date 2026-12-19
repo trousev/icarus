@@ -52,9 +52,8 @@ pub struct Config {
     /// The old global `env.TZ` from `config.yaml`, used when a person has no time zone yet.
     /// Once the panel saves a zone for the person, that value wins.
     pub default_timezone: Option<String>,
-    /// Telegram Bot API token; the channel starts only when it is set.
-    pub telegram_token: Option<String>,
-    /// Bot API base address, overridable for a local stand and tests.
+    /// Bot API base address, overridable for a local stand and tests. The bot token itself is
+    /// stored in the vault and managed on the service settings screen.
     pub telegram_api_base: String,
 }
 
@@ -148,10 +147,6 @@ impl Config {
                 Ok(path) if !path.trim().is_empty() => Some(PathBuf::from(path.trim())),
                 _ => Some(data_dir.join("bridge.sock")),
             },
-            telegram_token: env::var("TELEGRAM_BOT_TOKEN")
-                .ok()
-                .map(|token| token.trim().to_owned())
-                .filter(|token| !token.is_empty()),
             telegram_api_base: env::var("ICARUS_TELEGRAM_API_BASE")
                 .ok()
                 .map(|base| base.trim().trim_end_matches('/').to_owned())
