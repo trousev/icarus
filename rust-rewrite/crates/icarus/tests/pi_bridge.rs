@@ -185,7 +185,6 @@ async fn a_real_pi_container_gets_the_prompt_and_calls_a_plugin_tool(pool: sqlx:
         panel_dev_role: Some("admin".to_owned()),
         bridge_socket: Some(socket.clone()),
         default_timezone: None,
-        telegram_token: None,
         telegram_api_base: "http://127.0.0.1:1".to_owned(),
     };
     let secrets = Secrets::load_or_create(&data_dir).unwrap();
@@ -214,6 +213,7 @@ async fn a_real_pi_container_gets_the_prompt_and_calls_a_plugin_tool(pool: sqlx:
         pi: pi.clone(),
         keys: keys.clone(),
         plugins: host.clone(),
+        telegram: Arc::new(icarus::telegram::Controller::new()),
     };
     // The bridge socket the containers have mounted.
     let bridge = tokio::net::UnixListener::bind(&socket).unwrap();

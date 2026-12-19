@@ -5,7 +5,7 @@
 
 use icarus_core::{
     GroupSummary, ModelRoleSummary, Profile, ProviderModel, ProviderSummary, ServiceSettings,
-    ServiceStatus, UserSummary,
+    ServiceSettingsUpdate, ServiceStatus, UserSummary,
 };
 use serde::{Deserialize, Serialize};
 use web_sys::{Headers, RequestInit};
@@ -300,7 +300,7 @@ pub async fn get_service_settings() -> Result<ServiceSettings, String> {
 }
 
 pub async fn update_service_settings(
-    settings: &ServiceSettings,
+    changes: &ServiceSettingsUpdate,
 ) -> Result<ServiceSettings, String> {
-    request_json("PATCH", "/api/settings/service", settings).await
+    request_json("PATCH", "/api/settings/service", changes).await
 }

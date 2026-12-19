@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use icarus_core::{Profile, ServiceSettings};
+use icarus_core::{Profile, ServiceSettings, ServiceSettingsUpdate};
 use leptos::prelude::*;
 use leptos::{ev, html};
 use wasm_bindgen::{JsCast, JsValue};
@@ -418,13 +418,16 @@ fn UserPanel(
     }
 }
 
-// The service settings screen: the installation-wide limits an administrator edits.
+// The service settings screen: the installation-wide limits and Telegram bot an administrator
+// edits.
 #[component]
 fn ServiceSettingsPanel() -> impl IntoView {
     let saved = RwSignal::new(None::<ServiceSettings>);
     let value = RwSignal::new(String::new());
+    let telegram_input = RwSignal::new(String::new());
     let error = RwSignal::new(None::<String>);
     let saving = RwSignal::new(false);
+    let saving_telegram = RwSignal::new(false);
 
     Effect::new(move |_| {
         leptos::task::spawn_local(async move {
@@ -440,6 +443,9 @@ fn ServiceSettingsPanel() -> impl IntoView {
     });
 
     let save = move || {
+        if saving.get_untracked() || saving_telegram.get_untracked() {
+            return;
+        }
         let raw = value.get_untracked().trim().to_owned();
         let parsed: Result<u64, _> = raw.parse();
         let Ok(pi_memory_mb) = parsed else {
@@ -452,11 +458,18 @@ fn ServiceSettingsPanel() -> impl IntoView {
         }
         saving.set(true);
         leptos::task::spawn_local(async move {
-            let settings = ServiceSettings { pi_memory_mb };
-            match crate::api::update_service_settings(&settings).await {
+            let changes = ServiceSettingsUpdate {
+                pi_memory_mb: Some(pi_memory_mb),
+                ..Default::default()
+            };
+            match crate::api::update_service_settings(&changes).await {
                 Ok(updated) => {
                     value.set(updated.pi_memory_mb.to_string());
-                    saved.set(Some(updated));
+                    saved.update(|slot| {
+                        if let Some(settings) = slot {
+                            settings.pi_memory_mb = updated.pi_memory_mb;
+                        }
+                    });
                     error.set(None);
                 }
                 Err(message) => error.set(Some(message)),
@@ -487,7 +500,9 @@ fn ServiceSettingsPanel() -> impl IntoView {
                         autocomplete="off"
                         spellcheck="false"
                         prop:value=move || value.get()
-                        disabled=move || saving.get() || saved.get().is_none()
+                        disabled=move || {
+                            saving.get() || saving_telegram.get() || saved.get().is_none()
+                        }
                         aria-label=move || tr("Memory per pi")
                         on:input=move |event| value.set(event_target_value(&event))
                         on:change=move |_| save()
@@ -495,8 +510,179 @@ fn ServiceSettingsPanel() -> impl IntoView {
                     <span class="field-suffix">{move || tr("MB")}</span>
                 </div>
             </div>
+            <div class="settings-row">
+                <div class="settings-row-head">
+                    <div class="settings-row-title">{move || tr("Telegram bot")}</div>
+                </div>
+                {move || {
+                    let Some(settings) = saved.get() else {
+                        return ().into_any();
+                    };
+                    let telegram = settings.telegram;
+                    if !telegram.configured {
+                        return ().into_any();
+                    }
+                    if let Some(message) = telegram.error {
+                        return view! {
+                            <p class="telegram-status is-error" role="alert">{message}</p>
+                        }
+                            .into_any();
+                    }
+                    match telegram.bot_username {
+                        Some(username) => {
+                            let label = match telegram.bot_id {
+                                Some(id) => format!("@{username} · {id}"),
+                                None => format!("@{username}"),
+                            };
+                            view! { <p class="telegram-status">{label}</p> }.into_any()
+                        }
+                        None => view! {
+                            <p class="telegram-status">{move || tr("Saved")}</p>
+                        }
+                            .into_any(),
+                    }
+                }}
+                <div class="telegram-token-row">
+                    <div class="field telegram-token-field">
+                        <input
+                            id="service-telegram-token"
+                            name="telegramToken"
+                            type="password"
+                            autocomplete="off"
+                            spellcheck="false"
+                            prop:value=move || telegram_input.get()
+                            placeholder=move || {
+                                match saved
+                                    .get()
+                                    .and_then(|settings| settings.telegram.token_hint)
+                                {
+                                    Some(hint) => format!("••••{hint}"),
+                                    None => tr("BotFather token"),
+                                }
+                            }
+                            disabled=move || {
+                                saving.get() || saving_telegram.get() || saved.get().is_none()
+                            }
+                            aria-label=move || tr("Telegram bot token")
+                            on:input=move |event| {
+                                telegram_input.set(event_target_value(&event));
+                            }
+                            on:keydown=move |event| {
+                                if event.key() == "Enter" {
+                                    event.prevent_default();
+                                    save_telegram_token(
+                                        telegram_input,
+                                        saved,
+                                        error,
+                                        saving_telegram,
+                                    );
+                                }
+                            }
+                        />
+                    </div>
+                    <button
+                        class="btn-primary"
+                        type="button"
+                        disabled=move || {
+                            saving.get()
+                                || saving_telegram.get()
+                                || telegram_input.get().trim().is_empty()
+                                || saved.get().is_none()
+                        }
+                        on:click=move |_| {
+                            save_telegram_token(
+                                telegram_input,
+                                saved,
+                                error,
+                                saving_telegram,
+                            );
+                        }
+                    >
+                        {move || tr("Save")}
+                    </button>
+                    <Show when=move || {
+                        saved.get().is_some_and(|settings| settings.telegram.configured)
+                    }>
+                        <button
+                            class="btn-danger"
+                            type="button"
+                            disabled=move || saving.get() || saving_telegram.get()
+                            on:click=move |_| {
+                                remove_telegram_token(saved, error, saving_telegram);
+                            }
+                        >
+                            {move || tr("Remove")}
+                        </button>
+                    </Show>
+                </div>
+            </div>
         </div>
     }
+}
+
+fn save_telegram_token(
+    input: RwSignal<String>,
+    saved: RwSignal<Option<ServiceSettings>>,
+    error: RwSignal<Option<String>>,
+    saving: RwSignal<bool>,
+) {
+    if saving.get_untracked() {
+        return;
+    }
+    let token = input.get_untracked().trim().to_owned();
+    if token.is_empty() {
+        error.set(Some(tr("Paste the bot token first.")));
+        return;
+    }
+    saving.set(true);
+    leptos::task::spawn_local(async move {
+        let changes = ServiceSettingsUpdate {
+            telegram_token: Some(token),
+            ..Default::default()
+        };
+        match crate::api::update_service_settings(&changes).await {
+            Ok(updated) => {
+                input.set(String::new());
+                saved.update(|slot| {
+                    if let Some(settings) = slot {
+                        settings.telegram = updated.telegram;
+                    }
+                });
+                error.set(None);
+            }
+            Err(message) => error.set(Some(message)),
+        }
+        saving.set(false);
+    });
+}
+
+fn remove_telegram_token(
+    saved: RwSignal<Option<ServiceSettings>>,
+    error: RwSignal<Option<String>>,
+    saving: RwSignal<bool>,
+) {
+    if saving.get_untracked() {
+        return;
+    }
+    saving.set(true);
+    leptos::task::spawn_local(async move {
+        let changes = ServiceSettingsUpdate {
+            clear_telegram_token: true,
+            ..Default::default()
+        };
+        match crate::api::update_service_settings(&changes).await {
+            Ok(updated) => {
+                saved.update(|slot| {
+                    if let Some(settings) = slot {
+                        settings.telegram = updated.telegram;
+                    }
+                });
+                error.set(None);
+            }
+            Err(message) => error.set(Some(message)),
+        }
+        saving.set(false);
+    });
 }
 
 // The language picker: a trigger button with a listbox of the panel's languages.

@@ -115,6 +115,7 @@ impl Engine for Service {
         Arc::new(ObjectsImpl {
             db: self.db.clone(),
             config: self.config.clone(),
+            keys: self.keys.clone(),
             plugin,
             user: user.cloned(),
             access,
@@ -317,6 +318,7 @@ impl Engine for Service {
             pi,
             keys: self.keys.clone(),
             plugins: host,
+            telegram: Arc::new(crate::telegram::Controller::new()),
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let sink = Arc::new(RunSink { tx });
@@ -380,6 +382,7 @@ impl channel::ReplySink for RunSink {
 pub struct ObjectsImpl {
     db: DatabaseConnection,
     config: Config,
+    keys: Arc<Vault>,
     plugin: &'static str,
     user: Option<UserRef>,
     access: Access,
@@ -591,7 +594,14 @@ impl Objects for ObjectsImpl {
             anyhow::bail!("an empty title");
         }
         repo::update_chat_title(&self.db, chat.id, Some(title)).await?;
-        crate::telegram::topics::spawn_title_change(&self.config, &self.db, chat.id, title);
+        crate::telegram::topics::spawn_title_change(
+            &self.config,
+            &self.keys,
+            &self.db,
+            chat.id,
+            title,
+        )
+        .await;
         Ok(())
     }
 

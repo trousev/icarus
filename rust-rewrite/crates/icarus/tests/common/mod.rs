@@ -252,7 +252,6 @@ impl Fixture {
             // Off by default: a test that checks the bridge turns it on through `with_config`.
             bridge_socket: None,
             default_timezone: None,
-            telegram_token: None,
             telegram_api_base: "http://127.0.0.1:1".to_owned(),
         };
         configure(&mut config);
@@ -296,6 +295,7 @@ impl Fixture {
                 pi,
                 keys,
                 plugins: host,
+                telegram: Arc::new(icarus::telegram::Controller::new()),
             },
             db,
             data_dir,
@@ -334,6 +334,27 @@ impl Fixture {
         raw.lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    /// Store a Telegram bot token the way the service settings screen would.
+    pub async fn set_telegram_token(&self, token: &str) {
+        let user = repo::find_or_create_user(&self.db, "local", "local")
+            .await
+            .unwrap();
+        repo::set_user_role(&self.db, user.id, "admin")
+            .await
+            .unwrap();
+        self.state
+            .keys
+            .put(
+                Actor::Person(&user),
+                Feature::Telegram,
+                icarus::telegram::TOKEN_OBJECT,
+                Owner::System,
+                token,
+            )
+            .await
+            .unwrap();
     }
 
     /// Switch a plugin on the way the administrator's page would.
