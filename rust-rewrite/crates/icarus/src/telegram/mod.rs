@@ -1217,7 +1217,7 @@ impl TelegramBot {
                 let chat = self.owned_place_chat(&place, user.id).await;
                 match chat {
                     Some(chat) if self.state.pi.is_busy(chat.id).await => {
-                        self.state.pi.abort_chat(chat.id).await;
+                        let _ = channel::abort_running(&self.state, chat.id).await;
                         bot_text(lang, "stopped", STOPPED)
                     }
                     _ => bot_text(lang, "nothing_to_stop", NOTHING_TO_STOP),
@@ -1340,7 +1340,7 @@ impl ReplySink for TelegramSink {
                 reply.set_action("typing").await;
             }
             LiveEvent::Turn(_) => {}
-            LiveEvent::Done => {
+            LiveEvent::Done | LiveEvent::Stopped => {
                 let mut reply = self.reply.lock().await;
                 let answer = reply.full_text().to_owned();
                 let files = format::answer_files(&answer);

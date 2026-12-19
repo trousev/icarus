@@ -726,6 +726,13 @@ a { color: inherit; }
 }
 /* It has no message of its own, so it takes the gap the feed puts between messages. */
 .thread-error { margin-top: 26px; }
+.msg.is-stopped .msg-body { color: var(--muted); }
+.msg-stopped {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: .02em;
+}
 
 .typing {
   display: flex;
@@ -749,6 +756,9 @@ a { color: inherit; }
 }
 .dots i:nth-child(2) { animation-delay: .16s; }
 .dots i:nth-child(3) { animation-delay: .32s; }
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
 @keyframes dotpulse {
   0%, 70%, 100% { opacity: .28; transform: translateY(0); }
   35% { opacity: 1; transform: translateY(-2px); }
@@ -813,6 +823,96 @@ a { color: inherit; }
   cursor: not-allowed;
 }
 .send-btn .od-icon { --od-icon-size: 18px; }
+.stop-btn {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  flex: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--ink);
+  cursor: pointer;
+  transition: background .18s var(--ease), border-color .18s var(--ease), opacity .18s var(--ease);
+}
+.stop-btn:hover:not(:disabled) { background: var(--hover); border-color: var(--ink); }
+.stop-btn:active:not(:disabled) { transform: translateY(1px); }
+.stop-btn:disabled { color: var(--muted); cursor: default; }
+.stop-btn svg { width: 18px; height: 18px; }
+.stop-btn:disabled svg { animation: spin .9s linear infinite; }
+.composer-notice {
+  margin: 0 4px 8px;
+  color: var(--muted);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 500;
+}
+.composer-queue { margin-bottom: 8px; }
+.composer-queue-head {
+  margin: 0 4px 6px;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+}
+.composer-queue-list {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  max-height: 190px;
+  overflow-y: auto;
+}
+.composer-queue-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px 8px 14px;
+}
+.composer-queue-row + .composer-queue-row { border-top: 1px solid var(--border); }
+.composer-queue-pos {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+.composer-queue-text {
+  min-width: 0;
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+}
+.queue-now {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--ink);
+  padding: 5px 10px;
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background .15s var(--ease), border-color .15s var(--ease);
+}
+.queue-now:hover:not(:disabled) { background: var(--hover); border-color: var(--ink); }
+.queue-now:disabled, .queue-remove:disabled { opacity: .45; cursor: default; }
+.queue-remove {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background .15s var(--ease), color .15s var(--ease);
+}
+.queue-remove:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
+.queue-remove svg { width: 15px; height: 15px; }
 
 /* ---------- workspace ---------- */
 .workspace {
@@ -870,6 +970,8 @@ a { color: inherit; }
   .main { height: 100dvh; }
   .thread { padding: 22px 16px 24px; }
   .composer { padding: 12px 14px 16px; }
+  .composer-queue-row { gap: 6px; padding: 8px 8px 8px 10px; }
+  .queue-now { padding: 5px 8px; }
 }
 
 @media (max-width: 720px) {

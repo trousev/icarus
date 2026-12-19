@@ -14,7 +14,7 @@
 //! a fake in tests. There is no fallback to running pi on the host.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex as StdMutex,
@@ -35,6 +35,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
+use icarus_core::{ChatTurnState, QueuedMessage};
 use icarus_plugin_api::ChatRef;
 use icarus_plugin_host::Host;
 
@@ -74,13 +75,50 @@ pub struct Pi {
     /// Provider keys: a container gets one at start, sealed until that moment.
     keys: Arc<Vault>,
     /// Chats with a turn running: a second request does not start pi.
-    turns: Arc<StdMutex<HashSet<Uuid>>>,
+    turns: Arc<StdMutex<TurnTable>>,
+    /// Messages waiting for the running turn of a chat, in order.
+    queues: StdMutex<HashMap<Uuid, VecDeque<QueuedTurn>>>,
+    /// The cancel flag of the turn each chat is currently stopping.
+    stopping: StdMutex<HashMap<Uuid, Arc<AtomicBool>>>,
     /// The event log of the turn in each conversation, for a panel that reloaded mid-answer.
     live: Mutex<HashMap<Uuid, Arc<LiveTurn>>>,
     sessions: Mutex<HashMap<Uuid, Arc<PiSession>>>,
     /// Lifecycle lock: limits and start/stop must not overtake each other.
     lifecycle: Mutex<()>,
 }
+
+/// One turn per conversation at a time; each turn carries a cancellation flag.
+#[derive(Default)]
+struct TurnTable {
+    running: HashSet<Uuid>,
+    cancel: HashMap<Uuid, Arc<AtomicBool>>,
+}
+
+/// A message waiting for the chat's running turn to finish.
+#[derive(Clone, Debug)]
+pub struct QueuedTurn {
+    pub id: Uuid,
+    pub text: String,
+    pub attachment_ids: Vec<Uuid>,
+    pub created_at: i64,
+}
+
+impl QueuedTurn {
+    fn view(&self) -> QueuedMessage {
+        QueuedMessage {
+            id: self.id.to_string(),
+            text: self.text.clone(),
+            attachment_ids: self.attachment_ids.iter().map(Uuid::to_string).collect(),
+            created_at: self.created_at,
+        }
+    }
+}
+
+/// The queue already holds as many messages as a chat allows.
+pub struct QueueFull;
+
+/// How many messages may wait behind a running reply.
+pub const MAX_QUEUE: usize = 10;
 
 /// The last results of the service's own periodic work, for the admin page.
 struct DiagnosticsState {
@@ -125,13 +163,23 @@ pub enum TurnEvent {
 pub enum LiveEvent {
     Turn(TurnEvent),
     Done,
+    Stopped,
     Error(String),
 }
 
 impl LiveEvent {
     pub fn is_finished(&self) -> bool {
-        matches!(self, Self::Done | Self::Error(_))
+        matches!(self, Self::Done | Self::Stopped | Self::Error(_))
     }
+}
+
+/// What one pi turn returned: usage, whether the person stopped it, and whether pi accepted the
+/// prompt before it was cancelled.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TurnResult {
+    pub usage: Usage,
+    pub aborted: bool,
+    pub started: bool,
 }
 
 /// The event log of the turn running in one conversation. A panel that reloaded replays `seen`
@@ -192,6 +240,31 @@ struct Shared {
     dead: AtomicBool,
 }
 
+/// Clears a session's active-turn marker on every exit path.
+struct ActiveTurnGuard<'a> {
+    slot: &'a StdMutex<Option<Arc<AtomicBool>>>,
+    flag: Arc<AtomicBool>,
+}
+
+impl<'a> ActiveTurnGuard<'a> {
+    fn arm(slot: &'a StdMutex<Option<Arc<AtomicBool>>>, flag: Arc<AtomicBool>) -> Self {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(flag.clone());
+        Self { slot, flag }
+    }
+}
+
+impl Drop for ActiveTurnGuard<'_> {
+    fn drop(&mut self) {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &self.flag))
+        {
+            *slot = None;
+        }
+    }
+}
+
 /// A live pi container for one conversation.
 pub struct PiSession {
     chat_id: Uuid,
@@ -200,6 +273,10 @@ pub struct PiSession {
     history_path: PathBuf,
     shared: Arc<Shared>,
     stdin: Mutex<ChildStdin>,
+    /// Serializes sending the prompt with an abort that arrives before it is written.
+    start_gate: Mutex<()>,
+    /// The cancel flag of the prompt currently running in pi, if any.
+    active_turn: StdMutex<Option<Arc<AtomicBool>>>,
     /// The bridge token of this conversation: it dies with the session, so a stopped
     /// container leaves no valid token behind.
     _token: Option<BridgeToken>,
@@ -233,31 +310,44 @@ impl Drop for BridgeToken {
 /// Removes the chat from the running set when the turn ends.
 pub struct TurnGuard {
     chat_id: Uuid,
-    turns: Arc<StdMutex<HashSet<Uuid>>>,
+    turns: Arc<StdMutex<TurnTable>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl TurnGuard {
+    /// The cancellation flag shared with the turn task.
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
+    }
 }
 
 impl Drop for TurnGuard {
     fn drop(&mut self) {
         let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
-        turns.remove(&self.chat_id);
+        turns.running.remove(&self.chat_id);
+        turns.cancel.remove(&self.chat_id);
     }
 }
 
-fn try_turn_lock(turns: &Arc<StdMutex<HashSet<Uuid>>>, chat_id: Uuid) -> Option<TurnGuard> {
-    let mut running = turns.lock().unwrap_or_else(|e| e.into_inner());
-    if !running.insert(chat_id) {
+fn try_turn_lock(turns: &Arc<StdMutex<TurnTable>>, chat_id: Uuid) -> Option<TurnGuard> {
+    let mut table = turns.lock().unwrap_or_else(|e| e.into_inner());
+    if !table.running.insert(chat_id) {
         return None;
     }
+    let cancel = Arc::new(AtomicBool::new(false));
+    table.cancel.insert(chat_id, cancel.clone());
     Some(TurnGuard {
         chat_id,
         turns: turns.clone(),
+        cancel,
     })
 }
 
-fn turn_busy(turns: &StdMutex<HashSet<Uuid>>, chat_id: Uuid) -> bool {
+fn turn_busy(turns: &StdMutex<TurnTable>, chat_id: Uuid) -> bool {
     turns
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .running
         .contains(&chat_id)
 }
 
@@ -313,7 +403,9 @@ impl Pi {
             bridge_socket: config.bridge_socket.clone(),
             default_timezone: config.default_timezone.clone(),
             keys,
-            turns: Arc::new(StdMutex::new(HashSet::new())),
+            turns: Arc::new(StdMutex::new(TurnTable::default())),
+            queues: StdMutex::new(HashMap::new()),
+            stopping: StdMutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             lifecycle: Mutex::new(()),
@@ -330,9 +422,204 @@ impl Pi {
         try_turn_lock(&self.turns, chat_id)
     }
 
+    /// Take the next queued message and the turn lock atomically; `None` when the queue is empty or the chat is busy.
+    pub fn start_queued(&self, chat_id: Uuid) -> Option<(TurnGuard, QueuedTurn)> {
+        let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        if queues.get(&chat_id).is_none_or(VecDeque::is_empty) {
+            return None;
+        }
+        let guard = try_turn_lock(&self.turns, chat_id)?;
+        let item = queues.get_mut(&chat_id)?.pop_front()?;
+        Some((guard, item))
+    }
+
     /// Whether a turn is running in this chat. The panel needs it for the blinking dot.
     pub async fn is_busy(&self, chat_id: Uuid) -> bool {
         turn_busy(&self.turns, chat_id)
+    }
+
+    /// The current turn and queue state of a chat.
+    pub fn chat_state(&self, chat_id: Uuid) -> ChatTurnState {
+        let queue = self
+            .queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&chat_id)
+            .map(|items| items.iter().map(QueuedTurn::view).collect())
+            .unwrap_or_default();
+        let working = turn_busy(&self.turns, chat_id);
+        let current = self
+            .turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel
+            .get(&chat_id)
+            .cloned();
+        let stopping = current.is_some_and(|flag| {
+            self.stopping
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&chat_id)
+                .is_some_and(|stopped| Arc::ptr_eq(stopped, &flag))
+        });
+        ChatTurnState {
+            working,
+            stopping,
+            queue,
+        }
+    }
+
+    /// Add a message to the tail of the chat's queue.
+    pub fn enqueue(
+        &self,
+        chat_id: Uuid,
+        text: String,
+        attachment_ids: Vec<Uuid>,
+    ) -> Result<QueuedTurn, QueueFull> {
+        self.enqueue_at(chat_id, text, attachment_ids, false)
+    }
+
+    /// Add a message at the head of the queue: it runs next when the running reply is interrupted.
+    pub fn enqueue_front(
+        &self,
+        chat_id: Uuid,
+        text: String,
+        attachment_ids: Vec<Uuid>,
+    ) -> Result<QueuedTurn, QueueFull> {
+        self.enqueue_at(chat_id, text, attachment_ids, true)
+    }
+
+    fn enqueue_at(
+        &self,
+        chat_id: Uuid,
+        text: String,
+        attachment_ids: Vec<Uuid>,
+        front: bool,
+    ) -> Result<QueuedTurn, QueueFull> {
+        let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let queue = queues.entry(chat_id).or_default();
+        if queue.len() >= MAX_QUEUE {
+            return Err(QueueFull);
+        }
+        let item = QueuedTurn {
+            id: Uuid::new_v4(),
+            text,
+            attachment_ids,
+            created_at: Utc::now().timestamp_millis(),
+        };
+        if front {
+            queue.push_front(item.clone());
+        } else {
+            queue.push_back(item.clone());
+        }
+        Ok(item)
+    }
+
+    /// Remove one queued message; `None` when it is already gone.
+    pub fn remove_queued(&self, chat_id: Uuid, item_id: Uuid) -> Option<QueuedTurn> {
+        let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let queue = queues.get_mut(&chat_id)?;
+        let position = queue.iter().position(|item| item.id == item_id)?;
+        queue.remove(position)
+    }
+
+    /// Move a queued message to the front so it runs immediately after the interrupted reply;
+    /// returns it and its former position for a rollback if the interrupt fails.
+    pub fn promote_queued(&self, chat_id: Uuid, item_id: Uuid) -> Option<(QueuedTurn, usize)> {
+        let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let queue = queues.get_mut(&chat_id)?;
+        let position = queue.iter().position(|item| item.id == item_id)?;
+        let item = queue.remove(position)?;
+        queue.push_front(item.clone());
+        Some((item, position))
+    }
+
+    /// Put a promoted message back at its former position when the interrupt failed.
+    pub fn restore_queued_at(&self, chat_id: Uuid, item_id: Uuid, position: usize) {
+        let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(queue) = queues.get_mut(&chat_id) else {
+            return;
+        };
+        let Some(current) = queue.iter().position(|item| item.id == item_id) else {
+            return;
+        };
+        let Some(item) = queue.remove(current) else {
+            return;
+        };
+        let index = position.min(queue.len());
+        queue.insert(index, item);
+    }
+
+    /// Take every queued message out of the chat; stopping restores them if the abort fails.
+    pub fn take_queue(&self, chat_id: Uuid) -> Vec<QueuedTurn> {
+        self.queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&chat_id)
+            .map(Vec::from)
+            .unwrap_or_default()
+    }
+
+    /// Put previously taken messages back in front of anything queued while stopping was in flight.
+    pub fn restore_queue_front(&self, chat_id: Uuid, items: Vec<QueuedTurn>) {
+        if items.is_empty() {
+            return;
+        }
+        let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let queue = queues.entry(chat_id).or_default();
+        for item in items.into_iter().rev() {
+            queue.push_front(item);
+        }
+    }
+
+    /// Whether the chat's current turn is being stopped.
+    pub fn is_stopping(&self, chat_id: Uuid) -> bool {
+        let current = self
+            .turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel
+            .get(&chat_id)
+            .cloned();
+        current.is_some_and(|flag| {
+            self.stopping
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&chat_id)
+                .is_some_and(|stopped| Arc::ptr_eq(stopped, &flag))
+        })
+    }
+
+    /// Mark the current turn as stopping. `None` when idle or already stopping; the returned
+    /// flag identifies exactly this turn, never a later one.
+    pub fn try_mark_stopping(&self, chat_id: Uuid) -> Option<Arc<AtomicBool>> {
+        let current = self
+            .turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel
+            .get(&chat_id)
+            .cloned()?;
+        let mut stopping = self.stopping.lock().unwrap_or_else(|e| e.into_inner());
+        if stopping
+            .get(&chat_id)
+            .is_some_and(|flag| Arc::ptr_eq(flag, &current))
+        {
+            return None;
+        }
+        stopping.insert(chat_id, current.clone());
+        Some(current)
+    }
+
+    /// Clear the stopping mark only when it belongs to the turn that just ended.
+    pub fn clear_stopping(&self, chat_id: Uuid, flag: &Arc<AtomicBool>) {
+        let mut stopping = self.stopping.lock().unwrap_or_else(|e| e.into_inner());
+        if stopping
+            .get(&chat_id)
+            .is_some_and(|current| Arc::ptr_eq(current, flag))
+        {
+            stopping.remove(&chat_id);
+        }
     }
 
     /// Start the event log of a turn before it publishes anything.
@@ -342,11 +629,26 @@ impl Pi {
         turn
     }
 
-    /// Ask pi to abort the turn running in this chat. A no-op when nothing is running.
-    pub async fn abort_chat(&self, chat_id: Uuid) {
-        if let Some(session) = self.live(chat_id).await {
-            let _ = session.request(json!({"type": "abort"})).await;
+    /// Ask pi to clear its internal queue and abort the turn identified by `expected`.
+    pub async fn abort_chat(
+        &self,
+        chat_id: Uuid,
+        expected: &Arc<AtomicBool>,
+    ) -> anyhow::Result<()> {
+        let current = self
+            .turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel
+            .get(&chat_id)
+            .cloned();
+        if !current.is_some_and(|flag| Arc::ptr_eq(&flag, expected)) {
+            return Ok(());
         }
+        let Some(session) = self.live(chat_id).await else {
+            return Ok(());
+        };
+        session.abort(expected).await
     }
 
     /// The turn running in this chat, if a reloaded panel can still join it.
@@ -988,6 +1290,8 @@ impl PiSession {
             history_path,
             shared,
             stdin: Mutex::new(stdin),
+            start_gate: Mutex::new(()),
+            active_turn: StdMutex::new(None),
             _token: token,
             _child: child,
         }))
@@ -1018,6 +1322,37 @@ impl PiSession {
         receiver.await.context("pi exited without answering")
     }
 
+    /// Clear pi's own queue and abort the turn here. Waits for the prompt write under
+    /// `start_gate`, so an abort that races a turn that has not started yet cannot be missed.
+    async fn abort(&self, expected: &Arc<AtomicBool>) -> anyhow::Result<()> {
+        let _gate = self.start_gate.lock().await;
+        let active = self
+            .active_turn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if !active.is_some_and(|flag| Arc::ptr_eq(&flag, expected)) {
+            // The prompt has not been sent yet (its cancel flag will stop it) or this turn is
+            // already gone; aborting now could hit the next queued turn.
+            return Ok(());
+        }
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.request(json!({"type": "clear_queue"})),
+        )
+        .await;
+        let response = tokio::time::timeout(
+            Duration::from_secs(20),
+            self.request(json!({"type": "abort"})),
+        )
+        .await
+        .context("pi abort timed out")??;
+        if response["success"] == false {
+            bail!("pi refused the abort: {}", response["error"]);
+        }
+        Ok(())
+    }
+
     /// Run a turn: send the last message, stream deltas into `on_event`,
     /// wait for `agent_settled`, save the history snapshot. The container stays alive.
     pub async fn run_turn(
@@ -1025,8 +1360,9 @@ impl PiSession {
         db: &DatabaseConnection,
         prompt: &str,
         images: &[ImageInput],
+        cancel: Arc<AtomicBool>,
         mut on_event: impl FnMut(TurnEvent),
-    ) -> anyhow::Result<Usage> {
+    ) -> anyhow::Result<TurnResult> {
         // The message was accepted — that is what "who wrote last" means.
         repo::touch_instance(db, self.instance_id).await?;
 
@@ -1047,11 +1383,24 @@ impl PiSession {
                     .collect(),
             );
         }
-        let response = self.request(command).await?;
-        if response["success"] != true {
-            bail!("pi rejected the request: {}", response["error"]);
+        let _active;
+        {
+            let _gate = self.start_gate.lock().await;
+            if cancel.load(Ordering::SeqCst) {
+                return Ok(TurnResult {
+                    aborted: true,
+                    started: false,
+                    ..Default::default()
+                });
+            }
+            _active = ActiveTurnGuard::arm(&self.active_turn, cancel.clone());
+            let response = self.request(command).await?;
+            if response["success"] != true {
+                bail!("pi rejected the request: {}", response["error"]);
+            }
         }
 
+        let mut aborted;
         loop {
             match events.recv().await {
                 Ok(Event::Pi(record)) => match record["type"].as_str() {
@@ -1114,7 +1463,10 @@ impl PiSession {
                     Some("extension_error") => {
                         tracing::warn!(error = %record["error"], "pi extension error");
                     }
-                    Some("agent_settled") => break,
+                    Some("agent_settled") => {
+                        aborted = record["aborted"].as_bool().unwrap_or(false);
+                        break;
+                    }
                     _ => {}
                 },
                 Ok(Event::Exited) => bail!("the pi container exited before agent_settled"),
@@ -1137,31 +1489,70 @@ impl PiSession {
             Ok(_) | Err(_) => Usage::default(),
         };
 
-        let raw = tokio::fs::read_to_string(&self.history_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "the extension did not write the history {}",
-                    self.history_path.display()
-                )
-            })?;
-        let history: History = serde_json::from_str(&raw).context("parsing the pi history")?;
+        // pi's history extension does not run for an aborted turn; ask the live session for its
+        // messages so the partial stopped answer is saved too.
+        let history = if aborted {
+            let fetched = self
+                .request(json!({"type": "get_messages"}))
+                .await
+                .ok()
+                .filter(|response| response["success"] == true)
+                .and_then(|response| response["data"]["messages"].as_array().cloned())
+                .filter(|messages| !messages.is_empty());
+            match fetched {
+                Some(messages) => History { messages },
+                None => {
+                    let raw = tokio::fs::read_to_string(&self.history_path)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "the extension did not write the history {}",
+                                self.history_path.display()
+                            )
+                        })?;
+                    serde_json::from_str(&raw).context("parsing the pi history")?
+                }
+            }
+        } else {
+            let raw = tokio::fs::read_to_string(&self.history_path)
+                .await
+                .with_context(|| {
+                    format!(
+                        "the extension did not write the history {}",
+                        self.history_path.display()
+                    )
+                })?;
+            serde_json::from_str(&raw).context("parsing the pi history")?
+        };
         repo::save_history(db, self.chat_id, &history.messages).await?;
         repo::touch_instance(db, self.instance_id).await?;
 
-        // pi settles the turn even when the provider refused it: the reason is on the last
-        // assistant message. Without it a refused turn would reach the panel as an empty answer.
-        let failure = history
+        let last_assistant = history
             .messages
             .iter()
             .rev()
-            .find(|message| message["role"] == "assistant")
+            .find(|message| message["role"] == "assistant");
+        if last_assistant.is_some_and(|message| {
+            matches!(
+                message["stopReason"].as_str(),
+                Some("aborted" | "cancelled")
+            )
+        }) {
+            aborted = true;
+        }
+        // pi settles the turn even when the provider refused it: the reason is on the last
+        // assistant message. Without it a refused turn would reach the panel as an empty answer.
+        let failure = last_assistant
             .filter(|message| message["stopReason"] == "error")
             .and_then(|message| message["errorMessage"].as_str());
         if let Some(failure) = failure {
             bail!("{failure}");
         }
-        Ok(usage)
+        Ok(TurnResult {
+            usage,
+            aborted,
+            started: true,
+        })
     }
 }
 
@@ -1448,22 +1839,23 @@ mod tests {
 
     #[test]
     fn turn_lock_marks_busy_and_cleans_up_on_drop() {
-        let turns = Arc::new(StdMutex::new(HashSet::new()));
+        let turns = Arc::new(StdMutex::new(TurnTable::default()));
         let chat_id = Uuid::new_v4();
 
         assert!(!turn_busy(&turns, chat_id));
         let guard = try_turn_lock(&turns, chat_id).expect("first turn starts");
         assert!(turn_busy(&turns, chat_id));
         assert!(try_turn_lock(&turns, chat_id).is_none());
-        assert_eq!(turns.lock().unwrap().len(), 1);
+        assert_eq!(turns.lock().unwrap().running.len(), 1);
 
         drop(guard);
         assert!(!turn_busy(&turns, chat_id));
-        assert!(turns.lock().unwrap().is_empty());
+        assert!(turns.lock().unwrap().running.is_empty());
+        assert!(turns.lock().unwrap().cancel.is_empty());
 
         let next = try_turn_lock(&turns, chat_id).expect("turn starts after cleanup");
         assert!(turn_busy(&turns, chat_id));
         drop(next);
-        assert!(turns.lock().unwrap().is_empty());
+        assert!(turns.lock().unwrap().running.is_empty());
     }
 }

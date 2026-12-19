@@ -298,6 +298,79 @@ async fn second_request_while_answer_is_running_is_409(pool: sqlx::PgPool) {
     assert_eq!(fixture.prompts(), vec!["slow"]);
 }
 
+async fn wait_for_prompt(fixture: &Fixture, text: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if fixture.prompts().iter().any(|prompt| prompt == text) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for prompt {text}"));
+}
+
+async fn wait_for_idle(fixture: &Fixture, chat_id: Uuid) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture.state.pi.is_busy(chat_id).await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("chat became idle");
+}
+
+#[sqlx::test(migrations = false)]
+async fn disconnected_stream_client_cancels_the_turn(pool: sqlx::PgPool) {
+    let fixture =
+        Fixture::with_env(pool, vec![("FAKE_PI_DELAY".to_owned(), "0.4".to_owned())]).await;
+    let response = send(
+        fixture.state.clone(),
+        post(
+            Some("conv-cancel-stream"),
+            completion(true, only_user("slow")),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    wait_for_prompt(&fixture, "slow").await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    drop(response);
+
+    let chat = chat_by_conversation(&fixture, "conv-cancel-stream").await;
+    wait_for_idle(&fixture, chat.id).await;
+    let rows = snapshot(&fixture, chat.id).await;
+    let last = rows.last().expect("saved history");
+    assert_eq!(last.role, "assistant");
+    assert_eq!(last.payload["stopReason"], "aborted");
+    assert_eq!(last.payload["content"][0]["text"], "echo: ");
+}
+
+#[sqlx::test(migrations = false)]
+async fn disconnected_non_stream_client_cancels_the_turn(pool: sqlx::PgPool) {
+    let fixture =
+        Fixture::with_env(pool, vec![("FAKE_PI_DELAY".to_owned(), "0.4".to_owned())]).await;
+    let state = fixture.state.clone();
+    let request = post(
+        Some("conv-cancel-plain"),
+        completion(false, only_user("slow")),
+    );
+    let task = tokio::spawn(async move { send(state, request).await });
+    wait_for_prompt(&fixture, "slow").await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    task.abort();
+    let _ = task.await;
+
+    let chat = chat_by_conversation(&fixture, "conv-cancel-plain").await;
+    wait_for_idle(&fixture, chat.id).await;
+    let rows = snapshot(&fixture, chat.id).await;
+    let last = rows.last().expect("saved history");
+    assert_eq!(last.role, "assistant");
+    assert_eq!(last.payload["stopReason"], "aborted");
+    assert_eq!(last.payload["content"][0]["text"], "echo: ");
+}
+
 #[sqlx::test(migrations = false)]
 async fn models_lists_configured_model(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
