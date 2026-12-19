@@ -24,6 +24,7 @@ mod m20261218_000018_pi_memory_limit;
 mod m20261218_000019_chat_message_session;
 mod m20261219_000019_chat_folder_collapsed;
 mod m20261219_000019_chat_private;
+mod m20261219_000020_chat_last_channel_empty;
 
 pub struct Migrator;
 
@@ -53,6 +54,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261218_000019_chat_message_session::Migration),
             Box::new(m20261219_000019_chat_folder_collapsed::Migration),
             Box::new(m20261219_000019_chat_private::Migration),
+            Box::new(m20261219_000020_chat_last_channel_empty::Migration),
         ]
     }
 }

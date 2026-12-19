@@ -322,6 +322,10 @@ async fn telegram_turn_creates_a_visible_chat_and_continues_from_the_panel(pool:
 
     assert_eq!(fixture.prompts(), vec!["hello telegram"]);
     assert!(fake.has_text("echo: hello telegram"));
+    assert!(
+        !fake.has_text("Continuing the conversation"),
+        "a new chat must not claim it continues a panel conversation"
+    );
 
     let chats = panel_chats(&fixture, "alice").await;
     assert_eq!(chats.len(), 1);
@@ -746,6 +750,10 @@ async fn telegram_topic_failures_do_not_break_panel_changes(pool: sqlx::PgPool) 
     topic["message_thread_id"] = json!(42);
     topic["is_topic_message"] = json!(true);
     bot.handle_update(update_json(topic)).await;
+    assert!(
+        !fake.has_text("Continuing the conversation"),
+        "a new topic must not claim it continues a panel conversation"
+    );
     let chats = panel_chats(&fixture, "alice").await;
     let chat_id = chats[0]["chatId"].as_str().unwrap().to_owned();
     let chat_uuid = uuid::Uuid::parse_str(&chat_id).unwrap();
