@@ -88,7 +88,8 @@ actions the sidebar offers for conversations.
 
 ## Scheduled artifacts
 
-An artifact can also carry a saved prompt and a repeat rule; it is then a scheduled task with all
-artifact behaviour intact. The right panel gains **Schedule** (prompt, repeat rule, time zone,
-enabled, next/last run) and **Runs** (chats started by the scheduler, readable and read-only). The
-design and the confirmation-gated tools are in [`../scheduled-tasks.md`](../scheduled-tasks.md).
+A scheduled task is an artifact created with a saved prompt and a repeat rule; it keeps all
+artifact behaviour. Only such an artifact has the **Schedule** (prompt, repeat rule, time zone,
+enabled, next/last run) and **Runs** (chats started by the scheduler, readable and read-only)
+tabs. Ordinary artifacts have just Chat and History and cannot be given a schedule. The design
+and the confirmation-gated tools are in [`../scheduled-tasks.md`](../scheduled-tasks.md).

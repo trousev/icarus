@@ -37,6 +37,15 @@ struct ArtifactList {
     artifacts: Vec<ArtifactView>,
 }
 
+fn artifact_tabs(scheduled: bool) -> Vec<&'static str> {
+    let mut tabs = vec!["chat", "history"];
+    if scheduled {
+        tabs.push("schedule");
+        tabs.push("runs");
+    }
+    tabs
+}
+
 fn open_object(item_id: &str) {
     js::go(&format!("/objects/{item_id}"), false);
 }
@@ -565,10 +574,7 @@ pub fn object(item: PanelItem) -> AnyView {
     });
 
     let on_tab_key = Callback::new(move |event: web_sys::KeyboardEvent| {
-        let mut order = vec!["chat", "history", "schedule"];
-        if scheduled.get_untracked() {
-            order.push("runs");
-        }
+        let order = artifact_tabs(scheduled.get_untracked());
         let current = order
             .iter()
             .position(|value| *value == tab.get_untracked())
@@ -923,36 +929,44 @@ pub fn object(item: PanelItem) -> AnyView {
                                             >
                                                 <HistoryTabIcon />
                                             </button>
-                                            <button
-                                                node_ref=schedule_tab_ref
-                                                class=move || {
-                                                    if tab.get() == "schedule" {
-                                                        "discuss-tab is-active"
-                                                    } else {
-                                                        "discuss-tab"
-                                                    }
-                                                }
-                                                type="button"
-                                                id="discussTabSchedule"
-                                                role="tab"
-                                                aria-selected=move || {
-                                                    (tab.get() == "schedule").to_string()
-                                                }
-                                                aria-controls="discussSchedule"
-                                                aria-label=move || tr("Schedule")
-                                                title=move || tr("Schedule")
-                                                tabindex=move || {
-                                                    if tab.get() == "schedule" {
-                                                        "0"
-                                                    } else {
-                                                        "-1"
-                                                    }
-                                                }
-                                                on:click=move |_| set_tab.run("schedule")
-                                                on:keydown=move |event| on_tab_key.run(event)
-                                            >
-                                                <ScheduleTabIcon />
-                                            </button>
+                                            {move || {
+                                                scheduled
+                                                    .get()
+                                                    .then(|| {
+                                                        view! {
+                                                            <button
+                                                                node_ref=schedule_tab_ref
+                                                                class=move || {
+                                                                    if tab.get() == "schedule" {
+                                                                        "discuss-tab is-active"
+                                                                    } else {
+                                                                        "discuss-tab"
+                                                                    }
+                                                                }
+                                                                type="button"
+                                                                id="discussTabSchedule"
+                                                                role="tab"
+                                                                aria-selected=move || {
+                                                                    (tab.get() == "schedule").to_string()
+                                                                }
+                                                                aria-controls="discussSchedule"
+                                                                aria-label=move || tr("Schedule")
+                                                                title=move || tr("Schedule")
+                                                                tabindex=move || {
+                                                                    if tab.get() == "schedule" {
+                                                                        "0"
+                                                                    } else {
+                                                                        "-1"
+                                                                    }
+                                                                }
+                                                                on:click=move |_| set_tab.run("schedule")
+                                                                on:keydown=move |event| on_tab_key.run(event)
+                                                            >
+                                                                <ScheduleTabIcon />
+                                                            </button>
+                                                        }
+                                                    })
+                                            }}
                                             {move || {
                                                 scheduled
                                                     .get()
@@ -1116,42 +1130,50 @@ pub fn object(item: PanelItem) -> AnyView {
                                             .into_any()
                                     }}
                                 </div>
-                                <div
-                                    class="discuss-history schedule-pane"
-                                    id="discussSchedule"
-                                    role="tabpanel"
-                                    aria-labelledby="discussTabSchedule"
-                                    hidden=move || tab.get() != "schedule"
-                                >
-                                    <schedule::SchedulePanel
-                                        item_id=panel_item_id.get_value()
-                                        can_write=can_write
-                                        on_changed=refresh
-                                    />
-                                </div>
-                                <div
-                                    class="discuss-runs-pane"
-                                    id="discussRuns"
-                                    role="tabpanel"
-                                    aria-labelledby="discussTabRuns"
-                                    hidden=move || tab.get() != "runs"
-                                >
-                                    {move || {
-                                        scheduled
-                                            .get()
-                                            .then(move || {
-                                                let item_id = panel_item_id.get_value();
-                                                view! {
+                                {move || {
+                                    scheduled
+                                        .get()
+                                        .then(move || {
+                                            view! {
+                                                <div
+                                                    class="discuss-history schedule-pane"
+                                                    id="discussSchedule"
+                                                    role="tabpanel"
+                                                    aria-labelledby="discussTabSchedule"
+                                                    hidden=move || tab.get() != "schedule"
+                                                >
+                                                    <schedule::SchedulePanel
+                                                        item_id=panel_item_id.get_value()
+                                                        can_write=can_write
+                                                        on_changed=refresh
+                                                    />
+                                                </div>
+                                            }
+                                        })
+                                }}
+                                {move || {
+                                    scheduled
+                                        .get()
+                                        .then(move || {
+                                            let item_id = panel_item_id.get_value();
+                                            view! {
+                                                <div
+                                                    class="discuss-runs-pane"
+                                                    id="discussRuns"
+                                                    role="tabpanel"
+                                                    aria-labelledby="discussTabRuns"
+                                                    hidden=move || tab.get() != "runs"
+                                                >
                                                     <schedule::RunsPanel
                                                         item_id=item_id
                                                         visible=Signal::derive(move || tab.get() == "runs")
                                                         reload=Signal::derive(move || version.get())
                                                         on_changed=refresh
                                                     />
-                                                }
-                                            })
-                                    }}
-                                </div>
+                                                </div>
+                                            }
+                                        })
+                                }}
                             </aside>
                         }
                     })
@@ -1168,4 +1190,22 @@ pub fn object(item: PanelItem) -> AnyView {
         </div>
     }
     .into_any()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::artifact_tabs;
+
+    #[test]
+    fn ordinary_artifacts_have_only_chat_and_history_tabs() {
+        assert_eq!(artifact_tabs(false), vec!["chat", "history"]);
+    }
+
+    #[test]
+    fn scheduled_artifacts_add_schedule_and_runs_tabs() {
+        assert_eq!(
+            artifact_tabs(true),
+            vec!["chat", "history", "schedule", "runs"]
+        );
+    }
 }

@@ -1645,6 +1645,16 @@ struct ScheduleView {
     running: bool,
 }
 
+fn ensure_scheduled(row: &artifact::Model) -> std::result::Result<(), RouteError> {
+    if row.schedule_prompt.is_none() {
+        return Err(RouteError::new(
+            StatusCode::BAD_REQUEST,
+            "this artifact has no schedule",
+        ));
+    }
+    Ok(())
+}
+
 async fn schedule_view_for(call: &Call, row: &artifact::Model) -> Result<ScheduleView> {
     let configured = row.schedule_prompt.is_some();
     let schedule = match row
@@ -1683,6 +1693,7 @@ async fn schedule_view(
 ) -> std::result::Result<Json<ScheduleView>, RouteError> {
     let call = env.call_optional("artifact", &headers).await?;
     let (row, _) = route_artifact(&call, id, ObjectRole::Viewer).await?;
+    ensure_scheduled(&row)?;
     Ok(Json(
         schedule_view_for(&call, &row)
             .await
@@ -1709,6 +1720,7 @@ async fn update_schedule(
 ) -> std::result::Result<Json<ScheduleView>, RouteError> {
     let call = env.call_optional("artifact", &headers).await?;
     let (row, _) = route_artifact(&call, id, ObjectRole::Editor).await?;
+    ensure_scheduled(&row)?;
     let prompt = body.prompt.trim().to_owned();
     if prompt.is_empty() {
         return Err(RouteError::new(
@@ -1756,7 +1768,7 @@ async fn update_schedule(
         .update(call.db.conn())
         .await
         .map_err(RouteError::from)?;
-    // Scheduling an ordinary artifact turns it into a task: give its sidebar row the task icon.
+    // Keep the task clock icon on the scheduled artifact's sidebar row.
     call.db
         .conn()
         .execute_raw(Statement::from_sql_and_values(
@@ -1790,7 +1802,8 @@ async fn preview_schedule(
     Json(body): Json<PreviewScheduleBody>,
 ) -> std::result::Result<Json<Value>, RouteError> {
     let call = env.call_optional("artifact", &headers).await?;
-    let (_row, _) = route_artifact(&call, id, ObjectRole::Editor).await?;
+    let (row, _) = route_artifact(&call, id, ObjectRole::Editor).await?;
+    ensure_scheduled(&row)?;
     let normalized = normalize_schedule(&body.schedule)
         .map_err(|error| RouteError::new(StatusCode::BAD_REQUEST, error))?;
     let timezone_name = body
@@ -1826,12 +1839,7 @@ async fn run_now(
 ) -> std::result::Result<Json<Value>, RouteError> {
     let call = env.call_optional("artifact", &headers).await?;
     let (row, _) = route_artifact(&call, id, ObjectRole::Editor).await?;
-    if row.schedule_prompt.is_none() {
-        return Err(RouteError::new(
-            StatusCode::BAD_REQUEST,
-            "this artifact has no schedule yet",
-        ));
-    }
+    ensure_scheduled(&row)?;
     if has_running_run(&call, row.id)
         .await
         .map_err(RouteError::from)?
@@ -1874,6 +1882,7 @@ async fn runs(
 ) -> std::result::Result<Json<Value>, RouteError> {
     let call = env.call_optional("artifact", &headers).await?;
     let (row, _) = route_artifact(&call, id, ObjectRole::Viewer).await?;
+    ensure_scheduled(&row)?;
     let rows = artifact_run::Entity::find()
         .filter(artifact_run::Column::ArtifactId.eq(row.id))
         .order_by_desc(artifact_run::Column::StartedAt)
