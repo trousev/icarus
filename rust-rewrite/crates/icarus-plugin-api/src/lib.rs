@@ -35,7 +35,7 @@ pub use db::Db;
 pub use event::Event;
 pub use manifest::{Capability, Manifest, PromptPart};
 pub use migration::Migration;
-pub use model::{Model, ModelRequest, Role};
+pub use model::{Model, ModelRequest, Role, TranscriptionRequest};
 pub use objects::{
     ChatRef, FolderRef, GroupRef, ItemRef, MessageRef, Objects, Secrets, Turns, UserRef,
 };

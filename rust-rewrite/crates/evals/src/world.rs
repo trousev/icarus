@@ -14,7 +14,8 @@ use std::{
 use anyhow::Context;
 use icarus_plugin_api::{
     ChatRef, Db, FolderRef, GeneralScope, GroupRef, ItemRef, MessageRef, Model, ModelRequest,
-    ObjectAccess, ObjectRole, Objects, Plugin, Result, Role, SubjectKind, UserRef, async_trait,
+    ObjectAccess, ObjectRole, Objects, Plugin, Result, Role, SubjectKind, TranscriptionRequest,
+    UserRef, async_trait,
 };
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection,
@@ -377,6 +378,10 @@ impl Model for ModelDoor {
 
     async fn embedding_model(&self) -> Result<String> {
         self.model.embedding_model().await
+    }
+
+    async fn transcribe(&self, request: TranscriptionRequest) -> Result<String> {
+        self.model.transcribe(request).await
     }
 }
 

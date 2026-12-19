@@ -37,7 +37,11 @@ pub fn router(state: AppState) -> Router {
     for (path, plugin) in Host::plugin_routes(&state.plugins) {
         app = app.nest_service(&path, plugin);
     }
-    app
+    // The layer sits on the outer router so nested plugin page routes pass through it too.
+    app.layer(middleware::from_fn_with_state(
+        state,
+        impersonation::middleware,
+    ))
 }
 
 /// The bridge: served on a unix socket only the pi containers mount, never on the public port.
@@ -154,10 +158,6 @@ fn api(state: AppState) -> Router {
         .route("/v1/models", get(openai::models))
         .route("/v1/chat/completions", post(openai::chat_completions))
         .merge(panel)
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            impersonation::middleware,
-        ))
         .with_state(state)
 }
 

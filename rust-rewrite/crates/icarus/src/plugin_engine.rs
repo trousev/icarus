@@ -13,7 +13,7 @@ use axum::http::HeaderMap;
 use icarus_core::Access;
 use icarus_plugin_api::{
     ChatRef, FolderRef, GeneralScope, GroupRef, ItemRef, MessageRef, ModelRequest, ObjectAccess,
-    ObjectRole, Objects, Role, RouteError, SubjectKind, UserRef,
+    ObjectRole, Objects, Role, RouteError, SubjectKind, TranscriptionRequest, UserRef,
 };
 use icarus_plugin_host::engine::Engine;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
@@ -214,6 +214,17 @@ impl Engine for Service {
 
     async fn embedding_model(&self, plugin: &'static str) -> anyhow::Result<String> {
         self.model.embedding_model(plugin).await
+    }
+
+    async fn transcribe(
+        &self,
+        plugin: &'static str,
+        request: TranscriptionRequest,
+    ) -> anyhow::Result<String> {
+        let reason = format!("transcribing audio for plugin {plugin}");
+        self.model
+            .transcribe(Module::plugin(plugin), &reason, &request)
+            .await
     }
 
     fn data_dir(&self) -> PathBuf {

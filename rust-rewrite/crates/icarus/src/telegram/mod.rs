@@ -848,8 +848,15 @@ impl TelegramBot {
                         .clone()
                         .unwrap_or_else(|| "audio/ogg".to_owned());
                     let client = ModelClient::new(self.state.db.clone(), self.state.keys.clone());
+                    let request =
+                        icarus_plugin_api::TranscriptionRequest::new(bytes, mime, "voice.ogg")
+                            .language(&language);
                     match client
-                        .transcribe(&bytes, &mime, "voice.ogg", Some(&language))
+                        .transcribe(
+                            crate::keys::Module::Chat,
+                            "transcribing a Telegram voice message",
+                            &request,
+                        )
                         .await
                     {
                         Ok(spoken) if spoken.trim().is_empty() => {

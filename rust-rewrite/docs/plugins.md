@@ -157,7 +157,7 @@ was never declared is a bug the plugin author sees immediately.
 | `Prompt(Rules)` | trailing rules: output format, character | personas |
 | `Tools` | tools and their handlers | titles, memory, websearch |
 | `Commands` | slash commands in the palette and Telegram, handled by the plugin | — |
-| `Model` | one-shot completions by role (`main`, `cheap`) and embeddings by `embedding` | titles, memory |
+| `Model` | one-shot completions by role (`main`, `cheap`), embeddings by `embedding` and speech-to-text by `transcription` | titles, memory |
 | `Events` | `turn.settled`, `chat.created`, `chat.titled`, `person.created`, `model_role.changed` | titles, memory |
 | `Jobs` | periodic or on-demand work, single-flight, a run log on Maintenance | memory |
 | `Ui` | pages in "AI capabilities", and their routes | personas, memory |
@@ -286,18 +286,21 @@ anything was written: `before_agent_start` returning `{systemPrompt}`, `context`
 Plugins that need a short model call (AI titles, memory search) do not talk to a provider
 themselves. The installation has *roles*: `main` is what pi talks to, `cheap` is the model for
 one-shot calls, `embedding` names the model that turns text into vectors and `transcription` the one
-that turns voice into text (`Model` offers `embedding` to plugins; `transcription` is not offered
-yet). A role is a provider, one
+that turns voice into text. A role is a provider, one
 of its models and a thinking effort, chosen independently of the provider list, in
 `model_role(role, provider_slug → ai_provider, model, effort)`. `pi.rs` starts containers from the
 `main` role with its provider, model and effort; `GET /api/providers/roles` reads the roles and `PUT
 /api/providers/roles/{role}` sets one (`providerSlug`, `model`, `effort`).
 
-`Model` in the `Call` is then `complete(role, request) -> String` and
-`embed(texts) -> Vec<Vec<f32>>` — the plugin asks the engine for a one-shot or vectors and never
-sees a provider, a URL or a key (D11), audited like a key read with the plugin as the module. Transport: a direct OpenAI-compatible HTTP client for the OpenAI-shaped kinds (openai,
-deepseek, mistral, openrouter, deepinfra, custom); the role's effort is sent as `reasoning_effort`
-unless it is `off`. For a dialect the service does not speak (anthropic, google) the answer is a
+`Model` in the `Call` is then `complete(role, request) -> String`,
+`embed(texts) -> Vec<Vec<f32>>` and `transcribe(TranscriptionRequest) -> String` — the plugin asks
+the engine for a one-shot, vectors or a transcript and never sees a provider, a URL or a key (D11),
+audited like a key read with the plugin as the module. Transport: a direct OpenAI-compatible HTTP
+client for the OpenAI-shaped kinds (openai, deepseek, mistral, openrouter, deepinfra, custom); the
+role's effort is sent as `reasoning_effort` unless it is `off`. Transcription uses the same
+OpenAI-compatible `/audio/transcriptions` multipart request as the Telegram voice path, returns a
+clear error when the `transcription` role is unset, and refuses dialects the service does not
+speak. For a dialect the service does not speak (anthropic, google) the answer is a
 clear "the service does not speak the `anthropic` dialect yet" error instead of a half-implemented
 translation. A missing `cheap` role falls back to `main`, so an installation that never chose a
 cheap model still gets titles.

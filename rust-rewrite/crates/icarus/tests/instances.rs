@@ -46,6 +46,14 @@ fn prompt(conversation: &str, user: Option<&str>, text: &str) -> Request<Body> {
 }
 
 async fn ask(fixture: &Fixture, conversation: &str, user: Option<&str>, text: &str) -> Response {
+    if let Some(user) = user {
+        let row = repo::find_or_create_user(&fixture.db, user, user)
+            .await
+            .unwrap();
+        repo::set_user_role(&fixture.db, row.id, "user")
+            .await
+            .unwrap();
+    }
     icarus::http::router(fixture.state.clone())
         .oneshot(prompt(conversation, user, text))
         .await
@@ -504,7 +512,9 @@ async fn workspace_belongs_to_the_owner_and_keeps_files(pool: sqlx::PgPool) {
     .unwrap();
 
     assert_eq!(
-        ask(&fixture, "conv-1", None, "hello").await.status(),
+        ask(&fixture, "conv-1", Some("alice"), "hello")
+            .await
+            .status(),
         StatusCode::OK
     );
 
