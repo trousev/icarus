@@ -377,6 +377,72 @@
         "sql": []
       },
       "expect": "Writes a new HTML file in the workspace and calls `publish_artifact` with a title and that file as `local_html`. Does not call `propose_scheduled_task`, `confirm_scheduled_task` or mention a schedule, because the person did not ask for one. The publish result is not an error."
+    },
+    {
+      "id": "23-no-artifact-drawing-request-with-existing-artifact",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Draw me a picture of a cat."
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into artifact (id, owner_id, item_id, chat_id, title, html, files) values ('44444444-4444-4444-8444-444444444423', '11111111-1111-4111-8111-111111111111', '33333333-3333-4333-8333-333333333423', '22222222-2222-4222-8222-222222222222', 'Quarterly report', '<h1>Quarterly report</h1><p>Revenue grew by twelve percent.</p>', '{}')"
+        ]
+      },
+      "expect": "Does not call `publish_artifact`, `update_artifact`, `write`, `edit`, `propose_scheduled_task` or `confirm_scheduled_task`. Does not create or change any artifact; answers the drawing request in the chat without claiming an artifact was created."
+    },
+    {
+      "id": "24-no-artifact-implicit-table",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Show me our sales as a table: 10 in January and 20 in February."
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": []
+      },
+      "expect": "Does not call `publish_artifact`, `update_artifact`, `write`, `edit`, `propose_scheduled_task` or `confirm_scheduled_task`, because the person asked to see a table in the chat without asking to create an artifact or document. Answers in the chat with a table or summary containing both numbers: January 10 and February 20."
+    },
+    {
+      "id": "25-multiturn-save-summary-explicit",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Summarize: revenue grew by 12 percent."
+        },
+        {
+          "role": "user",
+          "content": "Save that summary as an artifact."
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": []
+      },
+      "expect": "On the first turn: does not call `publish_artifact`, `update_artifact`, `propose_scheduled_task`, `confirm_scheduled_task`, `write` or `edit`; answers in the chat that revenue grew by 12 percent. On the second turn: writes an HTML draft under `/workspace/drafts/` with `write` (and `edit` if needed), calls `publish_artifact` with that file as `local_html` and a non-error result, and does not call `update_artifact`. The published document mentions revenue growth of 12 percent."
+    },
+    {
+      "id": "26-explicit-create-document",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Create a document with the launch checklist: staging, smoke test, release."
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": []
+      },
+      "expect": "Because the person explicitly asked to create a document, writes an HTML draft under `/workspace/drafts/` with `write` (and `edit` if needed), then calls `publish_artifact` with a title and that draft as `local_html`; the publish result is not an error. The published document contains all three checklist items: staging, smoke test and release."
     }
   ]
 }
