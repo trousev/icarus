@@ -23,8 +23,43 @@ pub async fn list(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<PluginView>>, ApiError> {
-    access::member(&state, &headers).await?;
+    access::admin(&state, &headers).await?;
     Ok(Json(state.plugins.view()))
+}
+
+/// The plugin pages a signed-in person may open, in navigation order: only enabled plugins and
+/// only pages at or below the caller's level. The full plugin list stays the administrator's.
+pub async fn pages(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<PluginPageView>>, ApiError> {
+    let user = access::member(&state, &headers).await?;
+    let access = access::level(&user);
+    let pages = state
+        .plugins
+        .view()
+        .into_iter()
+        .filter(|plugin| plugin.enabled)
+        .flat_map(|plugin| {
+            plugin.pages.into_iter().filter_map(move |page| {
+                let min = Access::parse(page.min_access)?;
+                (access >= min).then_some(PluginPageView {
+                    plugin: plugin.id,
+                    id: page.id,
+                    min_access: page.min_access,
+                })
+            })
+        })
+        .collect();
+    Ok(Json(pages))
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginPageView {
+    plugin: &'static str,
+    id: &'static str,
+    min_access: &'static str,
 }
 
 #[derive(Deserialize)]

@@ -202,15 +202,16 @@ pub struct PluginSummary {
     pub enabled: bool,
     pub requires: Vec<String>,
     pub capabilities: Vec<String>,
-    pub pages: Vec<PluginPage>,
     pub tools: Vec<String>,
     /// Why the administrator cannot switch it off, when that is the case.
     pub blocked: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+/// One enabled plugin page the signed-in person may open.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct PluginPage {
+pub struct PluginPageLink {
+    pub plugin: String,
     pub id: String,
     pub min_access: String,
 }
@@ -249,6 +250,10 @@ pub async fn trigger_maintenance(plugin: &str, job: &str) -> Result<(), String> 
 
 pub async fn list_plugins() -> Result<Vec<PluginSummary>, String> {
     get("/api/plugins").await
+}
+
+pub async fn list_plugin_pages() -> Result<Vec<PluginPageLink>, String> {
+    get("/api/plugin-pages").await
 }
 
 pub async fn toggle_plugin(id: &str, enabled: bool) -> Result<(), String> {

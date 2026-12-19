@@ -621,7 +621,7 @@ pub fn pages() -> Vec<Page> {
 
 The page uses the kit (`icarus_panel_kit`: `tr/trp/trn`, `parts`, `icons`, `http`) and fetches its
 own data; the panel renders it in "AI capabilities" and builds the navigation from
-`GET /api/plugins`, so a page appears exactly when its plugin is on and the person's level is enough.
+`GET /api/plugin-pages`, so a page appears exactly when its plugin is on and the person's level is enough.
 The server checks the same level independently.
 
 Texts: write English and wrap it (`tr("…")`, `trp("… {name}", …)`, `trn(…)`); add the Russian
