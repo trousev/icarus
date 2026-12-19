@@ -153,6 +153,14 @@ impl Builtin {
 }
 
 fn resolve_path(world: &World, path: &str) -> PathBuf {
+    // In a real container the agent directory is mounted at /agent; the harness puts it under
+    // the workspace at .pi/agent so one temporary directory holds everything.
+    if let Some(rest) = path
+        .strip_prefix("/agent/")
+        .or_else(|| path.strip_prefix("agent/"))
+    {
+        return world.workspace().join(".pi").join("agent").join(rest);
+    }
     let relative = path.strip_prefix("/workspace/").unwrap_or(path);
     let relative = relative.strip_prefix('/').unwrap_or(relative);
     world.workspace().join(relative)

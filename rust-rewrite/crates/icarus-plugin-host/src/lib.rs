@@ -267,7 +267,11 @@ impl Host {
         let mut map = HashMap::new();
         for plugin in &self.registry.plugins {
             let manifest = plugin.manifest();
-            let enabled = stored.get(manifest.id).copied().unwrap_or(false);
+            // Personalities ships on by default: the bundled Icarus character is the product's
+            // base voice, and a fresh installation must speak as Icarus without an admin step.
+            // Every other plugin starts off (D8).
+            let default_on = manifest.id == "personas";
+            let enabled = stored.get(manifest.id).copied().unwrap_or(default_on);
             map.insert(manifest.id, enabled);
         }
         *self

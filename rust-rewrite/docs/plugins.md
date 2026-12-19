@@ -400,8 +400,9 @@ native: it is engine-shaped and is where plugin pages sit beside.
 
 Enablement is **global**: the administrator switches a plugin for the whole installation (D8), and
 `plugin_state` (`plugin_id`, `enabled`, `changed_at`, `changed_by`) is the live and only answer.
-Every plugin starts off; switching it on in the panel (D13) is a deliberate administrative step,
-and there is no `config.yaml` key or environment variable that can do it instead. There is no
+Every plugin starts off except the built-in `personas` plugin (the product's base Icarus voice is
+active on a fresh installation); switching one on in the panel (D13) is a deliberate administrative
+step, and there is no `config.yaml` key or environment variable that can do it instead. There is no
 per-group or per-person plugin switch — that is what *settings* are for: a tone set for a group
 and a search endpoint set for the installation are scoped settings of an enabled plugin, not
 activations (D8).

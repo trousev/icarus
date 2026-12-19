@@ -737,5 +737,6 @@
   "Loading commands…": "Загружаю команды…",
   "No matching commands": "Подходящих команд нет",
   "Context cleared": "Контекст очищен",
-  "Could not load commands": "Не смог загрузить команды"
+  "Could not load commands": "Не смог загрузить команды",
+  "Built-in — the whole service": "Встроенная — для всего сервиса"
 }

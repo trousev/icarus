@@ -57,6 +57,15 @@ const INDEX_PERSONA_OWNER: &str = "create index persona_owner on persona (owner_
 const INDEX_PERSONA_TARGET: &str =
     "create index persona_target on persona (target_kind, target_id)";
 
+const BUILTIN_PERSONA: &str = concat!(
+    "alter table persona alter column owner_id drop not null; \
+     alter table persona add column builtin boolean not null default false; \
+     insert into persona (id, owner_id, name, instruction, target_kind, target_id, builtin) \
+     values ('00000000-0000-4000-8000-000000000001', null, 'Icarus', $persona$",
+    include_str!("icarus.md"),
+    "$persona$, 'system', null, true) on conflict (id) do nothing"
+);
+
 const CREATE_CHAT_PERSONA: &str = "create table chat_persona (
     chat_id uuid primary key references chat(id) on delete cascade,
     persona_id uuid not null references persona(id) on delete cascade
@@ -67,11 +76,17 @@ const USER: &str = "user";
 const GROUP: &str = "group";
 const SYSTEM: &str = "system";
 
+/// The fixed id of the bundled default persona seeded by migration.
+pub const BUILTIN_ID: &str = "00000000-0000-4000-8000-000000000001";
+
 /// Where a persona sits in the priority order: personal first, then a group's, then everyone's.
 fn rank(row: &persona::Model, user: Uuid, groups: &[Uuid]) -> Option<u8> {
     match row.target_kind.as_str() {
         USER if row.target_id == Some(user) => Some(0),
         GROUP if row.target_id.is_some_and(|id| groups.contains(&id)) => Some(1),
+        // An authored service-wide persona wins over the bundled character; the bundled one is
+        // the fallback when nothing else applies (and the default on a fresh installation).
+        SYSTEM if row.builtin => Some(3),
         SYSTEM => Some(2),
         _ => None,
     }
@@ -80,7 +95,7 @@ fn rank(row: &persona::Model, user: Uuid, groups: &[Uuid]) -> Option<u8> {
 /// Whether this caller may see the persona at all: the author, the group's members, or everyone
 /// for a system persona.
 fn visible(row: &persona::Model, user: Uuid, groups: &[Uuid]) -> bool {
-    if row.owner_id == user {
+    if row.owner_id == Some(user) {
         return true;
     }
     match row.target_kind.as_str() {
@@ -97,7 +112,12 @@ fn selectable(row: &persona::Model, user: Uuid, groups: &[Uuid]) -> bool {
 
 /// Who may edit a persona: its author, the group's members, or any administrator for a system one.
 fn may_edit(row: &persona::Model, user: Uuid, groups: &[Uuid], access: Access) -> bool {
-    if row.owner_id == user {
+    if row.builtin {
+        // The bundled base character is product content: an administrator may adjust its text,
+        // but it cannot be deleted or moved away from the whole service.
+        return access >= Access::Admin;
+    }
+    if row.owner_id == Some(user) {
         return true;
     }
     match row.target_kind.as_str() {
@@ -197,6 +217,7 @@ impl Plugin for Personas {
             Migration::new("0002_persona_owner_index", INDEX_PERSONA_OWNER),
             Migration::new("0003_persona_target_index", INDEX_PERSONA_TARGET),
             Migration::new("0004_create_chat_persona", CREATE_CHAT_PERSONA),
+            Migration::new("0005_builtin_persona", BUILTIN_PERSONA),
         ]
     }
 
@@ -244,7 +265,9 @@ struct PersonaView {
     instruction: String,
     target: TargetView,
     can_edit: bool,
+    can_delete: bool,
     is_owner: bool,
+    builtin: bool,
 }
 
 #[derive(Serialize)]
@@ -274,6 +297,7 @@ fn choice(row: &persona::Model) -> ChoiceView {
 }
 
 fn view(call: &Call, user: Uuid, row: &persona::Model, groups: &[GroupRef]) -> PersonaView {
+    let can_edit = may_edit(row, user, &group_ids(groups), call.access);
     PersonaView {
         id: row.id,
         name: row.name.clone(),
@@ -285,8 +309,10 @@ fn view(call: &Call, user: Uuid, row: &persona::Model, groups: &[GroupRef]) -> P
                 .then_some(row.target_id)
                 .flatten(),
         },
-        can_edit: may_edit(row, user, &group_ids(groups), call.access),
-        is_owner: row.owner_id == user,
+        can_edit,
+        can_delete: can_edit && !row.builtin,
+        is_owner: row.owner_id == Some(user),
+        builtin: row.builtin,
     }
 }
 
@@ -448,11 +474,12 @@ async fn create(
     let (kind, id) = resolved_target(&call, &input.target, owner).await?;
     let row = persona::ActiveModel {
         id: Set(Uuid::new_v4()),
-        owner_id: Set(owner),
+        owner_id: Set(Some(owner)),
         name: Set(name),
         instruction: Set(instruction),
         target_kind: Set(kind),
         target_id: Set(id),
+        builtin: Set(false),
         created_at: Set(Utc::now()),
     }
     .insert(call.db.conn())
@@ -483,18 +510,25 @@ async fn update(
     }
     let (name, instruction) = clean(&input.name, &input.instruction)?;
     let current = (row.target_kind.clone(), row.target_id);
-    let target = if requested_target(&input.target, row.owner_id) == current {
+    if row.builtin && input.target.kind != SYSTEM {
+        return Err(RouteError::forbidden(
+            "the built-in persona always belongs to the whole service",
+        ));
+    }
+    let target = if row.builtin
+        || requested_target(&input.target, row.owner_id.unwrap_or(user)) == current
+    {
         // Editing the text of an unchanged audience is an editor's right; only a change is the
         // author's alone. The check comes first so a new audience is never even resolved for
         // somebody who may not change it.
         current
     } else {
-        if row.owner_id != user {
+        if row.owner_id != Some(user) {
             return Err(RouteError::forbidden(
                 "only the author may change who the persona is for",
             ));
         }
-        resolved_target(&call, &input.target, row.owner_id).await?
+        resolved_target(&call, &input.target, row.owner_id.unwrap_or(user)).await?
     };
     let mut active: persona::ActiveModel = row.into();
     active.name = Set(name);
@@ -521,6 +555,11 @@ async fn remove(
         .await
         .map_err(RouteError::from)?
         .ok_or_else(|| RouteError::not_found("there is no such persona"))?;
+    if row.builtin {
+        return Err(RouteError::forbidden(
+            "the built-in Icarus persona cannot be deleted",
+        ));
+    }
     let groups = call.objects.groups().await.map_err(RouteError::from)?;
     if !may_edit(&row, user, &group_ids(&groups), call.access) {
         return Err(RouteError::forbidden(

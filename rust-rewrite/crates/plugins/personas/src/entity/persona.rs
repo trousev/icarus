@@ -10,14 +10,16 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: Uuid,
-    /// The author, who alone may change the audience.
-    pub owner_id: Uuid,
+    /// The author, who alone may change the audience; `None` for the bundled built-in persona.
+    pub owner_id: Option<Uuid>,
     pub name: String,
     pub instruction: String,
     /// `draft`, `user`, `group` or `system`.
     pub target_kind: String,
     /// The person or the group; `None` for a draft and for the whole service.
     pub target_id: Option<Uuid>,
+    /// The bundled default Icarus persona: cannot be deleted and belongs to the whole service.
+    pub builtin: bool,
     pub created_at: DateTimeUtc,
 }
 

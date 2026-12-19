@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Pack the legacy Icarus installation into the intermediate export folder for the Rust importer.
+#
+#   ./script/export --out ./icarus-export
+#   ./script/export --config config.yaml --out ./icarus-export --dry-run
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+[ -d node_modules ] || { echo '[x] no node_modules — run ./script/update first' >&2; exit 1; }
+exec node packages/service/src/export-legacy.ts "$@"

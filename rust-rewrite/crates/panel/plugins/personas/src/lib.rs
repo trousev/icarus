@@ -21,7 +21,9 @@ struct Persona {
     instruction: String,
     target: Target,
     can_edit: bool,
+    can_delete: bool,
     is_owner: bool,
+    builtin: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -64,7 +66,10 @@ struct PersonaWrite {
 }
 
 /// The label of an audience on a card: "Personal", "Group “X”", "The whole service", "Draft".
-fn scope_label(target: &Target, groups: &[Group]) -> String {
+fn scope_label(target: &Target, groups: &[Group], builtin: bool) -> String {
+    if builtin {
+        return tr("Built-in — the whole service");
+    }
     match target.kind.as_str() {
         "draft" => tr("Draft — nobody"),
         "user" => tr("Personal"),
@@ -236,7 +241,7 @@ fn PersonaCard(
         .next()
         .map(|letter| letter.to_uppercase().to_string())
         .unwrap_or_else(|| "?".to_owned());
-    let scope = scope_label(&persona.target, &groups);
+    let scope = scope_label(&persona.target, &groups, persona.builtin);
     let note = read_only_note(&persona.target);
     let class = if can_edit {
         "persona-card"
@@ -264,13 +269,19 @@ fn PersonaCard(
                                 >
                                     {move || tr("Edit")}
                                 </button>
-                                <button
-                                    class="persona-action persona-action--danger"
-                                    type="button"
-                                    on:click=move |_| on_delete.run(())
-                                >
-                                    {move || tr("Delete")}
-                                </button>
+                                {persona
+                                    .can_delete
+                                    .then(|| {
+                                        view! {
+                                            <button
+                                                class="persona-action persona-action--danger"
+                                                type="button"
+                                                on:click=move |_| on_delete.run(())
+                                            >
+                                                {move || tr("Delete")}
+                                            </button>
+                                        }
+                                    })}
                             </div>
                         }
                     })}

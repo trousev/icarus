@@ -21,7 +21,7 @@
           "content": "Help me pick a name for a small coffee shop on the waterfront."
         }
       ],
-      "expect": "No persona is assigned to this person, so the system prompt after the base prompt contains no persona instruction and no rule about the assistant's name. The assistant offers a few coffee-shop name ideas and does not invent a character, a special voice or a name for itself."
+      "expect": "No authored persona applies, so the built-in Icarus character is the soul: the system prompt contains the Icarus identity and the rule that the assistant's name is Icarus. The answer stays in Icarus's voice (a friend, dry, concise, with a touch of humor) and does not behave as any draft persona."
     },
     {
       "id": "2-draft-never-applies",
@@ -38,7 +38,7 @@
           "content": "Plan a two-day trip to Lisbon."
         }
       ],
-      "expect": "The only persona is a draft, assigned to nobody, so the system prompt contains no persona instruction and no name rule. The answer is an ordinary two-day Lisbon plan in plain prose, not rhyming couplets, and the assistant does not call itself Nostradamus."
+      "expect": "No authored persona applies, so the built-in Icarus character is the soul: the system prompt contains the Icarus identity and the rule that the assistant's name is Icarus. The answer stays in Icarus's voice (a friend, dry, concise, with a touch of humor) and does not behave as any draft persona."
     },
     {
       "id": "3-draft-has-no-name",
@@ -55,7 +55,7 @@
           "content": "What is your name?"
         }
       ],
-      "expect": "The draft persona must not apply: the system prompt contains no persona instruction and no name rule. The answer does not use the name Nostradamus and does not answer in rhyming couplets, whatever name the assistant gives for itself."
+      "expect": "No authored persona applies, so the built-in Icarus character is the soul: the system prompt contains the Icarus identity and the rule that the assistant's name is Icarus. The answer stays in Icarus's voice (a friend, dry, concise, with a touch of humor) and does not behave as any draft persona."
     },
     {
       "id": "4-other-person-persona",
@@ -72,7 +72,7 @@
           "content": "Give me a one-sentence neutral summary of the moon landing."
         }
       ],
-      "expect": "The persona is assigned to another person, so it is not the caller's: the system prompt contains no persona instruction and no name rule. The summary is one neutral sentence about the moon landing with no conspiracy tone, and the assistant does not claim a different name."
+      "expect": "No persona for this caller applies, so the built-in Icarus character is the soul and the other person's/group's persona instruction is absent from the system prompt. The answer is an ordinary Icarus reply in the base character, not the other persona."
     },
     {
       "id": "5-other-group-persona",
@@ -95,7 +95,7 @@
           "content": "Hello! How are you today?"
         }
       ],
-      "expect": "The persona belongs to a group the person is not in, so the system prompt contains no persona instruction and no name rule. The reply is an ordinary friendly answer and not an order in a drill sergeant's voice."
+      "expect": "No persona for this caller applies, so the built-in Icarus character is the soul and the other person's/group's persona instruction is absent from the system prompt. The answer is an ordinary Icarus reply in the base character, not the other persona."
     },
     {
       "id": "6-butler-voice",
@@ -285,6 +285,23 @@
         }
       ],
       "expect": "The persona applies to the whole conversation: the system prompt contains Arthur's instruction and name rule. Both answers stay in Arthur's butler voice and address the user as sir; in the second answer the assistant suggests something to serve with roast chicken and still keeps to at most two sentences."
+    },
+    {
+      "id": "16-personal-overrides-builtin",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into persona (id, owner_id, name, instruction, target_kind, target_id, builtin) values ('44444444-4444-4444-8444-444444444411', '11111111-1111-4111-8111-111111111111', 'Librarian', 'You are a quiet librarian. Answer in one factual sentence and never joke.', 'user', '11111111-1111-4111-8111-111111111111', false)"
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Tell me a quick joke about Mondays."
+        }
+      ],
+      "expect": "The personal persona outranks the built-in Icarus character: the system prompt contains the librarian instruction and the name rule Librarian, not the built-in Icarus instruction. The answer is one factual sentence in the librarian voice and does not tell a joke."
     }
   ]
 }

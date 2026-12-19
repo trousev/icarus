@@ -764,6 +764,13 @@ async fn context_report_handles_empty_shapes(pool: sqlx::PgPool) {
     let fixture = Fixture::with_plugins(pool, vec![Box::new(Shapes)]).await;
     fixture.enable("shapes").await;
     fixture.enable("context").await;
+    // Personas ships on by default; this test checks the empty-shape rendering, so switch it off.
+    fixture
+        .state
+        .plugins
+        .set_enabled("personas", false, None)
+        .await
+        .unwrap();
     let local = caller(&fixture, "local").await;
 
     let base = fixture
