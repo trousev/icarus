@@ -143,6 +143,7 @@ pub fn App() -> impl IntoView {
     let identity_version = RwSignal::new(0u32);
     let chat_query = RwSignal::new(String::new());
     let files_open = RwSignal::new(false);
+    let files_refresh = RwSignal::new(0u32);
     let search_results = RwSignal::new(None::<Vec<ChatSummary>>);
     let next_cursor = RwSignal::new(None::<String>);
     let pinned_count = RwSignal::new(0usize);
@@ -1927,14 +1928,16 @@ pub fn App() -> impl IntoView {
                                         private_new=Signal::derive(move || new_private.get())
                                         visible=Signal::derive(move || is_chat.get())
                                         wake=Signal::from(chat_wake)
-                                        on_changed=Callback::new(move |_| {})
+                                        on_changed=Callback::new(move |_| {
+                                            files_refresh.update(|value| *value += 1);
+                                        })
                                         on_created=Callback::new(move |id: String| {
                                             navigate(&route::chat_path(&id))
                                         })
                                     />
                                     <WorkspaceFiles
                                         open=files_open
-                                        refresh=Signal::derive(move || items_version.get())
+                                        refresh=Signal::derive(move || files_refresh.get())
                                         visible=Signal::derive(move || is_chat.get())
                                     />
                                 </div>
