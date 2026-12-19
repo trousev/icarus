@@ -736,11 +736,11 @@ A single binary with the panel inside: `./script/panel --release && ./script/lim
 ## Memory
 
 Several worktrees build at the same time, and one unconstrained build takes the whole machine with
-it. Two numbers keep a build small: `jobs = 4` in `.cargo/config.toml` and the 2 GB cgroup that
+it. Two numbers keep a build small: `jobs = 2` in `.cargo/config.toml` and the 3 GB cgroup that
 `./script/limit` puts around it — `./script/lint`, `./script/test`, `./script/panel`,
-`./script/server` and `./script/bundle` go through it. On a cold target the anonymous memory of a
-build is 0.7 GB for the debug workspace, 0.9 GB for the release one and 1.2 GB for the panel —
-about twice that at the default one job per core, which is what turned four worktrees into an OOM.
-A bare `cargo build` gets the jobs limit but not the cgroup; when it matters, wrap it:
+`./script/server` and `./script/bundle` go through it. Two jobs keep a cold
+`cargo test --workspace` from spawning enough rustc and rust-lld to hit the cap. The agent sandbox
+gives pi and all its children 4 GB, so the cap leaves 1 GB for pi. A bare `cargo build` gets the
+jobs limit but not the cgroup; when it matters, wrap it:
 `./script/limit cargo build --release`.
 
