@@ -394,10 +394,12 @@ checks every endpoint.
 
 An administrator can view the panel as another person without a second session.
 `POST /api/impersonation/{userId}` sets an `icarus_impersonate` cookie (HttpOnly, SameSite=Lax).
-On every `/api` request the middleware in `crates/icarus/src/impersonation.rs` checks that the real
-person — named by the SSO header or `panel.devUser` — is an administrator, then rewrites the
-identity header to the target. Every handler therefore sees the target, and the target's level
-applies: impersonating a guest shows the refusal screen.
+On every `/api` and `/v1` request the middleware in `crates/icarus/src/impersonation.rs` checks
+that the real person — named by the SSO header or `panel.devUser` — is an administrator, then
+rewrites both the panel identity header and `x-icarus-user-id` to the target. Every handler
+therefore sees the target, and the target's level and ownership apply: impersonating a guest
+shows the refusal screen and refuses `/v1` with 403, and a chat created through `/v1` belongs to
+the target.
 
 `DELETE /api/impersonation` clears the cookie and needs no identity, so an administrator can leave
 even from a guest. While the cookie is set, `GET /api/profile` carries `impersonating` (`id`,
@@ -406,10 +408,12 @@ stop button. The start and stop endpoints always see the real person: they are e
 identity rewrite. The button is hidden from non-administrators in the panel, and the server checks
 the real level on start.
 
-The OpenAI-compatible `/v1` entry is outside this policy for now: it identifies callers by
-`x-icarus-user-id` and falls back to `anonymous`, and it has no panel identity. Decide its level
-model together with its authentication; do not assume it inherits the panel's, and note that
-impersonation does not apply there (the middleware only touches `/api`).
+The OpenAI-compatible `/v1` entry resolves identity itself in this order: the panel identity header,
+then `x-icarus-user-id`, then `panel.devUser` (the panel reads only its own header and `panel.devUser`).
+A named person needs at least `user` access (guests get 403), and an existing conversation must be
+one they can edit. Only a request with no identity at all keeps the legacy `anonymous` fallback,
+which continues only conversations owned by `anonymous`. Its separate `ICARUS_API_KEY` check is
+unchanged, and impersonation applies to `/v1` too.
 
 ## Profile and settings
 
