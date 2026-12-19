@@ -150,7 +150,8 @@ fn build_bundle(dir: &Path) {
             "repeat": {"kind": "daily", "time": "08:30"},
             "enabled": true,
             "createdAt": "2026-11-02T10:00:00Z",
-            "nextRunAt": "2026-12-20T08:30:00Z"
+            "nextRunAt": "2026-12-20T08:30:00Z",
+            "lastRunAt": "2026-11-05T08:30:00Z"
         }]}),
     );
     write(
@@ -576,6 +577,12 @@ async fn import_maps_every_entity_and_is_idempotent(pool: sqlx::PgPool) {
     );
     assert_eq!(count(&fixture.db, "select count(*) as value from plugin_artifact.artifact_version where artifact_title='Trip board' and files ? 'style.css'").await, 1);
     assert_eq!(count(&fixture.db, "select count(*) as value from object_access where object_kind='artifact' and subject_kind='registered' and role='viewer'").await, 1);
+
+    // Imported objects keep their own timestamps in the sidebar and on their hidden chats.
+    assert_eq!(count(&fixture.db, "select count(*) as value from panel_item where title='Trip board' and updated_at='2026-11-16T10:00:00Z'::timestamptz").await, 1);
+    assert_eq!(count(&fixture.db, "select count(*) as value from chat where title='Trip board' and updated_at='2026-11-16T10:00:00Z'::timestamptz").await, 1);
+    assert_eq!(count(&fixture.db, "select count(*) as value from panel_item where title='Morning digest' and updated_at='2026-11-05T08:30:00Z'::timestamptz").await, 1);
+    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_artifact.artifact where title='Morning digest' and updated_at='2026-11-05T08:30:00Z'::timestamptz").await, 1);
 
     // Scheduled task became a scheduled artifact, linked to its legacy run chat.
     assert_eq!(count(&fixture.db, "select count(*) as value from plugin_artifact.artifact where title='Morning digest' and schedule_prompt='Check the news and summarize it.' and schedule_enabled").await, 1);

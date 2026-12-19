@@ -573,6 +573,32 @@ impl Objects for ObjectsImpl {
         Ok(())
     }
 
+    async fn touch_item(&self, id: Uuid) -> anyhow::Result<()> {
+        let item = repo::find_panel_item(&self.db, id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("this item is not yours"))?;
+        if item.plugin.as_deref() != Some(self.plugin) {
+            anyhow::bail!("this item belongs to another plugin");
+        }
+        if !self
+            .item_role(&item)
+            .await?
+            .is_some_and(ObjectRole::can_write)
+        {
+            anyhow::bail!("this item is read-only for you");
+        }
+        repo::touch_panel_item(&self.db, id).await?;
+        announce_item(
+            &self.db,
+            self.pi.as_deref(),
+            &self.panel,
+            id,
+            ItemChange::Object,
+        )
+        .await;
+        Ok(())
+    }
+
     async fn chat(&self, id: Uuid) -> anyhow::Result<Option<ChatRef>> {
         let Some(chat) = repo::find_chat(&self.db, id).await? else {
             return Ok(None);

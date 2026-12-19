@@ -5087,7 +5087,14 @@ async fn artifact_history_snapshots_changes_and_restores(pool: sqlx::PgPool) {
     assert!(prompt.contains("index.html"), "{prompt}");
     assert!(prompt.contains("Icarus palette"), "{prompt}");
 
-    // Inline editing makes the next version and asks the model about the diff only.
+    // Inline editing makes the next version and moves the sidebar row.
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            "update panel_item set updated_at = '2026-01-01T00:00:00Z' where id = '{item_id}'"
+        ))
+        .await
+        .unwrap();
     let response = call(
         fixture.state.clone(),
         "PATCH",
@@ -5098,6 +5105,20 @@ async fn artifact_history_snapshots_changes_and_restores(pool: sqlx::PgPool) {
     let status = response.status();
     let response_body = body(response).await;
     assert_eq!(status, StatusCode::OK, "{response_body}");
+    let touched = fixture
+        .db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!(
+                "select count(*) as value from panel_item where id = '{item_id}' and updated_at > '2026-02-01T00:00:00Z'::timestamptz"
+            ),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<i64>("", "value")
+        .unwrap();
+    assert_eq!(touched, 1, "the inline edit must touch the panel item");
     let history = call(
         fixture.state.clone(),
         "GET",

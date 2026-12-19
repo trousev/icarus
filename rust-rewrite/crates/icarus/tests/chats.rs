@@ -1411,6 +1411,58 @@ async fn chat_list_search_paginates_and_defaults_to_thirty(pool: sqlx::PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn chat_list_orders_objects_by_item_time_not_hidden_chat(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let chat = create_id(fixture.state.clone(), "Recent chat").await;
+    let user = repo::find_or_create_user(&fixture.db, "local", "local")
+        .await
+        .unwrap();
+    let hidden = repo::create_chat(
+        &fixture.db,
+        user.id,
+        "artifact:local:old",
+        "artifact-session",
+        Some("Old artifact"),
+    )
+    .await
+    .unwrap();
+    let item = repo::create_panel_item(
+        &fixture.db,
+        user.id,
+        Uuid::new_v4(),
+        "artifact.html",
+        Some("artifact"),
+        Some(hidden.id),
+        Some("Old artifact"),
+        None,
+    )
+    .await
+    .unwrap();
+    icarus::permissions::own(&fixture.db, "artifact", item.id, user.id)
+        .await
+        .unwrap();
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            "update chat set updated_at='2026-06-01T00:00:00Z' where id='{chat}';
+             update chat set updated_at='2026-12-31T00:00:00Z' where id='{}';
+             update panel_item set updated_at='2026-01-01T00:00:00Z' where id='{}';",
+            hidden.id, item.id
+        ))
+        .await
+        .unwrap();
+    let request = Request::builder()
+        .uri("/api/panel/items")
+        .body(Body::empty())
+        .unwrap();
+    let page = body(call(fixture.state.clone(), request).await).await;
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items[0]["id"], chat.to_string());
+    assert_eq!(items[1]["id"], item.id.to_string());
+    assert_eq!(items[1]["updatedAt"], 1767225600000i64);
+}
+
+#[sqlx::test(migrations = false)]
 async fn chat_list_breaks_timestamp_ties_by_id(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     let first = create_id(fixture.state.clone(), "Tie A").await;
