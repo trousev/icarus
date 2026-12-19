@@ -80,7 +80,14 @@ reviewer subagent with the diff and requirements, fix all `Must-fix` and serious
 findings, ignore pure nitpicks, and re-check only the fixes (max 2 rounds). Trivial docs or
 one-line mechanical changes may skip the blind review and use self-review.
 
-### 6. Verify live, open the PR
+### 6. Verify live, open the PR (mandatory finish)
+
+**The task is not finished until the PR exists.** Never stop after implementing, testing or
+reporting locally: the human reviews work through the PR. The only valid outcomes without a PR
+are `already done` / `reject` (stage 1) or awaiting the human's scope approval (stage 1). In
+every other case, create the PR even if some checks are still failing or the result is partial:
+open it as a draft with an explicit "what is still failing / open" section rather than ending
+without a PR.
 
 Before opening the PR, load and follow `.agents/skills/check/SKILL.md`:
 
@@ -89,10 +96,18 @@ Before opening the PR, load and follow `.agents/skills/check/SKILL.md`:
 - independent live end-to-end verification on a free worktree port with browser checks and
   screenshots for UI (or concrete live evidence for backend/Telegram; screenshots of the
   Telegram stand when visual formatting/images matter);
-- commit/push evidence and create the PR with `Closes/Related` issue link, what changed, exact
-  verification commands/results, evals and screenshots/live evidence.
+- **Screenshots are required for every UI change and must appear in the PR.** Capture them
+  from the live instance (desktop and 375 px where layout matters), save under
+  `rust-rewrite/docs/screenshots/<feature>/`, commit and push them with the branch, then embed
+  them in the PR body as rendered Markdown images using
+  `https://raw.githubusercontent.com/<owner>/<repo>/<branch>/rust-rewrite/docs/screenshots/...`
+  (or `gh pr create` with the images already on the pushed branch). A PR body that only links
+  the branch or describes screenshots is not enough — the images must render in the PR.
+- commit and push all changes; create the PR with `gh pr create`, body containing
+  `Closes/Related` issue link, what changed, exact verification commands/results, evals and the
+  embedded screenshots/live evidence.
 - Check CI (`gh pr checks`). Do not merge unless the user explicitly asks; report the PR URL,
-  what was verified and anything still open.
+  what was verified and anything still open. Always include the PR URL in the final message.
 
 ## Escalation and communication style
 
@@ -104,3 +119,6 @@ Before opening the PR, load and follow `.agents/skills/check/SKILL.md`:
   required; do not interrupt for things the rules already decide.
 - Report progress at stage boundaries and keep replies in the user's language while project
   docs/skills/code stay English.
+- Never end a task with "implemented locally" when a PR could be opened: push, open the PR
+  (draft if checks are red), attach the screenshots, and report the PR URL. The human checks
+  the work by the PR.
