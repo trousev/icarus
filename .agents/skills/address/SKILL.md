@@ -72,6 +72,9 @@ Implement the corrected scope end to end in the worktree.
 - Add/adjust unit and integration tests and evals alongside the behaviour, not as an afterthought.
 - Run focused checks while iterating; build the release panel when the panel changed; keep the
   diff free of unrelated changes.
+- Never run several cargo/build/test commands in parallel in one worktree (including parallel
+  tool calls or a background cargo/trunk command). They serialize on the cargo file lock and
+  waste minutes; start one command only after the previous one has finished.
 
 ### 5. Review when needed
 
