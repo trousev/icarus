@@ -39,6 +39,7 @@ pub mod repo;
 pub mod secrets;
 pub mod service_settings_api;
 pub mod telegram;
+pub mod workspace_files;
 
 /// Everything the server needs to live: settings, the database and the key vault.
 pub struct App {

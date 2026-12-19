@@ -1089,6 +1089,7 @@ a { color: inherit; }
 
 /* ---------- workspace ---------- */
 .workspace {
+  position: relative;
   flex: 1;
   min-height: 0;
   min-width: 0;
@@ -1102,6 +1103,155 @@ a { color: inherit; }
   display: flex;
   flex-direction: column;
 }
+
+/* ---------- workspace files panel ---------- */
+.files-open-btn { position: absolute; top: 12px; right: 16px; z-index: 2; }
+.files-panel {
+  position: relative;
+  flex: none;
+  width: clamp(300px, 33vw, 720px);
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--border);
+  background: var(--surface);
+}
+/* The only panel control floats over the tree like the artifact fabs; there is no header bar. */
+.files-close {
+  position: absolute;
+  top: 8px;
+  right: 16px;
+  z-index: 3;
+  width: 30px;
+  height: 30px;
+  border-color: var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-soft);
+}
+.files-close:hover { background: var(--bg); border-color: var(--border); }
+.files-close svg { width: 16px; height: 16px; }
+.files-tree {
+  flex: 1 1 55%;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 4px 8px 12px;
+}
+.files-tree-list { display: flex; flex-direction: column; gap: 2px; }
+.files-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 10px 5px calc(10px + min(var(--depth, 0), 8) * 16px);
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  transition: background .16s var(--ease), border-color .16s var(--ease), color .16s var(--ease);
+}
+.files-row:hover { background: var(--hover); }
+.files-row.is-selected { background: var(--bg); border-color: var(--border); }
+.files-row-chevron {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+}
+.files-row-chevron .od-icon { --od-icon-size: 14px; }
+.files-row.is-dir .files-row-chevron { transition: transform .16s var(--ease); }
+.files-row.is-dir.is-expanded .files-row-chevron { transform: rotate(90deg); }
+.files-row-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  color: var(--muted);
+}
+.files-row-icon svg { width: 15px; height: 15px; }
+.files-row.is-selected .files-row-icon { color: var(--accent); }
+.files-row-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.files-note {
+  margin: 0;
+  padding: 9px 10px 9px calc(10px + min(var(--depth, 0), 8) * 16px);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+.files-error { color: var(--danger); }
+.files-preview {
+  flex: 1 1 45%;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 16px 24px;
+  border-top: 1px solid var(--border);
+}
+.files-preview-content { display: flex; flex-direction: column; gap: 10px; }
+.files-preview-note {
+  margin: 0;
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.files-preview-empty {
+  margin: 0;
+  padding: 18px 4px;
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--muted);
+  text-align: center;
+}
+.files-code {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.files-image {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+.files-preview .msg-body.markdown {
+  max-width: none;
+  font-size: 14.5px;
+  line-height: 1.62;
+  white-space: normal;
+}
+.files-preview .msg-body.markdown h1 { font-size: 24px; }
+.files-preview .msg-body.markdown h2 { font-size: 20px; }
+.files-preview .msg-body.markdown h3 { font-size: 17px; }
+.files-preview .msg-body.markdown h4 { font-size: 15px; }
 
 /* ---------- scrim / drawer ---------- */
 .scrim {
@@ -1155,6 +1305,18 @@ a { color: inherit; }
   .msg.user .msg-body { max-width: 88%; }
 }
 
+@media (max-width: 1100px) {
+  .files-panel {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(92vw, 420px);
+    z-index: 45;
+    box-shadow: var(--shadow-soft);
+  }
+  .workspace .thread { padding-top: 52px; }
+}
 @media (max-width: 400px) {
   .welcome h2 { font-size: 30px; }
 }

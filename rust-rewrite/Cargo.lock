@@ -1401,6 +1401,7 @@ dependencies = [
  "icarus-plugin-api",
  "icarus-plugin-host",
  "icarus-pluginset",
+ "libc",
  "mime_guess",
  "pglite-rs",
  "reqwest 0.13.5",

@@ -41,22 +41,22 @@ impl LocalFile {
     }
 
     pub fn is_active(&self) -> bool {
-        let mime = self
-            .mime
-            .split(';')
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        matches!(
-            mime.as_str(),
-            "text/html"
-                | "application/xhtml+xml"
-                | "image/svg+xml"
-                | "application/xml"
-                | "text/xml"
-        ) || is_active_name(&self.name)
+        is_active_path(&self.name, &self.mime)
     }
+}
+
+/// Whether a file is active content (HTML/SVG/XML) that must never be rendered inline.
+pub fn is_active_path(name: &str, mime: &str) -> bool {
+    let mime = mime
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        mime.as_str(),
+        "text/html" | "application/xhtml+xml" | "image/svg+xml" | "application/xml" | "text/xml"
+    ) || is_active_name(name)
 }
 
 pub fn is_raster_image_mime(mime: &str) -> bool {

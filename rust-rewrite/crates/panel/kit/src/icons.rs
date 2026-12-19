@@ -113,6 +113,16 @@ pub fn AttachIcon() -> impl IntoView {
 }
 
 #[component]
+pub fn FilesIcon() -> impl IntoView {
+    view! {
+        <svg class="od-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="3" y="4" width="18" height="16" rx="3"/>
+        <path d="M15 4v16"/>
+        </svg>
+    }
+}
+
+#[component]
 pub fn FileIcon() -> impl IntoView {
     view! {
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">

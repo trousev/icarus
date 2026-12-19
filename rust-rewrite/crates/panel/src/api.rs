@@ -5,7 +5,7 @@
 
 use icarus_core::{
     GroupSummary, ModelRoleSummary, Profile, ProviderModel, ProviderSummary, ServiceSettings,
-    ServiceSettingsUpdate, ServiceStatus, UserSummary,
+    ServiceSettingsUpdate, ServiceStatus, UserSummary, WorkspaceListing, WorkspacePreview,
 };
 use serde::{Deserialize, Serialize};
 use web_sys::{Headers, RequestInit};
@@ -304,4 +304,16 @@ pub async fn update_service_settings(
     changes: &ServiceSettingsUpdate,
 ) -> Result<ServiceSettings, String> {
     request_json("PATCH", "/api/settings/service", changes).await
+}
+
+/// One folder of the signed-in person's workspace, loaded lazily by the files panel.
+pub async fn workspace_files(path: &str) -> Result<WorkspaceListing, String> {
+    let encoded = icarus_panel_kit::markdown::percent_encode(path.as_bytes());
+    get(&format!("/api/workspace/files?path={encoded}")).await
+}
+
+/// Safe preview of one workspace file: text, markdown, image marker or binary marker.
+pub async fn workspace_file(path: &str) -> Result<WorkspacePreview, String> {
+    let encoded = icarus_panel_kit::markdown::percent_encode(path.as_bytes());
+    get(&format!("/api/workspace/file?path={encoded}")).await
 }
