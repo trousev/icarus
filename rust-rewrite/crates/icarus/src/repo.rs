@@ -272,6 +272,7 @@ async fn create_chat_marked(
         conversation_id: Set(conversation_id.to_owned()),
         pi_session_id: Set(pi_session_id.to_owned()),
         title: Set(title.map(str::to_owned)),
+        last_channel: Set(String::new()),
         read_only: Set(read_only),
         private: Set(private),
         ..Default::default()
