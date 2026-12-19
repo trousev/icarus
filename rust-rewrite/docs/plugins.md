@@ -156,6 +156,7 @@ was never declared is a bug the plugin author sees immediately.
 | `Prompt(Context)` | stable context: memory rules, channel notes | memory, recall |
 | `Prompt(Rules)` | trailing rules: output format, character | personas |
 | `Tools` | tools and their handlers | titles, memory, websearch |
+| `Commands` | slash commands in the palette and Telegram, handled by the plugin | — |
 | `Model` | one-shot completions by role (`main`, `cheap`) and embeddings by `embedding` | titles, memory |
 | `Events` | `turn.settled`, `chat.created`, `chat.titled`, `person.created`, `model_role.changed` | titles, memory |
 | `Jobs` | periodic or on-demand work, single-flight, a run log on Maintenance | memory |

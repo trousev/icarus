@@ -668,5 +668,10 @@
   "{role}: model": "{role}: модель",
   "{role}: thinking effort": "{role}: уровень размышлений",
   "{seconds} s": "{seconds} с",
-  "{total} total, {perUser} per user": "{total} всего, {perUser} на пользователя"
+  "{total} total, {perUser} per user": "{total} всего, {perUser} на пользователя",
+  "Commands": "Команды",
+  "Loading commands…": "Загружаю команды…",
+  "No matching commands": "Подходящих команд нет",
+  "Context cleared": "Контекст очищен",
+  "Could not load commands": "Не смог загрузить команды"
 }

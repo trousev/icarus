@@ -13,6 +13,7 @@ pub mod admin_api;
 pub mod api_error;
 pub mod channel;
 pub mod chat_api;
+pub mod commands;
 pub mod config;
 pub mod container;
 pub mod db;

@@ -25,6 +25,8 @@ pub enum Capability {
     Context,
     /// Tools and their handlers.
     Tools,
+    /// Slash commands and their handlers, offered in the palette and in Telegram.
+    Commands,
     /// One-shot completions by role.
     Model,
     /// `turn.settled`, `chat.created`, `chat.titled`, `person.created`.

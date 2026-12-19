@@ -23,9 +23,9 @@ use axum::http::HeaderMap;
 use chrono::{DateTime, Utc};
 use icarus_core::Access;
 use icarus_plugin_api::{
-    Call, Capability, ChatRef, Db, Event, Extension, Job, JobLog, JobSchedule, Manifest, Model,
-    Prompt, PromptPart, PromptReport, Result, RouteError, RouteHost, Secrets, Section, SessionFile,
-    SettingDef, Settings, Tool, ToolInfo, ToolOut, Turns, UserRef,
+    Call, Capability, ChatRef, CommandOut, Db, Event, Extension, Job, JobLog, JobSchedule,
+    Manifest, Model, Prompt, PromptPart, PromptReport, Result, RouteError, RouteHost, Secrets,
+    Section, SessionFile, SettingDef, Settings, Tool, ToolInfo, ToolOut, Turns, UserRef,
 };
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 use serde_json::{Value, json};
@@ -571,6 +571,69 @@ impl Host {
             .iter()
             .find(|tool| tool.name == name)
             .map(|tool| (plugin, tool))
+    }
+
+    /// The slash commands of enabled plugins this level may call.
+    pub fn commands(&self, access: Access) -> Vec<PluginCommandInfo> {
+        let mut commands = Vec::new();
+        for plugin in &self.registry.plugins {
+            if !self.enabled(plugin.id()) {
+                continue;
+            }
+            for command in &plugin.commands {
+                if command.min_access > access {
+                    continue;
+                }
+                commands.push(PluginCommandInfo {
+                    plugin: plugin.id(),
+                    name: command.name,
+                    description: command.description,
+                    argument_hint: command.argument_hint,
+                    min_access: command.min_access,
+                });
+            }
+        }
+        commands
+    }
+
+    pub fn command(&self, name: &str) -> Option<(&Registered, &icarus_plugin_api::Command)> {
+        let index = *self.registry.command_owner.get(name)?;
+        let plugin = &self.registry.plugins[index];
+        plugin
+            .commands
+            .iter()
+            .find(|command| command.name == name)
+            .map(|command| (plugin, command))
+    }
+
+    /// Run a plugin command as this caller.
+    pub async fn call_command(
+        &self,
+        name: &str,
+        args: String,
+        user: Option<UserRef>,
+        access: Access,
+        chat: Option<ChatRef>,
+    ) -> anyhow::Result<CommandOut> {
+        let (plugin, command) = self
+            .command(name)
+            .ok_or_else(|| anyhow::anyhow!("there is no command `{name}`"))?;
+        if !self.enabled(plugin.id()) {
+            anyhow::bail!(
+                "the plugin `{}` that owns `{name}` is switched off",
+                plugin.id()
+            );
+        }
+        if command.min_access > access {
+            anyhow::bail!(
+                "`{name}` needs the access level `{}`",
+                command.min_access.role()
+            );
+        }
+        let call = self
+            .call_index(plugin.index, user, access, chat, false)
+            .await?;
+        command.call(args, call).await
     }
 
     /// Run a tool as this caller. The bridge answers pi with the text either way.
@@ -1198,6 +1261,16 @@ pub struct JobRunView {
 }
 
 /// The panel's view of one plugin: what exists, what it may do and whether it is on.
+/// A slash command contributed by an enabled plugin, for the engine's palette.
+#[derive(Clone, Debug)]
+pub struct PluginCommandInfo {
+    pub plugin: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub argument_hint: Option<&'static str>,
+    pub min_access: Access,
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginView {
@@ -1343,6 +1416,7 @@ fn capability_label(capability: Capability) -> String {
             Capability::Secrets => "secrets",
             Capability::Settings => "settings",
             Capability::Tools => "tools",
+            Capability::Commands => "commands",
             Capability::Model => "model",
             Capability::Events => "events",
             Capability::Jobs => "jobs",

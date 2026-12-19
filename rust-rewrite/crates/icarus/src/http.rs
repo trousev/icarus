@@ -81,6 +81,10 @@ fn api(state: AppState) -> Router {
         )
         .route("/api/chats/{id}/messages", post(chat_api::send))
         .route("/api/chats/{id}/events", get(chat_api::events))
+        .route(
+            "/api/commands",
+            get(chat_api::list_commands).post(chat_api::run_command),
+        )
         .route("/api/attachments/{id}", get(chat_api::download))
         .route("/api/access/{kind}/{id}", get(access_api::get))
         .route("/api/access/{kind}/{id}/grants", post(access_api::grant))

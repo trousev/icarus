@@ -19,7 +19,8 @@ use axum::{
     },
 };
 use icarus_core::{
-    Access, ChatAttachment, ChatDetail, ChatFolder, ChatMessage, ChatSummary, ChatTool, ObjectRole,
+    Access, ChatAttachment, ChatDetail, ChatFolder, ChatMessage, ChatSummary, ChatTool,
+    CommandInfo, CommandRequest, CommandResponse, ObjectRole,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::{broadcast, mpsc};
@@ -30,6 +31,7 @@ use crate::{
     access,
     api_error::ApiError,
     channel::{self, ATTACHMENT_NOTE},
+    commands,
     entity::{app_user, chat, chat_attachment, chat_folder, chat_message, panel_item},
     http::AppState,
     permissions::{self, Viewer},
@@ -640,6 +642,7 @@ fn history(
                         tools: Vec::new(),
                         attachments: files,
                         error: None,
+                        command: None,
                     });
                 }
             }
@@ -652,6 +655,20 @@ fn history(
                 if let Some(turn) = turn.as_mut() {
                     turn.add_tool_result(row, timestamp(row));
                 }
+            }
+            "clear" => {
+                flush(&mut messages, turn.take());
+                messages.push(ChatMessage {
+                    role: "divider".to_owned(),
+                    text: "clear".to_owned(),
+                    ts: timestamp(row),
+                    thinking: None,
+                    thinking_seconds: None,
+                    tools: Vec::new(),
+                    attachments: Vec::new(),
+                    error: None,
+                    command: None,
+                });
             }
             _ => {}
         }
@@ -809,6 +826,7 @@ fn flush(messages: &mut Vec<ChatMessage>, turn: Option<Turn>) {
         tools: turn.tools,
         attachments: Vec::new(),
         error: turn.error,
+        command: None,
     });
 }
 
@@ -962,6 +980,56 @@ pub async fn download(
         bytes,
     )
         .into_response())
+}
+
+/// The palette: built-in commands plus enabled plugin commands this person may call.
+pub async fn list_commands(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<CommandInfo>>, ApiError> {
+    let user = access::member(&state, &headers).await?;
+    Ok(Json(commands::catalog(&state, &user)))
+}
+
+/// Execute a slash line. `handled: false` means the panel sends it as an ordinary message.
+pub async fn run_command(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<CommandRequest>,
+) -> Result<Json<CommandResponse>, ApiError> {
+    let user = access::member(&state, &headers).await?;
+    let chat = match request
+        .chat_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        Some(raw) => {
+            let id = Uuid::parse_str(raw).map_err(|_| ApiError::bad_request("invalid chat id"))?;
+            let caller = Caller::User(user.id);
+            let chat = chat_for(&state, id, &caller, ObjectRole::Editor).await?;
+            if chat.read_only {
+                return Err(ApiError::forbidden("this chat is read-only"));
+            }
+            Some(chat)
+        }
+        None => None,
+    };
+    let response = commands::execute(
+        &state,
+        &user,
+        chat.as_ref(),
+        &request.text,
+        &user.ui_language,
+    )
+    .await
+    .map_err(|error| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("command failed: {error:#}"),
+        )
+    })?;
+    Ok(Json(response))
 }
 
 /// The chat was opened — the reply is no longer unread.

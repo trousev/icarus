@@ -19,7 +19,7 @@ use tokio::sync::{Mutex, watch};
 use crate::{
     access,
     channel::{self, PlaceKey, ReplySink, TurnError, TurnRequest},
-    chat_api,
+    chat_api, commands,
     entity::{app_user, chat},
     http::AppState,
     model_client::ModelClient,
@@ -36,9 +36,9 @@ const RETRY_MAX_BACKOFF: Duration = Duration::from_secs(60);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 const COMMANDS: &[(&str, &str)] = &[
-    ("start", "what I can do"),
-    ("help", "what I can do"),
     ("stop", "stop the current answer"),
+    ("compact", "summarize the conversation"),
+    ("clear", "start with a clean context"),
 ];
 
 /// Start the bot when a token is configured. The rest of the service runs without it.
@@ -460,10 +460,37 @@ impl TelegramBot {
             .trim()
             .to_owned();
 
-        if let Some(command) = parse_command(&text)
-            && matches!(command.name.as_str(), "start" | "help" | "stop" | "rename")
-        {
-            return self.run_command(command, &message, &user, thread).await;
+        let place = PlaceKey {
+            chat: chat_id.to_string(),
+            thread: thread.map(|id| id.to_string()).unwrap_or_default(),
+            user: from.id.to_string(),
+        };
+        if commands::parse_command(&text).is_some() {
+            let existing = self.owned_place_chat(&place, user.id).await;
+            match commands::execute(
+                &self.state,
+                &user,
+                existing.as_ref(),
+                &text,
+                &user.bot_language,
+            )
+            .await
+            {
+                Ok(response) if response.handled => {
+                    return self
+                        .say(chat_id, &response.text, thread, Some(message.message_id))
+                        .await;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::error!(error = %error, "telegram command");
+                    let reply =
+                        t("error", ERROR).replace("{reason}", &short_error(&error.to_string()));
+                    return self
+                        .say(chat_id, &reply, thread, Some(message.message_id))
+                        .await;
+                }
+            }
         }
 
         let key = format!(
@@ -971,115 +998,6 @@ impl TelegramBot {
         Ok(bytes)
     }
 
-    async fn run_command(
-        &self,
-        command: ParsedCommand,
-        message: &Message,
-        user: &app_user::Model,
-        thread: Option<i64>,
-    ) -> Result<(), TelegramError> {
-        let lang = user.bot_language.as_str();
-        let reply = match command.name.as_str() {
-            "start" => bot_text(lang, "greeting", GREETING),
-            "help" => bot_text(lang, "help", HELP),
-            "stop" => {
-                let place = PlaceKey {
-                    chat: message.chat.id.to_string(),
-                    thread: thread.map(|id| id.to_string()).unwrap_or_default(),
-                    user: message
-                        .from
-                        .as_ref()
-                        .map(|from| from.id.to_string())
-                        .unwrap_or_default(),
-                };
-                let chat = self.owned_place_chat(&place, user.id).await;
-                match chat {
-                    Some(chat) if self.state.pi.is_busy(chat.id).await => {
-                        self.state.pi.abort_chat(chat.id).await;
-                        bot_text(lang, "stopped", STOPPED)
-                    }
-                    _ => bot_text(lang, "nothing_to_stop", NOTHING_TO_STOP),
-                }
-            }
-            "rename" => {
-                let name = topics::normalize_topic_name(&command.args);
-                if name.is_empty() {
-                    bot_text(lang, "rename_needs_name", RENAME_NEEDS_NAME)
-                } else {
-                    let place = PlaceKey {
-                        chat: message.chat.id.to_string(),
-                        thread: thread.map(|id| id.to_string()).unwrap_or_default(),
-                        user: message
-                            .from
-                            .as_ref()
-                            .map(|from| from.id.to_string())
-                            .unwrap_or_default(),
-                    };
-                    let rename = async {
-                        let Some((_, chat)) = self.owned_place(&place, user.id).await else {
-                            if let Some(thread_id) = thread
-                                && let Err(error) = self
-                                    .api
-                                    .edit_forum_topic(message.chat.id, thread_id, &name)
-                                    .await
-                            {
-                                tracing::debug!(error = %error, "telegram editForumTopic");
-                            }
-                            return;
-                        };
-                        let chat_id = chat.id;
-                        topics::with_chat_lock(chat_id, || async {
-                            let existing = repo::find_channel_place(
-                                &self.state.db,
-                                channel::TELEGRAM,
-                                &place.chat,
-                                &place.thread,
-                                &place.user,
-                            )
-                            .await
-                            .ok()
-                            .flatten();
-                            if let Some((_, chat)) = self.owned_place(&place, user.id).await {
-                                let _ =
-                                    repo::update_chat_title(&self.state.db, chat.id, Some(&name))
-                                        .await;
-                            }
-                            if let Some(thread_id) = thread {
-                                match self
-                                    .api
-                                    .edit_forum_topic(message.chat.id, thread_id, &name)
-                                    .await
-                                {
-                                    Ok(()) => {
-                                        if let Some(existing) = existing {
-                                            let metadata =
-                                                topics::with_topic_title(&existing.metadata, &name);
-                                            let _ = repo::update_channel_place_metadata(
-                                                &self.state.db,
-                                                existing.id,
-                                                metadata,
-                                            )
-                                            .await;
-                                        }
-                                    }
-                                    Err(error) => {
-                                        tracing::debug!(error = %error, "telegram editForumTopic")
-                                    }
-                                }
-                            }
-                        })
-                        .await;
-                    };
-                    rename.await;
-                    bot_text(lang, "topic_renamed", TOPIC_RENAMED).replace("{title}", &name)
-                }
-            }
-            _ => bot_text(lang, "help", HELP),
-        };
-        self.say(message.chat.id, &reply, thread, Some(message.message_id))
-            .await
-    }
-
     async fn say(
         &self,
         chat_id: i64,
@@ -1169,29 +1087,6 @@ impl ReplySink for TelegramSink {
             }
         }
     }
-}
-
-fn parse_command(text: &str) -> Option<ParsedCommand> {
-    let trimmed = text.trim();
-    let rest = trimmed.strip_prefix('/')?;
-    let mut parts = rest.splitn(2, char::is_whitespace);
-    let name = parts
-        .next()
-        .unwrap_or("")
-        .split('@')
-        .next()
-        .unwrap_or("")
-        .to_lowercase();
-    if name.is_empty() {
-        return None;
-    }
-    let args = parts.next().unwrap_or("").trim().to_owned();
-    Some(ParsedCommand { name, args })
-}
-
-struct ParsedCommand {
-    name: String,
-    args: String,
 }
 
 fn place_text(message: &Message) -> Option<String> {
@@ -1300,8 +1195,6 @@ fn bot_text(language: &str, key: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_owned())
 }
 
-const GREETING: &str = "Hi! I am Icarus.\n\nWrite as you like: I remember our conversations, search the web, read files and work with images.\n\n/help — what I can do.";
-const HELP: &str = "What I can do in chat:\n\n/stop — stop the current answer\n/help — this help\n\nI understand text, pictures, documents, locations and voice. Conversations are visible in the web panel and can continue there.";
 const NO_USERNAME: &str = "I cannot recognise you: your Telegram account has no username. Set one in Telegram settings and write again.";
 const UNKNOWN_USER: &str = "I do not know you: @{username} is not linked to anyone in Icarus settings. Add your Telegram username in your profile settings.";
 const GUEST: &str = "You do not have access to Icarus yet. Ask an administrator for access.";
@@ -1315,14 +1208,10 @@ const VOICE_EMPTY: &str =
     "I did not hear any words in the voice message — try again or write in words.";
 const VOICE_FAILED: &str = "I could not transcribe the voice message: {reason}";
 const BUSY: &str = "I am still thinking about the previous message — wait a second or send /stop.";
-const STOPPED: &str = "Stopping the current answer.";
-const NOTHING_TO_STOP: &str = "Nothing is running right now.";
 const START_FAILED: &str = "I could not start: {reason}";
 const CROSS_CHANNEL: &str =
     "🧵 Continuing the conversation that was in the panel: those turns are already in context.";
 const FILES_FAILED: &str = "⚠️ I could not send a file:\n{list}";
-const TOPIC_RENAMED: &str = "Renamed the conversation to «{title}».";
-const RENAME_NEEDS_NAME: &str = "Write it like this: /rename new name";
 const FALLBACK: &str = "Done.";
 const ERROR: &str = "⚠️ The turn failed: {reason}";
 

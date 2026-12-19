@@ -11,6 +11,8 @@ pub struct Model {
     pub seq: i32,
     pub role: String,
     pub payload: Json,
+    /// The pi session this snapshot row belongs to; `None` for legacy rows and clear dividers.
+    pub session_id: Option<String>,
     pub created_at: DateTimeUtc,
 }
 

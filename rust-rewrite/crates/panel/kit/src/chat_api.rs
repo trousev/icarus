@@ -3,7 +3,9 @@
 //! The panel is one client of this API; a plugin page renders the same conversation with the
 //! same calls, so a chat outside the sidebar behaves exactly like the main one.
 
-use icarus_core::{ChatAttachment, ChatDetail, ChatFolder, ChatMessage, PanelItem};
+use icarus_core::{
+    ChatAttachment, ChatDetail, ChatFolder, ChatMessage, CommandInfo, CommandResponse, PanelItem,
+};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
@@ -154,6 +156,24 @@ pub async fn upload_attachments(
         return Err(error_message(response).await);
     }
     json(response).await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CommandRequest<'a> {
+    text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat_id: Option<&'a str>,
+}
+
+/// The slash commands the palette offers: engine commands plus enabled plugin commands.
+pub async fn list_commands() -> Result<Vec<CommandInfo>, String> {
+    get("/api/commands").await
+}
+
+/// Execute a slash line. `handled: false` means it is an ordinary message for pi.
+pub async fn run_command(chat_id: Option<&str>, text: &str) -> Result<CommandResponse, String> {
+    post_json("/api/commands", &CommandRequest { text, chat_id }).await
 }
 
 /// One pi turn: events go into `on_event`, `done` ends it. A refused turn ends it too and returns
@@ -308,6 +328,7 @@ pub fn assistant_message() -> ChatMessage {
         tools: Vec::new(),
         attachments: Vec::new(),
         error: None,
+        command: None,
     }
 }
 

@@ -165,6 +165,23 @@ def handle(command):
     kind = command.get("type")
     if kind == "prompt":
         handle_prompt(command)
+    elif kind == "get_messages":
+        respond(command, {"messages": history_messages()})
+    elif kind == "compact":
+        timestamp = int(time.time() * 1000)
+        instructions = command.get("customInstructions") or "summary"
+        messages = [
+            {"role": "user", "content": "[compacted] " + str(instructions), "timestamp": timestamp},
+            {"role": "assistant", "timestamp": timestamp,
+             "content": [{"type": "text", "text": "[compacted]"}]},
+        ]
+        save_session(messages)
+        write_history(history_messages())
+        respond(command, {"tokensBefore": 40, "estimatedTokensAfter": 12})
+    elif kind == "new_session":
+        global SESSION_ID
+        SESSION_ID = "fake-" + str(time.time_ns())
+        respond(command, {"cancelled": False})
     elif kind == "get_state":
         messages = history_messages()
         respond(command, {
@@ -173,8 +190,6 @@ def handle(command):
             "isStreaming": False,
             "messageCount": len(messages),
         })
-    elif kind == "get_messages":
-        respond(command, {"messages": history_messages()})
     elif kind == "get_session_stats":
         respond(command, {
             "sessionId": SESSION_ID,

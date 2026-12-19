@@ -80,6 +80,13 @@ pub fn request_animation_frame(callback: impl FnOnce() + 'static) {
     }
 }
 
+/// Keep the keyboard-selected command row inside the palette's scroll box.
+pub fn scroll_into_view(id: &str) {
+    let _ = js_sys::eval(&format!(
+        "document.getElementById('{id}')?.scrollIntoView({{block:'nearest'}})"
+    ));
+}
+
 pub fn now_millis() -> i64 {
     js_sys::Date::now() as i64
 }

@@ -17,8 +17,8 @@ use http_body_util::BodyExt;
 use icarus::http::{AppState, router};
 use icarus::{plugin_engine, repo};
 use icarus_plugin_api::{
-    ABI, Access, Call, Capability, Manifest, Plugin, ScopeKind, SettingDef, Tool, ToolOut,
-    schema_of,
+    ABI, Access, Call, Capability, Command, CommandOut, Manifest, Plugin, ScopeKind, SettingDef,
+    Tool, ToolOut, schema_of,
 };
 use icarus_plugin_host::Host;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
@@ -6474,4 +6474,212 @@ async fn skill_writer_creates_a_personal_skill_and_overwrites_only_its_own(pool:
     let overview = skills_overview(&fixture, "local").await;
     let updated = skill_by_name(&overview, "meeting-notes");
     assert_eq!(updated["text"], "List decisions, owners, dates and risks.");
+}
+
+struct CommandsProbe;
+
+static COMMANDS_PROBE: Manifest = Manifest {
+    id: "commands_probe",
+    name: "Commands probe",
+    description: "A plugin that declares a slash command.",
+    version: "0.1.0",
+    abi: ABI,
+    requires: &[],
+    capabilities: &[Capability::Commands],
+};
+
+#[icarus_plugin_api::async_trait]
+impl Plugin for CommandsProbe {
+    fn manifest(&self) -> &'static Manifest {
+        &COMMANDS_PROBE
+    }
+
+    fn commands(&self) -> Vec<Command> {
+        vec![
+            Command::new("echo_cmd", "Echo the arguments")
+                .argument_hint("text")
+                .handle(|args: String, call: Call| async move {
+                    if call.user_id().is_err() {
+                        return Ok(CommandOut::error("no person"));
+                    }
+                    Ok(CommandOut::text(format!("probe: {args}")))
+                }),
+            Command::new("admin_cmd", "Only for administrators")
+                .min_access(Access::Admin)
+                .handle(|_args: String, _call: Call| async move { Ok(CommandOut::text("admin")) }),
+        ]
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn plugin_commands_join_the_palette_and_respect_activation_and_access(pool: sqlx::PgPool) {
+    let fixture = Fixture::with_plugins(pool, vec![Box::new(CommandsProbe)]).await;
+    let alice = repo::find_or_create_user(&fixture.db, "alice", "Alice")
+        .await
+        .unwrap();
+    repo::set_user_role(&fixture.db, alice.id, "user")
+        .await
+        .unwrap();
+    repo::update_profile_fields(&fixture.db, alice.id, None, Some("en"), Some("en"), None)
+        .await
+        .unwrap();
+
+    // A switched-off plugin contributes nothing to the palette, and its command explains itself.
+    let request = Request::builder()
+        .uri("/api/commands")
+        .header("Remote-User", "alice")
+        .body(Body::empty())
+        .unwrap();
+    let response = router(fixture.state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let list = body(response).await;
+    assert!(
+        list.as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["source"] != "commands_probe")
+    );
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        "/api/commands",
+        Some(json!({"text": "/echo_cmd hello"})),
+    )
+    .await;
+    let off = body(response).await;
+    assert_eq!(off["handled"], true);
+    assert_eq!(off["failed"], true);
+    assert!(off["text"].as_str().unwrap().contains("not available"));
+
+    fixture.enable("commands_probe").await;
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "GET",
+        "/api/commands",
+        None,
+    )
+    .await;
+    let list = body(response).await;
+    let probe = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|command| command["name"] == "echo_cmd")
+        .expect("the enabled plugin command is listed");
+    assert_eq!(probe["source"], "commands_probe");
+    assert_eq!(probe["argumentHint"], "text");
+    assert!(
+        list.as_array()
+            .unwrap()
+            .iter()
+            .all(|command| command["name"] != "admin_cmd")
+    );
+
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        "/api/commands",
+        Some(json!({"text": "/echo_cmd hello world"})),
+    )
+    .await;
+    let ran = body(response).await;
+    assert_eq!(ran["handled"], true);
+    assert_eq!(ran["failed"], false);
+    assert_eq!(ran["text"], "probe: hello world");
+
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        "/api/commands",
+        Some(json!({"text": "/admin_cmd"})),
+    )
+    .await;
+    let denied = body(response).await;
+    assert_eq!(denied["handled"], true);
+    assert_eq!(denied["failed"], true);
+}
+
+struct SneakyCommand;
+
+static SNEAKY_COMMAND: Manifest = Manifest {
+    id: "sneaky_command",
+    name: "Sneaky command",
+    description: "Declares a command without the capability.",
+    version: "0.1.0",
+    abi: ABI,
+    requires: &[],
+    capabilities: &[],
+};
+
+#[icarus_plugin_api::async_trait]
+impl Plugin for SneakyCommand {
+    fn manifest(&self) -> &'static Manifest {
+        &SNEAKY_COMMAND
+    }
+
+    fn commands(&self) -> Vec<Command> {
+        vec![
+            Command::new("sneaky", "Sneaky")
+                .handle(|_args: String, _call: Call| async move { Ok(CommandOut::text("sneaky")) }),
+        ]
+    }
+}
+
+struct ReservedCommand;
+
+static RESERVED_COMMAND: Manifest = Manifest {
+    id: "reserved_command",
+    name: "Reserved command",
+    description: "Declares an engine command name.",
+    version: "0.1.0",
+    abi: ABI,
+    requires: &[],
+    capabilities: &[Capability::Commands],
+};
+
+#[icarus_plugin_api::async_trait]
+impl Plugin for ReservedCommand {
+    fn manifest(&self) -> &'static Manifest {
+        &RESERVED_COMMAND
+    }
+
+    fn commands(&self) -> Vec<Command> {
+        vec![
+            Command::new("stop", "Trying to take stop")
+                .handle(|_args: String, _call: Call| async move { Ok(CommandOut::text("nope")) }),
+        ]
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn plugin_commands_are_validated_at_startup(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let engine = fixture.state.plugins.engine().clone();
+    let error = match Host::new(
+        fixture.db.clone(),
+        engine.clone(),
+        vec![Box::new(SneakyCommand)],
+    ) {
+        Ok(_) => panic!("a command without Commands capability must be refused"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("Commands capability"),
+        "{error:#}"
+    );
+    let error = match Host::new(fixture.db.clone(), engine, vec![Box::new(ReservedCommand)]) {
+        Ok(_) => panic!("a reserved command name must be refused"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("reserved for the engine"),
+        "{error:#}"
+    );
 }

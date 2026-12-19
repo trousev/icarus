@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use icarus_plugin_api::{
-    ABI, Capability, Extension, Job, Manifest, PageDef, Plugin, SettingDef, Tool,
+    ABI, Capability, Command, Extension, Job, Manifest, PageDef, Plugin, SettingDef, Tool,
 };
 
 /// One compiled plugin with every list the host needs, taken once at startup.
@@ -11,6 +11,7 @@ pub struct Registered {
     pub plugin: Box<dyn Plugin>,
     pub index: usize,
     pub tools: Vec<Tool>,
+    pub commands: Vec<Command>,
     pub pages: Vec<PageDef>,
     pub jobs: Vec<Job>,
     pub extensions: Vec<Extension>,
@@ -34,6 +35,8 @@ pub struct Registry {
     pub order: Vec<usize>,
     /// Tool name → plugin index. Names are global: the model calls them by name.
     pub tool_owner: HashMap<&'static str, usize>,
+    /// Command name → plugin index. Names are global too: the palette and Telegram call them by name.
+    pub command_owner: HashMap<&'static str, usize>,
 }
 
 impl Registry {
@@ -54,6 +57,7 @@ impl Registry {
                 plugin,
                 index,
                 tools: Vec::new(),
+                commands: Vec::new(),
                 pages: Vec::new(),
                 jobs: Vec::new(),
                 extensions: Vec::new(),
@@ -63,6 +67,7 @@ impl Registry {
         for plugin in &mut registered {
             let manifest = plugin.plugin.manifest();
             plugin.tools = plugin.plugin.tools();
+            plugin.commands = plugin.plugin.commands();
             plugin.pages = plugin.plugin.pages();
             plugin.jobs = plugin.plugin.jobs();
             plugin.extensions = plugin.plugin.extensions();
@@ -70,11 +75,12 @@ impl Registry {
             check_items(manifest, plugin)?;
         }
         let order = dependency_order(&registered, &ids)?;
-        let tool_owner = check_unique(&registered)?;
+        let owners = check_unique(&registered)?;
         Ok(Self {
             plugins: registered,
             order,
-            tool_owner,
+            tool_owner: owners.tools,
+            command_owner: owners.commands,
         })
     }
 
@@ -127,6 +133,9 @@ fn check_items(manifest: &Manifest, plugin: &Registered) -> anyhow::Result<()> {
     if !plugin.tools.is_empty() && !manifest.has(Capability::Tools) {
         anyhow::bail!("plugin `{id}` returns tools without the Tools capability");
     }
+    if !plugin.commands.is_empty() && !manifest.has(Capability::Commands) {
+        anyhow::bail!("plugin `{id}` returns commands without the Commands capability");
+    }
     if !plugin.pages.is_empty() && !manifest.has(Capability::Ui) {
         anyhow::bail!("plugin `{id}` returns pages without the Ui capability");
     }
@@ -157,6 +166,31 @@ fn check_items(manifest: &Manifest, plugin: &Registered) -> anyhow::Result<()> {
             );
         }
     }
+    for command in &plugin.commands {
+        if !command.has_handler() {
+            anyhow::bail!(
+                "plugin `{id}` declares the command `{}` without a handler",
+                command.name
+            );
+        }
+        if command.name.is_empty()
+            || !command
+                .name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        {
+            anyhow::bail!(
+                "plugin `{id}` declares the command `{}`: names are lowercase ascii, digits and underscores",
+                command.name
+            );
+        }
+        if icarus_core::CORE_COMMAND_NAMES.contains(&command.name) {
+            anyhow::bail!(
+                "plugin `{id}` declares the command `{}`, which is reserved for the engine",
+                command.name
+            );
+        }
+    }
     let mut seen = HashSet::new();
     for setting in &plugin.settings {
         if !seen.insert(setting.key) {
@@ -172,9 +206,16 @@ fn check_items(manifest: &Manifest, plugin: &Registered) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Global names mapped to the plugin that owns them.
+struct Owners {
+    tools: HashMap<&'static str, usize>,
+    commands: HashMap<&'static str, usize>,
+}
+
 /// Name collisions across plugins: the model and the panel see one namespace.
-fn check_unique(plugins: &[Registered]) -> anyhow::Result<HashMap<&'static str, usize>> {
+fn check_unique(plugins: &[Registered]) -> anyhow::Result<Owners> {
     let mut tools = HashMap::new();
+    let mut commands = HashMap::new();
     let mut pages: HashSet<&'static str> = HashSet::new();
     let mut jobs: HashSet<&'static str> = HashSet::new();
     let mut files: HashSet<&'static str> = HashSet::new();
@@ -184,6 +225,16 @@ fn check_unique(plugins: &[Registered]) -> anyhow::Result<HashMap<&'static str, 
                 anyhow::bail!(
                     "the tool `{}` is declared by `{}` and `{}`: names are global",
                     tool.name,
+                    plugins[other].id(),
+                    plugin.id()
+                );
+            }
+        }
+        for command in &plugin.commands {
+            if let Some(other) = commands.insert(command.name, plugin.index) {
+                anyhow::bail!(
+                    "the command `{}` is declared by `{}` and `{}`: names are global",
+                    command.name,
                     plugins[other].id(),
                     plugin.id()
                 );
@@ -205,7 +256,7 @@ fn check_unique(plugins: &[Registered]) -> anyhow::Result<HashMap<&'static str, 
             }
         }
     }
-    Ok(tools)
+    Ok(Owners { tools, commands })
 }
 
 /// Requirements first: the plugins are started and asked for prompt sections in this order.

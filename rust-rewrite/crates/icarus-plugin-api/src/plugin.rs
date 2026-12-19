@@ -7,7 +7,9 @@ use axum::Router;
 use icarus_core::Access;
 use sea_orm::DatabaseConnection;
 
-use crate::{Call, Event, Manifest, Migration, Result, RouteHost, Section, SettingDef, Tool};
+use crate::{
+    Call, Command, Event, Manifest, Migration, Result, RouteHost, Section, SettingDef, Tool,
+};
 
 /// A page in "AI capabilities". The markup is the panel crate's (D3); the service declares the id
 /// and the level, so the server stays authoritative for who may open it.
@@ -270,6 +272,11 @@ pub trait Plugin: Send + Sync + 'static {
 
     /// Needs `Tools`.
     fn tools(&self) -> Vec<Tool> {
+        Vec::new()
+    }
+
+    /// Needs `Commands`. Slash commands shown in the palette and accepted in Telegram.
+    fn commands(&self) -> Vec<Command> {
         Vec::new()
     }
 
