@@ -1,6 +1,7 @@
 mod admin;
 mod api;
 mod app;
+mod folder_menu;
 mod format;
 mod i18n;
 mod maintenance;

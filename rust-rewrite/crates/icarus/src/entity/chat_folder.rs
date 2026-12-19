@@ -9,6 +9,7 @@ pub struct Model {
     pub id: Uuid,
     pub owner_id: Uuid,
     pub name: String,
+    pub collapsed: bool,
     pub created_at: DateTimeUtc,
 }
 

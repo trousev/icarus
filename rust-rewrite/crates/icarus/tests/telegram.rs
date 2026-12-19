@@ -208,7 +208,8 @@ async fn panel_chats(fixture: &Fixture, login: &str) -> Vec<Value> {
     let response = call(fixture.state.clone(), request).await;
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    serde_json::from_slice::<Vec<Value>>(&bytes).unwrap()
+    let page: Value = serde_json::from_slice(&bytes).unwrap();
+    page["items"].as_array().unwrap().clone()
 }
 
 async fn panel_detail(fixture: &Fixture, login: &str, id: &str) -> Value {

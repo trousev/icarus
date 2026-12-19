@@ -157,7 +157,7 @@ async fn chats_have_owners_editors_viewers_and_general_access(pool: sqlx::PgPool
         StatusCode::OK
     );
     let listed = call(state.clone(), "GET", "/api/chats", Some("bob"), None).await;
-    assert_eq!(body(listed).await.as_array().unwrap().len(), 1);
+    assert_eq!(body(listed).await["items"].as_array().unwrap().len(), 1);
     let send = call(
         state.clone(),
         "POST",

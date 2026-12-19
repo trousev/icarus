@@ -409,9 +409,26 @@ pub type ChatSummary = PanelItem;
 
 /// A folder that groups panel items.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ChatFolder {
     pub id: String,
     pub name: String,
+    /// Whether the folder is collapsed in the sidebar; persisted on the server.
+    pub collapsed: bool,
+    /// How many panel items live in the folder, shown in the delete confirmation.
+    pub item_count: i64,
+}
+
+/// One page of the sidebar list: the items and the cursor for the next page, if any.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelItemPage {
+    pub items: Vec<PanelItem>,
+    pub next_cursor: Option<String>,
+    /// How many visible pinned items exist (not just the loaded page).
+    pub pinned_count: usize,
+    /// How many visible archived items exist (not just the loaded page).
+    pub archived_count: usize,
 }
 /// A conversation with its feed, as the panel shows it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

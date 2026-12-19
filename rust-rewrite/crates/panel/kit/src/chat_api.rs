@@ -4,7 +4,8 @@
 //! same calls, so a chat outside the sidebar behaves exactly like the main one.
 
 use icarus_core::{
-    ChatAttachment, ChatDetail, ChatFolder, ChatMessage, ChatTurnState, PanelItem, StopResult,
+    ChatAttachment, ChatDetail, ChatFolder, ChatMessage, ChatTurnState, PanelItem, PanelItemPage,
+    StopResult,
 };
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::{JsCast, JsValue};
@@ -100,17 +101,40 @@ pub struct ItemChangesOwned {
     pub folder_id: Option<Option<String>>,
 }
 
-/// Every row in the left panel: chats and the objects a plugin created.
-pub async fn list_items() -> Result<Vec<PanelItem>, String> {
-    get("/api/panel/items").await
+fn cursor_param(cursor: Option<&str>) -> String {
+    cursor
+        .map(|cursor| {
+            let encoded = js_sys::encode_uri_component(cursor)
+                .as_string()
+                .unwrap_or_default();
+            format!("cursor={encoded}")
+        })
+        .unwrap_or_default()
+}
+
+/// One page of the left panel: chats and the objects a plugin created, newest first.
+pub async fn list_items(cursor: Option<&str>) -> Result<PanelItemPage, String> {
+    let query = cursor_param(cursor);
+    let url = if query.is_empty() {
+        "/api/panel/items".to_owned()
+    } else {
+        format!("/api/panel/items?{query}")
+    };
+    get(&url).await
 }
 
 /// The rows whose title or chat messages contain the query.
-pub async fn search_items(query: &str) -> Result<Vec<PanelItem>, String> {
+pub async fn search_items(query: &str, cursor: Option<&str>) -> Result<PanelItemPage, String> {
     let encoded = js_sys::encode_uri_component(query)
         .as_string()
         .unwrap_or_default();
-    get(&format!("/api/panel/items?q={encoded}")).await
+    let mut url = format!("/api/panel/items?q={encoded}");
+    let cursor = cursor_param(cursor);
+    if !cursor.is_empty() {
+        url.push('&');
+        url.push_str(&cursor);
+    }
+    get(&url).await
 }
 
 pub async fn list_folders() -> Result<Vec<ChatFolder>, String> {
@@ -120,6 +144,23 @@ pub async fn list_folders() -> Result<Vec<ChatFolder>, String> {
 pub async fn create_folder(name: &str, item_id: Option<&str>) -> Result<ChatFolder, String> {
     let body = CreateFolderRequest { name, item_id };
     post_json("/api/folders", &body).await
+}
+
+#[derive(Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderChanges {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collapsed: Option<bool>,
+}
+
+pub async fn update_folder(id: &str, changes: &FolderChanges) -> Result<ChatFolder, String> {
+    request_json("PATCH", &format!("/api/folders/{id}"), changes).await
+}
+
+pub async fn delete_folder(id: &str) -> Result<(), String> {
+    send("DELETE", &format!("/api/folders/{id}")).await
 }
 
 pub async fn create_chat(title: &str, private: bool) -> Result<PanelItem, String> {

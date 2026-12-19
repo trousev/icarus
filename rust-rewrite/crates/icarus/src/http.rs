@@ -80,6 +80,10 @@ fn api(state: AppState) -> Router {
             "/api/folders",
             get(chat_api::folders).post(chat_api::create_folder),
         )
+        .route(
+            "/api/folders/{id}",
+            patch(chat_api::update_folder).delete(chat_api::delete_folder),
+        )
         .route("/api/chats/{id}/read", post(chat_api::mark_read))
         .route(
             "/api/chats/{id}/attachments",

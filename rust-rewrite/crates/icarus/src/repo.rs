@@ -441,11 +441,85 @@ pub async fn list_folders(
         .await
 }
 
+/// How many panel items each of the owner's folders contains.
+pub async fn folder_item_counts(
+    db: &DatabaseConnection,
+    owner_id: Uuid,
+) -> Result<Vec<(Uuid, i64)>, DbErr> {
+    let rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "select folder_id, count(*) as count from panel_item
+             where owner_id = $1 and folder_id is not null
+               and not archived and not pinned
+             group by folder_id",
+            [owner_id.into()],
+        ))
+        .await?;
+    rows.iter()
+        .map(|row| Ok((row.try_get("", "folder_id")?, row.try_get("", "count")?)))
+        .collect()
+}
+
 pub async fn find_folder(
     db: &DatabaseConnection,
     id: Uuid,
 ) -> Result<Option<chat_folder::Model>, DbErr> {
     chat_folder::Entity::find_by_id(id).one(db).await
+}
+
+/// Rename a folder or store its collapsed state. Only the folder's owner can change it.
+pub async fn update_folder(
+    db: &DatabaseConnection,
+    id: Uuid,
+    owner_id: Uuid,
+    name: Option<&str>,
+    collapsed: Option<bool>,
+) -> Result<chat_folder::Model, DbErr> {
+    let mut folder: chat_folder::ActiveModel = chat_folder::Entity::find_by_id(id)
+        .one(db)
+        .await?
+        .filter(|folder| folder.owner_id == owner_id)
+        .ok_or_else(|| DbErr::RecordNotFound("chat_folder".to_owned()))?
+        .into();
+    if let Some(name) = name {
+        folder.name = Set(name.to_owned());
+    }
+    if let Some(collapsed) = collapsed {
+        folder.collapsed = Set(collapsed);
+    }
+    folder.update(db).await
+}
+
+/// Delete an owner's folder and return its items to the inbox. Returns how many moved.
+pub async fn delete_folder(
+    db: &DatabaseConnection,
+    id: Uuid,
+    owner_id: Uuid,
+) -> Result<u64, DbErr> {
+    let txn = db.begin().await?;
+    let moved = panel_item::Entity::update_many()
+        .set(panel_item::ActiveModel {
+            folder_id: Set(None),
+            ..Default::default()
+        })
+        .filter(panel_item::Column::FolderId.eq(id))
+        .filter(panel_item::Column::OwnerId.eq(owner_id))
+        .exec(&txn)
+        .await?
+        .rows_affected;
+    let deleted = chat_folder::Entity::delete_many()
+        .filter(chat_folder::Column::Id.eq(id))
+        .filter(chat_folder::Column::OwnerId.eq(owner_id))
+        .exec(&txn)
+        .await?
+        .rows_affected;
+    if deleted == 0 {
+        txn.rollback().await?;
+        return Err(DbErr::RecordNotFound("chat_folder".to_owned()));
+    }
+    txn.commit().await?;
+    Ok(moved)
 }
 
 /// The groups a person belongs to: group-scoped plugin settings resolve through them.
@@ -829,7 +903,6 @@ pub async fn list_all_panel_items(
 ) -> Result<Vec<panel_item::Model>, DbErr> {
     panel_item::Entity::find()
         .order_by_desc(panel_item::Column::UpdatedAt)
-        .limit(500)
         .all(db)
         .await
 }

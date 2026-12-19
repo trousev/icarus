@@ -58,16 +58,13 @@ async fn private_flag_is_stored_visible_and_immutable(pool: sqlx::PgPool) {
 
     let response = call(fixture.state.clone(), "GET", "/api/chats", None).await;
     let chats = body(response).await;
-    let private_row = chats
-        .as_array()
-        .unwrap()
+    let items = chats["items"].as_array().unwrap();
+    let private_row = items
         .iter()
         .find(|item| item["id"] == private.to_string())
         .unwrap();
     assert_eq!(private_row["private"], true, "{private_row}");
-    let normal_row = chats
-        .as_array()
-        .unwrap()
+    let normal_row = items
         .iter()
         .find(|item| item["id"] == normal.to_string())
         .unwrap();
