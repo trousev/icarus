@@ -347,6 +347,22 @@ OpenAI-compatible `response_format` (`json_schema`, strict). A provider that rej
 output or returns invalid JSON is the plugin's to handle — the artifact plugin retries without the
 schema and with one correction, then falls back to a deterministic note.
 
+For speech-to-text, call `transcribe` with the audio bytes, its MIME type and a filename. It uses
+the installation's `transcription` role and the same OpenAI-compatible `/audio/transcriptions`
+endpoint as the Telegram voice path; an unset role answers with a clear error:
+
+```rust
+let transcript = call
+    .model()?
+    .transcribe(
+        TranscriptionRequest::new(audio_bytes, "audio/ogg", "voice.ogg").language("en"),
+    )
+    .await?;
+```
+
+The engine owns the provider, URL and key here too, and the key read is journaled with your plugin
+id as the module.
+
 ## Events
 
 `event()` runs after the turn, in a spawned task, in dependency order; an error is logged and never

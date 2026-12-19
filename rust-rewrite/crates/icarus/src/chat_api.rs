@@ -305,7 +305,7 @@ pub async fn update(
             repo::update_chat_title(&state.db, chat_id, Some(title))
                 .await
                 .map_err(ApiError::db)?;
-            topics::spawn_title_change(&state.config, &state.db, chat_id, title);
+            topics::spawn_title_change(&state.config, &state.keys, &state.db, chat_id, title).await;
         } else {
             item = repo::update_panel_item_title(&state.db, item.id, title)
                 .await
@@ -339,7 +339,7 @@ pub async fn update(
             && item.kind == "chat"
             && let Some(chat_id) = item.chat_id
         {
-            topics::spawn_archive(&state.config, &state.db, chat_id);
+            topics::spawn_archive(&state.config, &state.keys, &state.db, chat_id).await;
         }
     }
 

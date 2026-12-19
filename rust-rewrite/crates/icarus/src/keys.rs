@@ -35,6 +35,7 @@ const PURGE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 pub enum Feature {
     AiProvider,
     Search,
+    Telegram,
     Mcp,
     Plugin(&'static str),
 }
@@ -44,6 +45,7 @@ impl Feature {
         match self {
             Self::AiProvider => "ai_provider",
             Self::Search => "search",
+            Self::Telegram => "telegram",
             Self::Mcp => "mcp",
             Self::Plugin(id) => id,
         }
@@ -260,7 +262,7 @@ impl Vault {
         used_by: Module,
         reason: &str,
     ) -> Result<Secret, Error> {
-        self.allow_read(actor, owner).await?;
+        self.allow_read(actor, feature, owner).await?;
 
         let txn = self.db.begin().await?;
         let row = find(&txn, feature, object, owner)
@@ -306,7 +308,7 @@ impl Vault {
         object: &str,
         owner: Owner,
     ) -> Result<Secret, Error> {
-        self.allow_read(actor, owner).await?;
+        self.allow_read(actor, feature, owner).await?;
         let row = find(&self.db, feature, object, owner)
             .await?
             .ok_or(Error::NotFound)?;
@@ -363,7 +365,12 @@ impl Vault {
         Ok(rows.into_iter().map(|row| (row.object, row.hint)).collect())
     }
 
-    async fn allow_read(&self, actor: Actor<'_>, owner: Owner) -> Result<(), Error> {
+    async fn allow_read(
+        &self,
+        actor: Actor<'_>,
+        feature: Feature,
+        owner: Owner,
+    ) -> Result<(), Error> {
         let Actor::Person(user) = actor else {
             return match owner {
                 Owner::System => Ok(()),
@@ -373,6 +380,7 @@ impl Vault {
         match access::level(user) {
             Access::Admin => Ok(()),
             Access::User => match owner {
+                Owner::System if matches!(feature, Feature::Telegram) => Err(Error::Forbidden),
                 Owner::System => Ok(()),
                 Owner::User(id) if id == user.id => Ok(()),
                 Owner::Group(id) if repo::is_group_member(&self.db, id, user.id).await? => Ok(()),

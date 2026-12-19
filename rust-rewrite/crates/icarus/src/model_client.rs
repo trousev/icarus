@@ -17,7 +17,7 @@ use crate::{
     providers, repo,
 };
 
-use icarus_plugin_api::{ModelRequest, Role};
+use icarus_plugin_api::{ModelRequest, Role, TranscriptionRequest};
 
 pub struct ModelClient {
     db: DatabaseConnection,
@@ -61,6 +61,9 @@ impl ModelClient {
         role: Role,
         request: ModelRequest,
     ) -> anyhow::Result<String> {
+        if role == Role::Transcription {
+            bail!("the `transcription` role has no completions: use `transcribe` instead");
+        }
         let role_model = self.role(role).await?;
         let kind = role_model.provider.kind.as_str();
         if !providers::speaks_openai(kind) {
@@ -149,26 +152,19 @@ impl ModelClient {
         })
     }
 
-    /// Turn a voice message into text with the `transcription` role (Whisper and the like).
+    /// Turn speech into text with the `transcription` role (Whisper and the like). The caller
+    /// names the module and reason that own the key read, so Telegram and plugins audit correctly.
     pub async fn transcribe(
         &self,
-        bytes: &[u8],
-        mime: &str,
-        filename: &str,
-        language: Option<&str>,
+        module: crate::keys::Module,
+        reason: &str,
+        request: &TranscriptionRequest,
     ) -> anyhow::Result<String> {
-        use crate::keys::Module;
-        let role_model = repo::model_role(&self.db, repo::TRANSCRIPTION_ROLE)
-            .await?
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "the `transcription` model role is not configured: choose a model on the Providers screen"
-                )
-            })?;
+        let role_model = self.role(Role::Transcription).await?;
         let kind = role_model.provider.kind.as_str();
         if !providers::speaks_openai(kind) {
             bail!(
-                "the service does not speak the `{kind}` dialect yet, so voice cannot be transcribed"
+                "the service does not speak the `{kind}` dialect yet, so audio cannot be transcribed"
             );
         }
         let key = self
@@ -178,19 +174,23 @@ impl ModelClient {
                 Feature::AiProvider,
                 &role_model.provider.slug,
                 Owner::System,
-                Module::Chat,
-                "transcribing a Telegram voice message",
+                module,
+                reason,
             )
             .await
             .with_context(|| format!("the key of provider {}", role_model.provider.slug))?;
-        let part = reqwest::multipart::Part::bytes(bytes.to_vec())
-            .file_name(filename.to_owned())
-            .mime_str(mime)
-            .context("voice mime")?;
+        let part = reqwest::multipart::Part::bytes(request.audio.clone())
+            .file_name(request.filename.clone())
+            .mime_str(&request.mime)
+            .context("audio mime")?;
         let mut form = reqwest::multipart::Form::new()
             .text("model", role_model.model.clone())
             .part("file", part);
-        if let Some(language) = language.filter(|value| !value.is_empty()) {
+        if let Some(language) = request
+            .language
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
             form = form.text("language", language.to_owned());
         }
         let url = format!(
@@ -215,11 +215,13 @@ impl ModelClient {
         }
         let answer: serde_json::Value =
             serde_json::from_str(&raw).context("parsing the transcription answer")?;
-        Ok(answer["text"]
-            .as_str()
-            .unwrap_or_default()
-            .trim()
-            .to_owned())
+        let text = answer["text"].as_str().ok_or_else(|| {
+            anyhow::anyhow!(
+                "the transcription provider returned no transcript: {}",
+                raw.chars().take(400).collect::<String>()
+            )
+        })?;
+        Ok(text.trim().to_owned())
     }
 
     /// The identity of the model behind `embed`, as `provider/model`.

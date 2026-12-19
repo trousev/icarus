@@ -29,6 +29,7 @@ pub struct AppState {
     pub pi: Arc<Pi>,
     pub keys: Arc<Vault>,
     pub plugins: Arc<Host>,
+    pub telegram: Arc<crate::telegram::Controller>,
 }
 
 pub fn router(state: AppState) -> Router {
