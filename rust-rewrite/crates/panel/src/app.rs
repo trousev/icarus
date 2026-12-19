@@ -267,6 +267,9 @@ pub fn App() -> impl IntoView {
         let signals = crate::bulletin::BulletinSignals {
             items,
             folders,
+            next_cursor,
+            pinned_count,
+            archived_count,
             search: search_results,
             search_query: chat_query,
             search_next_cursor,
@@ -282,23 +285,20 @@ pub fn App() -> impl IntoView {
                         return;
                     }
                     let cursor = snapshot.cursor.clone();
-                    next_cursor.set(None);
-                    pinned_count.set(
-                        snapshot
-                            .items
-                            .iter()
-                            .filter(|item| item.pinned && !item.archived)
-                            .count(),
-                    );
-                    archived_count.set(snapshot.items.iter().filter(|item| item.archived).count());
                     let mut state = crate::bulletin::SidebarState {
                         items: signals.items.get_untracked(),
                         folders: signals.folders.get_untracked(),
                         cursor: None,
+                        next_cursor: None,
+                        pinned_count: 0,
+                        archived_count: 0,
                     };
                     state.replace(snapshot);
                     signals.items.set(state.items);
                     signals.folders.set(state.folders);
+                    signals.next_cursor.set(state.next_cursor);
+                    signals.pinned_count.set(state.pinned_count);
+                    signals.archived_count.set(state.archived_count);
                     crate::bulletin::open(signals, cursor);
                 }
                 Err(cause) => {

@@ -27,6 +27,16 @@ pub struct SidebarState {
     pub items: Vec<ChatSummary>,
     pub folders: Vec<ChatFolder>,
     pub cursor: Option<String>,
+    pub next_cursor: Option<String>,
+    pub pinned_count: usize,
+    pub archived_count: usize,
+}
+
+fn item_counts(item: &ChatSummary) -> (usize, usize) {
+    (
+        usize::from(item.pinned && !item.archived),
+        usize::from(item.archived),
+    )
 }
 
 impl SidebarState {
@@ -34,7 +44,30 @@ impl SidebarState {
         self.items = snapshot.items;
         self.folders = snapshot.folders;
         self.cursor = Some(snapshot.cursor);
+        self.next_cursor = snapshot.next_cursor;
+        self.pinned_count = snapshot.pinned_count;
+        self.archived_count = snapshot.archived_count;
         sort_items(&mut self.items);
+    }
+
+    fn change_counts(&mut self, before: (usize, usize), after: (usize, usize)) {
+        self.pinned_count =
+            (self.pinned_count as isize + after.0 as isize - before.0 as isize).max(0) as usize;
+        self.archived_count =
+            (self.archived_count as isize + after.1 as isize - before.1 as isize).max(0) as usize;
+    }
+
+    fn apply_upsert(&mut self, item: ChatSummary) {
+        let before = self
+            .items
+            .iter()
+            .find(|current| current.id == item.id)
+            .map(item_counts)
+            .unwrap_or((0, 0));
+        let after = item_counts(&item);
+        upsert(&mut self.items, item);
+        sort_items(&mut self.items);
+        self.change_counts(before, after);
     }
 
     pub fn apply(&mut self, event: PanelEvent) -> BulletinEffect {
@@ -44,11 +77,17 @@ impl SidebarState {
                 cursor,
                 items,
                 folders,
+                next_cursor,
+                pinned_count,
+                archived_count,
             } => {
                 self.replace(PanelSnapshot {
                     items,
                     folders,
                     cursor,
+                    next_cursor,
+                    pinned_count,
+                    archived_count,
                 });
                 BulletinEffect::None
             }
@@ -60,12 +99,14 @@ impl SidebarState {
             | PanelEvent::Folder { item, .. }
             | PanelEvent::Pinned { item, .. }
             | PanelEvent::Object { item, .. } => {
-                upsert(&mut self.items, item);
-                sort_items(&mut self.items);
+                self.apply_upsert(item);
                 BulletinEffect::None
             }
             PanelEvent::Removed { id, .. } => {
-                self.items.retain(|item| item.id != id);
+                if let Some(index) = self.items.iter().position(|item| item.id == id) {
+                    let removed = self.items.remove(index);
+                    self.change_counts(item_counts(&removed), (0, 0));
+                }
                 BulletinEffect::Removed(id)
             }
             PanelEvent::FolderCreated { folder, .. } | PanelEvent::FolderUpdated { folder, .. } => {
@@ -108,6 +149,9 @@ fn sort_items(items: &mut [ChatSummary]) {
 pub struct BulletinSignals {
     pub items: RwSignal<Vec<ChatSummary>>,
     pub folders: RwSignal<Vec<ChatFolder>>,
+    pub next_cursor: RwSignal<Option<String>>,
+    pub pinned_count: RwSignal<usize>,
+    pub archived_count: RwSignal<usize>,
     pub search: RwSignal<Option<Vec<ChatSummary>>>,
     pub search_query: RwSignal<String>,
     pub search_next_cursor: RwSignal<Option<String>>,
@@ -124,10 +168,16 @@ impl BulletinSignals {
                 items: self.items.get_untracked(),
                 folders: self.folders.get_untracked(),
                 cursor: None,
+                next_cursor: self.next_cursor.get_untracked(),
+                pinned_count: self.pinned_count.get_untracked(),
+                archived_count: self.archived_count.get_untracked(),
             };
             let effect = state.apply(event.clone());
             self.items.set(state.items);
             self.folders.set(state.folders);
+            self.next_cursor.set(state.next_cursor);
+            self.pinned_count.set(state.pinned_count);
+            self.archived_count.set(state.archived_count);
             effect
         };
         if !self.search_query.get_untracked().trim().is_empty() {
@@ -199,10 +249,16 @@ impl BulletinSignals {
                         items: signals.items.get_untracked(),
                         folders: signals.folders.get_untracked(),
                         cursor: None,
+                        next_cursor: None,
+                        pinned_count: 0,
+                        archived_count: 0,
                     };
                     state.replace(snapshot);
                     signals.items.set(state.items);
                     signals.folders.set(state.folders);
+                    signals.next_cursor.set(state.next_cursor);
+                    signals.pinned_count.set(state.pinned_count);
+                    signals.archived_count.set(state.archived_count);
                     signals.refresh_search();
                     open(signals, cursor);
                 }
@@ -299,6 +355,9 @@ mod tests {
             items: vec![item("a", "Older", 10), item("b", "Newer", 20)],
             folders: Vec::new(),
             cursor: "epoch:4".to_owned(),
+            next_cursor: None,
+            pinned_count: 0,
+            archived_count: 0,
         }
     }
 
@@ -369,6 +428,65 @@ mod tests {
         });
         assert_eq!(state.folders.len(), 2);
         assert_eq!(state.folders[0].name, "Alpha");
+    }
+
+    #[test]
+    fn live_layout_events_update_counts_and_keep_the_page_cursor() {
+        let mut state = SidebarState::default();
+        state.replace(PanelSnapshot {
+            items: vec![item("a", "One", 10), item("b", "Two", 20)],
+            folders: Vec::new(),
+            cursor: "epoch:4".to_owned(),
+            next_cursor: Some("page:2".to_owned()),
+            pinned_count: 0,
+            archived_count: 0,
+        });
+
+        let mut pinned = item("a", "One", 10);
+        pinned.pinned = true;
+        state.apply(PanelEvent::Pinned {
+            seq: 5,
+            item: pinned.clone(),
+        });
+        assert_eq!(state.pinned_count, 1);
+        assert_eq!(state.next_cursor.as_deref(), Some("page:2"));
+
+        pinned.pinned = false;
+        state.apply(PanelEvent::Folder {
+            seq: 6,
+            item: pinned.clone(),
+        });
+        assert_eq!(state.pinned_count, 0);
+
+        let mut archived = item("a", "One", 10);
+        archived.archived = true;
+        state.apply(PanelEvent::Archived {
+            seq: 7,
+            item: archived,
+        });
+        assert_eq!(state.archived_count, 1);
+
+        let mut restored = item("a", "One", 10);
+        restored.archived = false;
+        state.apply(PanelEvent::Archived {
+            seq: 8,
+            item: restored,
+        });
+        assert_eq!(state.archived_count, 0);
+
+        let mut archived = item("b", "Two", 20);
+        archived.archived = true;
+        state.apply(PanelEvent::Archived {
+            seq: 9,
+            item: archived,
+        });
+        assert_eq!(state.archived_count, 1);
+        state.apply(PanelEvent::Removed {
+            seq: 10,
+            id: "b".to_owned(),
+        });
+        assert_eq!(state.archived_count, 0);
+        assert_eq!(state.next_cursor.as_deref(), Some("page:2"));
     }
 
     #[test]
