@@ -23,13 +23,15 @@ the panel is not a permission.
 
 - `PATCH /api/users/{id}` is the only way to change a level, and it is administrator-only.
 - Impersonation (`POST /api/impersonation/{id}`) is administrator-only. The middleware honors the
-  cookie only when the real person is an administrator and makes every handler see the target, so
-  the target's level applies; stopping needs no identity so a guest can leave the view.
+  cookie only when the real person is an administrator and makes every handler see the target,
+  including `/api` and `/v1`, so the target's level and ownership apply; stopping needs no identity
+  so a guest can leave the view.
 - The development config pins the local profile: `panel.devUser` requires `panel.devRole`
   (`guest`, `user` or `admin`), and the service re-applies it on every request.
-- The OpenAI-compatible `/v1` entry does not enforce panel levels yet: it has its own identity
-  header and an `anonymous` fallback. Classify it together with its authentication before
-  relying on it.
+- The OpenAI-compatible `/v1` entry resolves identity as panel identity header, then
+  `x-icarus-user-id`, then `panel.devUser`, and requires at least `user` access for a named
+  person; only a request with no identity at all keeps the legacy `anonymous` fallback (own
+  conversations only). Its separate bearer `api_key` check stays.
 
 ## Plugins and AI behaviour
 

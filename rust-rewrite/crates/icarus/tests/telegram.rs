@@ -863,6 +863,7 @@ async fn openai_title_fills_an_empty_chat_and_renames_the_topic(pool: sqlx::PgPo
         .method(Method::POST)
         .uri("/v1/chat/completions")
         .header(header::CONTENT_TYPE, "application/json")
+        .header("x-icarus-user-id", "alice")
         .header("x-icarus-conversation-id", "conv-openai")
         .body(axum::body::Body::from(
             json!({
