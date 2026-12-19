@@ -146,7 +146,6 @@ Config besides `DATABASE_URL` and `ICARUS_ADDR`:
 | `ICARUS_PI_ORPHANS` | `all` | `own` removes at start only this installation's pi containers, not every `icarus-pi-*` (`./script/server` sets it) |
 | `ICARUS_API_KEY` | not set | when set, `/v1` requires `Authorization: Bearer` |
 | `ICARUS_CONFIG` | `config.yaml` | the YAML config of the service; `./script/server` substitutes `config.development.yaml` |
-| `TELEGRAM_BOT_TOKEN` | not set | Telegram bot token; without it the Telegram channel stays off |
 | `ICARUS_TELEGRAM_API_BASE` | `https://api.telegram.org` | Bot API base, overridable for tests and a local stand |
 
 Stored keys (providers, search, MCP) live in the database, sealed with the installation master key
@@ -163,6 +162,11 @@ the shared turn service; the reply goes only to the channel that started the tur
 panel observes every turn of a chat through its live log (SSE), so Telegram turns and their
 pictures appear there in real time. An answer written in the panel is **not** sent to
 Telegram, but the next Telegram message continues the same chat with that context.
+
+The Telegram bot token is an administrator setting in **Settings → Service settings**, stored
+sealed in the database next to the other keys and checked with `getMe` before it is saved. The
+bot starts, restarts or stops when the token is saved or removed, and the screen shows the bot's
+`@username` and numeric ID from Telegram; there is no environment-token fallback.
 
 There is no mapping in `config.yaml`: a person links their Telegram account in **Settings**
 (`app_user.telegram`, compared case-insensitively and without `@`; one username can belong to
@@ -736,11 +740,11 @@ A single binary with the panel inside: `./script/panel --release && ./script/lim
 ## Memory
 
 Several worktrees build at the same time, and one unconstrained build takes the whole machine with
-it. Two numbers keep a build small: `jobs = 4` in `.cargo/config.toml` and the 2 GB cgroup that
+it. Two numbers keep a build small: `jobs = 2` in `.cargo/config.toml` and the 3 GB cgroup that
 `./script/limit` puts around it — `./script/lint`, `./script/test`, `./script/panel`,
-`./script/server` and `./script/bundle` go through it. On a cold target the anonymous memory of a
-build is 0.7 GB for the debug workspace, 0.9 GB for the release one and 1.2 GB for the panel —
-about twice that at the default one job per core, which is what turned four worktrees into an OOM.
-A bare `cargo build` gets the jobs limit but not the cgroup; when it matters, wrap it:
+`./script/server` and `./script/bundle` go through it. Two jobs keep a cold
+`cargo test --workspace` from spawning enough rustc and rust-lld to hit the cap. The agent sandbox
+gives pi and all its children 4 GB, so the cap leaves 1 GB for pi. A bare `cargo build` gets the
+jobs limit but not the cgroup; when it matters, wrap it:
 `./script/limit cargo build --release`.
 

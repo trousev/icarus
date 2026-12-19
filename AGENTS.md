@@ -87,10 +87,11 @@ build that matches the question:
 
 ## Builds
 
-Every Rust build is capped: `jobs = 4` in `rust-rewrite/.cargo/config.toml` and the 2 GB cgroup
+Every Rust build is capped: `jobs = 2` in `rust-rewrite/.cargo/config.toml` and the 3 GB cgroup
 `./script/limit` adds, which `./script/lint`, `./script/test`, `./script/panel`, `./script/server`
 and `./script/bundle` use. Parallel worktrees build at once, and an uncapped build takes the
-machine down with it. A bare `cargo build` keeps the jobs limit but not the cgroup — wrap it when
+machine down with it; the agent sandbox gives pi and all its children 4 GB, so the build cap
+leaves 1 GB for pi. A bare `cargo build` keeps the jobs limit but not the cgroup — wrap it when
 it is a full workspace build: `./script/limit cargo build --release`.
 
 ## Language

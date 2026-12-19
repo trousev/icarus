@@ -115,6 +115,7 @@ impl Engine for Service {
         Arc::new(ObjectsImpl {
             db: self.db.clone(),
             config: self.config.clone(),
+            keys: self.keys.clone(),
             plugin,
             user: user.cloned(),
             access,
@@ -317,6 +318,7 @@ impl Engine for Service {
             pi,
             keys: self.keys.clone(),
             plugins: host,
+            telegram: Arc::new(crate::telegram::Controller::new()),
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let sink = Arc::new(RunSink { tx });
@@ -380,6 +382,7 @@ impl channel::ReplySink for RunSink {
 pub struct ObjectsImpl {
     db: DatabaseConnection,
     config: Config,
+    keys: Arc<Vault>,
     plugin: &'static str,
     user: Option<UserRef>,
     access: Access,
@@ -525,24 +528,6 @@ impl Objects for ObjectsImpl {
         Ok(())
     }
 
-    async fn delete_item(&self, id: Uuid) -> anyhow::Result<()> {
-        let item = repo::find_panel_item(&self.db, id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("this item is not yours"))?;
-        if item.plugin.as_deref() != Some(self.plugin) {
-            anyhow::bail!("this item belongs to another plugin");
-        }
-        if !self
-            .item_role(&item)
-            .await?
-            .is_some_and(ObjectRole::can_share)
-        {
-            anyhow::bail!("only the owner can delete this item");
-        }
-        repo::delete_panel_item(&self.db, item.id).await?;
-        Ok(())
-    }
-
     async fn chat(&self, id: Uuid) -> anyhow::Result<Option<ChatRef>> {
         let Some(chat) = repo::find_chat(&self.db, id).await? else {
             return Ok(None);
@@ -609,7 +594,14 @@ impl Objects for ObjectsImpl {
             anyhow::bail!("an empty title");
         }
         repo::update_chat_title(&self.db, chat.id, Some(title)).await?;
-        crate::telegram::topics::spawn_title_change(&self.config, &self.db, chat.id, title);
+        crate::telegram::topics::spawn_title_change(
+            &self.config,
+            &self.keys,
+            &self.db,
+            chat.id,
+            title,
+        )
+        .await;
         Ok(())
     }
 

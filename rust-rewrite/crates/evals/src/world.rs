@@ -498,15 +498,6 @@ impl Objects for WorldObjects {
         }))
     }
 
-    async fn delete_item(&self, id: Uuid) -> Result<()> {
-        self.created
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .items
-            .remove(&id);
-        Ok(())
-    }
-
     async fn chat(&self, id: Uuid) -> Result<Option<ChatRef>> {
         if let Some(chat) = self.state().chat.clone().filter(|chat| chat.id == id) {
             return Ok(Some(chat));

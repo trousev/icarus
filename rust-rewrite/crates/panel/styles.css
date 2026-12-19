@@ -1974,6 +1974,31 @@ body.lightbox-open { overflow: hidden; }
 .field-suffix { font-family: var(--font-mono); font-size: 13px; color: var(--muted); }
 .field-suffix { margin-left: auto; flex: none; }
 .service-memory-field { max-width: 180px; }
+.telegram-token-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.telegram-token-field { flex: 1 1 260px; max-width: 420px; }
+.telegram-status {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.telegram-status.is-error {
+  font-family: var(--font-body);
+  font-size: 13px;
+  color: var(--danger);
+}
+@media (max-width: 560px) {
+  .telegram-token-field { flex-basis: 100%; max-width: none; }
+  .telegram-token-row .btn-primary,
+  .telegram-token-row .btn-danger { flex: 1; }
+}
 .field input {
   flex: 1;
   min-width: 0;
@@ -2602,7 +2627,8 @@ body.lightbox-open { overflow: hidden; }
   cursor: pointer;
   transition: background .16s var(--ease), border-color .16s var(--ease), color .16s var(--ease);
 }
-.btn-danger:hover { background: var(--danger); border-color: var(--danger); color: var(--bg); }
+.btn-danger:hover:not(:disabled) { background: var(--danger); border-color: var(--danger); color: var(--bg); }
+.btn-danger:disabled { opacity: .4; cursor: not-allowed; }
 
 /* ---------- plugins: the list and its details ---------- */
 .ext-toolbar {
