@@ -228,6 +228,7 @@ impl Engine for Service {
             id: chat.id,
             owner_id: chat.owner_id,
             title: chat.title,
+            private: chat.private,
         }))
     }
 
@@ -452,6 +453,7 @@ impl Objects for ObjectsImpl {
             id: chat.id,
             owner_id: chat.owner_id,
             title: chat.title,
+            private: chat.private,
         })
     }
 
@@ -558,6 +560,7 @@ impl Objects for ObjectsImpl {
             id: chat.id,
             owner_id: chat.owner_id,
             title: chat.title,
+            private: chat.private,
         }))
     }
 
@@ -578,6 +581,7 @@ impl Objects for ObjectsImpl {
                 id: chat.id,
                 owner_id: chat.owner_id,
                 title: chat.title,
+                private: chat.private,
             })
             .collect())
     }

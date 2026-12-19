@@ -45,11 +45,11 @@ pub use report::{
 };
 pub use route::{RouteEnv, RouteError, RouteHost};
 pub use settings::{ScopeKind, SettingDef, SettingKind, Settings};
-pub use tool::{Tool, ToolOut, schema_of};
+pub use tool::{Tool, ToolMode, ToolOut, schema_of};
 
 /// The version of this contract. A plugin that declares another one is refused at startup:
 /// a compiled-in crate cannot be linked against a different API, but a stale `abi` in a manifest
 /// is still a mistake worth reporting.
-pub const ABI: u32 = 3;
+pub const ABI: u32 = 4;
 
 pub type Result<T, E = anyhow::Error> = std::result::Result<T, E>;

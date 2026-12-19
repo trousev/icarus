@@ -91,6 +91,11 @@ struct WriteArgs {
 }
 
 async fn write_skill(args: WriteArgs, call: Call) -> Result<ToolOut> {
+    if call.private {
+        return Ok(ToolOut::error(
+            "This is a private conversation: files and memory are read-only, so no skill was created.",
+        ));
+    }
     if call.access < Access::User || call.user.is_none() {
         return Ok(ToolOut::error("skills are not available to this caller"));
     }
@@ -183,7 +188,7 @@ impl Plugin for Skills {
 
     fn tools(&self) -> Vec<Tool> {
         vec![
-            Tool::new(
+            Tool::write(
                 "skill_writer",
                 "Create a classic Agent Skill (a SKILL.md with a name, a description of when to use it, and instructions). Use it when the person asks to save a reusable procedure as a skill.",
             )

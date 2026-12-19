@@ -756,6 +756,7 @@ impl Pi {
                     id: chat.id,
                     owner_id: chat.owner_id,
                     title: chat.title.clone(),
+                    private: chat.private,
                 };
                 Some(
                     host.prepare_session(caller, access, Some(chat_ref), &agent)
@@ -874,6 +875,12 @@ impl Pi {
             ]
             .map(str::to_owned),
         );
+        // A private conversation gets no write-capable built-in tools; the read-only workspace
+        // mount is the second lock underneath this one.
+        if chat.private {
+            args.push("--exclude-tools".to_owned());
+            args.push("write,edit,bash".to_owned());
+        }
         // pi's own MCP is off unless a plugin wrote the servers it should read: the plugin is the
         // only source of a session's MCP configuration.
         let session_mcp = session
@@ -915,6 +922,7 @@ impl Pi {
             name,
             image: self.image.clone(),
             workspace: dirs.workspace.clone(),
+            workspace_read_only: chat.private,
             sessions: dirs.sessions.clone(),
             agent: dirs.agent.clone(),
             env,

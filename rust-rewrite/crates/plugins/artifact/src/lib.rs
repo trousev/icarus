@@ -731,6 +731,11 @@ fn version_note(version: Option<&artifact_version::Model>) -> String {
 }
 
 async fn publish(call: &Call, args: PublishArgs) -> Result<ToolOut> {
+    if call.private {
+        return Ok(ToolOut::error(
+            "This is a private conversation: files and artifact state are read-only, so nothing was changed.",
+        ));
+    }
     let owner = call.user_id()?;
     let title = title_or(&args.title);
     let bundle = read_bundle(call, &args.local_html, &args.additional_files).await?;
@@ -772,6 +777,11 @@ async fn publish(call: &Call, args: PublishArgs) -> Result<ToolOut> {
 }
 
 async fn update(call: &Call, args: UpdateArgs) -> Result<ToolOut> {
+    if call.private {
+        return Ok(ToolOut::error(
+            "This is a private conversation: files and artifact state are read-only, so nothing was changed.",
+        ));
+    }
     let row = writable(call, artifact_id(&args.artifact_id)?).await?;
     let before = Snapshot::of(&row);
     let bundle = read_bundle(call, &args.local_html, &args.additional_files).await?;
@@ -809,6 +819,11 @@ async fn update(call: &Call, args: UpdateArgs) -> Result<ToolOut> {
 }
 
 async fn fetch(call: &Call, args: FetchArgs) -> Result<ToolOut> {
+    if call.private {
+        return Ok(ToolOut::error(
+            "This is a private conversation: files and artifact state are read-only, so nothing was changed.",
+        ));
+    }
     let row = readable_by_id(call, artifact_id(&args.artifact_id)?).await?;
     let names = file_names(&row);
     materialize(call, &row).await?;
@@ -1118,6 +1133,11 @@ fn is_confirmation(text: &str) -> bool {
     words.contains("go ahead") || words.contains("do it")
 }
 async fn propose(call: &Call, args: ProposeArgs) -> Result<ToolOut> {
+    if call.private {
+        return Ok(ToolOut::error(
+            "This is a private conversation: files and artifact state are read-only, so nothing was changed.",
+        ));
+    }
     let owner = call.user_id()?;
     let chat_id = call.chat_id()?;
     let prompt = args.prompt.trim().to_owned();
@@ -1180,6 +1200,11 @@ fn row_default_timezone() -> String {
 }
 
 async fn confirm(call: &Call, args: ConfirmArgs) -> Result<ToolOut> {
+    if call.private {
+        return Ok(ToolOut::error(
+            "This is a private conversation: files and artifact state are read-only, so nothing was changed.",
+        ));
+    }
     let owner = call.user_id()?;
     let chat_id = call.chat_id()?;
     let proposal_id = Uuid::parse_str(args.proposal_id.trim())
@@ -1316,35 +1341,35 @@ impl Plugin for Artifact {
 
     fn tools(&self) -> Vec<Tool> {
         vec![
-            Tool::new(
+            Tool::write(
                 "publish_artifact",
                 "Publish a local HTML document as an artifact in the left panel. Creates the artifact and its own hidden chat; the current chat does not change.",
             )
             .min_access(Access::User)
             .schema(schema_of::<PublishArgs>())
             .handle(|args: PublishArgs, call: Call| async move { publish(&call, args).await }),
-            Tool::new(
+            Tool::write(
                 "update_artifact",
                 "Replace an existing artifact's published document and files with the changed local copies.",
             )
             .min_access(Access::User)
             .schema(schema_of::<UpdateArgs>())
             .handle(|args: UpdateArgs, call: Call| async move { update(&call, args).await }),
-            Tool::new(
+            Tool::write(
                 "fetch_artifact",
                 "Copy an artifact's published document and files into /workspace/artifacts/<artifact id>/ for editing.",
             )
             .min_access(Access::User)
             .schema(schema_of::<FetchArgs>())
             .handle(|args: FetchArgs, call: Call| async move { fetch(&call, args).await }),
-            Tool::new(
+            Tool::write(
                 "propose_scheduled_task",
                 "Propose a new scheduled artifact from a workspace draft, prompt and repeat rule. Use this instead of publish_artifact when the person asks for a scheduled task. Creates nothing until the person explicitly confirms; then call confirm_scheduled_task with the returned proposal_id.",
             )
             .min_access(Access::User)
             .schema(schema_of::<ProposeArgs>())
             .handle(|args: ProposeArgs, call: Call| async move { propose(&call, args).await }),
-            Tool::new(
+            Tool::write(
                 "confirm_scheduled_task",
                 "Create the scheduled artifact after the person explicitly confirmed the proposal in a new message.",
             )
@@ -1405,6 +1430,9 @@ impl Plugin for Artifact {
     }
 
     async fn prompt(&self, call: &Call) -> Vec<Section> {
+        if call.private {
+            return Vec::new();
+        }
         if let Some(chat) = call.chat.as_ref()
             && let Ok(Some(run)) = by_run_chat(call, chat.id).await
             && let Ok(Some(row)) = by_id(call, run.artifact_id).await

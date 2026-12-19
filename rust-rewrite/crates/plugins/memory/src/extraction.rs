@@ -74,7 +74,7 @@ struct ExtractedFact {
 }
 
 pub(crate) async fn turn_settled(timers: &Timers, chat: Uuid, call: &Call) -> anyhow::Result<()> {
-    if call.boolean(ENABLED_SETTING) == Some(false) {
+    if call.private || call.boolean(ENABLED_SETTING) == Some(false) {
         return Ok(());
     }
     // Hidden chats (for example an artifact's editing conversation) are plugin plumbing, not a

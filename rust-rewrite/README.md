@@ -121,11 +121,16 @@ empty one) — 400 in the OpenAI format, without fallbacks to the history or the
 only the last user message is taken: the history lives in pi. When there is no message — 400. A second
 request while an answer is running — 409.
 
+At creation, `x-icarus-private: 1` (also `true`, `yes` or `on`) starts a private conversation: the
+person's workspace is mounted read-only and memory files/extraction are read-only. The flag is
+immutable — a later request keeps the conversation's mode whether or not it sends the header.
+
 Every conversation gets a stable `pi_session_id`. `Pi` (`crates/icarus/src/pi.rs`) is a registry of
 live containers: the first turn starts a pi container in RPC mode with `--session-id` and
 `--session-dir`, the next ones reuse it; a dead container is started again with the same id.
-The workspace is the person's own `<data>/users/<user_id>/workspace`, mounted read-write: the files a
-chat writes stay there and the person's other chats see them. Sessions are
+The workspace is the person's own `<data>/users/<user_id>/workspace`, mounted read-write (read-only
+for a private conversation): the files a normal chat writes stay there and the person's other chats
+see them. Sessions are
 `<data>/chats/<chat_id>/sessions`, the history survives a service restart.
 
 The history is written by the `extensions/icarus-history.ts` extension (in the image —

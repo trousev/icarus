@@ -16,6 +16,8 @@ pub struct Model {
     pub last_channel: String,
     /// A scheduled-run chat is read-only: the panel and API may read it but not write.
     pub read_only: bool,
+    /// A private conversation: files and memory are read-only; it stays a normal chat.
+    pub private: bool,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
 }

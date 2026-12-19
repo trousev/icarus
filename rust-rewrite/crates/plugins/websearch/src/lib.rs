@@ -143,7 +143,7 @@ impl Plugin for WebSearch {
 
     fn tools(&self) -> Vec<Tool> {
         vec![
-            Tool::new(
+            Tool::read(
                 "web_search",
                 "Find current information on the web — versions, prices, news, weather. Returns several results with links and short excerpts. Use it instead of answering current facts from memory.",
             )
@@ -160,7 +160,7 @@ impl Plugin for WebSearch {
                     Err(failure) => Ok(ToolOut::error(failure.message)),
                 }
             }),
-            Tool::new(
+            Tool::read(
                 "web_fetch",
                 "Download a page by its address and return its text without markup. Use it instead of guessing what a page says.",
             )

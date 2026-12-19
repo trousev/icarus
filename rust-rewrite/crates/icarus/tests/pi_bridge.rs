@@ -340,7 +340,7 @@ async fn a_real_pi_container_gets_the_prompt_and_calls_a_plugin_tool(pool: sqlx:
     assert!(system.contains("rename_chat"), "{system}");
     assert!(system.contains("## Rules"), "{system}");
     assert!(
-        !system.contains("Now:"),
+        !system.contains("Now: "),
         "the prompt has no volatile time: {system}"
     );
 

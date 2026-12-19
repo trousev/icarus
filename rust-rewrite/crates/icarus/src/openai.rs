@@ -29,6 +29,7 @@ use crate::{
 };
 
 const CONVERSATION_HEADER: &str = "x-icarus-conversation-id";
+const PRIVATE_HEADER: &str = "x-icarus-private";
 const TITLE_LIMIT: usize = 120;
 
 #[derive(Deserialize)]
@@ -339,14 +340,23 @@ async fn resolve_chat(
     let user = repo::find_or_create_user(&state.db, external_id, external_id)
         .await
         .map_err(ApiError::db)?;
-    repo::create_chat(
-        &state.db,
-        user.id,
-        &conversation_id,
-        &Uuid::new_v4().to_string(),
-        Some(&title),
-    )
-    .await
+    let private = headers
+        .get(PRIVATE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false);
+    let session = Uuid::new_v4().to_string();
+    if private {
+        repo::create_private_chat(&state.db, user.id, &conversation_id, &session, Some(&title))
+            .await
+    } else {
+        repo::create_chat(&state.db, user.id, &conversation_id, &session, Some(&title)).await
+    }
     .map_err(ApiError::db)
 }
 

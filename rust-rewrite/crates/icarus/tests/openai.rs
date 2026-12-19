@@ -363,3 +363,65 @@ async fn api_key_is_required_only_when_configured(pool: sqlx::PgPool) {
     let response = send(fixture.state.clone(), authorized).await;
     assert_eq!(response.status(), StatusCode::OK);
 }
+
+#[sqlx::test(migrations = false)]
+async fn private_header_marks_a_new_conversation_and_stays_on_it(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-icarus-conversation-id", "conv-private")
+        .header("x-icarus-private", "1")
+        .body(Body::from(
+            completion(false, only_user("hello")).to_string(),
+        ))
+        .unwrap();
+    let response = send(fixture.state.clone(), request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let chat = chat_by_conversation(&fixture, "conv-private").await;
+    assert!(chat.private);
+
+    // A later request without the header keeps the same conversation private.
+    let response = send(
+        fixture.state.clone(),
+        post(Some("conv-private"), completion(false, only_user("again"))),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let chat_after = chat_by_conversation(&fixture, "conv-private").await;
+    assert_eq!(chat_after.id, chat.id);
+    assert!(chat_after.private);
+
+    // A normal conversation stays normal even if a client sends the header after creation.
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-icarus-conversation-id", "conv-normal")
+        .body(Body::from(
+            completion(false, only_user("hello")).to_string(),
+        ))
+        .unwrap();
+    let response = send(fixture.state.clone(), request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let normal = chat_by_conversation(&fixture, "conv-normal").await;
+    assert!(!normal.private);
+
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-icarus-conversation-id", "conv-normal")
+        .header("x-icarus-private", "true")
+        .body(Body::from(
+            completion(false, only_user("again")).to_string(),
+        ))
+        .unwrap();
+    let response = send(fixture.state.clone(), request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let normal_after = chat_by_conversation(&fixture, "conv-normal").await;
+    assert_eq!(normal_after.id, normal.id);
+    assert!(!normal_after.private);
+}

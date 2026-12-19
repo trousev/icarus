@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Context, bail};
 use icarus_plugin_api::{
     Access, Call, Capability, Event, Extension, Plugin, Prompt, PromptPart, Section, SettingKind,
-    Settings, Tool, ToolInfo,
+    Settings, Tool, ToolInfo, ToolMode,
 };
 use serde_json::{Map, Value, json};
 
@@ -59,6 +59,8 @@ pub struct ToolDef {
     pub description: String,
     pub schema: Value,
     kind: ToolKind,
+    /// Writes files, memory or other state; left out of private conversations.
+    writes: bool,
 }
 
 #[derive(Clone)]
@@ -95,6 +97,7 @@ impl Builtin {
                     "required": ["path"]
                 }),
                 kind: ToolKind::Builtin(Builtin::Read),
+                writes: false,
             },
             ToolDef {
                 name: "write".to_owned(),
@@ -108,6 +111,7 @@ impl Builtin {
                     "required": ["path", "content"]
                 }),
                 kind: ToolKind::Builtin(Builtin::Write),
+                writes: true,
             },
             ToolDef {
                 name: "edit".to_owned(),
@@ -132,6 +136,7 @@ impl Builtin {
                     "required": ["path", "edits"]
                 }),
                 kind: ToolKind::Builtin(Builtin::Edit),
+                writes: true,
             },
         ]
     }
@@ -285,6 +290,7 @@ impl Surface {
             description: tool.description.to_owned(),
             schema: tool.schema.clone(),
             kind: ToolKind::Rust,
+            writes: tool.mode == ToolMode::Writes,
         }));
 
         let mut runner = None;
@@ -305,7 +311,7 @@ impl Surface {
                     .into_iter()
                     .map(|tool| (tool.name.clone(), tool))
                     .collect();
-                for (name, description) in extension.tools {
+                for (name, description, mode) in extension.tools {
                     let Some(tool) = by_name.remove(*name) else {
                         bail!(
                             "the pi extension `{}` declares `{name}` to the host but does not register it",
@@ -324,6 +330,7 @@ impl Surface {
                         kind: ToolKind::Extension {
                             file: extension.file.to_owned(),
                         },
+                        writes: *mode == ToolMode::Writes,
                     });
                 }
             }
@@ -393,8 +400,9 @@ impl Surface {
                 case.language.as_deref().unwrap_or("en"),
             ));
         }
+        let private = world.private();
         prompt.tools = if case.tools {
-            self.catalog()
+            self.catalog(private)
         } else {
             Vec::new()
         };
@@ -455,10 +463,16 @@ impl Surface {
         ))
     }
 
-    /// The tools as an OpenAI-compatible `tools` array.
-    pub fn openai_tools(&self) -> Vec<Value> {
+    /// The tools as an OpenAI-compatible `tools` array. A private conversation gets no writing
+    /// tools, matching the host's catalog and pi's excluded built-ins.
+    pub fn openai_tools(&self, private: bool) -> Vec<Value> {
+        let extension_allowed = self.extensions_allowed(private);
         self.definitions
             .iter()
+            .filter(|tool| match &tool.kind {
+                ToolKind::Extension { .. } => !private || (extension_allowed && !tool.writes),
+                _ => !private || !tool.writes,
+            })
             .map(|tool| {
                 json!({
                     "type": "function",
@@ -480,11 +494,31 @@ impl Surface {
         settings: &Settings,
         world: &World,
     ) -> anyhow::Result<(String, bool)> {
+        self.call_tool_with(name, arguments, settings, world, false)
+            .await
+    }
+
+    async fn call_tool_with(
+        &self,
+        name: &str,
+        arguments: &str,
+        settings: &Settings,
+        world: &World,
+        setup: bool,
+    ) -> anyhow::Result<(String, bool)> {
         let definition = self
             .definitions
             .iter()
             .find(|tool| tool.name == name)
             .with_context(|| format!("the model called an unknown tool `{name}`"))?;
+        if !setup && world.private() && definition.writes {
+            return Ok((
+                format!(
+                    "This is a private conversation: files and memory are read-only, so `{name}` is unavailable. Nothing was changed."
+                ),
+                true,
+            ));
+        }
         let args: Value = if arguments.trim().is_empty() {
             json!({})
         } else {
@@ -498,7 +532,8 @@ impl Surface {
                     .iter()
                     .find(|tool| tool.name == name)
                     .with_context(|| format!("the tool `{name}` has no handler"))?;
-                let call = self.call(settings, world);
+                let private = if setup { false } else { world.private() };
+                let call = self.call_with_private(settings, world, private);
                 match tool.call(args, call).await {
                     Ok(out) => Ok((out.text, out.is_error)),
                     Err(error) => Ok((format!("the tool `{name}` failed: {error}"), true)),
@@ -547,6 +582,10 @@ impl Surface {
     /// One `Call` with this case's settings and world. The world is what the dataset declares:
     /// a person, a chat, groups and the plugin's own rows; nothing else is faked.
     fn call(&self, settings: &Settings, world: &World) -> Call {
+        self.call_with_private(settings, world, world.private())
+    }
+
+    fn call_with_private(&self, settings: &Settings, world: &World, private: bool) -> Call {
         let manifest = self.plugin.manifest();
         Call {
             plugin: manifest.id,
@@ -566,6 +605,7 @@ impl Surface {
             },
             turns: None,
             read_only: false,
+            private,
         }
     }
 
@@ -587,7 +627,7 @@ impl Surface {
                 "distinct": true,
             });
             let (text, is_error) = self
-                .call_tool("add_memory", &args.to_string(), settings, world)
+                .call_tool_with("add_memory", &args.to_string(), settings, world, true)
                 .await?;
             if is_error {
                 bail!("seeding {:?} failed: {text}", seed.text);
@@ -611,10 +651,21 @@ impl Surface {
         Ok(Settings::new(values).with_defaults(&declared))
     }
 
-    fn catalog(&self) -> Vec<ToolInfo> {
+    fn extensions_allowed(&self, private: bool) -> bool {
+        !private
+            || self.extensions.iter().all(|extension| {
+                extension
+                    .tools
+                    .iter()
+                    .all(|(_, _, mode)| *mode == ToolMode::ReadOnly)
+            })
+    }
+
+    fn catalog(&self, private: bool) -> Vec<ToolInfo> {
         let mut tools: Vec<ToolInfo> = self
             .rust_tools
             .iter()
+            .filter(|tool| !private || tool.mode == ToolMode::ReadOnly)
             .map(|tool| ToolInfo {
                 name: tool.name.to_owned(),
                 description: tool.description.to_owned(),
@@ -622,17 +673,26 @@ impl Surface {
                 plugin: self.plugin.manifest().id,
             })
             .collect();
-        for extension in &self.extensions {
-            for (name, description) in extension.tools {
-                if tools.iter().any(|known| known.name == *name) {
-                    continue;
+        let extension_allowed = !private
+            || self.extensions.iter().all(|extension| {
+                extension
+                    .tools
+                    .iter()
+                    .all(|(_, _, mode)| *mode == ToolMode::ReadOnly)
+            });
+        if extension_allowed {
+            for extension in &self.extensions {
+                for (name, description, _) in extension.tools {
+                    if tools.iter().any(|known| known.name == *name) {
+                        continue;
+                    }
+                    tools.push(ToolInfo {
+                        name: (*name).to_owned(),
+                        description: (*description).to_owned(),
+                        schema: Value::Null,
+                        plugin: self.plugin.manifest().id,
+                    });
                 }
-                tools.push(ToolInfo {
-                    name: (*name).to_owned(),
-                    description: (*description).to_owned(),
-                    schema: Value::Null,
-                    plugin: self.plugin.manifest().id,
-                });
             }
         }
         tools

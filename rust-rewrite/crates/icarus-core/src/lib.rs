@@ -372,6 +372,8 @@ pub struct PanelItem {
     pub folder_id: Option<String>,
     /// The channel of the last turn of a chat (`web`, `telegram`, `api`).
     pub channel: Option<String>,
+    /// A private conversation: files and memory are read-only.
+    pub private: bool,
 }
 
 /// The old name of [`PanelItem`], kept for the chat-only callers.
@@ -391,6 +393,8 @@ pub struct ChatDetail {
     pub messages: Vec<ChatMessage>,
     /// pi is still answering: the panel joins the live turn instead of waiting for a reload.
     pub working: bool,
+    /// A private conversation: files and memory are read-only.
+    pub private: bool,
 }
 
 /// One message in the feed. `ts` is Unix milliseconds.

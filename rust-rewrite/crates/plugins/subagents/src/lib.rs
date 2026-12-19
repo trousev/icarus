@@ -5,7 +5,7 @@
 
 use icarus_plugin_api::{
     ABI, Call, Capability, Extension, Manifest, Plugin, PromptPart, ScopeKind, Section, SettingDef,
-    SettingKind,
+    SettingKind, ToolMode,
 };
 
 const SUBAGENTS_TOOL: &str = "Delegates one or more self-contained tasks to child pi processes with isolated context. Each child works in its own conversation, may use its role's tools, and returns a compact report to the parent. Use it when a job splits into independent parts, when reading or searching would flood the conversation, or when a claim needs an independent check. The call blocks until every task finishes.";
@@ -60,12 +60,19 @@ impl Plugin for Subagents {
 
     fn extensions(&self) -> Vec<Extension> {
         vec![
-            Extension::new("subagents.ts", SUBAGENTS_TS).tools(&[("subagent", SUBAGENTS_TOOL)]),
+            Extension::new("subagents.ts", SUBAGENTS_TS).tools(&[(
+                "subagent",
+                SUBAGENTS_TOOL,
+                ToolMode::Writes,
+            )]),
             Extension::new("subagents-child.ts", SUBAGENTS_CHILD_TS),
         ]
     }
 
-    async fn prompt(&self, _call: &Call) -> Vec<Section> {
+    async fn prompt(&self, call: &Call) -> Vec<Section> {
+        if call.private {
+            return Vec::new();
+        }
         vec![Section::rules(
             "Subagents",
             "When a request naturally splits into independent investigations, long reading or searching, or a separate check of a claim, use the `subagent` tool instead of doing everything in one context. Keep simple conversations, translations, short explanations and aesthetic or creative tasks in the main conversation. Give each task all context it needs because the child cannot see this conversation, ask for a compact answer, and request the `checker` role when independence matters.",

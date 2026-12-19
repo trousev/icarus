@@ -42,6 +42,9 @@ use crate::{
 pub struct CreateChatRequest {
     #[serde(default)]
     title: Option<String>,
+    /// Start a private conversation: files and memory are read-only.
+    #[serde(default)]
+    private: bool,
 }
 
 #[derive(Deserialize)]
@@ -361,19 +364,39 @@ pub async fn create(
     headers: HeaderMap,
     body: Option<Json<CreateChatRequest>>,
 ) -> Result<Response, ApiError> {
-    let title = body
-        .and_then(|Json(request)| request.title)
-        .map(|title| title.trim().to_owned())
-        .filter(|title| !title.is_empty());
+    let (title, private) = body
+        .map(|Json(request)| {
+            (
+                request
+                    .title
+                    .map(|title| title.trim().to_owned())
+                    .filter(|title| !title.is_empty()),
+                request.private,
+            )
+        })
+        .unwrap_or((None, false));
     let user = access::member(&state, &headers).await?;
-    let chat = repo::create_chat(
-        &state.db,
-        user.id,
-        &Uuid::new_v4().to_string(),
-        &Uuid::new_v4().to_string(),
-        title.as_deref(),
-    )
-    .await
+    let conversation = Uuid::new_v4().to_string();
+    let session = Uuid::new_v4().to_string();
+    let chat = if private {
+        repo::create_private_chat(
+            &state.db,
+            user.id,
+            &conversation,
+            &session,
+            title.as_deref(),
+        )
+        .await
+    } else {
+        repo::create_chat(
+            &state.db,
+            user.id,
+            &conversation,
+            &session,
+            title.as_deref(),
+        )
+        .await
+    }
     .map_err(ApiError::db)?;
     let item = repo::create_chat_item(&state.db, &chat)
         .await
@@ -411,6 +434,7 @@ pub async fn detail(
         title: title_of_chat(&chat),
         messages: history(&rows, &attachments),
         working,
+        private: chat.private,
     }))
 }
 
@@ -587,6 +611,7 @@ fn item_view(item: &panel_item::Model, chat: Option<&chat::Model>, working: bool
         channel: chat
             .filter(|_| from_chat)
             .map(|chat| chat.last_channel.clone()),
+        private: from_chat && chat.is_some_and(|chat| chat.private),
     }
 }
 

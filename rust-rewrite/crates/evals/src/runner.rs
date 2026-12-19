@@ -101,7 +101,7 @@ pub async fn run(
     max_steps: usize,
 ) -> CaseRun {
     let tools = if case.tools {
-        surface.openai_tools()
+        surface.openai_tools(world.private())
     } else {
         Vec::new()
     };

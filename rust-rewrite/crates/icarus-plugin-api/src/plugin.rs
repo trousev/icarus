@@ -7,7 +7,9 @@ use axum::Router;
 use icarus_core::Access;
 use sea_orm::DatabaseConnection;
 
-use crate::{Call, Event, Manifest, Migration, Result, RouteHost, Section, SettingDef, Tool};
+use crate::{
+    Call, Event, Manifest, Migration, Result, RouteHost, Section, SettingDef, Tool, ToolMode,
+};
 
 /// A page in "AI capabilities". The markup is the panel crate's (D3); the service declares the id
 /// and the level, so the server stays authoritative for who may open it.
@@ -178,10 +180,11 @@ pub struct Extension {
     /// The file name inside the container's extension directory (`clock.ts`).
     pub file: &'static str,
     pub source: &'static str,
-    /// The tools this extension registers itself, with the description the model reads. The host
-    /// adds their names to the active set, next to pi's own tools, and puts the descriptions into
-    /// the prompt's tool catalog.
-    pub tools: &'static [(&'static str, &'static str)],
+    /// The tools this extension registers itself, with the description the model reads and
+    /// whether it writes. The host adds read-only names to a private conversation's active set,
+    /// next to pi's own tools, and puts the descriptions into the prompt's tool catalog. An
+    /// extension with any writing tool is left out of a private session entirely.
+    pub tools: &'static [(&'static str, &'static str, ToolMode)],
 }
 
 impl Extension {
@@ -193,7 +196,7 @@ impl Extension {
         }
     }
 
-    pub const fn tools(mut self, tools: &'static [(&'static str, &'static str)]) -> Self {
+    pub const fn tools(mut self, tools: &'static [(&'static str, &'static str, ToolMode)]) -> Self {
         self.tools = tools;
         self
     }

@@ -55,6 +55,7 @@ struct SendMessageRequest<'a> {
 #[derive(Serialize)]
 struct CreateChatRequest<'a> {
     title: &'a str,
+    private: bool,
 }
 
 #[derive(Serialize)]
@@ -110,8 +111,8 @@ pub async fn create_folder(name: &str, item_id: Option<&str>) -> Result<ChatFold
     post_json("/api/folders", &body).await
 }
 
-pub async fn create_chat(title: &str) -> Result<PanelItem, String> {
-    post_json("/api/panel/items", &CreateChatRequest { title }).await
+pub async fn create_chat(title: &str, private: bool) -> Result<PanelItem, String> {
+    post_json("/api/panel/items", &CreateChatRequest { title, private }).await
 }
 
 pub async fn update_item(id: &str, changes: &ItemChangesOwned) -> Result<PanelItem, String> {

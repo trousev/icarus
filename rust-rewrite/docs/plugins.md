@@ -306,7 +306,7 @@ cheap model still gets titles.
 A tool is a Rust function in the service with typed arguments and the same `Call`:
 
 ```rust
-Tool::new("rename_chat", "Name the current chat from what it is about")
+Tool::write("rename_chat", "Name the current chat from what it is about")
     .min_access(Access::User)
     .schema(schema_of::<RenameArgs>())          // schemars → plain JSON Schema
     .handle(|args: RenameArgs, call| async move {
@@ -318,7 +318,9 @@ Tool::new("rename_chat", "Name the current chat from what it is about")
 The bridge registers the tools declared in `session.json` at load, and any newly declared one on
 each turn — so switching a plugin on takes effect on the next turn without a container restart. A
 pi extension's own tools (registered in TypeScript) are declared in the plugin's `Extension::tools`
-and join the same active set, next to pi's builtin tools.
+and join the same active set, next to pi's builtin tools. Every tool declaration says whether it
+is `ReadOnly` or `Writes` (`Tool::read`/`Tool::write`); a private conversation gets only read-only
+tools, and the host also refuses write tools server-side.
 
 **Reachability, and why a unix socket.** The bridge talks to the service over its own unix socket,
 `data/bridge.sock`, mounted at `/tmp/icarus-bridge.sock` in the container. Every call carries a

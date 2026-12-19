@@ -153,6 +153,7 @@ pub async fn preview(
                 id: chat.id,
                 owner_id: chat.owner_id,
                 title: chat.title,
+                private: chat.private,
             })
         }
         None => None,

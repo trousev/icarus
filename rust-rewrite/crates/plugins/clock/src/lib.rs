@@ -126,7 +126,7 @@ impl Plugin for Clock {
 
     fn tools(&self) -> Vec<Tool> {
         vec![
-            Tool::new(
+            Tool::read(
                 "clock_now",
                 "The exact current date and time in the person's time zone; call it when the current time or date matters for the answer",
             )

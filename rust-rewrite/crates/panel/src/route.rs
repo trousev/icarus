@@ -26,6 +26,8 @@ impl SettingsSection {
 pub enum Route {
     Chat {
         chat_id: Option<String>,
+        /// The new-chat screen was opened as a private conversation.
+        private: bool,
     },
     Settings {
         section: SettingsSection,
@@ -48,8 +50,10 @@ pub enum Route {
     Unknown,
 }
 
-/// `/` and `/chats` are the new chat screen, `/chats/{id}` an open chat.
+/// `/` and `/chats` are the new chat screen, `/chats/private` starts a private one and
+/// `/chats/{id}` opens an existing chat.
 pub const NEW_CHAT_PATH: &str = "/chats";
+pub const NEW_PRIVATE_CHAT_PATH: &str = "/chats/private";
 pub const ADMIN_PATH: &str = "/admin";
 pub const PROVIDERS_PATH: &str = "/providers";
 pub const PLUGINS_PATH: &str = "/plugins";
@@ -73,7 +77,16 @@ pub fn settings_path(section: SettingsSection) -> &'static str {
 
 pub fn parse(pathname: &str) -> Route {
     if pathname == "/" || pathname == NEW_CHAT_PATH {
-        return Route::Chat { chat_id: None };
+        return Route::Chat {
+            chat_id: None,
+            private: false,
+        };
+    }
+    if pathname == NEW_PRIVATE_CHAT_PATH {
+        return Route::Chat {
+            chat_id: None,
+            private: true,
+        };
     }
     if pathname == ADMIN_PATH {
         return Route::Admin;
@@ -127,6 +140,7 @@ pub fn parse(pathname: &str) -> Route {
         if !id.is_empty() && !id.contains('/') {
             return Route::Chat {
                 chat_id: Some(id.to_owned()),
+                private: false,
             };
         }
     }
@@ -139,12 +153,32 @@ mod tests {
 
     #[test]
     fn paths_name_their_screens() {
-        assert_eq!(parse("/"), Route::Chat { chat_id: None });
-        assert_eq!(parse("/chats"), Route::Chat { chat_id: None });
+        assert_eq!(
+            parse("/"),
+            Route::Chat {
+                chat_id: None,
+                private: false
+            }
+        );
+        assert_eq!(
+            parse("/chats"),
+            Route::Chat {
+                chat_id: None,
+                private: false
+            }
+        );
+        assert_eq!(
+            parse(NEW_PRIVATE_CHAT_PATH),
+            Route::Chat {
+                chat_id: None,
+                private: true
+            }
+        );
         assert_eq!(
             parse("/chats/abc"),
             Route::Chat {
-                chat_id: Some("abc".to_owned())
+                chat_id: Some("abc".to_owned()),
+                private: false
             }
         );
         assert_eq!(parse("/admin"), Route::Admin);
@@ -215,7 +249,8 @@ mod tests {
         assert_eq!(
             parse(&chat_path("42")),
             Route::Chat {
-                chat_id: Some("42".to_owned())
+                chat_id: Some("42".to_owned()),
+                private: false
             }
         );
     }
