@@ -343,12 +343,21 @@ inline.
 
 ## Folders and pinning
 
-`GET /api/folders` lists the owner's folders alphabetically; `POST /api/folders` with
-`{name, chatId?}` creates a folder and moves a chat into it right away. `PATCH /api/chats/{id}`
-changes `title`, `pinned` and `folderId` (`null` removes the chat from its folder; a missing
-field leaves it alone). `GET /api/chats` includes `pinned` and `folderId`, and the panel groups
-chats into "Pinned", folders and "Recent". A chat can be moved through the `⋯` menu or dragged
-onto the target section. Moving a chat into a folder unpins it, as in the mockup.
+`GET /api/chats` and `GET /api/panel/items` return `{items, nextCursor, pinnedCount, archivedCount}`:
+newest first by effective item time with the item id as a tie-breaker. Query parameters are `q`
+(title and message search), `cursor` (the `nextCursor` of the previous page), `limit` (default 30,
+max 100) and `archived` (`true`/`false`).
+
+`GET /api/folders` lists the owner's folders alphabetically with `collapsed` and `itemCount`;
+`POST /api/folders` with `{name, chatId?}` creates a folder and moves a chat into it right away.
+`PATCH /api/folders/{id}` changes `name` and/or `collapsed`; `DELETE /api/folders/{id}` deletes
+the folder and moves its chats back to the inbox, answering `{ok, id, movedChats}`. Only the
+owner can change or delete a folder. `PATCH /api/chats/{id}` changes `title`, `pinned`,
+`archived` and `folderId` (`null` removes the chat from its folder; a missing field leaves it
+alone). The panel groups chats into "Pinned", folders, "Recent" and "Archive"; moving a chat into
+a folder unpins it, as in the mockup. The folder `⋯` menu renames or deletes a folder (with a
+confirmation that says how many chats return to the inbox); collapsing a folder is stored on the
+server so it survives reloads and other devices.
 
 ## Users and groups
 

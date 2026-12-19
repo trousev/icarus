@@ -9,6 +9,7 @@ use base64::Engine as _;
 use http_body_util::BodyExt;
 use icarus::http::{AppState, router};
 use icarus::repo;
+use sea_orm::ConnectionTrait;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tower::ServiceExt;
@@ -142,7 +143,7 @@ async fn list(state: AppState) -> Vec<Value> {
         .unwrap();
     let response = call(state, request).await;
     assert_eq!(response.status(), StatusCode::OK);
-    body(response).await.as_array().unwrap().clone()
+    body(response).await["items"].as_array().unwrap().clone()
 }
 
 async fn search(state: AppState, query: &str) -> Vec<Value> {
@@ -152,7 +153,7 @@ async fn search(state: AppState, query: &str) -> Vec<Value> {
         .unwrap();
     let response = call(state, request).await;
     assert_eq!(response.status(), StatusCode::OK);
-    body(response).await.as_array().unwrap().clone()
+    body(response).await["items"].as_array().unwrap().clone()
 }
 
 async fn detail(state: AppState, id: Uuid) -> Value {
@@ -193,6 +194,25 @@ async fn folders(state: AppState) -> Vec<Value> {
     let response = call(state, request).await;
     assert_eq!(response.status(), StatusCode::OK);
     body(response).await.as_array().unwrap().clone()
+}
+
+async fn patch_folder(state: AppState, id: &str, changes: Value) -> Response {
+    let request = Request::builder()
+        .method("PATCH")
+        .uri(format!("/api/folders/{id}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(changes.to_string()))
+        .unwrap();
+    call(state, request).await
+}
+
+async fn delete_folder(state: AppState, id: &str) -> Response {
+    let request = Request::builder()
+        .method("DELETE")
+        .uri(format!("/api/folders/{id}"))
+        .body(Body::empty())
+        .unwrap();
+    call(state, request).await
 }
 
 fn events(raw: &str) -> Vec<Value> {
@@ -370,7 +390,7 @@ async fn chats_search_accepts_uppercase_cyrillic_yo(pool: sqlx::PgPool) {
         .unwrap();
     let response = call(fixture.state.clone(), request).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let found = body(response).await.as_array().unwrap().clone();
+    let found = body(response).await["items"].as_array().unwrap().clone();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0]["id"], id.to_string());
 }
@@ -408,7 +428,7 @@ async fn list_as(state: AppState, user: Option<&str>) -> Vec<Value> {
         .unwrap();
     let response = call(state, request).await;
     assert_eq!(response.status(), StatusCode::OK);
-    body(response).await.as_array().unwrap().clone()
+    body(response).await["items"].as_array().unwrap().clone()
 }
 
 async fn detail_as(state: AppState, id: Uuid, user: Option<&str>) -> Response {
@@ -532,7 +552,7 @@ async fn no_header_and_no_dev_user_is_401(pool: sqlx::PgPool) {
     )
     .await;
     assert_eq!(named.status(), StatusCode::OK);
-    assert!(body(named).await.as_array().unwrap().is_empty());
+    assert!(body(named).await["items"].as_array().unwrap().is_empty());
 }
 
 #[sqlx::test(migrations = false)]
@@ -1109,6 +1129,318 @@ async fn archive_hides_from_daily_list_and_restore_brings_back(pool: sqlx::PgPoo
     let restored = patch(fixture.state.clone(), id, json!({ "archived": false })).await;
     assert_eq!(restored.status(), StatusCode::OK);
     assert_eq!(body(restored).await["archived"], false);
+}
+
+#[sqlx::test(migrations = false)]
+async fn chat_list_paginates_with_a_stable_cursor(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let mut created = Vec::new();
+    for title in ["One", "Two", "Three", "Four", "Five"] {
+        created.push(create_id(fixture.state.clone(), title).await.to_string());
+    }
+
+    let first_request = Request::builder()
+        .uri("/api/chats?limit=2")
+        .body(Body::empty())
+        .unwrap();
+    let first_response = call(fixture.state.clone(), first_request).await;
+    assert_eq!(first_response.status(), StatusCode::OK);
+    let first = body(first_response).await;
+    let first_items = first["items"].as_array().unwrap();
+    assert_eq!(first_items.len(), 2);
+    let cursor = first["nextCursor"].as_str().unwrap().to_owned();
+
+    let second_request = Request::builder()
+        .uri(format!("/api/chats?limit=2&cursor={cursor}"))
+        .body(Body::empty())
+        .unwrap();
+    let second = body(call(fixture.state.clone(), second_request).await).await;
+    let second_items = second["items"].as_array().unwrap();
+    assert_eq!(second_items.len(), 2);
+    let cursor = second["nextCursor"].as_str().unwrap().to_owned();
+
+    let third_request = Request::builder()
+        .uri(format!("/api/chats?limit=2&cursor={cursor}"))
+        .body(Body::empty())
+        .unwrap();
+    let third = body(call(fixture.state.clone(), third_request).await).await;
+    let third_items = third["items"].as_array().unwrap();
+    assert_eq!(third_items.len(), 1);
+    assert!(third["nextCursor"].is_null());
+
+    let mut seen = Vec::new();
+    for item in first_items.iter().chain(second_items).chain(third_items) {
+        let id = item["id"].as_str().unwrap().to_owned();
+        assert!(!seen.contains(&id), "chat {id} appeared on two pages");
+        seen.push(id);
+    }
+    assert_eq!(seen.len(), created.len());
+    let mut sorted_seen = seen.clone();
+    let mut sorted_created = created.clone();
+    sorted_seen.sort();
+    sorted_created.sort();
+    assert_eq!(sorted_seen, sorted_created);
+
+    // The same first page is returned again: ordering is deterministic.
+    let repeat_request = Request::builder()
+        .uri("/api/chats?limit=2")
+        .body(Body::empty())
+        .unwrap();
+    let repeat = body(call(fixture.state.clone(), repeat_request).await).await;
+    assert_eq!(repeat["items"], first["items"]);
+
+    let bad = Request::builder()
+        .uri("/api/chats?cursor=not-a-cursor")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        call(fixture.state.clone(), bad).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn chat_list_archive_filter_and_limit_bounds(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let active = create_id(fixture.state.clone(), "Active").await;
+    let archived = create_id(fixture.state.clone(), "Archived").await;
+    let response = patch(fixture.state.clone(), archived, json!({ "archived": true })).await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let request = Request::builder()
+        .uri("/api/chats?archived=true")
+        .body(Body::empty())
+        .unwrap();
+    let listed = body(call(fixture.state.clone(), request).await).await;
+    let items = listed["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], archived.to_string());
+
+    let request = Request::builder()
+        .uri("/api/chats?archived=false")
+        .body(Body::empty())
+        .unwrap();
+    let listed = body(call(fixture.state.clone(), request).await).await;
+    let items = listed["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], active.to_string());
+}
+
+#[sqlx::test(migrations = false)]
+async fn folders_rename_collapse_and_delete_return_chats_to_inbox(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let chat_id = create_id(fixture.state.clone(), "Chat in folder").await;
+    let response = create_folder(
+        fixture.state.clone(),
+        json!({"name": "Design", "chatId": chat_id}),
+    )
+    .await;
+    let folder = body(response).await;
+    let folder_id = folder["id"].as_str().unwrap().to_owned();
+    assert_eq!(folder["collapsed"], false);
+    assert_eq!(folder["itemCount"], 1);
+
+    let renamed = patch_folder(
+        fixture.state.clone(),
+        &folder_id,
+        json!({"name": "  Product  "}),
+    )
+    .await;
+    assert_eq!(renamed.status(), StatusCode::OK);
+    assert_eq!(body(renamed).await["name"], "Product");
+
+    let collapsed = patch_folder(
+        fixture.state.clone(),
+        &folder_id,
+        json!({"collapsed": true}),
+    )
+    .await;
+    assert_eq!(collapsed.status(), StatusCode::OK);
+    let view = body(collapsed).await;
+    assert_eq!(view["name"], "Product");
+    assert_eq!(view["collapsed"], true);
+    assert_eq!(folders(fixture.state.clone()).await[0]["collapsed"], true);
+
+    let nothing = patch_folder(fixture.state.clone(), &folder_id, json!({})).await;
+    assert_eq!(nothing.status(), StatusCode::BAD_REQUEST);
+    let empty = patch_folder(fixture.state.clone(), &folder_id, json!({"name": "   "})).await;
+    assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+
+    // Another person cannot see or change the folder.
+    let bob = repo::find_or_create_user(&fixture.db, "bob", "Bob")
+        .await
+        .unwrap();
+    repo::set_user_role(&fixture.db, bob.id, "user")
+        .await
+        .unwrap();
+    let foreign_patch = with_user(
+        Request::builder()
+            .method("PATCH")
+            .uri(format!("/api/folders/{folder_id}"))
+            .header(header::CONTENT_TYPE, "application/json"),
+        Some("bob"),
+    )
+    .body(Body::from(json!({"name": "Stolen"}).to_string()))
+    .unwrap();
+    assert_eq!(
+        call(fixture.state.clone(), foreign_patch).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let foreign_delete = with_user(
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/folders/{folder_id}")),
+        Some("bob"),
+    )
+    .body(Body::empty())
+    .unwrap();
+    assert_eq!(
+        call(fixture.state.clone(), foreign_delete).await.status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let deleted = delete_folder(fixture.state.clone(), &folder_id).await;
+    assert_eq!(deleted.status(), StatusCode::OK);
+    let result = body(deleted).await;
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["movedChats"], 1);
+    assert!(folders(fixture.state.clone()).await.is_empty());
+
+    let chat = &list(fixture.state.clone()).await[0];
+    assert_eq!(chat["folderId"], Value::Null);
+    assert_eq!(chat["id"], chat_id.to_string());
+    assert_eq!(
+        detail(fixture.state.clone(), chat_id).await["id"],
+        chat_id.to_string()
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn chat_list_search_paginates_and_defaults_to_thirty(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let match_ids = [
+        create_id(fixture.state.clone(), "Match A").await,
+        create_id(fixture.state.clone(), "Match B").await,
+        create_id(fixture.state.clone(), "Match C").await,
+    ];
+    let request = Request::builder()
+        .uri("/api/chats?q=match&limit=2")
+        .body(Body::empty())
+        .unwrap();
+    let first = body(call(fixture.state.clone(), request).await).await;
+    assert_eq!(first["items"].as_array().unwrap().len(), 2);
+    let cursor = first["nextCursor"].as_str().unwrap().to_owned();
+    let request = Request::builder()
+        .uri(format!("/api/chats?q=match&limit=2&cursor={cursor}"))
+        .body(Body::empty())
+        .unwrap();
+    let second = body(call(fixture.state.clone(), request).await).await;
+    let second_items = second["items"].as_array().unwrap();
+    assert_eq!(second_items.len(), 1);
+    assert!(second["nextCursor"].is_null());
+    let mut found = vec![
+        first["items"][0]["id"].as_str().unwrap().to_owned(),
+        first["items"][1]["id"].as_str().unwrap().to_owned(),
+        second_items[0]["id"].as_str().unwrap().to_owned(),
+    ];
+    let mut expected: Vec<String> = match_ids.iter().map(Uuid::to_string).collect();
+    found.sort();
+    expected.sort();
+    assert_eq!(found, expected);
+
+    // Eleven more chats make 14 total; pagination still defaults to 30 and returns all in one page.
+    for index in 0..11 {
+        create_id(fixture.state.clone(), &format!("Plain {index}")).await;
+    }
+    let request = Request::builder()
+        .uri("/api/chats")
+        .body(Body::empty())
+        .unwrap();
+    let page = body(call(fixture.state.clone(), request).await).await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 14);
+    assert!(page["nextCursor"].is_null());
+
+    for index in 0..17 {
+        create_id(fixture.state.clone(), &format!("Bulk {index}")).await;
+    }
+    let request = Request::builder()
+        .uri("/api/chats")
+        .body(Body::empty())
+        .unwrap();
+    let page = body(call(fixture.state.clone(), request).await).await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 30);
+    assert!(page["nextCursor"].is_string());
+}
+
+#[sqlx::test(migrations = false)]
+async fn chat_list_breaks_timestamp_ties_by_id(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let first = create_id(fixture.state.clone(), "Tie A").await;
+    let second = create_id(fixture.state.clone(), "Tie B").await;
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            "update chat set updated_at = '2026-01-01T00:00:00Z' where id in ('{first}', '{second}');
+             update panel_item set updated_at = '2026-01-01T00:00:00Z' where id in ('{first}', '{second}');"
+        ))
+        .await
+        .unwrap();
+    let request = Request::builder()
+        .uri("/api/chats?limit=1")
+        .body(Body::empty())
+        .unwrap();
+    let page = body(call(fixture.state.clone(), request).await).await;
+    let cursor = page["nextCursor"].as_str().unwrap().to_owned();
+    let request = Request::builder()
+        .uri(format!("/api/chats?limit=1&cursor={cursor}"))
+        .body(Body::empty())
+        .unwrap();
+    let next = body(call(fixture.state.clone(), request).await).await;
+    let mut expected = [first.to_string(), second.to_string()];
+    expected.sort();
+    expected.reverse();
+    assert_eq!(page["items"][0]["id"], expected[0]);
+    assert_eq!(next["items"][0]["id"], expected[1]);
+}
+
+#[sqlx::test(migrations = false)]
+async fn chat_list_filters_archived_with_cursor(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let mut archived = Vec::new();
+    for title in ["Old one", "Old two", "Old three"] {
+        let id = create_id(fixture.state.clone(), title).await;
+        let response = patch(fixture.state.clone(), id, json!({ "archived": true })).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        archived.push(id);
+    }
+    create_id(fixture.state.clone(), "Active").await;
+    let request = Request::builder()
+        .uri("/api/chats?archived=true&limit=2")
+        .body(Body::empty())
+        .unwrap();
+    let first = body(call(fixture.state.clone(), request).await).await;
+    assert_eq!(first["items"].as_array().unwrap().len(), 2);
+    assert_eq!(first["archivedCount"], 3);
+    let cursor = first["nextCursor"].as_str().unwrap().to_owned();
+    let request = Request::builder()
+        .uri(format!("/api/chats?archived=true&limit=2&cursor={cursor}"))
+        .body(Body::empty())
+        .unwrap();
+    let second = body(call(fixture.state.clone(), request).await).await;
+    assert_eq!(second["items"].as_array().unwrap().len(), 1);
+    assert_eq!(second["archivedCount"], 3);
+    assert!(second["nextCursor"].is_null());
+    let mut found: Vec<String> = first["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(second["items"].as_array().unwrap().iter())
+        .map(|item| item["id"].as_str().unwrap().to_owned())
+        .collect();
+    let mut expected: Vec<String> = archived.iter().map(Uuid::to_string).collect();
+    found.sort();
+    expected.sort();
+    assert_eq!(found, expected);
 }
 
 async fn run_command(state: AppState, chat_id: Option<Uuid>, text: &str) -> (StatusCode, Value) {
