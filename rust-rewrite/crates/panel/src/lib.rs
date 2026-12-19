@@ -12,6 +12,7 @@ mod section_header;
 mod service;
 mod settings;
 mod shell;
+mod theme;
 
 pub use icarus_panel_kit::{icons, js, parts};
 

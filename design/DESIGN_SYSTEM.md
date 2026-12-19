@@ -11,7 +11,9 @@ already present in `rust-rewrite/crates/panel/`.
 ## 1. Visual identity
 
 - Calm, warm, paper-like light theme and a dark variant sharing the same accent and geometry
-  (`data-theme="light" | "dark"`, with a theme switch in the profile menu).
+  (`data-theme="light" | "dark"`, with a theme switch in the profile menu). The first visit
+  follows `prefers-color-scheme` without storing it; an explicit switch choice is saved in
+  `localStorage["icarus-theme"]`.
 - Large rounding (`24px` base), flat surfaces, no nested cards, no decorative dividers, no
   explanatory microcopy.
 - One content column: the chat column is `780px`; every screen (settings, memory, admin, plugin
@@ -58,6 +60,10 @@ Dark (`[data-theme="dark"]`):
 `color-scheme` follows the active theme (`light` / `dark`). Theme choice defaults to
 `prefers-color-scheme` and persists across reloads. Every component must use the tokens so both
 themes remain legible, including plugin pages, dialogs, menus, lightbox and toasts.
+
+Both themes also define semantic tokens (`--danger`, `--ok`, `--warn`, `--info`), context chart
+colors (`--chart-*`), `--scrim` and `--shadow-modal`, so every screen stays legible without
+hardcoded light-only colors. Use the tokens above instead of raw colors.
 
 Other base rules: `::selection` uses 30% accent over background; `:focus-visible` is a 2 px ink
 outline with 2 px offset and 4 px radius; scrollbars are thin 6 px pills in 32% ink (50% on hover),

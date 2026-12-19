@@ -88,6 +88,7 @@ struct ItemMenuState {
 #[component]
 pub fn App() -> impl IntoView {
     let _language = crate::i18n::init();
+    let dark = RwSignal::new(crate::theme::init());
 
     let items = RwSignal::new(Vec::<ChatSummary>::new());
     let folders = RwSignal::new(Vec::<ChatFolder>::new());
@@ -1378,6 +1379,24 @@ pub fn App() -> impl IntoView {
                                                             on:click=move |_| enter_settings()
                                                         >
                                                             {move || tr("Settings")}
+                                                        </button>
+                                                        <div class="menu-sep" role="separator"></div>
+                                                        <button
+                                                            class="menu-item menu-theme"
+                                                            type="button"
+                                                            role="menuitemcheckbox"
+                                                            aria-checked=move || dark.get().to_string()
+                                                            on:click=move |_| {
+                                                                dark.update(|value| {
+                                                                    *value = !*value;
+                                                                    crate::theme::set_dark(*value);
+                                                                });
+                                                            }
+                                                        >
+                                                            <span class="menu-label">
+                                                                {move || tr("Dark theme")}
+                                                            </span>
+                                                            <span class="switch" aria-hidden="true"></span>
                                                         </button>
                                                     </div>
                                                 }
