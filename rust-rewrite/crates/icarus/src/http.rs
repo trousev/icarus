@@ -100,6 +100,10 @@ fn api(state: AppState) -> Router {
             post(chat_api::send_queued_now),
         )
         .route("/api/chats/{id}/events", get(chat_api::events))
+        .route(
+            "/api/commands",
+            get(chat_api::list_commands).post(chat_api::run_command),
+        )
         .route("/api/attachments/{id}", get(chat_api::download))
         .route("/api/chat/image", get(local_files::image))
         .route("/api/chat/file", get(local_files::file))

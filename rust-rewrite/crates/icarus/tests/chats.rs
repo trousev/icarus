@@ -1442,3 +1442,209 @@ async fn chat_list_filters_archived_with_cursor(pool: sqlx::PgPool) {
     expected.sort();
     assert_eq!(found, expected);
 }
+
+async fn run_command(state: AppState, chat_id: Option<Uuid>, text: &str) -> (StatusCode, Value) {
+    let payload = match chat_id {
+        Some(id) => json!({"chatId": id.to_string(), "text": text}),
+        None => json!({"text": text}),
+    };
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/commands")
+        .header("Remote-User", "local")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(payload.to_string()))
+        .unwrap();
+    let response = call(state, request).await;
+    let status = response.status();
+    (status, body(response).await)
+}
+
+#[sqlx::test(migrations = false)]
+async fn command_list_and_unknown_rules_are_shared(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let local = repo::find_or_create_user(&fixture.db, "local", "local")
+        .await
+        .unwrap();
+    repo::update_profile_fields(&fixture.db, local.id, None, Some("en"), Some("en"), None)
+        .await
+        .unwrap();
+    let request = Request::builder()
+        .uri("/api/commands")
+        .header("Remote-User", "local")
+        .body(Body::empty())
+        .unwrap();
+    let response = call(fixture.state.clone(), request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let list = body(response).await;
+    let names: Vec<&str> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|command| command["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["stop", "compact", "clear"]);
+    assert_eq!(list[0]["source"], "builtin");
+    assert!(list[1]["argumentHint"].is_string());
+
+    let (status, unknown) = run_command(fixture.state.clone(), None, "/nope").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(unknown["handled"], true);
+    assert_eq!(unknown["text"], "I do not know that command.");
+
+    let (_, with_args) = run_command(fixture.state.clone(), None, "/nope do it").await;
+    assert_eq!(with_args["handled"], false);
+
+    let (_, ordinary) = run_command(fixture.state.clone(), None, "/etc/hosts").await;
+    assert_eq!(ordinary["handled"], false);
+
+    let (_, topic) = run_command(fixture.state.clone(), None, "/topic Work").await;
+    assert_eq!(topic["handled"], true);
+    assert!(topic["text"].as_str().unwrap().contains("/topic"));
+
+    let (_, stopped) = run_command(fixture.state.clone(), None, "/stop").await;
+    assert_eq!(stopped["handled"], true);
+    assert_eq!(stopped["text"], "Nothing is running right now.");
+
+    repo::update_profile_fields(&fixture.db, local.id, None, Some("en"), Some("ru"), None)
+        .await
+        .unwrap();
+    let (_, localized) = run_command(fixture.state.clone(), None, "/stop").await;
+    assert_ne!(localized["text"], "Nothing is running right now.");
+}
+
+#[sqlx::test(migrations = false)]
+async fn compact_and_clear_update_the_feed_and_keep_memory(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let local = repo::find_or_create_user(&fixture.db, "local", "local")
+        .await
+        .unwrap();
+    repo::update_profile_fields(&fixture.db, local.id, None, Some("en"), Some("en"), None)
+        .await
+        .unwrap();
+    let id = create_id(fixture.state.clone(), "Commands").await;
+    let response = send(fixture.state.clone(), id, "hello").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = text(response).await;
+
+    let (_, compacted) = run_command(fixture.state.clone(), Some(id), "/compact keep dates").await;
+    assert_eq!(compacted["handled"], true);
+    assert!(
+        compacted["text"]
+            .as_str()
+            .unwrap()
+            .contains("40 → 12 tokens"),
+        "{compacted}"
+    );
+    let compacted_feed = detail(fixture.state.clone(), id).await;
+    let compacted_text = compacted_feed["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        compacted_text.contains("[compacted] keep dates"),
+        "{compacted_text}"
+    );
+    assert!(!compacted_text.contains("echo: hello"), "{compacted_text}");
+
+    let before = repo::find_chat(&fixture.db, id).await.unwrap().unwrap();
+    let (_, cleared) = run_command(fixture.state.clone(), Some(id), "/clear").await;
+    assert_eq!(cleared["handled"], true);
+    assert_eq!(cleared["cleared"], true);
+    let after = repo::find_chat(&fixture.db, id).await.unwrap().unwrap();
+    assert_ne!(before.pi_session_id, after.pi_session_id);
+
+    let feed = detail(fixture.state.clone(), id).await;
+    let roles: Vec<&str> = feed["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["role"].as_str().unwrap())
+        .collect();
+    assert!(roles.contains(&"divider"), "{roles:?}");
+
+    let response = send(fixture.state.clone(), id, "after clear").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = text(response).await;
+    let feed = detail(fixture.state.clone(), id).await;
+    let messages = feed["messages"].as_array().unwrap();
+    assert!(messages.iter().any(|message| message["role"] == "divider"));
+    assert!(
+        messages
+            .iter()
+            .any(|message| message["text"] == "[compacted] keep dates")
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| message["text"] == "echo: after clear")
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn clear_preserves_legacy_history_without_a_session_id(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let local = repo::find_or_create_user(&fixture.db, "local", "local")
+        .await
+        .unwrap();
+    repo::update_profile_fields(&fixture.db, local.id, None, Some("en"), Some("en"), None)
+        .await
+        .unwrap();
+    let id = create_id(fixture.state.clone(), "Legacy").await;
+    repo::save_history(
+        &fixture.db,
+        id,
+        &[
+            json!({"role": "user", "content": "legacy hello", "timestamp": 1}),
+            json!({"role": "assistant", "content": [{"type": "text", "text": "legacy answer"}], "timestamp": 2}),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let (_, cleared) = run_command(fixture.state.clone(), Some(id), "/clear").await;
+    assert_eq!(cleared["cleared"], true);
+    let response = send(fixture.state.clone(), id, "new turn").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = text(response).await;
+    let feed = detail(fixture.state.clone(), id).await;
+    let messages = feed["messages"].as_array().unwrap();
+    assert!(messages.iter().any(|message| message["role"] == "divider"));
+    assert!(
+        messages
+            .iter()
+            .any(|message| message["text"] == "legacy hello")
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| message["text"] == "legacy answer")
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| message["text"] == "echo: new turn")
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn commands_are_rejected_in_read_only_chats(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let local = repo::find_or_create_user(&fixture.db, "local", "local")
+        .await
+        .unwrap();
+    let chat = repo::create_read_only_chat(
+        &fixture.db,
+        local.id,
+        "readonly-conversation",
+        "readonly-session",
+        Some("Scheduled"),
+    )
+    .await
+    .unwrap();
+    let (status, response) = run_command(fixture.state.clone(), Some(chat.id), "/clear").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{response}");
+}

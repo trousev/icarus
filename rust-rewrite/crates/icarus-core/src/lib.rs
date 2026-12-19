@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 /// accepts exactly these as `ui_language`.
 pub const LANGUAGES: [&str; 2] = ["ru", "en"];
 
+/// Slash commands the engine owns. Plugin commands may not take these names.
+pub const CORE_COMMAND_NAMES: [&str; 5] = ["stop", "compact", "clear", "topic", "topics"];
+
 /// Access levels, least privileged first: comparing two levels is the check. The service
 /// enforces them and the panel shows what the level allows; a plugin gets the caller's level
 /// in its `Call`, so both sides compare the same values.
@@ -492,9 +495,47 @@ pub struct ChatMessage {
     pub attachments: Vec<ChatAttachment>,
     /// Why the provider refused the turn; the panel shows it instead of an answer.
     pub error: Option<String>,
+    /// The slash command a service chip answers, e.g. `/compact`; `None` for ordinary messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
     /// The person stopped the turn; the answer is partial and stays visibly marked.
     #[serde(default)]
     pub stopped: bool,
+}
+
+/// One command the chat palette offers: a built-in command or one declared by an enabled plugin.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandInfo {
+    pub name: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument_hint: Option<String>,
+    /// `builtin` or the plugin id that declared the command.
+    pub source: String,
+}
+
+/// Body of `POST /api/commands`. A command without a chat still works for stateless answers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandRequest {
+    pub text: String,
+    #[serde(default)]
+    pub chat_id: Option<String>,
+}
+
+/// What executing a slash line did. `handled: false` means "not a chat command: send it as a
+/// normal message to pi".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandResponse {
+    pub handled: bool,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub failed: bool,
+    #[serde(default)]
+    pub cleared: bool,
 }
 
 /// A file attached to a message. `url` is the address the service serves it at.

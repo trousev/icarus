@@ -213,6 +213,28 @@ The host puts every declared tool into the prompt's catalog and the bridge regis
 `{name, description, schema}` travels to the container, so the schema must be plain JSON Schema
 (`schema_of::<T>()` gives you that from a `JsonSchema` struct).
 
+## Slash commands
+
+A plugin may add commands to the chat palette and Telegram through the `Commands` capability:
+
+```rust
+fn commands(&self) -> Vec<Command> {
+    vec![
+        Command::new("roll", "Roll a die")
+            .argument_hint("sides")
+            .min_access(Access::User)
+            .handle(|args: String, call: Call| async move {
+                Ok(CommandOut::text(format!("rolled {args}")))
+            }),
+    ]
+}
+```
+
+The engine owns parsing, access checks, palette rendering and the service chip in the feed; the
+plugin only returns the text and whether it failed. Command names are global and lowercase, and
+the engine reserves `stop`, `compact`, `clear`, `topic` and `topics`. A switched-off plugin's command is neither
+listed nor callable.
+
 ## Settings
 
 Declare a key, a kind, the scopes and a default:

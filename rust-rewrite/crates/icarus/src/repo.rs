@@ -994,6 +994,11 @@ pub async fn append_user_message(
     chat_id: Uuid,
     text: &str,
 ) -> Result<(), DbErr> {
+    let session_id = chat::Entity::find_by_id(chat_id)
+        .one(db)
+        .await?
+        .map(|chat| chat.pi_session_id)
+        .ok_or_else(|| DbErr::RecordNotFound("chat".to_owned()))?;
     let seq = chat_message::Entity::find()
         .filter(chat_message::Column::ChatId.eq(chat_id))
         .order_by_desc(chat_message::Column::Seq)
@@ -1010,6 +1015,7 @@ pub async fn append_user_message(
             "content": text,
             "timestamp": Utc::now().timestamp_millis(),
         })),
+        session_id: Set(Some(session_id)),
         ..Default::default()
     }
     .insert(db)
@@ -1113,6 +1119,108 @@ pub async fn save_history(
     chat.unread = Set(true);
     chat.update(&txn).await?;
     txn.commit().await
+}
+
+/// Replace the history snapshot of one pi session, keeping earlier sessions and clear dividers.
+pub async fn save_history_session(
+    db: &DatabaseConnection,
+    chat_id: Uuid,
+    session_id: &str,
+    messages: &[Value],
+    unread: bool,
+) -> Result<(), DbErr> {
+    let txn = db.begin().await?;
+    let existing = chat_message::Entity::find()
+        .filter(chat_message::Column::ChatId.eq(chat_id))
+        .order_by_asc(chat_message::Column::Seq)
+        .all(&txn)
+        .await?;
+    let mut retained: Vec<chat_message::Model> = Vec::new();
+    for row in existing {
+        let belongs_to_session =
+            row.role != "clear" && row.session_id.as_deref() == Some(session_id);
+        if !belongs_to_session {
+            retained.push(row);
+        }
+    }
+    chat_message::Entity::delete_many()
+        .filter(chat_message::Column::ChatId.eq(chat_id))
+        .filter(chat_message::Column::Role.ne("clear"))
+        .filter(chat_message::Column::SessionId.eq(session_id))
+        .exec(&txn)
+        .await?;
+
+    let start_seq = retained.last().map(|row| row.seq + 1).unwrap_or(0);
+    let rows: Vec<chat_message::ActiveModel> = messages
+        .iter()
+        .enumerate()
+        .map(|(offset, payload)| chat_message::ActiveModel {
+            chat_id: Set(chat_id),
+            seq: Set(start_seq + offset as i32),
+            role: Set(payload["role"].as_str().unwrap_or_default().to_owned()),
+            payload: Set(payload.clone()),
+            session_id: Set(Some(session_id.to_owned())),
+            ..Default::default()
+        })
+        .collect();
+    if !rows.is_empty() {
+        chat_message::Entity::insert_many(rows).exec(&txn).await?;
+    }
+
+    let chat = chat::Entity::find_by_id(chat_id)
+        .one(&txn)
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("chat".to_owned()))?;
+    let mut chat: chat::ActiveModel = chat.into();
+    chat.updated_at = Set(Utc::now());
+    if unread {
+        chat.unread = Set(true);
+    }
+    chat.update(&txn).await?;
+    txn.commit().await
+}
+
+/// Move a chat to a fresh pi session and persist its clear divider atomically.
+pub async fn clear_chat_session(
+    db: &DatabaseConnection,
+    chat_id: Uuid,
+    session_id: &str,
+    divider: bool,
+) -> Result<chat::Model, DbErr> {
+    let txn = db.begin().await?;
+    let mut chat: chat::ActiveModel = chat::Entity::find_by_id(chat_id)
+        .one(&txn)
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("chat".to_owned()))?
+        .into();
+    chat.pi_session_id = Set(session_id.to_owned());
+    chat.updated_at = Set(Utc::now());
+    let chat = chat.update(&txn).await?;
+    if divider {
+        let seq = chat_message::Entity::find()
+            .filter(chat_message::Column::ChatId.eq(chat_id))
+            .order_by_desc(chat_message::Column::Seq)
+            .one(&txn)
+            .await?
+            .map(|row| row.seq + 1)
+            .unwrap_or(0);
+        chat_message::ActiveModel {
+            chat_id: Set(chat_id),
+            seq: Set(seq),
+            role: Set("clear".to_owned()),
+            payload: Set(serde_json::json!({
+                "role": "divider",
+                "divider": "clear",
+                "timestamp": Utc::now().timestamp_millis(),
+            })),
+            session_id: Set(None),
+            ..Default::default()
+        }
+        .insert(&txn)
+        .await?;
+    }
+    txn.commit().await?;
+    Ok(chat)
 }
 
 /// Write an uploaded file; it gets attached to the message after the turn.

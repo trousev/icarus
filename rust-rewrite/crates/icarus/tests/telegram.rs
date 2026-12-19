@@ -648,17 +648,19 @@ async fn topic_title_and_archive_follow_panel_and_plugin_changes(pool: sqlx::PgP
     assert_eq!(detail["title"], raw_title);
     assert_eq!(fake.call_count("editForumTopic"), edits_before_echo);
 
-    // /rename in Telegram changes both the panel and the topic and records the applied name.
-    let mut renamed_by_command = private_message(44, 700, "alice_tg", "/rename Command name");
-    renamed_by_command["message_thread_id"] = json!(42);
-    bot.handle_update(update_json(renamed_by_command)).await;
-    wait_for_call(&fake, "editForumTopic", |call| {
-        call.body["name"] == "Command name"
-    })
-    .await;
+    // /rename is not a command any more: with no arguments it gets the unknown-command hint
+    // instead of being sent to pi or renaming anything.
+    let mut old_command = private_message(44, 700, "alice_tg", "/rename");
+    old_command["message_thread_id"] = json!(42);
+    bot.handle_update(update_json(old_command)).await;
     let detail = panel_detail(&fixture, "alice", &chat_id).await;
-    assert_eq!(detail["title"], "Command name");
-    wait_for_place_title(&fixture.db, chat_uuid, "Command name").await;
+    assert_eq!(detail["title"], raw_title);
+    assert!(fake.has_text("I do not know that command."));
+    assert_eq!(
+        fixture.prompts().len(),
+        1,
+        "an unknown command must not start a turn"
+    );
     let edits_before_user = fake.call_count("editForumTopic");
 
     // A person renames the topic in Telegram: the panel follows, Telegram is not called back.
@@ -899,6 +901,51 @@ async fn openai_title_fills_an_empty_chat_and_renames_the_topic(pool: sqlx::PgPo
     })
     .await;
     wait_for_place_title(&fixture.db, chat.id, &title).await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn telegram_commands_use_the_shared_executor(pool: sqlx::PgPool) {
+    let fake = FakeBot::start().await;
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.telegram_api_base = fake.base.clone();
+    })
+    .await;
+    person(&fixture, "alice", "alice_tg").await;
+    let bot = TelegramBot::new(
+        fixture.state.clone(),
+        TelegramApi::new(&fake.base, "test-token"),
+    );
+
+    bot.handle_update(update_json(private_message(1, 700, "alice_tg", "hello")))
+        .await;
+    assert_eq!(fixture.prompts().len(), 1);
+
+    bot.handle_update(update_json(private_message(2, 700, "alice_tg", "/compact")))
+        .await;
+    assert!(fake.has_text("40 → 12 tokens"));
+
+    bot.handle_update(update_json(private_message(3, 700, "alice_tg", "/clear")))
+        .await;
+    assert!(fake.has_text("clean context"));
+    let chats = panel_chats(&fixture, "alice").await;
+    let id = chats[0]["chatId"].as_str().unwrap().to_owned();
+    let detail = panel_detail(&fixture, "alice", &id).await;
+    assert!(
+        detail["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == "divider")
+    );
+
+    bot.handle_update(update_json(private_message(4, 700, "alice_tg", "/nope")))
+        .await;
+    assert!(fake.has_text("I do not know that command."));
+    assert_eq!(
+        fixture.prompts().len(),
+        1,
+        "commands must not reach pi as messages"
+    );
 }
 
 async fn service_settings(

@@ -224,7 +224,32 @@ pub struct ImageInput {
 /// The file the extension writes: `{"sessionId": "...", "messages": [...]}`.
 #[derive(Deserialize)]
 struct History {
+    #[serde(rename = "sessionId")]
+    session_id: Option<String>,
     messages: Vec<Value>,
+}
+
+/// The chat already has a running turn or compaction; commands report it honestly.
+#[derive(Debug)]
+pub struct Busy;
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the chat is busy")
+    }
+}
+
+impl std::error::Error for Busy {}
+
+/// What `/compact` did: the token counts before and after, or "nothing to compact".
+pub enum CompactOutcome {
+    Compacted { before: u64, after: u64 },
+    Nothing,
+}
+
+/// What `/clear` did: the new pi session id.
+pub struct ClearOutcome {
+    pub session_id: String,
 }
 
 #[derive(Clone)]
@@ -270,6 +295,8 @@ pub struct PiSession {
     chat_id: Uuid,
     instance_id: Uuid,
     container_name: String,
+    /// The pi session id; `/clear` replaces it without restarting the container.
+    session_id: StdMutex<String>,
     history_path: PathBuf,
     shared: Arc<Shared>,
     stdin: Mutex<ChildStdin>,
@@ -649,6 +676,47 @@ impl Pi {
             return Ok(());
         };
         session.abort(expected).await
+    }
+
+    /// `/compact` for a chat: take the turn lock, start pi when it is asleep, compact, save.
+    pub async fn compact_chat(
+        &self,
+        db: &DatabaseConnection,
+        chat: &chat::Model,
+        instructions: Option<&str>,
+    ) -> anyhow::Result<CompactOutcome> {
+        let Some(_turn) = self.try_turn(chat.id).await else {
+            return Err(Busy.into());
+        };
+        let session = self.session(db, chat).await?;
+        session.compact(db, instructions).await
+    }
+
+    /// `/clear` for a chat: start a fresh pi session, point the chat at it, keep old history.
+    pub async fn clear_chat(
+        &self,
+        db: &DatabaseConnection,
+        chat: &chat::Model,
+    ) -> anyhow::Result<ClearOutcome> {
+        let Some(_turn) = self.try_turn(chat.id).await else {
+            return Err(Busy.into());
+        };
+        let existing = repo::chat_history(db, chat.id).await?;
+        let had_history = existing
+            .iter()
+            .any(|row| matches!(row.role.as_str(), "user" | "assistant"));
+        let live = self.live(chat.id).await;
+        let session_id = match &live {
+            Some(session) => session.new_session().await?,
+            None => uuid::Uuid::new_v4().to_string(),
+        };
+        repo::clear_chat_session(db, chat.id, &session_id, had_history).await?;
+        Ok(ClearOutcome { session_id })
+    }
+
+    /// Whether anything is running in this chat (for `/stop`'s wording).
+    pub async fn has_live_session(&self, chat_id: Uuid) -> bool {
+        self.live(chat_id).await.is_some()
     }
 
     /// The turn running in this chat, if a reloaded panel can still join it.
@@ -1103,7 +1171,15 @@ impl Pi {
                 return Err(error);
             }
         };
-        match PiSession::start(chat.id, instance.id, name.clone(), history, child, token) {
+        match PiSession::start(
+            chat.id,
+            instance.id,
+            name.clone(),
+            chat.pi_session_id.clone(),
+            history,
+            child,
+            token,
+        ) {
             Ok(session) => Ok(session),
             Err(error) => {
                 if let Err(remove_error) = self.runtime.remove(&name).await {
@@ -1269,6 +1345,7 @@ impl PiSession {
         chat_id: Uuid,
         instance_id: Uuid,
         container_name: String,
+        session_id: String,
         history_path: PathBuf,
         mut child: Child,
         token: Option<BridgeToken>,
@@ -1295,6 +1372,7 @@ impl PiSession {
             chat_id,
             instance_id,
             container_name,
+            session_id: StdMutex::new(session_id),
             history_path,
             shared,
             stdin: Mutex::new(stdin),
@@ -1303,6 +1381,78 @@ impl PiSession {
             _token: token,
             _child: child,
         }))
+    }
+
+    fn session_id(&self) -> String {
+        self.session_id
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// `/compact`: ask pi to retell the conversation, then persist the compacted snapshot.
+    async fn compact(
+        &self,
+        db: &DatabaseConnection,
+        instructions: Option<&str>,
+    ) -> anyhow::Result<CompactOutcome> {
+        let mut command = json!({"type": "compact"});
+        if let Some(instructions) = instructions.map(str::trim).filter(|text| !text.is_empty()) {
+            command["customInstructions"] = json!(instructions);
+        }
+        let response = self.request(command).await?;
+        if response["success"] != true {
+            let reason = response["error"].as_str().unwrap_or_default();
+            if reason.to_lowercase().contains("nothing to compact")
+                || reason.to_lowercase().contains("already compacted")
+            {
+                return Ok(CompactOutcome::Nothing);
+            }
+            bail!("pi refused to compact: {reason}");
+        }
+        let before = response["data"]["tokensBefore"]
+            .as_u64()
+            .unwrap_or_default();
+        let after = response["data"]["estimatedTokensAfter"]
+            .as_u64()
+            .unwrap_or_default();
+        let messages = self.request(json!({"type": "get_messages"})).await?;
+        if messages["success"] != true {
+            bail!(
+                "pi did not return the compacted history: {}",
+                messages["error"].as_str().unwrap_or("no reason")
+            );
+        }
+        let list = messages["data"]["messages"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("pi returned no messages after compacting"))?;
+        repo::save_history_session(db, self.chat_id, &self.session_id(), list, false).await?;
+        Ok(CompactOutcome::Compacted { before, after })
+    }
+
+    /// `/clear`: pi starts a new session id inside the same container.
+    async fn new_session(&self) -> anyhow::Result<String> {
+        let response = self.request(json!({"type": "new_session"})).await?;
+        if response["success"] != true {
+            let reason = response["error"].as_str().unwrap_or_default();
+            bail!("pi refused to start a new session: {reason}");
+        }
+        if response["data"]["cancelled"].as_bool() == Some(true) {
+            bail!("pi cancelled the new session");
+        }
+        let state = self.request(json!({"type": "get_state"})).await?;
+        if state["success"] != true {
+            bail!("pi did not report the new session");
+        }
+        let next = state["data"]["sessionId"].as_str().unwrap_or_default();
+        if next.is_empty() {
+            bail!("pi did not name the new session");
+        }
+        *self
+            .session_id
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = next.to_owned();
+        Ok(next.to_owned())
     }
 
     fn is_dead(&self) -> bool {
@@ -1508,7 +1658,10 @@ impl PiSession {
                 .and_then(|response| response["data"]["messages"].as_array().cloned())
                 .filter(|messages| !messages.is_empty());
             match fetched {
-                Some(messages) => History { messages },
+                Some(messages) => History {
+                    session_id: None,
+                    messages,
+                },
                 None => {
                     let raw = tokio::fs::read_to_string(&self.history_path)
                         .await
@@ -1532,7 +1685,11 @@ impl PiSession {
                 })?;
             serde_json::from_str(&raw).context("parsing the pi history")?
         };
-        repo::save_history(db, self.chat_id, &history.messages).await?;
+        let session_id = history
+            .session_id
+            .clone()
+            .unwrap_or_else(|| self.session_id());
+        repo::save_history_session(db, self.chat_id, &session_id, &history.messages, true).await?;
         repo::touch_instance(db, self.instance_id).await?;
 
         let last_assistant = history

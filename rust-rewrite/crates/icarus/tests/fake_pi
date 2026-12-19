@@ -233,6 +233,22 @@ def handle(command):
         respond(command, {"aborted": stopped})
     elif kind == "clear_queue":
         respond(command, {"cleared": 0})
+    elif kind == "compact":
+        timestamp = int(time.time() * 1000)
+        instructions = command.get("customInstructions") or "summary"
+        messages = [
+            {"role": "user", "content": "[compacted] " + str(instructions), "timestamp": timestamp},
+            {"role": "assistant", "timestamp": timestamp,
+             "content": [{"type": "text", "text": "[compacted]"}]},
+        ]
+        with STATE_LOCK:
+            save_session_unlocked(messages)
+            write_history_unlocked(history_messages_unlocked())
+        respond(command, {"tokensBefore": 40, "estimatedTokensAfter": 12})
+    elif kind == "new_session":
+        global SESSION_ID
+        SESSION_ID = "fake-" + str(time.time_ns())
+        respond(command, {"cancelled": False})
     elif kind == "get_state":
         with STATE_LOCK:
             messages = history_messages_unlocked()

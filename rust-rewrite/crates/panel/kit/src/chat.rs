@@ -1,6 +1,8 @@
 //! The pieces of the chat screen: the sidebar rows, the composer, the feed and the overlays.
 
-use icarus_core::{ChatAttachment, ChatFolder, ChatMessage, ChatSummary, ChatTool, QueuedMessage};
+use icarus_core::{
+    ChatAttachment, ChatFolder, ChatMessage, ChatSummary, ChatTool, CommandInfo, QueuedMessage,
+};
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -403,6 +405,14 @@ pub fn ChatMenu(
     }
 }
 
+fn command_query(value: &str) -> Option<String> {
+    let rest = value.strip_prefix('/')?;
+    if !rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some(rest.to_ascii_lowercase())
+}
+
 #[component]
 pub fn Composer(
     value: Signal<String>,
@@ -438,6 +448,73 @@ pub fn Composer(
     });
     let empty =
         Signal::derive(move || value.get().trim().is_empty() && attachments.get().is_empty());
+    let commands = RwSignal::new(Vec::<CommandInfo>::new());
+    let commands_loaded = RwSignal::new(false);
+    let commands_loading = RwSignal::new(false);
+    let commands_error = RwSignal::new(false);
+    let active = RwSignal::new(0usize);
+    let dismissed = RwSignal::new(false);
+    let query = Memo::new(move |_| command_query(&value.get()));
+    let open = Memo::new(move |_| query.get().is_some() && !dismissed.get());
+    let filtered = Memo::new(move |_| {
+        let Some(query) = query.get() else {
+            return Vec::new();
+        };
+        commands
+            .get()
+            .into_iter()
+            .filter(|command| command.name.to_ascii_lowercase().starts_with(&query))
+            .collect::<Vec<_>>()
+    });
+
+    Effect::new(move |_| {
+        if query.get().is_none() {
+            if commands_error.get_untracked() {
+                commands_error.set(false);
+                commands_loaded.set(false);
+            }
+            return;
+        }
+        if commands_loaded.get_untracked() || commands_loading.get_untracked() {
+            return;
+        }
+        commands_loading.set(true);
+        leptos::task::spawn_local(async move {
+            let result = chat_api::list_commands().await;
+            commands_loading.set(false);
+            commands_loaded.set(true);
+            match result {
+                Ok(list) => {
+                    commands_error.set(false);
+                    commands.set(list);
+                }
+                Err(_) => commands_error.set(true),
+            }
+        });
+    });
+
+    Effect::new(move |_| {
+        let _ = active.get();
+        if !open.get() {
+            return;
+        }
+        let list = filtered.get_untracked();
+        if list.is_empty() {
+            return;
+        }
+        let index = active.get_untracked().min(list.len() - 1);
+        crate::js::scroll_into_view(&format!("command-option-{}", list[index].name));
+    });
+
+    let choose_command = Callback::new(move |name: String| {
+        dismissed.set(false);
+        active.set(0);
+        on_change.run(format!("/{name} "));
+        if let Some(textarea) = textarea_ref.get() {
+            let _ = textarea.focus();
+        }
+    });
+
     view! {
         <footer class=move || class.get() id="composer">
             <div class="composer-inner">
@@ -570,6 +647,73 @@ pub fn Composer(
                             }
                         })
                 }}
+                {move || {
+                    if !open.get() {
+                        return None;
+                    }
+                    let list = filtered.get();
+                    let loading = commands_loading.get();
+                    let failed = commands_error.get();
+                    let index = active.get().min(list.len().saturating_sub(1));
+                    Some(view! {
+                        <div
+                            class="command-palette"
+                            id="commandPalette"
+                            role="listbox"
+                            aria-label=move || tr("Commands")
+                        >
+                            {if list.is_empty() {
+                                view! {
+                                    <div class="command-empty">
+                                        {if loading {
+                                            tr("Loading commands…")
+                                        } else if failed {
+                                            tr("Could not load commands")
+                                        } else {
+                                            tr("No matching commands")
+                                        }}
+                                    </div>
+                                }
+                                    .into_any()
+                            } else {
+                                list.into_iter()
+                                    .enumerate()
+                                    .map(|(position, command)| {
+                                        let selected = position == index;
+                                        let name = command.name.clone();
+                                        let id = format!("command-option-{}", command.name);
+                                        let source = command.source.clone();
+                                        let hint = command.argument_hint.clone();
+                                        let chosen = command.name.clone();
+                                        view! {
+                                            <button
+                                                type="button"
+                                                id=id
+                                                class=if selected { "command-row is-active" } else { "command-row" }
+                                                role="option"
+                                                aria-selected=selected.to_string()
+                                                on:mousedown=move |event: web_sys::MouseEvent| event.prevent_default()
+                                                on:click=move |_| choose_command.run(chosen.clone())
+                                            >
+                                                <code class="command-name">{format!("/{name}")}</code>
+                                                {hint
+                                                    .map(|hint| {
+                                                        view! { <span class="command-argument">{hint}</span> }
+                                                    })}
+                                                <span class="command-desc">{command.description}</span>
+                                                {(!source.is_empty() && source != "builtin")
+                                                    .then(|| {
+                                                        view! { <em class="command-source">{source}</em> }
+                                                    })}
+                                            </button>
+                                        }
+                                    })
+                                    .collect_view()
+                                    .into_any()
+                            }}
+                        </div>
+                    })
+                }}
                 <label class="sr-only" for="prompt">
                     {move || tr("Message")}
                 </label>
@@ -602,10 +746,65 @@ pub fn Composer(
                             }
                         }
                         autocomplete="off"
+                        role="combobox"
+                        aria-autocomplete="list"
+                        aria-controls="commandPalette"
+                        aria-expanded=move || open.get().to_string()
+                        aria-activedescendant=move || {
+                            let list = filtered.get();
+                            if open.get() && !list.is_empty() {
+                                let index = active.get().min(list.len().saturating_sub(1));
+                                format!("command-option-{}", list[index].name)
+                            } else {
+                                String::new()
+                            }
+                        }
                         prop:value=move || value.get()
-                        on:input=move |event| on_change.run(event_target_value(&event))
+                        on:input=move |event| {
+                            dismissed.set(false);
+                            active.set(0);
+                            on_change.run(event_target_value(&event));
+                        }
+                        on:blur=move |_| dismissed.set(true)
                         on:keydown=move |event: web_sys::KeyboardEvent| {
-                            if event.key() == "Enter" && !event.shift_key() && !event.is_composing() {
+                            let key = event.key();
+                            if open.get_untracked() {
+                                let list = filtered.get_untracked();
+                                if key == "ArrowDown" && !list.is_empty() {
+                                    event.prevent_default();
+                                    active.update(|index| *index = (*index + 1) % list.len());
+                                    return;
+                                }
+                                if key == "ArrowUp" && !list.is_empty() {
+                                    event.prevent_default();
+                                    let length = list.len();
+                                    active.update(|index| *index = (*index + length - 1) % length);
+                                    return;
+                                }
+                                if key == "Tab" && !list.is_empty() {
+                                    event.prevent_default();
+                                    let index = active.get_untracked().min(list.len() - 1);
+                                    choose_command.run(list[index].name.clone());
+                                    return;
+                                }
+                                if key == "Escape" {
+                                    event.prevent_default();
+                                    dismissed.set(true);
+                                    return;
+                                }
+                                if key == "Enter" && !event.shift_key() && !event.is_composing() && !list.is_empty() {
+                                    let index = active.get_untracked().min(list.len() - 1);
+                                    let row = &list[index];
+                                    let typed = value.get_untracked().trim().to_owned();
+                                    if !typed.eq_ignore_ascii_case(&format!("/{}", row.name)) {
+                                        event.prevent_default();
+                                        choose_command.run(row.name.clone());
+                                        return;
+                                    }
+                                    dismissed.set(true);
+                                }
+                            }
+                            if key == "Enter" && !event.shift_key() && !event.is_composing() {
                                 event.prevent_default();
                                 on_send.run(());
                             }
@@ -749,6 +948,32 @@ pub fn MessageView(
     let Some(message) = message else {
         return ().into_any();
     };
+    if message.role == "divider" {
+        return view! {
+            <div class="thread-divider" role="separator">
+                <span>{tr("Context cleared")}</span>
+            </div>
+        }
+        .into_any();
+    }
+    if message.role == "command" {
+        let title = message.command.clone().unwrap_or_default();
+        let failed = message.error.is_some();
+        let body = Signal::derive(move || {
+            messages.with(|list| {
+                list.get(index)
+                    .map(|message| message.text.clone())
+                    .unwrap_or_default()
+            })
+        });
+        return view! {
+            <article class=if failed { "command-chip is-error" } else { "command-chip" }>
+                <div class="command-chip-head">{title}</div>
+                <div class="command-chip-body markdown" inner_html=move || markdown::render(&body.get())></div>
+            </article>
+        }
+        .into_any();
+    }
     let user = message.role == "user";
     let ts = message.ts;
     let text = Signal::derive(move || {
@@ -1733,6 +1958,7 @@ mod tests {
             tools: Vec::new(),
             attachments: Vec::new(),
             error: None,
+            command: None,
             stopped: false,
         }
     }
@@ -2076,7 +2302,7 @@ pub fn Conversation(
         on_cleanup(move || alive.dispose());
     }
 
-    let welcome = Memo::new(move |_| chat_id.get().is_none() || messages.get().is_empty());
+    let welcome = Memo::new(move |_| messages.get().is_empty());
     let blocked = Memo::new(move |_| uploading.get() || requesting.get());
     let typing = Memo::new(move |_| {
         pending_chat_id.get().is_some() && pending_chat_id.get() == chat_id.get()
@@ -2353,7 +2579,7 @@ pub fn Conversation(
 
     let alive_send = alive.clone();
     let send = Callback::new(move |raw: Option<String>| {
-        if read_only.get_untracked() || blocked.get_untracked() || stopping.get_untracked() {
+        if read_only.get_untracked() {
             return;
         }
         let text = raw
@@ -2361,6 +2587,10 @@ pub fn Conversation(
             .trim()
             .to_owned();
         let initial_drafts = drafts.get_untracked();
+        let slash = text.starts_with('/') && initial_drafts.is_empty();
+        if !slash && (blocked.get_untracked() || stopping.get_untracked()) {
+            return;
+        }
         if text.is_empty() && initial_drafts.is_empty() {
             return;
         }
@@ -2373,6 +2603,71 @@ pub fn Conversation(
                 return;
             }
             error.set(None);
+            if slash {
+                let existing = chat_id.get_untracked();
+                match chat_api::run_command(existing.as_deref(), &text).await {
+                    Ok(response) if response.handled => {
+                        if !alive.is_alive() {
+                            return;
+                        }
+                        if active_ref.get_untracked().as_deref() == existing.as_deref() {
+                            draft.set(String::new());
+                            let ts = crate::js::now_millis();
+                            if response.cleared {
+                                messages.update(|list| {
+                                    list.push(ChatMessage {
+                                        role: "divider".to_owned(),
+                                        text: "clear".to_owned(),
+                                        ts,
+                                        thinking: None,
+                                        thinking_seconds: None,
+                                        tools: Vec::new(),
+                                        attachments: Vec::new(),
+                                        error: None,
+                                        command: None,
+                                        stopped: false,
+                                    })
+                                });
+                            } else {
+                                let name = text
+                                    .split_whitespace()
+                                    .next()
+                                    .unwrap_or("/command")
+                                    .to_owned();
+                                let failed = response.failed;
+                                messages.update(|list| {
+                                    list.push(ChatMessage {
+                                        role: "command".to_owned(),
+                                        text: response.text.clone(),
+                                        ts,
+                                        thinking: None,
+                                        thinking_seconds: None,
+                                        tools: Vec::new(),
+                                        attachments: Vec::new(),
+                                        error: failed.then(String::new),
+                                        command: Some(name),
+                                        stopped: false,
+                                    })
+                                });
+                            }
+                            if let Some(textarea) = textarea_ref.get() {
+                                let _ = textarea.focus();
+                            }
+                            on_changed.run(());
+                        }
+                        requesting.set(false);
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(cause) => {
+                        if alive.is_alive() {
+                            error.set(Some(cause));
+                        }
+                        requesting.set(false);
+                        return;
+                    }
+                }
+            }
             let mut chat = chat_id.get_untracked();
             if chat.is_none() {
                 let source = if text.is_empty() {
@@ -2481,6 +2776,7 @@ pub fn Conversation(
                     tools: Vec::new(),
                     attachments: uploaded.clone(),
                     error: None,
+                    command: None,
                     stopped: false,
                 })
             });
@@ -3065,4 +3361,19 @@ fn suggestions() -> [Suggestion; 3] {
             || tr("Tone, vocabulary and examples"),
         ),
     ]
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::command_query;
+
+    #[test]
+    fn palette_opens_only_for_a_single_slash_token() {
+        assert_eq!(command_query("/"), Some(String::new()));
+        assert_eq!(command_query("/com"), Some("com".to_owned()));
+        assert_eq!(command_query("/compact "), None);
+        assert_eq!(command_query("/compact keep dates"), None);
+        assert_eq!(command_query("hello /compact"), None);
+        assert_eq!(command_query("/etc/hosts"), None);
+    }
 }

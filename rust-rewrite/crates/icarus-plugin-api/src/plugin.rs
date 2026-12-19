@@ -8,8 +8,8 @@ use icarus_core::Access;
 use sea_orm::DatabaseConnection;
 
 use crate::{
-    Call, Event, LocalFile, Manifest, Migration, Result, RouteHost, Section, SettingDef, Tool,
-    ToolMode,
+    Call, Command, Event, LocalFile, Manifest, Migration, Result, RouteHost, Section, SettingDef,
+    Tool, ToolMode,
 };
 
 /// A page in "AI capabilities". The markup is the panel crate's (D3); the service declares the id
@@ -274,6 +274,11 @@ pub trait Plugin: Send + Sync + 'static {
 
     /// Needs `Tools`.
     fn tools(&self) -> Vec<Tool> {
+        Vec::new()
+    }
+
+    /// Needs `Commands`. Slash commands shown in the palette and accepted in Telegram.
+    fn commands(&self) -> Vec<Command> {
         Vec::new()
     }
 
