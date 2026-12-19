@@ -319,18 +319,16 @@ pub fn WorkspaceFiles(
         }}
         <Show when=move || open.get()>
             <aside class="files-panel" id="filesPanel" aria-label=move || tr("Workspace files")>
-                <div class="files-head">
-                    <button
-                        class="icon-btn files-close"
-                        type="button"
-                        aria-label=move || tr("Close files")
-                        title=move || tr("Close files")
-                        aria-controls="filesPanel"
-                        on:click=move |_| open.set(false)
-                    >
-                        <XIcon />
-                    </button>
-                </div>
+                <button
+                    class="icon-btn files-close"
+                    type="button"
+                    aria-label=move || tr("Close files")
+                    title=move || tr("Close files")
+                    aria-controls="filesPanel"
+                    on:click=move |_| open.set(false)
+                >
+                    <XIcon />
+                </button>
                 <div class="files-tree" aria-label=move || tr("Workspace files")>
                     {move || {
                         (loading_root.get() && !loaded.get())
@@ -506,7 +504,6 @@ pub fn WorkspaceFiles(
                         );
                         view! {
                             <div class="files-preview-content">
-                                <p class="files-preview-path">{path.clone()}</p>
                                 {active
                                     .then(|| {
                                         view! {

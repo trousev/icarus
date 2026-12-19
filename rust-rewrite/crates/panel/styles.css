@@ -1107,6 +1107,7 @@ a { color: inherit; }
 /* ---------- workspace files panel ---------- */
 .files-open-btn { position: absolute; top: 12px; right: 16px; z-index: 2; }
 .files-panel {
+  position: relative;
   flex: none;
   width: clamp(300px, 33vw, 720px);
   min-width: 0;
@@ -1116,14 +1117,21 @@ a { color: inherit; }
   border-left: 1px solid var(--border);
   background: var(--surface);
 }
-.files-head {
-  flex: none;
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  padding: 8px 24px 0;
+/* The only panel control floats over the tree like the artifact fabs; there is no header bar. */
+.files-close {
+  position: absolute;
+  top: 8px;
+  right: 16px;
+  z-index: 3;
+  width: 30px;
+  height: 30px;
+  border-color: var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-soft);
 }
-.files-close { width: 30px; height: 30px; border-radius: 999px; }
+.files-close:hover { background: var(--bg); border-color: var(--border); }
 .files-close svg { width: 16px; height: 16px; }
 .files-tree {
   flex: 1 1 55%;
@@ -1198,15 +1206,6 @@ a { color: inherit; }
   border-top: 1px solid var(--border);
 }
 .files-preview-content { display: flex; flex-direction: column; gap: 10px; }
-.files-preview-path {
-  margin: 0;
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  letter-spacing: .01em;
-  line-height: 1.45;
-  color: var(--muted);
-  overflow-wrap: anywhere;
-}
 .files-preview-note {
   margin: 0;
   font-family: var(--font-ui);
@@ -1317,9 +1316,6 @@ a { color: inherit; }
     box-shadow: var(--shadow-soft);
   }
   .workspace .thread { padding-top: 52px; }
-}
-@media (max-width: 520px) {
-  .files-head { padding: 8px 16px 0; }
 }
 @media (max-width: 400px) {
   .welcome h2 { font-size: 30px; }
