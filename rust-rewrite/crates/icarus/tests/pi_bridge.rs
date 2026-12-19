@@ -177,8 +177,8 @@ async fn a_real_pi_container_gets_the_prompt_and_calls_a_plugin_tool(pool: sqlx:
         uid: std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&data_dir).unwrap()),
         gid: std::os::unix::fs::MetadataExt::gid(&std::fs::metadata(&data_dir).unwrap()),
         pi_image: image(),
-        // The cleanup removes every icarus-pi-* container: this test's own, and no other.
-        pi_orphans_own: false,
+        // Only this installation's containers: the test's own, never another one's.
+        pi_orphans_own: true,
         api_key: None,
         panel_user_header: "Remote-User".to_owned(),
         panel_dev_user: Some("local".to_owned()),

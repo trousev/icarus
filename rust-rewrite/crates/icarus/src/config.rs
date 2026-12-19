@@ -35,9 +35,10 @@ pub struct Config {
     pub gid: u32,
     /// The pi image. Built by `./script/pi-image`, tagged `icarus-pi:<product version>`.
     pub pi_image: String,
-    /// Whether a start removes only the pi containers of this installation instead of every
-    /// `icarus-pi-*` (an update on a shared daemon leaves no garbage; a second instance keeps its
-    /// chats alive).
+    /// Whether cleanup touches only this installation's pi containers (`icarus-pi-<tag>-…`)
+    /// instead of every `icarus-pi-*`. On by default: a daemon can host another installation
+    /// (another data directory or port), and a watchdog must never remove its live containers.
+    /// `ICARUS_PI_ORPHANS=all` restores the old host-wide cleanup.
     pub pi_orphans_own: bool,
     /// When set, `/v1` requires `Authorization: Bearer <key>`.
     pub api_key: Option<String>,
@@ -129,7 +130,12 @@ impl Config {
             gid: number("ICARUS_GID", 1000)?,
             pi_image: env::var("ICARUS_PI_IMAGE")
                 .unwrap_or_else(|_| format!("icarus-pi:{}", env!("ICARUS_VERSION"))),
-            pi_orphans_own: env::var("ICARUS_PI_ORPHANS").is_ok_and(|mode| mode.trim() == "own"),
+            pi_orphans_own: match env::var("ICARUS_PI_ORPHANS") {
+                Ok(mode) if mode.trim() == "all" => false,
+                Ok(mode) if mode.trim() == "own" || mode.trim().is_empty() => true,
+                Ok(mode) => anyhow::bail!("ICARUS_PI_ORPHANS must be own or all, not {mode}"),
+                Err(_) => true,
+            },
             api_key: env::var("ICARUS_API_KEY")
                 .ok()
                 .filter(|key| !key.is_empty()),
