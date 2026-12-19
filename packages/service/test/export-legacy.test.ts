@@ -34,6 +34,9 @@ models:
     tier: fast
 auth:
   deepinfra: sk-test
+speech:
+  provider: deepinfra
+  model: openai/whisper-large-v3
 env:
   TZ: Europe/Dublin
 users:
@@ -156,8 +159,15 @@ telegram:
     assert.equal(installation.users[0].telegram, 'alice_tg');
     assert.equal(installation.modelRoles.main.effort, 'medium');
     assert.equal(installation.modelRoles.cheap.effort, 'low');
+    assert.equal(installation.modelRoles.transcription.model, 'openai/whisper-large-v3');
     assert.equal(installation.timezone, 'Europe/Dublin');
     assert.equal(installation.providers[0].kind, 'deepinfra');
+    assert.ok(
+      installation.providers[0].models.some(
+        (model: { id: string; kind: string }) =>
+          model.id === 'openai/whisper-large-v3' && model.kind === 'transcription',
+      ),
+    );
 
     const secrets = JSON.parse(fs.readFileSync(path.join(out, 'secrets.json'), 'utf8'));
     assert.equal(secrets.providers.deepinfra, 'sk-test');

@@ -370,6 +370,29 @@ fn fnv(bytes: &[u8]) -> String {
     format!("{hash:016x}")
 }
 
+/// PostgreSQL `jsonb` cannot store a NUL code point; old pi sessions occasionally contain one
+/// inside tool output. Strip it recursively before the payload reaches the database.
+fn sanitize_json(value: &mut Json) {
+    match value {
+        Json::String(text) => {
+            if text.contains('\0') {
+                *text = text.replace('\0', "");
+            }
+        }
+        Json::Array(items) => {
+            for item in items {
+                sanitize_json(item);
+            }
+        }
+        Json::Object(map) => {
+            for item in map.values_mut() {
+                sanitize_json(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn stable_id(kind: &str, key: &str) -> Uuid {
     Uuid::new_v5(
         &Uuid::NAMESPACE_URL,
@@ -1937,6 +1960,7 @@ impl<'a> Importer<'a> {
                 let note = format_attachments_note(files);
                 rewrite_attachment_note(&mut payload, &note);
             }
+            sanitize_json(&mut payload);
             let session_id = session_ids
                 .get(session_index)
                 .cloned()
@@ -1970,7 +1994,9 @@ impl<'a> Importer<'a> {
                 continue;
             }
             let payload_text: String = row.try_get("", "payload")?;
-            let payload: Json = serde_json::from_str(&payload_text).unwrap_or_else(|_| json!({}));
+            let mut payload: Json =
+                serde_json::from_str(&payload_text).unwrap_or_else(|_| json!({}));
+            sanitize_json(&mut payload);
             let created_at: String = row.try_get("", "created_at")?;
             retained.push((old_seq, role, payload, session_id, created_at));
         }

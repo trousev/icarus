@@ -434,8 +434,9 @@ export function exportLegacy(configPath: string, exportDir: string, options: { i
       contextWindow: 131072,
       maxTokens: 16384,
     }));
-    // Speech can name a provider that is not in `models`; keep it as a transcription-only provider.
-    if (models.length === 0 && config.speech?.provider === legacyId) {
+    // Speech can use its own model id on the same provider; keep it as a transcription model
+    // alongside the chat models so the transcription role resolves to the real model.
+    if (config.speech?.provider === legacyId && !models.some((model) => model.id === config.speech!.model)) {
       models.push({
         id: config.speech.model,
         kind: 'transcription',
