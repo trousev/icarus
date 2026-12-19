@@ -230,6 +230,68 @@ struct History {
     messages: Vec<Value>,
 }
 
+/// Merge messages from a newer session file into the accumulated list. A new file may hold
+/// only the messages from the resumed turn or a full copy of the history; match the longest
+/// suffix/prefix overlap so neither duplicates nor loses anything.
+fn merge_messages(target: &mut Vec<Value>, incoming: Vec<Value>) {
+    if incoming.is_empty() {
+        return;
+    }
+    if target.is_empty() {
+        *target = incoming;
+        return;
+    }
+    let max = target.len().min(incoming.len());
+    let overlap = (0..=max)
+        .rev()
+        .find(|&count| count == 0 || target[target.len() - count..] == incoming[..count])
+        .unwrap_or(0);
+    target.extend(incoming.into_iter().skip(overlap));
+}
+
+/// Read pi messages from a session file: JSONL records (`type: "message"`) or the test fake's
+/// JSON array. A truncated line from a process killed mid-write is skipped.
+fn parse_session_messages(path: &Path, raw: &str) -> Vec<Value> {
+    if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+        raw.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|entry| entry["type"] == "message")
+            .filter_map(|entry| entry.get("message").cloned())
+            .filter(Value::is_object)
+            .collect()
+    } else {
+        let Ok(value) = serde_json::from_str::<Value>(raw) else {
+            return Vec::new();
+        };
+        if let Some(messages) = value.as_array() {
+            messages.clone()
+        } else {
+            value["messages"].as_array().cloned().unwrap_or_default()
+        }
+    }
+}
+
+fn message_timestamp(message: &Value) -> Option<i64> {
+    let timestamp = message["timestamp"].as_i64()?;
+    Some(if timestamp < 1_000_000_000_000 {
+        timestamp * 1000
+    } else {
+        timestamp
+    })
+}
+
+fn message_text(message: &Value) -> String {
+    match &message["content"] {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
 /// The chat already has a running turn or compaction; commands report it honestly.
 #[derive(Debug)]
 pub struct Busy;
@@ -1451,7 +1513,8 @@ impl PiSession {
         let list = messages["data"]["messages"]
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("pi returned no messages after compacting"))?;
-        repo::save_history_session(db, self.chat_id, &self.session_id(), list, false).await?;
+        repo::save_history_session(db, self.chat_id, &self.session_id(), list, false, false)
+            .await?;
         Ok(CompactOutcome::Compacted { before, after })
     }
 
@@ -1536,6 +1599,101 @@ impl PiSession {
         Ok(())
     }
 
+    /// The session files of the current pi session, oldest name first. pi writes
+    /// `<timestamp>_<id>.jsonl`; the test fake writes `<id>.json`.
+    async fn session_files(&self) -> Vec<PathBuf> {
+        let Some(dir) = self.history_path.parent() else {
+            return Vec::new();
+        };
+        let session_id = self.session_id();
+        let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+            return Vec::new();
+        };
+        let mut files = Vec::new();
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let stem = name
+                .strip_suffix(".jsonl")
+                .or_else(|| name.strip_suffix(".json"))
+                .unwrap_or(name);
+            if stem == session_id || stem.ends_with(&format!("_{session_id}")) {
+                files.push(path);
+            }
+        }
+        files.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
+        files
+    }
+
+    /// Messages from the current session files, merged oldest to newest.
+    async fn partial_history(&self) -> Vec<Value> {
+        let mut messages = Vec::new();
+        for path in self.session_files().await {
+            let Ok(raw) = tokio::fs::read_to_string(&path).await else {
+                continue;
+            };
+            merge_messages(&mut messages, parse_session_messages(&path, &raw));
+        }
+        messages
+    }
+
+    /// Save what the turn produced before the container died and remember why it stopped.
+    async fn salvage_partial_history(
+        &self,
+        db: &DatabaseConnection,
+        prompt: &str,
+        turn_started: i64,
+        failure: &str,
+    ) {
+        let sid = self.session_id();
+        let mut messages = self.partial_history().await;
+        // A repeated prompt from an earlier completed turn is not this turn: require the
+        // matching user message to be written at or after this prompt was sent.
+        let prompt_present = messages.iter().rev().any(|message| {
+            message["role"] == "user"
+                && message_text(message) == prompt
+                && message_timestamp(message).is_some_and(|timestamp| timestamp >= turn_started)
+        });
+        if !prompt_present {
+            messages.push(json!({
+                "role": "user",
+                "content": prompt,
+                "timestamp": Utc::now().timestamp_millis(),
+                "icarusSalvaged": true,
+            }));
+        }
+        let last_user = messages
+            .iter()
+            .rposition(|message| message["role"] == "user");
+        let last_assistant = messages
+            .iter()
+            .rposition(|message| message["role"] == "assistant")
+            .filter(|index| last_user.is_none_or(|user| *index > user));
+        if let Some(index) = last_assistant
+            && let Some(object) = messages[index].as_object_mut()
+        {
+            object.insert("stopReason".to_owned(), json!("error"));
+            object.insert("errorMessage".to_owned(), json!(failure));
+            object.insert("icarusError".to_owned(), json!(true));
+        } else {
+            messages.push(json!({
+                "role": "assistant",
+                "content": [],
+                "stopReason": "error",
+                "errorMessage": failure,
+                "icarusError": true,
+                "timestamp": Utc::now().timestamp_millis(),
+            }));
+        }
+        if let Err(error) =
+            repo::save_history_session(db, self.chat_id, &sid, &messages, true, true).await
+        {
+            tracing::warn!(error = %error, "saving the partial pi history failed");
+        }
+    }
+
     /// Run a turn: send the last message, stream deltas into `on_event`,
     /// wait for `agent_settled`, save the history snapshot. The container stays alive.
     pub async fn run_turn(
@@ -1549,6 +1707,7 @@ impl PiSession {
         // The message was accepted — that is what "who wrote last" means.
         repo::touch_instance(db, self.instance_id).await?;
 
+        let turn_started = Utc::now().timestamp_millis();
         // Subscribe before the prompt: a fast answer must not be lost.
         let mut events = self.shared.events.subscribe();
         let mut command = json!({"type": "prompt", "message": prompt});
@@ -1577,14 +1736,20 @@ impl PiSession {
                 });
             }
             _active = ActiveTurnGuard::arm(&self.active_turn, cancel.clone());
-            let response = self.request(command).await?;
+            let response = match self.request(command).await {
+                Ok(response) => response,
+                Err(error) => {
+                    self.salvage_partial_history(db, prompt, turn_started, &format!("{error:#}"))
+                        .await;
+                    return Err(error);
+                }
+            };
             if response["success"] != true {
                 bail!("pi rejected the request: {}", response["error"]);
             }
         }
 
-        let mut aborted;
-        loop {
+        let settled: std::result::Result<bool, (bool, anyhow::Error)> = loop {
             match events.recv().await {
                 Ok(Event::Pi(record)) => match record["type"].as_str() {
                     Some("message_update") => {
@@ -1647,18 +1812,37 @@ impl PiSession {
                         tracing::warn!(error = %record["error"], "pi extension error");
                     }
                     Some("agent_settled") => {
-                        aborted = record["aborted"].as_bool().unwrap_or(false);
-                        break;
+                        break Ok(record["aborted"].as_bool().unwrap_or(false));
                     }
                     _ => {}
                 },
-                Ok(Event::Exited) => bail!("the pi container exited before agent_settled"),
-                Err(broadcast::error::RecvError::Lagged(count)) => {
-                    bail!("{count} pi events lost");
+                Ok(Event::Exited) => {
+                    break Err((
+                        true,
+                        anyhow::anyhow!("the pi container exited before agent_settled"),
+                    ));
                 }
-                Err(broadcast::error::RecvError::Closed) => bail!("the pi event channel is closed"),
+                Err(broadcast::error::RecvError::Lagged(count)) => {
+                    break Err((false, anyhow::anyhow!("{count} pi events lost")));
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    break Err((false, anyhow::anyhow!("the pi event channel is closed")));
+                }
             }
-        }
+        };
+        let mut aborted = match settled {
+            Ok(aborted) => aborted,
+            Err((salvage, error)) => {
+                if salvage {
+                    // The container can die after pi accepted the prompt and pi's history
+                    // extension never runs then. The session file already holds every message
+                    // and tool call so far; keep them so the wreckage stays readable in the chat.
+                    self.salvage_partial_history(db, prompt, turn_started, &format!("{error:#}"))
+                        .await;
+                }
+                return Err(error);
+            }
+        };
 
         let usage = match self.request(json!({"type": "get_session_stats"})).await {
             Ok(response) if response["success"] == true => {
@@ -1714,7 +1898,8 @@ impl PiSession {
             .session_id
             .clone()
             .unwrap_or_else(|| self.session_id());
-        repo::save_history_session(db, self.chat_id, &session_id, &history.messages, true).await?;
+        repo::save_history_session(db, self.chat_id, &session_id, &history.messages, true, true)
+            .await?;
         repo::touch_instance(db, self.instance_id).await?;
 
         let last_assistant = history
@@ -2047,5 +2232,36 @@ mod tests {
         assert!(turn_busy(&turns, chat_id));
         drop(next);
         assert!(turns.lock().unwrap().running.is_empty());
+    }
+
+    #[test]
+    fn jsonl_parser_skips_a_truncated_last_line() {
+        let raw = concat!(
+            "{\"type\":\"session\",\"id\":\"s\"}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[]}}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"assis"
+        );
+        let messages = parse_session_messages(Path::new("s.jsonl"), raw);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1]["role"], "assistant");
+    }
+
+    #[test]
+    fn session_files_merge_without_duplicating_a_full_copy() {
+        let first = vec![
+            json!({"role": "user", "content": "one", "timestamp": 1}),
+            json!({"role": "assistant", "content": [], "timestamp": 2}),
+        ];
+        let mut merged = Vec::new();
+        merge_messages(&mut merged, first.clone());
+        merge_messages(&mut merged, first);
+        assert_eq!(merged.len(), 2);
+        merge_messages(
+            &mut merged,
+            vec![json!({"role": "user", "content": "two", "timestamp": 3})],
+        );
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[2]["content"], "two");
     }
 }

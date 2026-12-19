@@ -146,6 +146,48 @@ def run_error(message, timestamp):
     finish_turn(messages[-1], history_messages_unlocked(), False)
 
 
+def run_crash(message, timestamp, write_session=True, stale=False):
+    """Write the session files, then die like an OOM-killed container."""
+    previous = load_session_unlocked()
+    if stale:
+        messages = previous
+    else:
+        messages = previous + [
+            {"role": "user", "content": message, "timestamp": timestamp},
+            {"role": "assistant", "timestamp": timestamp + 1000, "content": [
+                {"type": "thinking", "thinking": "Let me look at the file."},
+                {"type": "text", "text": "Checking now."},
+                {"type": "toolCall", "id": "call_1", "name": "bash",
+                 "arguments": {"command": "ls -la"}},
+            ]},
+            {"role": "toolResult", "toolCallId": "call_1", "toolName": "bash",
+             "content": [{"type": "text", "text": "file.txt"}],
+             "isError": False, "timestamp": timestamp + 2000},
+            {"role": "assistant", "timestamp": timestamp + 3000, "content": [
+                {"type": "toolCall", "id": "call_2", "name": "bash",
+                 "arguments": {"command": "sleep 999"}},
+            ]},
+        ]
+    if write_session:
+        with STATE_LOCK:
+            save_session_unlocked(messages)
+        if SESSION_DIR:
+            os.makedirs(SESSION_DIR, exist_ok=True)
+            path = os.path.join(SESSION_DIR, "2026-12-19T00-00-00-000Z_" + SESSION_ID + ".jsonl")
+            with open(path, "w", encoding="utf-8") as file:
+                for message in messages:
+                    file.write(json.dumps({"type": "message", "message": message}, ensure_ascii=False) + "\n")
+    send({"type": "agent_start"})
+    if not stale:
+        send({"type": "tool_execution_start", "toolCallId": "call_1",
+              "toolName": "bash", "args": {"command": "ls -la"}})
+        send({"type": "tool_execution_end", "toolCallId": "call_1",
+              "toolName": "bash",
+              "result": {"content": [{"type": "text", "text": "file.txt"}]},
+              "isError": False})
+    os._exit(137)
+
+
 def run_answer(message, images, timestamp, abort):
     pieces = ("echo: ", message)
     answer = "echo: " + message + (f" [images:{len(images)}]" if images else "")
@@ -201,7 +243,13 @@ def handle_prompt(command):
 
     def worker():
         try:
-            if "[[tools]]" in message:
+            if "[[crash-nofile]]" in message:
+                run_crash(message, timestamp, write_session=False)
+            elif "[[crash-stale]]" in message:
+                run_crash(message, timestamp, stale=True)
+            elif "[[crash]]" in message:
+                run_crash(message, timestamp)
+            elif "[[tools]]" in message:
                 run_tools(message, timestamp, abort)
             elif "[[error]]" in message:
                 run_error(message, timestamp)

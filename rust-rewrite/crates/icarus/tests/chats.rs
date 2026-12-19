@@ -307,6 +307,128 @@ async fn refused_turn_is_an_error_message_in_the_feed(pool: sqlx::PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn dead_pi_container_keeps_partial_history_and_the_error(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let id = create_id(fixture.state.clone(), "OOM").await;
+
+    let response = send(fixture.state.clone(), id, "[[crash]] rebuild everything").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let stream_events = events(&text(response).await);
+    let last = stream_events.last().unwrap();
+    assert_eq!(last["type"], "error");
+    assert!(
+        last["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("the pi container exited before agent_settled"),
+        "{last}"
+    );
+
+    // The container died after pi accepted the prompt: the session file still holds the tool
+    // calls it made, and the chat keeps them plus the reason the turn stopped.
+    let chat = detail(fixture.state.clone(), id).await;
+    assert_eq!(chat["working"], false);
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[0]["text"], "[[crash]] rebuild everything");
+    let assistant = &messages[1];
+    assert_eq!(assistant["role"], "assistant");
+    assert_eq!(assistant["text"], "Checking now.");
+    assert_eq!(assistant["thinking"], "Let me look at the file.");
+    assert_eq!(
+        assistant["error"],
+        "the pi container exited before agent_settled"
+    );
+    let tools = assistant["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2, "{tools:?}");
+    assert_eq!(tools[0]["name"], "bash");
+    assert_eq!(tools[0]["status"], "ok");
+    assert_eq!(tools[0]["result"], "file.txt");
+    assert_eq!(tools[1]["status"], "error");
+    assert_eq!(tools[1]["error"], "the tool did not finish");
+
+    // The next turn replaces the snapshot from pi, which does not know about the synthetic
+    // error note: the failed turn keeps its error when the conversation continues.
+    let next = send(fixture.state.clone(), id, "hello again").await;
+    assert_eq!(next.status(), StatusCode::OK);
+    let next_events = events(&text(next).await);
+    assert_eq!(next_events.last().unwrap()["type"], "done");
+    let chat = detail(fixture.state.clone(), id).await;
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4, "{messages:?}");
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(
+        messages[1]["error"],
+        "the pi container exited before agent_settled"
+    );
+    assert_eq!(messages[3]["text"], "echo: hello again");
+}
+
+#[sqlx::test(migrations = false)]
+async fn dead_pi_container_without_a_session_file_keeps_the_prompt_and_error(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let id = create_id(fixture.state.clone(), "No session").await;
+
+    let response = send(fixture.state.clone(), id, "[[crash-nofile]] no file").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let stream_events = events(&text(response).await);
+    assert_eq!(stream_events.last().unwrap()["type"], "error");
+    let chat = detail(fixture.state.clone(), id).await;
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert_eq!(messages[0]["text"], "[[crash-nofile]] no file");
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(
+        messages[1]["error"],
+        "the pi container exited before agent_settled"
+    );
+
+    // The next snapshot does not contain the lost turn: both the prompt and its error stay.
+    let next = send(fixture.state.clone(), id, "after the crash").await;
+    assert_eq!(next.status(), StatusCode::OK);
+    assert_eq!(events(&text(next).await).last().unwrap()["type"], "done");
+    let chat = detail(fixture.state.clone(), id).await;
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4, "{messages:?}");
+    assert_eq!(messages[0]["text"], "[[crash-nofile]] no file");
+    assert_eq!(
+        messages[1]["error"],
+        "the pi container exited before agent_settled"
+    );
+    assert_eq!(messages[2]["text"], "after the crash");
+    assert_eq!(messages[3]["text"], "echo: after the crash");
+}
+
+#[sqlx::test(migrations = false)]
+async fn stale_session_file_keeps_the_current_prompt_and_error(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let id = create_id(fixture.state.clone(), "Stale").await;
+
+    // Repeating the same prompt must not mistake the previous completed turn for this one.
+    let first = send(fixture.state.clone(), id, "same prompt").await;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(events(&text(first).await).last().unwrap()["type"], "done");
+    let response = send(fixture.state.clone(), id, "[[crash-stale]] same prompt").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let events = events(&text(response).await);
+    assert_eq!(events.last().unwrap()["type"], "error");
+
+    let chat = detail(fixture.state.clone(), id).await;
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4, "{messages:?}");
+    assert_eq!(messages[0]["text"], "same prompt");
+    assert_eq!(messages[1]["text"], "echo: same prompt");
+    assert_eq!(messages[1]["error"], Value::Null);
+    assert_eq!(messages[2]["text"], "[[crash-stale]] same prompt");
+    assert_eq!(messages[3]["role"], "assistant");
+    assert_eq!(
+        messages[3]["error"],
+        "the pi container exited before agent_settled"
+    );
+}
+
+#[sqlx::test(migrations = false)]
 async fn next_message_continues_the_same_chat(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     let id = create_id(fixture.state.clone(), "Conversation").await;
