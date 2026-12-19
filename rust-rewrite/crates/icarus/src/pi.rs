@@ -334,6 +334,18 @@ impl Drop for BridgeToken {
     }
 }
 
+/// Checks whether a chat has a running turn without holding the whole `Pi` registry.
+#[derive(Clone)]
+pub struct BusyChecker {
+    turns: Arc<StdMutex<TurnTable>>,
+}
+
+impl BusyChecker {
+    pub fn is_busy(&self, chat_id: Uuid) -> bool {
+        turn_busy(&self.turns, chat_id)
+    }
+}
+
 /// Removes the chat from the running set when the turn ends.
 pub struct TurnGuard {
     chat_id: Uuid,
@@ -646,6 +658,13 @@ impl Pi {
             .is_some_and(|current| Arc::ptr_eq(current, flag))
         {
             stopping.remove(&chat_id);
+        }
+    }
+
+    /// A lightweight handle to the running-turn set that does not keep the pi registry alive.
+    pub fn busy_checker(&self) -> BusyChecker {
+        BusyChecker {
+            turns: self.turns.clone(),
         }
     }
 

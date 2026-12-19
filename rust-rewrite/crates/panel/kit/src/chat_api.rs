@@ -5,7 +5,7 @@
 
 use icarus_core::{
     ChatAttachment, ChatDetail, ChatFolder, ChatMessage, ChatTurnState, CommandInfo,
-    CommandResponse, PanelItem, PanelItemPage, StopResult,
+    CommandResponse, PanelItem, PanelItemPage, PanelSnapshot, StopResult,
 };
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::{JsCast, JsValue};
@@ -121,6 +121,11 @@ pub async fn list_items(cursor: Option<&str>) -> Result<PanelItemPage, String> {
         format!("/api/panel/items?{query}")
     };
     get(&url).await
+}
+
+/// The whole sidebar as one snapshot, with the cursor that resumes `/api/panel/events`.
+pub async fn panel_status() -> Result<PanelSnapshot, String> {
+    get("/api/panel/status").await
 }
 
 /// The rows whose title or chat messages contain the query.

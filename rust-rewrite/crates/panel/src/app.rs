@@ -1,9 +1,10 @@
 //! The panel: the sidebar of objects, the screens and the conversation.
 
+use std::{cell::RefCell, rc::Rc};
+
 use gloo_timers::future::TimeoutFuture;
 use icarus_core::{ChatFolder, ChatSummary, Profile};
 use icarus_panel_kit::chat::{ChatMenu, ChatRow, Conversation};
-use leptos::ev;
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -139,7 +140,6 @@ pub fn App() -> impl IntoView {
     let plugins = RwSignal::new(Vec::<PluginSummary>::new());
     let plugins_version = RwSignal::new(0u32);
     let identity_version = RwSignal::new(0u32);
-    let items_version = RwSignal::new(0u32);
     let chat_query = RwSignal::new(String::new());
     let search_results = RwSignal::new(None::<Vec<ChatSummary>>);
     let next_cursor = RwSignal::new(None::<String>);
@@ -148,14 +148,9 @@ pub fn App() -> impl IntoView {
     let search_next_cursor = RwSignal::new(None::<String>);
     let loading_more = RwSignal::new(false);
     let search_loading_more = RwSignal::new(false);
+    let chat_wake = RwSignal::new(None::<(u32, String)>);
+    let bulletin_generation = RwSignal::new(0u32);
     let search_input = NodeRef::<leptos::html::Input>::new();
-    // A plugin object (the artifact chat) may rename its item or create another one.
-    window_event_listener(
-        ev::Custom::new("icarus:items-changed"),
-        move |_: web_sys::Event| {
-            items_version.update(|value| *value += 1);
-        },
-    );
     let path = RwSignal::new(js::pathname());
     let error = RwSignal::new(None::<String>);
 
@@ -251,36 +246,63 @@ pub fn App() -> impl IntoView {
         handler.forget();
     }
 
-    // Load the panel's objects when the person is known, the identity changed or a chat was
-    // created or settled: the sidebar is one list of items, chats and objects alike.
+    // The sidebar loads one snapshot, then follows the cross-chat bulletin. A reconnect either
+    // replays the missed events or replaces the state with a fresh snapshot from the server.
+    let bulletin_slot: Rc<RefCell<Option<web_sys::EventSource>>> = Rc::new(RefCell::new(None));
     Effect::new(move |_| {
-        if !signed_in.get() {
+        let signed = signed_in.get();
+        let _ = identity_version.get();
+        let slot = bulletin_slot.clone();
+        let generation = bulletin_generation.get_untracked() + 1;
+        bulletin_generation.set(generation);
+        crate::bulletin::close(&slot);
+        if !signed {
+            items.set(Vec::new());
+            folders.set(Vec::new());
             return;
         }
-        let _ = identity_version.get();
-        let _ = items_version.get();
+        let signals = crate::bulletin::BulletinSignals {
+            items,
+            folders,
+            search: search_results,
+            search_query: chat_query,
+            search_next_cursor,
+            error,
+            wake: chat_wake,
+            generation: bulletin_generation,
+            slot: slot.clone(),
+        };
         leptos::task::spawn_local(async move {
-            let (items_result, folders_result) =
-                futures_join(api::list_items(None), api::list_folders()).await;
-            if let Ok(page) = items_result {
-                let active = active_id.get_untracked();
-                next_cursor.set(page.next_cursor);
-                pinned_count.set(page.pinned_count);
-                archived_count.set(page.archived_count);
-                items.set(
-                    page.items
-                        .into_iter()
-                        .map(|mut item| {
-                            if item.chat_id.as_deref() == active.as_deref() {
-                                item.unread = false;
-                            }
-                            item
-                        })
-                        .collect(),
-                );
-            }
-            if let Ok(list) = folders_result {
-                folders.set(list);
+            match api::panel_status().await {
+                Ok(snapshot) => {
+                    if signals.generation.get_untracked() != generation {
+                        return;
+                    }
+                    let cursor = snapshot.cursor.clone();
+                    next_cursor.set(None);
+                    pinned_count.set(
+                        snapshot
+                            .items
+                            .iter()
+                            .filter(|item| item.pinned && !item.archived)
+                            .count(),
+                    );
+                    archived_count.set(snapshot.items.iter().filter(|item| item.archived).count());
+                    let mut state = crate::bulletin::SidebarState {
+                        items: signals.items.get_untracked(),
+                        folders: signals.folders.get_untracked(),
+                        cursor: None,
+                    };
+                    state.replace(snapshot);
+                    signals.items.set(state.items);
+                    signals.folders.set(state.folders);
+                    crate::bulletin::open(signals, cursor);
+                }
+                Err(cause) => {
+                    if signals.generation.get_untracked() == generation {
+                        signals.error.set(Some(cause));
+                    }
+                }
             }
         });
     });
@@ -294,7 +316,6 @@ pub fn App() -> impl IntoView {
             search_next_cursor.set(None);
             return;
         }
-        let _ = items_version.get();
         leptos::task::spawn_local(async move {
             TimeoutFuture::new(150).await;
             if chat_search.get_untracked() != query {
@@ -762,7 +783,15 @@ pub fn App() -> impl IntoView {
         leptos::task::spawn_local(async move {
             match api::create_folder(&name, Some(&item.id)).await {
                 Ok(folder) => {
-                    folders.update(|list| list.push(folder.clone()));
+                    folders.update(|list| {
+                        if let Some(current) =
+                            list.iter_mut().find(|current| current.id == folder.id)
+                        {
+                            *current = folder.clone();
+                        } else {
+                            list.push(folder.clone());
+                        }
+                    });
                     items.update(|list| {
                         if let Some(current) = list.iter_mut().find(|current| current.id == item.id)
                         {
@@ -1895,9 +1924,8 @@ pub fn App() -> impl IntoView {
                                         chat_id=Signal::derive(move || active_id.get())
                                         private_new=Signal::derive(move || new_private.get())
                                         visible=Signal::derive(move || is_chat.get())
-                                        on_changed=Callback::new(move |_| {
-                                            items_version.update(|value| *value += 1)
-                                        })
+                                        wake=Signal::from(chat_wake)
+                                        on_changed=Callback::new(move |_| {})
                                         on_created=Callback::new(move |id: String| {
                                             navigate(&route::chat_path(&id))
                                         })
@@ -1977,11 +2005,4 @@ pub fn App() -> impl IntoView {
             }
         }}
     }
-}
-
-async fn futures_join<A, B>(
-    left: impl std::future::Future<Output = A>,
-    right: impl std::future::Future<Output = B>,
-) -> (A, B) {
-    (left.await, right.await)
 }

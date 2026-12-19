@@ -18,8 +18,8 @@ use icarus_plugin_host::Host;
 
 use crate::{
     access_api, admin_api, chat_api, config::Config, diagnostics, impersonation, keys::Vault,
-    local_files, maintenance_api, openai, pi::Pi, plugins_api, profile_api, providers_api,
-    service_settings_api,
+    local_files, maintenance_api, openai, panel_events::PanelBus, pi::Pi, plugins_api, profile_api,
+    providers_api, service_settings_api,
 };
 
 #[derive(Clone)]
@@ -30,6 +30,7 @@ pub struct AppState {
     pub keys: Arc<Vault>,
     pub plugins: Arc<Host>,
     pub telegram: Arc<crate::telegram::Controller>,
+    pub panel: Arc<PanelBus>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -76,6 +77,8 @@ fn api(state: AppState) -> Router {
             "/api/panel/items/{id}",
             get(chat_api::item).patch(chat_api::update),
         )
+        .route("/api/panel/status", get(chat_api::status))
+        .route("/api/panel/events", get(chat_api::bulletin_events))
         .route(
             "/api/folders",
             get(chat_api::folders).post(chat_api::create_folder),

@@ -2271,10 +2271,15 @@ pub fn Conversation(
     /// measure, so its height is computed again once it becomes visible.
     #[prop(optional)]
     visible: Option<Signal<bool>>,
+    /// Bumped by the bulletin when a turn starts in some chat: if it is the open chat and this
+    /// view is not already streaming it, the view reloads and joins the live turn.
+    #[prop(optional)]
+    wake: Option<Signal<Option<(u32, String)>>>,
 ) -> impl IntoView {
     let read_only = read_only.unwrap_or_else(|| Signal::derive(|| false));
     let private_new = private_new.unwrap_or_else(|| Signal::derive(|| false));
     let visible = visible.unwrap_or_else(|| Signal::derive(|| true));
+    let wake = wake.unwrap_or_else(|| Signal::derive(|| None));
     let is_private = RwSignal::new(false);
     let private_signal = Signal::derive(move || is_private.get());
     let messages = RwSignal::new(Vec::<ChatMessage>::new());
@@ -2295,6 +2300,8 @@ pub fn Conversation(
     let textarea_ref = NodeRef::<leptos::html::Textarea>::new();
     let active_ref = RwSignal::new(None::<String>);
     let load_ref = RwSignal::new(0u64);
+    let wake_ref = RwSignal::new(0u32);
+    let following = RwSignal::new(false);
     // The conversation may unmount while a request or a turn is still running.
     let alive = Alive::new();
     {
@@ -2356,6 +2363,7 @@ pub fn Conversation(
             notice.set(None);
             error.set(None);
             is_private.set(private_new.get());
+            following.set(false);
             return;
         };
         if active_ref.get_untracked().as_deref() == Some(id.as_str()) {
@@ -2373,6 +2381,7 @@ pub fn Conversation(
         notice.set(None);
         error.set(None);
         let alive = alive_load.clone();
+        following.set(true);
         leptos::task::spawn_local(async move {
             match follow_chat(
                 id.clone(),
@@ -2398,6 +2407,63 @@ pub fn Conversation(
                         error.set(Some(cause));
                     }
                 }
+            }
+            if alive.is_alive() {
+                following.set(false);
+            }
+        });
+    });
+
+    // A turn started in the open chat from another tab or channel: follow it from the start,
+    // as if the chat had just been opened while working.
+    let alive_wake = alive.clone();
+    Effect::new(move |_| {
+        let Some((tick, id)) = wake.get() else {
+            return;
+        };
+        if wake_ref.get_untracked() == tick {
+            return;
+        }
+        wake_ref.set(tick);
+        if chat_id.get_untracked().as_deref() != Some(id.as_str())
+            || active_ref.get_untracked().as_deref() != Some(id.as_str())
+            || following.get_untracked()
+            || pending_chat_id.get_untracked().is_some()
+        {
+            return;
+        }
+        let request = load_ref.get_untracked() + 1;
+        load_ref.set(request);
+        let alive = alive_wake.clone();
+        following.set(true);
+        leptos::task::spawn_local(async move {
+            match follow_chat(
+                id.clone(),
+                alive.clone(),
+                active_ref,
+                ChatSignals {
+                    messages,
+                    queue,
+                    stopping,
+                    pending_chat_id,
+                    is_private,
+                },
+                on_changed,
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(cause) => {
+                    if alive.is_alive()
+                        && load_ref.get_untracked() == request
+                        && active_ref.get_untracked().as_deref() == Some(id.as_str())
+                    {
+                        error.set(Some(cause));
+                    }
+                }
+            }
+            if alive.is_alive() {
+                following.set(false);
             }
         });
     });

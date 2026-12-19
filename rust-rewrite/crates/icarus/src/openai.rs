@@ -437,6 +437,12 @@ async fn resolve_chat(
             let updated = repo::update_chat_title(&state.db, chat.id, Some(&title))
                 .await
                 .map_err(ApiError::db)?;
+            let _ = crate::panel_events::emit_chat(
+                state,
+                updated.id,
+                crate::panel_events::ItemChange::Title,
+            )
+            .await;
             crate::telegram::topics::spawn_title_change(
                 &state.config,
                 &state.keys,

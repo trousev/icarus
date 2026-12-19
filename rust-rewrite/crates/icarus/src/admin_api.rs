@@ -87,9 +87,15 @@ pub async fn delete_group(
 ) -> Result<StatusCode, ApiError> {
     access::admin(&state, &headers).await?;
     group_or_404(&state, id).await?;
+    let members = repo::group_members(&state.db, id)
+        .await
+        .map_err(ApiError::db)?;
     repo::delete_group(&state.db, id)
         .await
         .map_err(ApiError::db)?;
+    for member in members {
+        crate::panel_events::emit_resync(&state.panel, member.id);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -104,6 +110,7 @@ pub async fn add_member(
     repo::add_group_member(&state.db, group_id, user_id)
         .await
         .map_err(ApiError::db)?;
+    crate::panel_events::emit_resync(&state.panel, user_id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -118,6 +125,7 @@ pub async fn remove_member(
     repo::remove_group_member(&state.db, group_id, user_id)
         .await
         .map_err(ApiError::db)?;
+    crate::panel_events::emit_resync(&state.panel, user_id);
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -5,7 +5,7 @@
 //! now, so anonymous grants neither get created nor grant access. The highest role among all
 //! matching grants is the caller's role.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
 use icarus_core::{AccessEntry, GeneralScope, ObjectAccess, ObjectRole, SubjectKind};
@@ -141,6 +141,41 @@ pub async fn roles_for(
         }
     }
     Ok(roles)
+}
+
+/// Every person who has any role on one object, plus its owner. The panel bulletin uses this
+/// as the audience of an event: only people who may already read the object receive it.
+pub async fn audience(
+    db: &DatabaseConnection,
+    kind: &str,
+    id: Uuid,
+    owner_id: Uuid,
+) -> Result<HashSet<Uuid>, DbErr> {
+    let mut users = HashSet::from([owner_id]);
+    let rows = rows_for(db, kind, id).await?;
+    for row in rows {
+        if ObjectRole::parse(&row.role).is_none() {
+            continue;
+        }
+        match row.subject_kind.as_str() {
+            "user" => {
+                users.insert(row.subject_id);
+            }
+            "group" => {
+                let members = group_member::Entity::find()
+                    .filter(group_member::Column::GroupId.eq(row.subject_id))
+                    .all(db)
+                    .await?;
+                users.extend(members.into_iter().map(|member| member.user_id));
+            }
+            "registered" => {
+                let all = app_user::Entity::find().all(db).await?;
+                users.extend(all.into_iter().map(|user| user.id));
+            }
+            _ => {}
+        }
+    }
+    Ok(users)
 }
 
 /// Roles on every object of every kind the caller may read: the sidebar filters items with it.

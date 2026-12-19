@@ -20,6 +20,7 @@ use crate::{
     chat_api::{self, safe_image_mime},
     entity::{app_user, chat, chat_attachment},
     http::AppState,
+    panel_events::{self, ItemChange},
     permissions,
     pi::{ImageInput, LiveEvent, LiveTurn, TurnEvent, TurnGuard, TurnResult},
     plugin_engine, repo,
@@ -67,7 +68,7 @@ pub async fn resolve_place(
         title,
     )
     .await?;
-    repo::create_chat_item(&state.db, &chat).await?;
+    let item_id = repo::create_chat_item(&state.db, &chat).await?.id;
     match repo::create_channel_place(
         &state.db,
         channel,
@@ -104,6 +105,9 @@ pub async fn resolve_place(
             return Err(error.into());
         }
     }
+    panel_events::emit_item(state, item_id, ItemChange::Created)
+        .await
+        .map_err(|error| anyhow::anyhow!(error))?;
     emit_chat_created(state, user, &chat);
     Ok(chat)
 }
@@ -226,6 +230,7 @@ async fn prepare_turn(state: &AppState, request: TurnRequest) -> Result<Prepared
         };
         let title = title_of(title);
         repo::update_chat_title(&state.db, chat.id, Some(&title)).await?;
+        emit_chat_change(state, chat.id, ItemChange::Title).await;
         crate::telegram::topics::spawn_title_change(
             &state.config,
             &state.keys,
@@ -313,10 +318,12 @@ async fn spawn_turn(
         state.pi.finish_live_turn(chat.id).await;
         return Err(TurnError::Database(error));
     }
+    emit_chat_change(state, chat.id, ItemChange::Working).await;
     let session = match state.pi.session(&state.db, &chat).await {
         Ok(session) => session,
         Err(error) => {
             state.pi.finish_live_turn(chat.id).await;
+            emit_chat_change(state, chat.id, ItemChange::Working).await;
             return Err(TurnError::Pi(error));
         }
     };
@@ -365,6 +372,7 @@ async fn spawn_turn(
                 tracing::error!(error = %error, "rolling back a cancelled user message");
             }
         }
+        drop(session);
         if result.is_ok() && started && !ids.is_empty() {
             match repo::last_user_seq(&state.db, chat_id).await {
                 Ok(Some(seq)) => {
@@ -400,16 +408,33 @@ async fn spawn_turn(
         // Start the next queued message before telling the old stream it ended, so a panel
         // that refreshes on `done` sees the new turn instead of a gap with a stale queue.
         drain_queue(&state, chat_id).await;
+        // Drop the registry and session handles now: the announcement below reads the database
+        // and must not keep pi containers or bridge tokens alive after the turn is over.
+        let db = state.db.clone();
+        let panel = state.panel.clone();
+        let plugins = state.plugins.clone();
+        let busy = state.pi.busy_checker();
+        drop(state);
         events.publish(event.clone());
         if let Some(tx) = &sink_tx {
             let _ = tx.send(event);
         }
         drop(sink_tx);
+        let change = if finished {
+            ItemChange::Unread
+        } else {
+            ItemChange::Working
+        };
+        if let Err(error) =
+            panel_events::emit_chat_with(&db, Some(&busy), &panel, chat_id, change).await
+        {
+            tracing::error!(error = %error, "panel bulletin");
+        }
         if let Some(task) = sink_task {
             let _ = task.await;
         }
         if finished {
-            emit_turn_settled(&state, chat_id);
+            emit_turn_settled_parts(&db, &plugins, chat_id);
         }
     });
 
@@ -512,17 +537,34 @@ pub async fn stop_chat(state: &AppState, chat_id: Uuid) -> anyhow::Result<StopRe
     }
 }
 
+/// Announce a sidebar change; a failed bulletin read must never fail the turn itself.
+async fn emit_chat_change(state: &AppState, chat_id: Uuid, change: ItemChange) {
+    if let Err(error) = panel_events::emit_chat(state, chat_id, change).await {
+        tracing::error!(error = %error, "panel bulletin");
+    }
+}
+
 /// Give a channel some time between edits of a live message.
 pub const REPLY_EDIT_INTERVAL: Duration = Duration::from_millis(1200);
 
 /// `turn.settled`, in a task of its own: a slow plugin must never hold the answer back.
+#[allow(dead_code)]
 pub fn emit_turn_settled(state: &AppState, chat_id: Uuid) {
-    let state = state.clone();
+    emit_turn_settled_parts(&state.db, &state.plugins, chat_id);
+}
+
+fn emit_turn_settled_parts(
+    db: &DatabaseConnection,
+    plugins: &Arc<icarus_plugin_host::Host>,
+    chat_id: Uuid,
+) {
+    let db = db.clone();
+    let plugins = plugins.clone();
     tokio::spawn(async move {
-        let Ok(Some(chat)) = repo::find_chat(&state.db, chat_id).await else {
+        let Ok(Some(chat)) = repo::find_chat(&db, chat_id).await else {
             return;
         };
-        let user = repo::find_user(&state.db, chat.owner_id)
+        let user = repo::find_user(&db, chat.owner_id)
             .await
             .ok()
             .flatten()
@@ -537,8 +579,7 @@ pub fn emit_turn_settled(state: &AppState, chat_id: Uuid) {
             title: chat.title.clone(),
             private: chat.private,
         };
-        if let Err(error) = state
-            .plugins
+        if let Err(error) = plugins
             .emit(
                 &icarus_plugin_api::Event::TurnSettled { chat: chat_id },
                 user,
@@ -554,7 +595,7 @@ pub fn emit_turn_settled(state: &AppState, chat_id: Uuid) {
 
 /// `chat.created`, in a task of its own, like `turn.settled`.
 pub fn emit_chat_created(state: &AppState, user: &app_user::Model, chat: &chat::Model) {
-    let state = state.clone();
+    let plugins = state.plugins.clone();
     let caller = plugin_engine::caller(user);
     let access = caller.access;
     let chat_ref = ChatRef {
@@ -565,8 +606,7 @@ pub fn emit_chat_created(state: &AppState, user: &app_user::Model, chat: &chat::
     };
     let chat_id = chat.id;
     tokio::spawn(async move {
-        if let Err(error) = state
-            .plugins
+        if let Err(error) = plugins
             .emit(
                 &icarus_plugin_api::Event::ChatCreated { chat: chat_id },
                 Some(caller),

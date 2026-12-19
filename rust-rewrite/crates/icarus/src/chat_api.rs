@@ -20,7 +20,8 @@ use axum::{
 };
 use icarus_core::{
     Access, ChatAttachment, ChatDetail, ChatFolder, ChatMessage, ChatSummary, ChatTool,
-    CommandInfo, CommandRequest, CommandResponse, ObjectRole, PanelItemPage,
+    CommandInfo, CommandRequest, CommandResponse, ObjectRole, PanelEvent, PanelItemPage,
+    PanelSnapshot,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::{broadcast, mpsc};
@@ -34,6 +35,7 @@ use crate::{
     commands,
     entity::{app_user, chat, chat_attachment, chat_folder, chat_message, panel_item},
     http::AppState,
+    panel_events::{self, ItemChange, Subscription},
     permissions::{self, Viewer},
     pi::{LiveEvent, MAX_QUEUE, QueueFull, TurnEvent, content_text, shorten, tool_arg},
     repo,
@@ -187,6 +189,40 @@ async fn collect(
         .filter(|raw| !raw.is_empty())
         .map(parse_cursor)
         .transpose()?;
+    let mut out = collect_visible(&state, &user, only_chats, &needle, query.archived).await?;
+    let pinned_count = out
+        .iter()
+        .filter(|(_, _, item)| item.pinned && !item.archived)
+        .count();
+    let archived_count = out.iter().filter(|(_, _, item)| item.archived).count();
+    if let Some((cursor_millis, cursor_id)) = cursor {
+        out.retain(|(millis, id, _)| {
+            *millis < cursor_millis || (*millis == cursor_millis && *id < cursor_id)
+        });
+    }
+    let has_more = out.len() > limit;
+    let page: Vec<_> = out.into_iter().take(limit).collect();
+    let next_cursor = if has_more {
+        page.last().map(|(millis, id, _)| format!("{millis}:{id}"))
+    } else {
+        None
+    };
+    Ok(Json(PanelItemPage {
+        items: page.into_iter().map(|(_, _, view)| view).collect(),
+        next_cursor,
+        pinned_count,
+        archived_count,
+    }))
+}
+
+async fn collect_visible(
+    state: &AppState,
+    user: &app_user::Model,
+    only_chats: bool,
+    needle: &str,
+    archived: Option<bool>,
+) -> Result<Vec<(i64, Uuid, ChatSummary)>, ApiError> {
+    let needle = repo::normalize_search(needle);
     let items = repo::list_all_panel_items(&state.db)
         .await
         .map_err(ApiError::db)?;
@@ -238,47 +274,143 @@ async fn collect(
             shown.pinned = false;
             shown.archived = false;
         }
-        if query
-            .archived
-            .is_some_and(|archived| shown.archived != archived)
-        {
+        if archived.is_some_and(|archived| shown.archived != archived) {
             continue;
         }
-        let view = item_view(&shown, chat, working);
+        // A chat item follows its conversation: a turn touches the chat, not the panel row.
+        let touched = chat.map(|chat| chat.updated_at).unwrap_or(item.updated_at);
+        let view = item_view(&shown, chat, working, touched.timestamp_millis());
         let title_matches = repo::normalize_search(&view.title).contains(&needle);
         let message_matches =
             item.kind == "chat" && item.chat_id.is_some_and(|id| matched_chats.contains(&id));
         if !needle.is_empty() && !title_matches && !message_matches {
             continue;
         }
-        // A chat item follows its conversation: a turn touches the chat, not the panel row.
-        let touched = chat.map(|chat| chat.updated_at).unwrap_or(item.updated_at);
         out.push((touched.timestamp_millis(), item.id, view));
     }
     out.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
-    let pinned_count = out
+    Ok(out)
+}
+
+async fn snapshot_folders(state: &AppState, user_id: Uuid) -> Result<Vec<ChatFolder>, ApiError> {
+    let folders = repo::list_folders(&state.db, user_id)
+        .await
+        .map_err(ApiError::db)?;
+    let counts: HashMap<Uuid, i64> = repo::folder_item_counts(&state.db, user_id)
+        .await
+        .map_err(ApiError::db)?
+        .into_iter()
+        .collect();
+    Ok(folders
         .iter()
-        .filter(|(_, _, item)| item.pinned && !item.archived)
-        .count();
-    let archived_count = out.iter().filter(|(_, _, item)| item.archived).count();
-    if let Some((cursor_millis, cursor_id)) = cursor {
-        out.retain(|(millis, id, _)| {
-            *millis < cursor_millis || (*millis == cursor_millis && *id < cursor_id)
+        .map(|folder| folder_view(folder, *counts.get(&folder.id).unwrap_or(&0)))
+        .collect())
+}
+
+/// `GET /api/panel/status`: the whole sidebar as one consistent snapshot plus a cursor.
+/// A panel opened or reconnected replaces its sidebar with this and resumes `/api/panel/events`.
+pub async fn status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<PanelSnapshot>, ApiError> {
+    let user = access::member(&state, &headers).await?;
+    let mark = state.panel.seq();
+    let items = collect_visible(&state, &user, false, "", None)
+        .await?
+        .into_iter()
+        .map(|(_, _, item)| item)
+        .collect();
+    let folders = snapshot_folders(&state, user.id).await?;
+    Ok(Json(PanelSnapshot {
+        items,
+        folders,
+        cursor: state.panel.cursor(mark),
+    }))
+}
+
+#[derive(Deserialize, Default)]
+pub struct EventsQuery {
+    #[serde(default)]
+    since: Option<String>,
+}
+
+/// `GET /api/panel/events`: the cross-chat bulletin. Only this person's events ever leave;
+/// a valid cursor replays the resident tail, otherwise the stream starts with a full snapshot.
+pub async fn bulletin_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<EventsQuery>,
+) -> Result<Response, ApiError> {
+    let user = access::member(&state, &headers).await?;
+    let resume = headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            query
+                .since
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        });
+    let bus = state.panel.clone();
+    let (initial, live) = match bus.subscribe(user.id, resume.as_deref()) {
+        Subscription::Replay { events, live } => (events, Some(live)),
+        Subscription::Snapshot { mark, live } => {
+            let items = collect_visible(&state, &user, false, "", None)
+                .await?
+                .into_iter()
+                .map(|(_, _, item)| item)
+                .collect();
+            let folders = snapshot_folders(&state, user.id).await?;
+            let snapshot = PanelEvent::Snapshot {
+                seq: mark,
+                cursor: bus.cursor(mark),
+                items,
+                folders,
+            };
+            (vec![snapshot], Some(live))
+        }
+    };
+    let (tx, rx) = mpsc::unbounded_channel::<PanelEvent>();
+    for event in initial {
+        let _ = tx.send(event);
+    }
+    if let Some(mut live) = live {
+        let user_id = user.id;
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    received = live.recv() => match received {
+                        Ok(envelope) => {
+                            if envelope.audience.contains(&user_id) {
+                                let _ = tx.send(envelope.event);
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => break,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    },
+                }
+            }
         });
     }
-    let has_more = out.len() > limit;
-    let page: Vec<_> = out.into_iter().take(limit).collect();
-    let next_cursor = if has_more {
-        page.last().map(|(millis, id, _)| format!("{millis}:{id}"))
-    } else {
-        None
-    };
-    Ok(Json(PanelItemPage {
-        items: page.into_iter().map(|(_, _, view)| view).collect(),
-        next_cursor,
-        pinned_count,
-        archived_count,
-    }))
+    let bus_for_ids = bus.clone();
+    let stream = UnboundedReceiverStream::new(rx).map(move |event| {
+        let id = match &event {
+            PanelEvent::Snapshot { cursor, .. } => cursor.clone(),
+            _ => bus_for_ids.cursor(event.seq()),
+        };
+        let data = serde_json::to_string(&event).unwrap_or_default();
+        Ok::<_, Infallible>(Event::default().id(id).data(data))
+    });
+    Ok(Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response())
 }
 
 pub async fn item(
@@ -303,7 +435,16 @@ pub async fn item(
         Some(chat) => state.pi.is_busy(chat.id).await,
         None => false,
     };
-    Ok(Json(item_view(&item, chat.as_ref(), working)))
+    let touched = chat
+        .as_ref()
+        .map(|chat| chat.updated_at)
+        .unwrap_or(item.updated_at);
+    Ok(Json(item_view(
+        &item,
+        chat.as_ref(),
+        working,
+        touched.timestamp_millis(),
+    )))
 }
 
 pub async fn folders(
@@ -353,16 +494,15 @@ pub async fn create_folder(
     let folder = repo::create_folder(&state.db, user.id, &name)
         .await
         .map_err(ApiError::db)?;
+    let view = folder_view(&folder, i64::from(has_item));
+    panel_events::emit_folder_created(&state.panel, user.id, &view);
     if let Some(item) = item {
         repo::set_panel_item_folder(&state.db, item.id, Some(folder.id))
             .await
             .map_err(ApiError::db)?;
+        announce_item(&state, item.id, ItemChange::Folder).await;
     }
-    Ok((
-        StatusCode::CREATED,
-        Json(folder_view(&folder, i64::from(has_item))),
-    )
-        .into_response())
+    Ok((StatusCode::CREATED, Json(view)).into_response())
 }
 
 /// Rename a folder or store whether it is collapsed. The caller must own the folder.
@@ -403,7 +543,9 @@ pub async fn update_folder(
         .find(|(folder_id, _)| *folder_id == folder.id)
         .map(|(_, count)| count)
         .unwrap_or(0);
-    Ok(Json(folder_view(&folder, count)))
+    let view = folder_view(&folder, count);
+    panel_events::emit_folder_updated(&state.panel, user.id, &view);
+    Ok(Json(view))
 }
 
 /// Delete a folder. Its items return to the inbox; their history is untouched.
@@ -426,6 +568,8 @@ pub async fn delete_folder(
             }
             error => ApiError::db(error),
         })?;
+    panel_events::emit_folder_removed(&state.panel, user.id, folder.id);
+    panel_events::emit_resync(&state.panel, user.id);
     Ok(Json(DeleteFolderResponse {
         ok: true,
         id: folder.id.to_string(),
@@ -466,6 +610,7 @@ pub async fn update(
         ));
     }
     let mut item = item;
+    let mut changed = Vec::new();
 
     if let Some(title) = request.title {
         let title = title.trim();
@@ -486,6 +631,11 @@ pub async fn update(
                 .await
                 .map_err(ApiError::db)?;
         }
+        changed.push(if item.kind == "chat" {
+            ItemChange::Title
+        } else {
+            ItemChange::Object
+        });
     }
     if let Some(folder_id) = request.folder_id {
         if let Some(folder_id) = folder_id {
@@ -498,17 +648,20 @@ pub async fn update(
         item = repo::set_panel_item_folder(&state.db, item.id, folder_id)
             .await
             .map_err(ApiError::db)?;
+        changed.push(ItemChange::Folder);
     }
     if let Some(pinned) = request.pinned {
         item = repo::set_panel_item_pinned(&state.db, item.id, pinned)
             .await
             .map_err(ApiError::db)?;
+        changed.push(ItemChange::Pinned);
     }
     if let Some(archived) = request.archived {
         let was_archived = item.archived;
         item = repo::set_panel_item_archived(&state.db, item.id, archived)
             .await
             .map_err(ApiError::db)?;
+        changed.push(ItemChange::Archived);
         if archived
             && !was_archived
             && item.kind == "chat"
@@ -516,6 +669,9 @@ pub async fn update(
         {
             topics::spawn_archive(&state.config, &state.keys, &state.db, chat_id).await;
         }
+    }
+    for change in changed {
+        announce_item(&state, item.id, change).await;
     }
 
     let chat = match item.chat_id {
@@ -528,7 +684,16 @@ pub async fn update(
         Some(chat) => state.pi.is_busy(chat.id).await,
         None => false,
     };
-    Ok(Json(item_view(&item, chat.as_ref(), working)))
+    let touched = chat
+        .as_ref()
+        .map(|chat| chat.updated_at)
+        .unwrap_or(item.updated_at);
+    Ok(Json(item_view(
+        &item,
+        chat.as_ref(),
+        working,
+        touched.timestamp_millis(),
+    )))
 }
 
 pub async fn create(
@@ -573,10 +738,16 @@ pub async fn create(
     let item = repo::create_chat_item(&state.db, &chat)
         .await
         .map_err(ApiError::db)?;
+    announce_item(&state, item.id, ItemChange::Created).await;
     emit_chat_created(&state, &user, &chat);
     Ok((
         StatusCode::CREATED,
-        Json(item_view(&item, Some(&chat), false)),
+        Json(item_view(
+            &item,
+            Some(&chat),
+            false,
+            chat.updated_at.timestamp_millis(),
+        )),
     )
         .into_response())
 }
@@ -862,8 +1033,26 @@ fn sse(rx: mpsc::UnboundedReceiver<ChatEvent>) -> Response {
         .into_response()
 }
 
+/// Best-effort bulletin announce after a committed panel mutation.
+async fn announce_item(state: &AppState, item_id: Uuid, change: ItemChange) {
+    if let Err(error) = panel_events::emit_item(state, item_id, change).await {
+        tracing::error!(error = %error, "panel bulletin");
+    }
+}
+
+async fn announce_chat(state: &AppState, chat_id: Uuid, change: ItemChange) {
+    if let Err(error) = panel_events::emit_chat(state, chat_id, change).await {
+        tracing::error!(error = %error, "panel bulletin");
+    }
+}
+
 /// A panel row from its item and, for a chat item, the conversation behind it.
-fn item_view(item: &panel_item::Model, chat: Option<&chat::Model>, working: bool) -> ChatSummary {
+pub(crate) fn item_view(
+    item: &panel_item::Model,
+    chat: Option<&chat::Model>,
+    working: bool,
+    updated_at: i64,
+) -> ChatSummary {
     let from_chat = item.kind == "chat";
     let title = match chat.filter(|_| from_chat) {
         Some(chat) => title_of_chat(chat),
@@ -891,6 +1080,7 @@ fn item_view(item: &panel_item::Model, chat: Option<&chat::Model>, working: bool
             .filter(|_| from_chat)
             .map(|chat| chat.last_channel.clone()),
         private: from_chat && chat.is_some_and(|chat| chat.private),
+        updated_at,
     }
 }
 
@@ -1362,6 +1552,7 @@ pub async fn mark_read(
     repo::mark_chat_read(&state.db, chat.id)
         .await
         .map_err(ApiError::db)?;
+    announce_chat(&state, chat.id, ItemChange::Unread).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -32,13 +32,6 @@ pub fn go(to: &str, replace: bool) {
     }
 }
 
-/// A plugin object changed the panel's items (a title, a new object): the sidebar refetches.
-pub fn announce_items_changed() {
-    if let Ok(event) = web_sys::CustomEvent::new("icarus:items-changed") {
-        let _ = window().dispatch_event(&event);
-    }
-}
-
 pub fn set_document_lang(lang: &str) {
     if let Some(root) = document().document_element() {
         let _ = root.set_attribute("lang", lang);

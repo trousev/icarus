@@ -13,8 +13,8 @@ use web_sys::{Headers, RequestInit};
 use icarus_panel_kit::http::{error_message, fetch, get, json, post_json, request_json, send};
 
 pub use icarus_panel_kit::chat_api::{
-    create_folder, delete_folder, list_folders, list_items, search_items, update_folder,
-    update_item, FolderChanges, ItemChangesOwned,
+    create_folder, delete_folder, list_folders, list_items, panel_status, search_items,
+    update_folder, update_item, FolderChanges, ItemChangesOwned,
 };
 
 /// A profile edit; missing fields stay unchanged.
