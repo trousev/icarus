@@ -11,6 +11,7 @@ use wasm_bindgen::JsCast;
 
 use crate::admin::{AdminController, AdminDetail, AdminNav};
 use crate::api::{self, PluginSummary};
+use crate::files::WorkspaceFiles;
 use crate::folder_menu::FolderMenu;
 use crate::i18n::{has_locale_override, is_locale, set_locale, tr};
 use crate::icons::{
@@ -141,6 +142,7 @@ pub fn App() -> impl IntoView {
     let plugins_version = RwSignal::new(0u32);
     let identity_version = RwSignal::new(0u32);
     let chat_query = RwSignal::new(String::new());
+    let files_open = RwSignal::new(false);
     let search_results = RwSignal::new(None::<Vec<ChatSummary>>);
     let next_cursor = RwSignal::new(None::<String>);
     let pinned_count = RwSignal::new(0usize);
@@ -1929,6 +1931,11 @@ pub fn App() -> impl IntoView {
                                         on_created=Callback::new(move |id: String| {
                                             navigate(&route::chat_path(&id))
                                         })
+                                    />
+                                    <WorkspaceFiles
+                                        open=files_open
+                                        refresh=Signal::derive(move || items_version.get())
+                                        visible=Signal::derive(move || is_chat.get())
                                     />
                                 </div>
                             </main>

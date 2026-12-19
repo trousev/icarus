@@ -686,6 +686,49 @@ pub struct ChatTool {
     pub details: Option<serde_json::Value>,
 }
 
+/// One entry in the workspace file tree, as the files panel shows it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceEntry {
+    pub name: String,
+    /// Path inside the workspace, always with `/`.
+    pub path: String,
+    pub dir: bool,
+    pub size: u64,
+    /// `dir`, `image` or `file`.
+    pub kind: String,
+    /// Active content (HTML/SVG/XML): the panel previews it only as text.
+    pub active: bool,
+}
+
+/// One folder of the workspace, loaded lazily by the files panel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceListing {
+    pub path: String,
+    pub entries: Vec<WorkspaceEntry>,
+    /// The folder has more entries than the panel shows.
+    pub truncated: bool,
+}
+
+/// The preview of one workspace file: text for documents and code, an image marker for raster
+/// images, and an honest `binary` marker for everything else.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspacePreview {
+    pub name: String,
+    pub path: String,
+    pub mime: String,
+    pub size: u64,
+    /// `markdown`, `text`, `image`, `large` or `binary`.
+    pub kind: String,
+    /// Active content is shown as source text, never rendered.
+    pub active: bool,
+    pub text: Option<String>,
+    /// The text is the beginning of a larger file.
+    pub truncated: bool,
+}
+
 /// A person in the admin panel.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

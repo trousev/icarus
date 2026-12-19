@@ -16,6 +16,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 chrono-tz = "0.10"
 getrandom = "0.4"
 icarus-core = { path = "../icarus-core" }
+libc = "0.2"
 icarus-plugin-api = { path = "../icarus-plugin-api" }
 icarus-plugin-host = { path = "../icarus-plugin-host" }
 icarus-pluginset = { path = "../pluginset" }

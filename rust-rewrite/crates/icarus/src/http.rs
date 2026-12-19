@@ -19,7 +19,7 @@ use icarus_plugin_host::Host;
 use crate::{
     access_api, admin_api, chat_api, config::Config, diagnostics, impersonation, keys::Vault,
     local_files, maintenance_api, openai, panel_events::PanelBus, pi::Pi, plugins_api, profile_api,
-    providers_api, service_settings_api,
+    providers_api, service_settings_api, workspace_files,
 };
 
 #[derive(Clone)]
@@ -108,6 +108,9 @@ fn api(state: AppState) -> Router {
             get(chat_api::list_commands).post(chat_api::run_command),
         )
         .route("/api/attachments/{id}", get(chat_api::download))
+        .route("/api/workspace/files", get(workspace_files::list))
+        .route("/api/workspace/file", get(workspace_files::preview))
+        .route("/api/workspace/image", get(workspace_files::image))
         .route("/api/chat/image", get(local_files::image))
         .route("/api/chat/file", get(local_files::file))
         .route("/api/chat/file/meta", get(local_files::meta))
