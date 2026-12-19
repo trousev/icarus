@@ -905,7 +905,6 @@ async fn openai_title_fills_an_empty_chat_and_renames_the_topic(pool: sqlx::PgPo
 async fn telegram_commands_use_the_shared_executor(pool: sqlx::PgPool) {
     let fake = FakeBot::start().await;
     let fixture = Fixture::with_config(pool, Vec::new(), |config| {
-        config.telegram_token = Some("test-token".to_owned());
         config.telegram_api_base = fake.base.clone();
     })
     .await;
