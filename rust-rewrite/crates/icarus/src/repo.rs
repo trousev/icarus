@@ -944,6 +944,65 @@ pub async fn append_user_message(
     Ok(())
 }
 
+/// Roll back the user message appended by a turn that was cancelled before pi accepted it.
+pub async fn remove_last_message(db: &DatabaseConnection, chat_id: Uuid) -> Result<(), DbErr> {
+    let Some(row) = chat_message::Entity::find()
+        .filter(chat_message::Column::ChatId.eq(chat_id))
+        .order_by_desc(chat_message::Column::Seq)
+        .one(db)
+        .await?
+    else {
+        return Ok(());
+    };
+    chat_message::Entity::delete_by_id(row.id).exec(db).await?;
+    Ok(())
+}
+
+/// Record a turn that could not start (for example a queued message whose attachment vanished)
+/// as a visible user message and error, so it is not dropped silently.
+pub async fn append_failed_turn(
+    db: &DatabaseConnection,
+    chat_id: Uuid,
+    user_text: &str,
+    error: &str,
+) -> Result<(), DbErr> {
+    let seq = chat_message::Entity::find()
+        .filter(chat_message::Column::ChatId.eq(chat_id))
+        .order_by_desc(chat_message::Column::Seq)
+        .one(db)
+        .await?
+        .map(|row| row.seq + 1)
+        .unwrap_or(0);
+    let now = Utc::now().timestamp_millis();
+    let rows = vec![
+        chat_message::ActiveModel {
+            chat_id: Set(chat_id),
+            seq: Set(seq),
+            role: Set("user".to_owned()),
+            payload: Set(serde_json::json!({
+                "role": "user",
+                "content": user_text,
+                "timestamp": now,
+            })),
+            ..Default::default()
+        },
+        chat_message::ActiveModel {
+            chat_id: Set(chat_id),
+            seq: Set(seq + 1),
+            role: Set("assistant".to_owned()),
+            payload: Set(serde_json::json!({
+                "role": "assistant",
+                "content": [],
+                "errorMessage": error,
+                "timestamp": now,
+            })),
+            ..Default::default()
+        },
+    ];
+    chat_message::Entity::insert_many(rows).exec(db).await?;
+    Ok(())
+}
+
 /// Replace the chat history snapshot: delete the old rows, insert the new ones in order,
 /// update `chat.updated_at` — in one transaction.
 pub async fn save_history(

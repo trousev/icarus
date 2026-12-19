@@ -109,6 +109,7 @@
   "Could not change the time zone: {message}": "Не удалось изменить часовой пояс: {message}",
   "Could not load the system prompt: {message}": "Не удалось загрузить системный промпт: {message}",
   "Could not save settings: {message}": "Не удалось сохранить настройки: {message}",
+  "Could not stop the reply": "Не удалось остановить ответ",
   "Create": "Создать",
   "Create a new one…": "Создать новую…",
   "Created": "Создана",
@@ -280,8 +281,8 @@
   "No access yet": "Пока без доступа",
   "No artifacts yet.": "Артефактов пока нет.",
   "No background jobs are registered.": "Фоновые задачи не зарегистрированы.",
-  "No chats found": "Чаты не найдены",
   "No changes": "Без изменений",
+  "No chats found": "Чаты не найдены",
   "No dependencies.": "Нет зависимостей.",
   "No discrepancies.": "Расхождений нет.",
   "No entries in this file yet.": "В этом файле пока нет записей.",
@@ -316,6 +317,7 @@
   "Not scheduled": "Не запланировано",
   "Nothing found": "Ничего не найдено",
   "Nothing found.": "Ничего не нашли.",
+  "Nothing to stop": "Нечего останавливать",
   "Nov": "ноя",
   "OAuth": "OAuth",
   "Objects": "Объекты",
@@ -373,6 +375,7 @@
   "Providers": "Провайдеры",
   "Put together a palette for a warm dark theme": "Собери палитру для тёплой тёмной темы",
   "Quarantine ({time} left)": "Карантин (еще {time})",
+  "Queue cleared": "Очередь очищена",
   "Re-embed every memory with the current embedding model.": "Пересчитать все воспоминания текущей моделью эмбеддингов.",
   "Ready to save.": "Можно сохранять.",
   "Recall": "Воспоминания",
@@ -385,12 +388,15 @@
   "Remove access: {name}": "Убрать доступ: {name}",
   "Remove attachment": "Убрать вложение",
   "Remove avatar": "Удалить аватар",
+  "Remove from queue": "Убрать из очереди",
   "Remove from the folder": "Убрать из папки",
+  "Remove queued message: {preview}": "Убрать сообщение из очереди: {preview}",
   "Remove the provider": "Удалить провайдера",
   "Remove {name} from the group": "Удалить {name} из группы",
   "Removed {removed}, stopped {stopped}": "Убрано {removed}, остановлено {stopped}",
   "Rename": "Переименовать",
   "Repeat": "Повтор",
+  "Reply stopped": "Ответ остановлен",
   "Requests go without authorization.": "Запросы идут без авторизации.",
   "Restore from archive": "Вернуть из архива",
   "Restore this version? The current version will stay in history.": "Восстановить эту версию? Текущая версия останется в истории.",
@@ -433,6 +439,7 @@
   "Select entry": "Выбрать запись",
   "Selected": "Выбранный",
   "Send message": "Отправить сообщение",
+  "Send now": "Отправить сейчас",
   "Sep": "сен",
   "Server URL": "URL сервера",
   "Service": "Сервис",
@@ -467,7 +474,12 @@
   "Started": "Запущен",
   "Startup check": "Проверка при старте",
   "Still needed by {list}.": "Нужен для: {list}.",
+  "Stop and send now: {preview}": "Остановить и отправить сейчас: {preview}",
   "Stop impersonating": "Прекратить",
+  "Stop reply": "Остановить ответ",
+  "Stop the reply and send this message now": "Остановить ответ и отправить это сообщение сейчас",
+  "Stopped": "Остановлено",
+  "Stopping…": "Останавливаю…",
   "Succeeded": "Успех",
   "Suggest a minimal set of components": "Предложи минимальный набор компонентов",
   "Suggestions": "Подсказки",
@@ -558,6 +570,7 @@
   "Working": "Работает",
   "Works: {chars} characters in {ms} ms": "Работает: символов — {chars}, время — {ms} мс",
   "Works: {count} results in {ms} ms": "Работает: результатов — {count}, время — {ms} мс",
+  "Write a message — it will be queued": "Напишите сообщение — оно встанет в очередь",
   "Write a message… Shift + Enter for a new line": "Напишите сообщение… Shift + Enter — новая строка",
   "Write a private message…": "Напишите приватное сообщение…",
   "Write what the agent should do on the schedule.": "Напишите, что агент должен делать по расписанию.",
@@ -584,10 +597,16 @@
   "this is you": "это вы",
   "today": "сегодня",
   "yesterday": "вчера",
+  "{count} attachment": {
+    "few": "{count} вложения",
+    "many": "{count} вложений",
+    "one": "{count} вложение",
+    "other": "{count} вложения"
+  },
   "{count} character": {
-    "one": "{count} символ",
     "few": "{count} символа",
     "many": "{count} символов",
+    "one": "{count} символ",
     "other": "{count} символа"
   },
   "{count} entry": {
@@ -609,15 +628,15 @@
     "other": "{count} файла"
   },
   "{count} hour": {
-    "one": "{count} час",
     "few": "{count} часа",
     "many": "{count} часов",
+    "one": "{count} час",
     "other": "{count} часа"
   },
   "{count} instance": {
-    "one": "{count} инстанс",
     "few": "{count} инстанса",
     "many": "{count} инстансов",
+    "one": "{count} инстанс",
     "other": "{count} инстанса"
   },
   "{count} member": {
@@ -627,9 +646,9 @@
     "other": "{count} участника"
   },
   "{count} minute": {
-    "one": "{count} минута",
     "few": "{count} минуты",
     "many": "{count} минут",
+    "one": "{count} минута",
     "other": "{count} минуты"
   },
   "{count} model": {
@@ -639,11 +658,23 @@
     "other": "{count} модели"
   },
   "{count} queued": "{count} в очереди",
+  "{count} queued message": {
+    "few": "{count} сообщения в очереди",
+    "many": "{count} сообщений в очереди",
+    "one": "{count} сообщение в очереди",
+    "other": "{count} сообщения в очереди"
+  },
+  "{count} queued message removed": {
+    "few": "Убрано {count} сообщения из очереди",
+    "many": "Убрано {count} сообщений из очереди",
+    "one": "Убрано {count} сообщение из очереди",
+    "other": "Убрано {count} сообщения из очереди"
+  },
   "{count} running": "{count} работают",
   "{count} second": {
-    "one": "{count} секунда",
     "few": "{count} секунды",
     "many": "{count} секунд",
+    "one": "{count} секунда",
     "other": "{count} секунды"
   },
   "{count} success": {
@@ -653,9 +684,9 @@
     "other": "{count} успеха"
   },
   "{count} token": {
-    "one": "{count} токен",
     "few": "{count} токена",
     "many": "{count} токенов",
+    "one": "{count} токен",
     "other": "{count} токена"
   },
   "{count} tool": {
