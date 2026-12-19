@@ -4,6 +4,7 @@
 //! decides access on its own.
 
 use icarus_panel_kit::{
+    chat::Markdown,
     http::{get, post_json, request_json, send},
     i18n::{tr, trp},
     icons::LockIcon,
@@ -243,6 +244,7 @@ fn PersonaCard(
         .unwrap_or_else(|| "?".to_owned());
     let scope = scope_label(&persona.target, &groups, persona.builtin);
     let note = read_only_note(&persona.target);
+    let instruction = persona.instruction.clone();
     let class = if can_edit {
         "persona-card"
     } else {
@@ -288,7 +290,9 @@ fn PersonaCard(
             </div>
             <div class="persona-card-instr">
                 <span class="persona-card-instr-label">{move || tr("Instruction")}</span>
-                <p class="persona-card-instr-text">{persona.instruction.clone()}</p>
+                <div class="persona-card-instr-text">
+                    <Markdown text=Signal::derive(move || instruction.clone()) />
+                </div>
             </div>
             {(!can_edit)
                 .then(|| {

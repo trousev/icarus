@@ -247,6 +247,21 @@ pub fn timezone_preview(zone: &str, locale: &str, now_ms: f64) -> String {
         .unwrap_or_default()
 }
 
+/// Local images in a markdown block without a lightbox stay plain images instead of dead buttons.
+pub fn make_local_images_static(root: &web_sys::Element) {
+    const SCRIPT: &str = r#"(function(root) {
+        if (!root) return;
+        root.querySelectorAll('button.msg-md-image').forEach((button) => {
+            const parent = button.parentNode;
+            if (!parent) return;
+            while (button.firstChild) parent.insertBefore(button.firstChild, button);
+            parent.removeChild(button);
+        });
+    })(root)"#;
+    let function = js_sys::Function::new_with_args("root", SCRIPT);
+    let _ = function.call1(&JsValue::NULL, root.as_ref());
+}
+
 /// Validate and decorate local-file cards and local images inside a rendered markdown block:
 /// fetch metadata for each path, fill the size/type, turn non-raster image references into
 /// download cards and replace missing/forbidden/broken targets with an unavailable chip.

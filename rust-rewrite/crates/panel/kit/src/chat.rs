@@ -1113,6 +1113,7 @@ pub fn Markdown(
     #[prop(optional)] on_local_image_click: Option<Callback<(String, String)>>,
 ) -> impl IntoView {
     let root = NodeRef::<leptos::html::Div>::new();
+    let interactive = on_local_image_click.is_some();
     let click = on_local_image_click.unwrap_or_else(|| Callback::new(|_| {}));
     Effect::new(move |_| {
         let html = markdown::render_with(&text.get(), &markdown_labels());
@@ -1128,6 +1129,9 @@ pub fn Markdown(
             "units": [tr("B"), tr("KB"), tr("MB"), tr("GB")],
         });
         crate::js::decorate_local_files(&root, &labels);
+        if !interactive {
+            crate::js::make_local_images_static(&root);
+        }
     });
     view! {
         <div
