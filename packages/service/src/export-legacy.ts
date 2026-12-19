@@ -1015,7 +1015,7 @@ function countFoldersAndChats(
     const conversationId = chat.conversationId ?? (chat.id.startsWith('session:') ? undefined : chat.id);
     let chatKey = safeSegment(conversationId ?? chat.id);
     if (usedChatKeys.has(chatKey)) {
-      chatKey = `${chatKey}_${crypto.createHash('sha1').update(chat.id).digest('hex').slice(0, 8)}`;
+      chatKey = `${chatKey}_${crypto.createHash('sha256').update(chat.id).digest('hex').slice(0, 8)}`;
     }
     usedChatKeys.add(chatKey);
     const chatOut = path.join(userOut, 'chats', chatKey);
