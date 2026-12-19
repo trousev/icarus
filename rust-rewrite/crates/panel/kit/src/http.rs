@@ -70,6 +70,24 @@ pub async fn request_json<T: DeserializeOwned, B: Serialize>(
     json(response).await
 }
 
+/// A JSON body in, no response body out, for a `PATCH` or a `POST` that answers 204.
+pub async fn send_json<B: Serialize>(method: &str, url: &str, body: &B) -> Result<(), String> {
+    let body = serde_json::to_string(body).map_err(|error| error.to_string())?;
+    let init = RequestInit::new();
+    init.set_method(method);
+    let headers = Headers::new().map_err(|error| format!("{error:?}"))?;
+    headers
+        .set("Content-Type", "application/json")
+        .map_err(|error| format!("{error:?}"))?;
+    init.set_headers(&headers);
+    init.set_body(&JsValue::from_str(&body));
+    let response = fetch(url, &init).await?;
+    if !response.ok() {
+        return Err(error_message(response).await);
+    }
+    Ok(())
+}
+
 /// A request with no body, for a `PATCH` or a `DELETE`.
 pub async fn send(method: &str, url: &str) -> Result<(), String> {
     let init = RequestInit::new();

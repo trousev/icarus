@@ -60,6 +60,22 @@ fn hidden_path(relative: &str) -> bool {
     relative.split('/').any(|part| SKIPPED.contains(&part))
 }
 
+/// A single new name for a file or folder, without path separators or hidden service names.
+fn clean_name(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.len() > 255
+        || name.contains(['/', '\\', '\0'])
+        || name.chars().any(char::is_control)
+        || SKIPPED.contains(&name)
+    {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
 async fn canonical_root(state: &AppState, user: &app_user::Model, create: bool) -> Option<PathBuf> {
     let base = state
         .config
@@ -328,6 +344,101 @@ pub async fn preview(
         text,
         truncated,
     }))
+}
+
+#[derive(Deserialize)]
+pub struct RenameRequest {
+    name: String,
+}
+
+/// `PATCH /api/workspace/file?path=...`: rename a workspace file or folder in place.
+pub async fn rename(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<FilesQuery>,
+    Json(request): Json<RenameRequest>,
+) -> Result<StatusCode, ApiError> {
+    let user = access::member(&state, &headers).await?;
+    let relative = clean_relative(&query.path)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| ApiError::bad_request("invalid file path"))?;
+    if hidden_path(&relative) {
+        return Err(ApiError::not_found("file not found"));
+    }
+    let name =
+        clean_name(&request.name).ok_or_else(|| ApiError::bad_request("invalid file name"))?;
+    let root = canonical_root(&state, &user, false)
+        .await
+        .ok_or_else(|| ApiError::not_found("file not found"))?;
+    let source = resolve_inside(&root, &relative)
+        .await
+        .ok_or_else(|| ApiError::not_found("file not found"))?;
+    let metadata = tokio::fs::symlink_metadata(&source)
+        .await
+        .map_err(|_| ApiError::not_found("file not found"))?;
+    if !metadata.is_file() && !metadata.is_dir() {
+        return Err(ApiError::not_found("file not found"));
+    }
+    let current = source
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| ApiError::bad_request("invalid file path"))?;
+    if current == name {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    let parent = source
+        .parent()
+        .filter(|parent| parent.starts_with(&root))
+        .ok_or_else(|| ApiError::bad_request("invalid file path"))?;
+    let target = parent.join(&name);
+    match tokio::fs::symlink_metadata(&target).await {
+        Ok(_) => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "a file or folder with that name already exists",
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(ApiError::bad_request("could not rename the file")),
+    }
+    tokio::fs::rename(&source, &target)
+        .await
+        .map_err(|_| ApiError::bad_request("could not rename the file"))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /api/workspace/file?path=...`: remove a workspace file or a folder with everything
+/// inside it. Symlinks are never followed and the workspace root itself cannot be removed.
+pub async fn remove(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<FilesQuery>,
+) -> Result<StatusCode, ApiError> {
+    let user = access::member(&state, &headers).await?;
+    let relative = clean_relative(&query.path)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| ApiError::bad_request("invalid file path"))?;
+    if hidden_path(&relative) {
+        return Err(ApiError::not_found("file not found"));
+    }
+    let root = canonical_root(&state, &user, false)
+        .await
+        .ok_or_else(|| ApiError::not_found("file not found"))?;
+    let target = resolve_inside(&root, &relative)
+        .await
+        .ok_or_else(|| ApiError::not_found("file not found"))?;
+    let metadata = tokio::fs::symlink_metadata(&target)
+        .await
+        .map_err(|_| ApiError::not_found("file not found"))?;
+    let removed = if metadata.is_dir() {
+        tokio::fs::remove_dir_all(&target).await
+    } else if metadata.is_file() {
+        tokio::fs::remove_file(&target).await
+    } else {
+        return Err(ApiError::not_found("file not found"));
+    };
+    removed.map_err(|_| ApiError::bad_request("could not delete the file"))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `GET /api/workspace/image?path=...`: raster image from the caller's workspace, inline with
