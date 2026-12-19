@@ -592,7 +592,11 @@ pub fn page() -> impl IntoView {
             .as_ref()
             .map(|group| format!("&group={group}"))
             .unwrap_or_default();
-        let url = format!("{HISTORY}?scope={}&section={section}{group}", scope.kind);
+        let url = format!(
+            "{HISTORY}?scope={}&section={}{group}",
+            scope.kind,
+            encode_component(&section)
+        );
         let alive = alive_history.clone();
         leptos::task::spawn_local(async move {
             match get::<History>(&url).await {

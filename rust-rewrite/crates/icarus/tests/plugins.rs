@@ -510,6 +510,7 @@ async fn migrations_deploy_every_compiled_plugin(pool: sqlx::PgPool) {
             "memory__0006_normalized_unique".to_owned(),
             "memory__0007_consolidation_state".to_owned(),
             "memory__0008_memory_extraction_state".to_owned(),
+            "memory__0009_memory_files".to_owned(),
         ]
     );
 
@@ -1646,6 +1647,115 @@ async fn memory_stores_searches_updates_and_removes(pool: sqlx::PgPool) {
         .await
         .unwrap();
     assert!(found.text.contains("No matching memory"), "{found:?}");
+}
+
+#[sqlx::test(migrations = false)]
+async fn memory_search_matches_imported_file_names_and_keeps_their_facts(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("unused").await;
+    mock_provider(&fixture, &mock).await;
+    fixture.enable("memory").await;
+    let admin = caller(&fixture, "local").await;
+    for (text, section) in [
+        ("Vita loves dinosaurs.", "general"),
+        (
+            "The dossier on the person was left on the table.",
+            "general",
+        ),
+    ] {
+        let out = fixture
+            .state
+            .plugins
+            .call_tool(
+                "add_memory",
+                json!({"text": text, "section": section}),
+                Some(admin.clone()),
+                Access::User,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{out:?}");
+    }
+    // Make the dinosaur fact belong to the imported file people:vita.md and give that file the
+    // description the importer keeps from the legacy index.
+    fixture
+        .db
+        .execute_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "update plugin_memory.memory_entry
+             set section = 'people:vita.md'
+             where text = 'Vita loves dinosaurs.'"
+                .to_owned(),
+        ))
+        .await
+        .unwrap();
+    fixture
+        .db
+        .execute_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!(
+                "insert into plugin_memory.memory_file
+                 (id, owner_id, group_id, scope, name, description)
+                 values ('{}', '{}', null, 'personal', 'people:vita.md', 'Profile of Vita')",
+                Uuid::new_v4(),
+                admin.id
+            ),
+        ))
+        .await
+        .unwrap();
+
+    // The distractor shares the words "dossier" and "on" with the question; the dinosaur fact
+    // shares none, but the file name/description matches "Vita", so its file facts come along.
+    let found = fixture
+        .state
+        .plugins
+        .call_tool(
+            "search_memory",
+            json!({"query": "dossier on Vita"}),
+            Some(admin.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!found.is_error, "{found:?}");
+    assert!(found.text.contains("Vita loves dinosaurs."), "{found:?}");
+    assert!(found.text.contains("people:vita.md"), "{found:?}");
+
+    // Correcting a fact in an imported file keeps the file name instead of moving it to a shelf.
+    let updated = fixture
+        .state
+        .plugins
+        .call_tool(
+            "update_memory",
+            json!({
+                "old_text": "Vita loves dinosaurs.",
+                "new_text": "Vita loves dinosaurs and LEGO.",
+                "section": "general",
+            }),
+            Some(admin),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!updated.is_error, "{updated:?}");
+    let row = fixture
+        .db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select section from plugin_memory.memory_entry
+             where text = 'Vita loves dinosaurs and LEGO.'"
+                .to_owned(),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.try_get::<String>("", "section").unwrap(),
+        "people:vita.md"
+    );
 }
 
 #[sqlx::test(migrations = false)]
