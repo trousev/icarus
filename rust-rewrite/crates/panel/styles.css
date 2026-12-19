@@ -342,6 +342,55 @@ a { color: inherit; }
 @media (hover: none) {
   .chat-more { opacity: 1; pointer-events: auto; }
 }
+.section-head-row { position: relative; display: flex; align-items: center; }
+.section-head-row .section-toggle { flex: 1; min-width: 0; padding-right: 34px; }
+.section-more {
+  position: absolute;
+  top: 55%;
+  right: 4px;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-50%);
+  transition: opacity .15s var(--ease), background .15s var(--ease), color .15s var(--ease);
+}
+.section-more .od-icon { --od-icon-size: 16px; }
+.section-more:hover { background: var(--hover); color: var(--ink); }
+.section-head-row:hover .section-more,
+.section-head-row.menu-open .section-more,
+.section-more:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+@media (hover: none) {
+  .section-more { opacity: 1; pointer-events: auto; }
+}
+.chat-load-more {
+  display: block;
+  width: 100%;
+  margin: 8px 0 2px;
+  padding: 8px 12px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--font-ui);
+  font-weight: 500;
+  font-size: 13px;
+  cursor: pointer;
+  transition: background .15s var(--ease), color .15s var(--ease);
+}
+.chat-load-more:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
+.chat-load-more:disabled { opacity: .55; cursor: default; }
 .chat-menu-scrim {
   position: fixed;
   inset: 0;
@@ -507,6 +556,50 @@ a { color: inherit; }
   cursor: pointer;
 }
 .chat-rename button:hover { background: color-mix(in srgb, var(--accent) 88%, var(--accent-ink)); }
+.folder-confirm {
+  display: grid;
+  gap: 8px;
+  width: 244px;
+  max-width: calc(100vw - 32px);
+  padding: 8px;
+}
+.folder-confirm-text {
+  margin: 0;
+  font-family: var(--font-ui);
+  font-weight: 600;
+  font-size: 13.5px;
+  line-height: 1.35;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.folder-confirm-note {
+  margin: 0;
+  font-family: var(--font-body);
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+.folder-confirm-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 2px; }
+.folder-confirm-btn {
+  padding: 7px 11px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-weight: 600;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.folder-confirm-btn:hover { background: var(--hover); }
+.folder-confirm-btn.is-danger {
+  border-color: color-mix(in srgb, var(--danger) 40%, var(--border));
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  color: var(--danger);
+}
+.folder-confirm-btn.is-danger:hover {
+  background: color-mix(in srgb, var(--danger) 18%, transparent);
+}
 @keyframes menu-in {
   from { opacity: 0; transform: translateY(4px) scale(.99); }
   to { opacity: 1; transform: translateY(0) scale(1); }
