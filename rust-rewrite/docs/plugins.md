@@ -379,8 +379,9 @@ The UI decision is Leptos components in a plugin's own UI crate. The mechanics:
   settings form), and a nested service at the same prefix would swallow them. The router's state is
   `RouteHost`: a handler asks for its own `Call` (`env.call("personas", &headers)`) and the host
   refuses a guest, a disabled plugin and an unknown id in one place.
-- The panel asks `GET /api/plugins` for `{id, enabled, pages, …}` and renders only pages of enabled
-  plugins the person may see. The server enforces the same access independently.
+- The panel asks `GET /api/plugin-pages` for the enabled pages the signed-in person may see; the
+  full `GET /api/plugins` list and its switches stay the administrator's. The server enforces the
+  same access independently.
 - Nav: the "AI capabilities" group (`app.rs`) has Providers, the administrator's **Plugins** row and
   one row per plugin page. The "MCP"/"Modules soon" placeholders are gone.
 
@@ -478,7 +479,7 @@ renamed the chat, and that the tool result came back to the model.
   role is what pi starts from.
 - `model_client.rs`: the one-shot client and its audit.
 - `plugin_engine.rs`: the service's implementation of the host's `Engine` and `Objects`.
-- `plugins_api.rs`: `GET/PATCH /api/plugins`, `GET/PUT /api/plugins/{id}/settings`,
+- `plugins_api.rs`: `GET/PATCH /api/plugins`, `GET /api/plugin-pages`, `GET/PUT /api/plugins/{id}/settings`,
   `GET /api/prompt/preview`, `POST /internal/turn`, `POST /internal/tools/{name}`.
 - `pi.rs`/`container.rs`: the session manifest, the plugin extension list and environment, the
   bridge socket mount and token, and `main`-role provider selection.
@@ -489,7 +490,7 @@ renamed the chat, and that the tool result came back to the model.
 - `access.rs`: the signed-in person lookup moved here, so the host's engine can use it too.
 - `icarus-core`: `Access` and `ProviderRole` for both sides.
 - `panel`: the kit crate, the page crates and the `panel-plugins` set, `Route::Plugins` and
-  `Route::PluginPage`, the Plugins screen, the nav built from `GET /api/plugins`.
+  `Route::PluginPage`, the Plugins screen, the nav built from `GET /api/plugin-pages`.
 
 ## Phases
 

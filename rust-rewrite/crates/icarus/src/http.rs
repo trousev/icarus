@@ -172,6 +172,7 @@ fn api(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(3 * 1024 * 1024)),
         )
         .route("/api/plugins", get(plugins_api::list))
+        .route("/api/plugin-pages", get(plugins_api::pages))
         .route("/api/plugins/{id}", patch(plugins_api::toggle))
         .route(
             "/api/plugins/{id}/settings",

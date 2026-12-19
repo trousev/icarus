@@ -3,14 +3,14 @@
 use std::{cell::RefCell, rc::Rc};
 
 use gloo_timers::future::TimeoutFuture;
-use icarus_core::{ChatFolder, ChatSummary, Profile};
+use icarus_core::{Access, ChatFolder, ChatSummary, Profile};
 use icarus_panel_kit::chat::{ChatMenu, ChatRow, Conversation};
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::admin::{AdminController, AdminDetail, AdminNav};
-use crate::api::{self, PluginSummary};
+use crate::api::{self, PluginPageLink};
 use crate::files::WorkspaceFiles;
 use crate::folder_menu::FolderMenu;
 use crate::i18n::{has_locale_override, is_locale, set_locale, tr};
@@ -49,6 +49,25 @@ fn service_status_label() -> String {
 
 fn service_settings_label() -> String {
     tr("Service settings")
+}
+
+/// Whether a person's role reaches the minimum level a screen or page declares.
+fn role_allows(role: &str, min: Access) -> bool {
+    Access::parse(role).unwrap_or(Access::Guest) >= min
+}
+
+/// Where "AI capabilities" opens: providers for an administrator, otherwise the first plugin page
+/// the server lists for this person.
+fn capabilities_path(role: &str, pages: &[PluginPageLink]) -> Option<String> {
+    if role_allows(role, Access::Admin) {
+        return Some(PROVIDERS_PATH.to_owned());
+    }
+    if !role_allows(role, Access::User) {
+        return None;
+    }
+    pages
+        .first()
+        .map(|page| plugin_page_path(&page.plugin, &page.id))
 }
 
 fn settings_sections(admin: bool) -> Vec<SettingsEntry> {
@@ -138,7 +157,7 @@ pub fn App() -> impl IntoView {
     let drop_target = RwSignal::new(None::<String>);
     let profile_menu = RwSignal::new(false);
     let profile = RwSignal::new(None::<Profile>);
-    let plugins = RwSignal::new(Vec::<PluginSummary>::new());
+    let plugin_pages = RwSignal::new(Vec::<PluginPageLink>::new());
     let plugins_version = RwSignal::new(0u32);
     let identity_version = RwSignal::new(0u32);
     let chat_query = RwSignal::new(String::new());
@@ -184,6 +203,12 @@ pub fn App() -> impl IntoView {
     let chat_search = Memo::new(move |_| chat_query.get().trim().to_owned());
     let searching = Memo::new(move |_| !chat_search.get().is_empty());
     let is_admin = Memo::new(move |_| matches!(route.get(), Route::Admin));
+    let is_administrator = Memo::new(move |_| {
+        profile
+            .get()
+            .map(|profile| role_allows(&profile.role, Access::Admin))
+            .unwrap_or(false)
+    });
     let is_settings = Memo::new(move |_| matches!(route.get(), Route::Settings { .. }));
     let is_providers = Memo::new(move |_| matches!(route.get(), Route::Providers));
     let is_plugins = Memo::new(move |_| matches!(route.get(), Route::Plugins));
@@ -203,8 +228,12 @@ pub fn App() -> impl IntoView {
     let signed_in = Memo::new(move |_| {
         profile
             .get()
-            .map(|profile| profile.role != "guest")
+            .map(|profile| role_allows(&profile.role, Access::User))
             .unwrap_or(false)
+    });
+    let capabilities_target = Memo::new(move |_| {
+        let role = profile.get()?.role;
+        capabilities_path(&role, &plugin_pages.get())
     });
 
     let pinned_items = Memo::new(move |_| {
@@ -427,8 +456,8 @@ pub fn App() -> impl IntoView {
         });
     });
 
-    // The plugin list decides what "AI capabilities" shows; it is reloaded on every navigation
-    // so a switch on the Plugins screen is visible in the sidebar at once.
+    // The pages the server allows decide what "AI capabilities" shows; reloaded on every
+    // navigation so a switch on the Plugins screen is visible in the sidebar at once.
     Effect::new(move |_| {
         let _ = route.get();
         let _ = plugins_version.get();
@@ -436,8 +465,8 @@ pub fn App() -> impl IntoView {
             return;
         }
         leptos::task::spawn_local(async move {
-            if let Ok(list) = api::list_plugins().await {
-                plugins.set(list);
+            if let Ok(list) = api::list_plugin_pages().await {
+                plugin_pages.set(list);
             }
         });
     });
@@ -450,6 +479,27 @@ pub fn App() -> impl IntoView {
     // A path the panel does not know is not worth keeping in the address bar.
     Effect::new(move |_| {
         if matches!(route.get(), Route::Unknown) {
+            js::go(NEW_CHAT_PATH, true);
+            path.set(NEW_CHAT_PATH.to_owned());
+        }
+    });
+
+    // Administrator-only screens and plugin pages are not rendered for a regular user; a stale
+    // link or a changed level goes back to the new-chat screen.
+    Effect::new(move |_| {
+        let Some(person) = profile.get() else {
+            return;
+        };
+        let forbidden = match route.get() {
+            Route::Providers | Route::Plugins | Route::Maintenance => {
+                !role_allows(&person.role, Access::Admin)
+            }
+            Route::PluginPage { plugin, page } => icarus_panel_plugins::page(&plugin, &page)
+                .map(|page| !role_allows(&person.role, page.min_access))
+                .unwrap_or(true),
+            _ => false,
+        };
+        if forbidden {
             js::go(NEW_CHAT_PATH, true);
             path.set(NEW_CHAT_PATH.to_owned());
         }
@@ -660,9 +710,16 @@ pub fn App() -> impl IntoView {
         drawer.set(false);
         menu.set(None);
     };
-    let enter_providers = move || {
+    let enter_capabilities = move || {
         profile_menu.set(false);
-        navigate(PROVIDERS_PATH);
+        let role = profile
+            .get_untracked()
+            .map(|profile| profile.role)
+            .unwrap_or_default();
+        let pages = plugin_pages.get_untracked();
+        if let Some(target) = capabilities_path(&role, &pages) {
+            navigate(&target);
+        }
         drawer.set(false);
         menu.set(None);
     };
@@ -1214,26 +1271,26 @@ pub fn App() -> impl IntoView {
                                     aria-label=move || tr("AI capabilities")
                                     hidden=move || !capabilities_open.get()
                                 >
-                                    <div class="chat-group-label">{move || tr("General")}</div>
-                                    <button
-                                        class=move || {
-                                            if is_providers.get() { "admin-row active" } else { "admin-row" }
-                                        }
-                                        type="button"
-                                        on:click=move |_| {
-                                            navigate(PROVIDERS_PATH);
-                                            if mobile.get() {
-                                                drawer.set(false);
-                                            }
-                                        }
-                                    >
-                                        <RowText name=tr_signal("Providers")/>
-                                    </button>
                                     {move || {
-                                        (profile.get().map(|profile| profile.role == "admin")
-                                            .unwrap_or(false))
+                                        is_administrator
+                                            .get()
                                             .then(|| {
                                                 view! {
+                                                    <div class="chat-group-label">{move || tr("General")}</div>
+                                                    <button
+                                                        class=move || {
+                                                            if is_providers.get() { "admin-row active" } else { "admin-row" }
+                                                        }
+                                                        type="button"
+                                                        on:click=move |_| {
+                                                            navigate(PROVIDERS_PATH);
+                                                            if mobile.get() {
+                                                                drawer.set(false);
+                                                            }
+                                                        }
+                                                    >
+                                                        <RowText name=tr_signal("Providers")/>
+                                                    </button>
                                                     <button
                                                         class=move || {
                                                             if is_plugins.get() { "admin-row active" } else { "admin-row" }
@@ -1252,41 +1309,23 @@ pub fn App() -> impl IntoView {
                                             })
                                     }}
                                     {move || {
-                                        let pages: Vec<_> = plugins
-                                            .get()
-                                            .into_iter()
-                                            .filter(|plugin| plugin.enabled)
-                                            .flat_map(|plugin| {
-                                                plugin
-                                                    .pages
-                                                    .into_iter()
-                                                    .map(move |page| (plugin.id.clone(), page))
-                                            })
-                                            .filter(|(_, page)| match page.min_access.as_str() {
-                                                "admin" => profile
-                                                    .get()
-                                                    .map(|profile| profile.role == "admin")
-                                                    .unwrap_or(false),
-                                                "guest" => true,
-                                                _ => signed_in.get(),
-                                            })
-                                            .collect();
+                                        let pages = plugin_pages.get();
                                         (!pages.is_empty())
                                             .then(|| {
                                                 view! {
                                                     <div class="chat-group-label">{move || tr("Plugins")}</div>
                                                     {pages
                                                         .into_iter()
-                                                        .map(|(plugin, page)| {
+                                                        .map(|page| {
                                                             let active = plugin_page
                                                                 .get()
                                                                 .map(|(current_plugin, current_page)| {
-                                                                    current_plugin == plugin
+                                                                    current_plugin == page.plugin
                                                                         && current_page == page.id
                                                                 })
                                                                 .unwrap_or(false);
-                                                            let to = plugin_page_path(&plugin, &page.id);
-                                                            let title = icarus_panel_plugins::page(&plugin, &page.id)
+                                                            let to = plugin_page_path(&page.plugin, &page.id);
+                                                            let title = icarus_panel_plugins::page(&page.plugin, &page.id)
                                                                 .map(|page| page.title.to_owned())
                                                                 .unwrap_or_else(|| page.id.clone());
                                                             view! {
@@ -1728,17 +1767,15 @@ pub fn App() -> impl IntoView {
                                                         </div>
                                                         <div class="menu-sep" role="separator"></div>
                                                         {move || {
-                                                            profile
-                                                                .get()
-                                                                .map(|profile| profile.role == "admin")
-                                                                .unwrap_or(false)
+                                                            (signed_in.get()
+                                                                && capabilities_target.get().is_some())
                                                                 .then(|| {
                                                                     view! {
                                                                         <button
                                                                             class="menu-item"
                                                                             type="button"
                                                                             role="menuitem"
-                                                                            on:click=move |_| enter_providers()
+                                                                            on:click=move |_| enter_capabilities()
                                                                         >
                                                                             {move || tr("AI capabilities")}
                                                                         </button>
@@ -1828,8 +1865,7 @@ pub fn App() -> impl IntoView {
                                 }}
 
                                 {move || {
-                                    is_providers
-                                        .get()
+                                    (is_providers.get() && is_administrator.get())
                                         .then(|| {
                                             view! {
                                                 <div class="admin" id="providersView">
@@ -1842,8 +1878,7 @@ pub fn App() -> impl IntoView {
                                 }}
 
                                 {move || {
-                                    is_plugins
-                                        .get()
+                                    (is_plugins.get() && is_administrator.get())
                                         .then(|| {
                                             view! {
                                                 <div class="admin" id="pluginsView">
@@ -1858,8 +1893,7 @@ pub fn App() -> impl IntoView {
                                 }}
 
                                 {move || {
-                                    is_maintenance
-                                        .get()
+                                    (is_maintenance.get() && is_administrator.get())
                                         .then(|| {
                                             view! {
                                                 <div class="admin" id="maintenanceView">
@@ -1872,10 +1906,16 @@ pub fn App() -> impl IntoView {
                                 }}
 
                                 {move || {
+                                    let role = profile
+                                        .get()
+                                        .map(|profile| profile.role)
+                                        .unwrap_or_default();
                                     plugin_page
                                         .get()
                                         .and_then(|(plugin, page)| {
-                                            icarus_panel_plugins::page(&plugin, &page).map(|page| (page.view)())
+                                            let page = icarus_panel_plugins::page(&plugin, &page)?;
+                                            role_allows(&role, page.min_access)
+                                                .then(|| (page.view)())
                                         })
                                         .map(|view| {
                                             view! {
@@ -2014,5 +2054,44 @@ pub fn App() -> impl IntoView {
                 }
             }
         }}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(plugin: &str, id: &str) -> PluginPageLink {
+        PluginPageLink {
+            plugin: plugin.to_owned(),
+            id: id.to_owned(),
+            min_access: "user".to_owned(),
+        }
+    }
+
+    #[test]
+    fn capabilities_open_providers_for_admin_and_the_first_page_for_a_user() {
+        let pages = vec![page("personas", "personas"), page("skills", "skills")];
+        assert_eq!(
+            capabilities_path("admin", &pages).as_deref(),
+            Some(PROVIDERS_PATH)
+        );
+        assert_eq!(
+            capabilities_path("user", &pages).as_deref(),
+            Some("/plugins/personas/personas")
+        );
+    }
+
+    #[test]
+    fn capabilities_have_no_target_for_a_guest_or_without_pages() {
+        assert_eq!(
+            capabilities_path("guest", &[page("personas", "personas")]),
+            None
+        );
+        assert_eq!(capabilities_path("user", &[]), None);
+        assert_eq!(
+            capabilities_path("unknown", &[page("personas", "personas")]),
+            None
+        );
     }
 }
