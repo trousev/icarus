@@ -114,6 +114,7 @@ impl Engine for Service {
     ) -> Arc<dyn Objects> {
         Arc::new(ObjectsImpl {
             db: self.db.clone(),
+            config: self.config.clone(),
             plugin,
             user: user.cloned(),
             access,
@@ -378,6 +379,7 @@ impl channel::ReplySink for RunSink {
 /// Chats, folders, people and groups with the caller's level applied, exactly like the panel.
 pub struct ObjectsImpl {
     db: DatabaseConnection,
+    config: Config,
     plugin: &'static str,
     user: Option<UserRef>,
     access: Access,
@@ -607,6 +609,7 @@ impl Objects for ObjectsImpl {
             anyhow::bail!("an empty title");
         }
         repo::update_chat_title(&self.db, chat.id, Some(title)).await?;
+        crate::telegram::topics::spawn_title_change(&self.config, &self.db, chat.id, title);
         Ok(())
     }
 

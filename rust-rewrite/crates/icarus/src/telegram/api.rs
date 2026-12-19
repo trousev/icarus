@@ -361,6 +361,19 @@ impl TelegramApi {
         Ok(())
     }
 
+    pub async fn delete_forum_topic(
+        &self,
+        chat_id: i64,
+        thread_id: i64,
+    ) -> Result<(), TelegramError> {
+        self.call(
+            "deleteForumTopic",
+            json!({"chat_id": chat_id, "message_thread_id": thread_id}),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn get_file(&self, file_id: &str) -> Result<TelegramFile, TelegramError> {
         let value = self.call("getFile", json!({"file_id": file_id})).await?;
         serde_json::from_value(value).map_err(parse_error)

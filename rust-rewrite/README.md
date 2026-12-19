@@ -178,7 +178,13 @@ Telegram lives in `crates/icarus/src/telegram/`:
   reach the model (images natively, other files by path);
 - voice messages are transcribed with the `transcription` model role;
 - private chats and forum topics are separate chats; a topic maps by `(chat id, thread id,
-  user id)` in `channel_place`.
+  user id)` in `channel_place`; group chats are not supported;
+- topic names follow the chat title from the panel, AI titles and `/rename`; the last name
+  written to Telegram is kept in `channel_place.metadata` to ignore the echoed service message;
+- archiving a chat deletes its Telegram topic together with the messages; Telegram failures are
+  logged and never fail the panel change;
+- polling honours `retry_after`, backs off up to a minute, stops on a refused token, and stops
+  gracefully before pi containers and the database are shut down.
 
 Screenshots from a live run against a local Bot API stand:
 [panel](docs/screenshots/telegram/01-telegram-chat-in-panel.png),

@@ -219,7 +219,9 @@ pub async fn start_turn(
         } else {
             &text
         };
-        repo::update_chat_title(&state.db, chat.id, Some(&title_of(title))).await?;
+        let title = title_of(title);
+        repo::update_chat_title(&state.db, chat.id, Some(&title)).await?;
+        crate::telegram::topics::spawn_title_change(&state.config, &state.db, chat.id, &title);
     }
 
     let mut images = Vec::new();

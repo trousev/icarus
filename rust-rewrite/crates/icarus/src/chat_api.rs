@@ -35,6 +35,7 @@ use crate::{
     permissions::{self, Viewer},
     pi::{LiveEvent, TurnEvent, content_text, shorten, tool_arg},
     repo,
+    telegram::topics,
 };
 
 #[derive(Deserialize)]
@@ -304,6 +305,7 @@ pub async fn update(
             repo::update_chat_title(&state.db, chat_id, Some(title))
                 .await
                 .map_err(ApiError::db)?;
+            topics::spawn_title_change(&state.config, &state.db, chat_id, title);
         } else {
             item = repo::update_panel_item_title(&state.db, item.id, title)
                 .await
@@ -328,9 +330,17 @@ pub async fn update(
             .map_err(ApiError::db)?;
     }
     if let Some(archived) = request.archived {
+        let was_archived = item.archived;
         item = repo::set_panel_item_archived(&state.db, item.id, archived)
             .await
             .map_err(ApiError::db)?;
+        if archived
+            && !was_archived
+            && item.kind == "chat"
+            && let Some(chat_id) = item.chat_id
+        {
+            topics::spawn_archive(&state.config, &state.db, chat_id);
+        }
     }
 
     let chat = match item.chat_id {

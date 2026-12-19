@@ -350,6 +350,28 @@ pub async fn channel_places_for_chat(
         .await
 }
 
+pub async fn update_channel_place_metadata(
+    db: &DatabaseConnection,
+    place_id: Uuid,
+    metadata: Value,
+) -> Result<channel_place::Model, DbErr> {
+    let mut place: channel_place::ActiveModel = channel_place::Entity::find_by_id(place_id)
+        .one(db)
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("channel_place".to_owned()))?
+        .into();
+    place.metadata = Set(metadata);
+    place.updated_at = Set(Utc::now());
+    place.update(db).await
+}
+
+pub async fn delete_channel_place(db: &DatabaseConnection, place_id: Uuid) -> Result<(), DbErr> {
+    channel_place::Entity::delete_by_id(place_id)
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
 /// Create a chat folder.
 pub async fn create_folder(
     db: &DatabaseConnection,
