@@ -53,9 +53,11 @@ pub fn render_with(text: &str, labels: &Labels) -> String {
 
     let mut html = String::new();
     let mut in_link = 0usize;
+    let mut skipped_link = 0usize;
     let mut in_image = false;
     let mut local_link: Option<(String, String)> = None;
     let mut local_image: Option<(String, String)> = None;
+    let mut skipped_image: Option<String> = None;
     let mut table: Vec<pulldown_cmark::Alignment> = Vec::new();
     let mut cell = 0usize;
     let mut head = false;
@@ -64,7 +66,7 @@ pub fn render_with(text: &str, labels: &Labels) -> String {
     for event in Parser::new_ext(text, options) {
         match event {
             Event::Start(tag) => {
-                if local_image.is_some() || local_link.is_some() {
+                if local_image.is_some() || local_link.is_some() || skipped_image.is_some() {
                     continue;
                 }
                 match tag {
@@ -130,6 +132,12 @@ pub fn render_with(text: &str, labels: &Labels) -> String {
                     Tag::Image { dest_url, .. } if is_local_target(&dest_url) => {
                         local_image = Some((dest_url.to_string(), String::new()));
                     }
+                    Tag::Link { dest_url, .. } if !is_safe_url(&dest_url) => {
+                        skipped_link += 1;
+                    }
+                    Tag::Image { dest_url, .. } if !is_safe_url(&dest_url) => {
+                        skipped_image = Some(String::new());
+                    }
                     Tag::Link { dest_url, .. } => {
                         in_link += 1;
                         html.push_str(&format!(
@@ -150,14 +158,22 @@ pub fn render_with(text: &str, labels: &Labels) -> String {
                         html.push_str(&local_link_html(&target, label.trim(), labels));
                         continue;
                     }
+                    if skipped_link > 0 {
+                        skipped_link -= 1;
+                        continue;
+                    }
                 }
                 if let TagEnd::Image = tag {
                     if let Some((target, alt)) = local_image.take() {
                         html.push_str(&local_image_html(&target, alt.trim(), labels));
                         continue;
                     }
+                    if let Some(alt) = skipped_image.take() {
+                        html.push_str(&escape(alt.trim()));
+                        continue;
+                    }
                 }
-                if local_image.is_some() || local_link.is_some() {
+                if local_image.is_some() || local_link.is_some() || skipped_image.is_some() {
                     continue;
                 }
                 match tag {
@@ -207,7 +223,9 @@ pub fn render_with(text: &str, labels: &Labels) -> String {
                     label.push_str(&text);
                 } else if let Some((_, alt)) = local_image.as_mut() {
                     alt.push_str(&text);
-                } else if in_image || in_link > 0 {
+                } else if let Some(alt) = skipped_image.as_mut() {
+                    alt.push_str(&text);
+                } else if in_image || in_link > 0 || skipped_link > 0 {
                     html.push_str(&escape(&text));
                 } else {
                     html.push_str(&linkify(&text));
@@ -217,6 +235,8 @@ pub fn render_with(text: &str, labels: &Labels) -> String {
                 if let Some((_, label)) = local_link.as_mut() {
                     label.push_str(&text);
                 } else if let Some((_, alt)) = local_image.as_mut() {
+                    alt.push_str(&text);
+                } else if let Some(alt) = skipped_image.as_mut() {
                     alt.push_str(&text);
                 } else {
                     html.push_str("<code>");
@@ -268,6 +288,24 @@ pub fn is_local_target(target: &str) -> bool {
     ]
     .iter()
     .any(|prefix| target.starts_with(prefix))
+}
+
+/// Only the schemes a user can safely open are allowed as links and images; a bare relative
+/// path, fragment or query is safe too. Anything else (`javascript:`, `data:`, ...) is dropped.
+fn is_safe_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some((scheme, _)) = trimmed.split_once(':') else {
+        return true;
+    };
+    if scheme.contains(['/', '?', '#']) {
+        return true;
+    }
+    let scheme: String = scheme
+        .chars()
+        .filter(|character| !character.is_ascii_control() && !character.is_whitespace())
+        .map(|character| character.to_ascii_lowercase())
+        .collect();
+    matches!(scheme.as_str(), "http" | "https" | "mailto")
 }
 
 fn is_active_target(target: &str) -> bool {
@@ -561,6 +599,19 @@ mod tests {
             render("<script>x</script>"),
             "<p>&lt;script&gt;x&lt;/script&gt;</p>\n"
         );
+    }
+
+    #[test]
+    fn unsafe_link_and_image_schemes_are_dropped() {
+        let link = render("[click](javascript:alert(1))");
+        assert_eq!(link, "<p>click</p>\n");
+        let spaced = render("[click](<java\tscript:alert(1)>)");
+        assert_eq!(spaced, "<p>click</p>\n");
+        let image = render("![alt](data:image/svg+xml,<svg/>)");
+        assert_eq!(image, "<p>alt</p>\n");
+        assert!(!render("[x](JAVASCRIPT:alert(1))").contains("href"));
+        assert!(render("[mail](mailto:a@b.c)").contains("href=\"mailto:a@b.c\""));
+        assert!(render("[local](/docs/readme)").contains("href=\"/docs/readme\""));
     }
 
     #[test]
