@@ -111,9 +111,10 @@ as GitHub issues and fixed, never rewritten into rules.
 
 ## Testing, builds and repository rules
 
-- Every Rust build is capped: `jobs = 4` in `rust-rewrite/.cargo/config.toml` and the 2 GB cgroup
+- Every Rust build is capped: `jobs = 2` in `rust-rewrite/.cargo/config.toml` and the 3 GB cgroup
   from `rust-rewrite/script/limit`, used by `script/lint`, `script/test`, `script/panel`,
-  `script/server` and `script/bundle`. A bare workspace build belongs under `./script/limit`.
+  `script/server` and `script/bundle`. The agent sandbox gives pi and all its children 4 GB, so
+  the cap leaves 1 GB for pi. A bare workspace build belongs under `./script/limit`.
 - Run Rust commands from `rust-rewrite/` unless a command explicitly names the root. Root `script/`
   is the legacy TypeScript tooling; `rust-rewrite/script/` is the rewrite.
 - Panel logic is pure Rust tests (`cd rust-rewrite/crates/panel && cargo test`); panel bundle is
