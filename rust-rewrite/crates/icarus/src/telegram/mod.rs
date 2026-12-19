@@ -5,6 +5,7 @@
 pub mod api;
 pub mod format;
 pub mod reply;
+pub mod topics;
 
 use std::{
     collections::HashMap,
@@ -13,7 +14,7 @@ use std::{
 };
 
 use serde_json::json;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 use crate::{
     access,
@@ -31,6 +32,8 @@ use reply::TelegramReply;
 
 const POLL_TIMEOUT_SECONDS: u64 = 50;
 const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(3);
+const RETRY_MAX_BACKOFF: Duration = Duration::from_secs(60);
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 const COMMANDS: &[(&str, &str)] = &[
     ("start", "what I can do"),
@@ -39,28 +42,33 @@ const COMMANDS: &[(&str, &str)] = &[
 ];
 
 /// Start the bot when a token is configured. The rest of the service runs without it.
-pub fn spawn(state: AppState) {
-    let Some(token) = state.config.telegram_token.clone() else {
-        return;
-    };
+///
+/// The returned task stops when `shutdown` flips: polling and retries wake up, new updates are no
+/// longer accepted, and the already queued updates get a bounded grace period to finish.
+pub fn spawn(
+    state: AppState,
+    shutdown: watch::Receiver<bool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let token = state.config.telegram_token.clone()?;
     let api = TelegramApi::new(&state.config.telegram_api_base, &token);
-    tokio::spawn(async move {
-        let bot = Arc::new(TelegramBot {
-            state,
-            api,
-            places: PlaceLocks::default(),
-            queues: Arc::new(PlaceQueues::default()),
-        });
-        let commands: Vec<(&str, &str)> = COMMANDS.to_vec();
-        let _ = bot.api.set_my_commands(&commands).await;
-        match bot.api.get_me().await {
-            Ok(me) => {
-                tracing::info!(username = ?me.username, id = me.id, "telegram bot is running")
-            }
-            Err(error) => tracing::warn!(error = %error, "telegram getMe failed"),
+    Some(tokio::spawn(async move {
+        let bot = TelegramBot::new(state, api);
+        let mut startup_shutdown = shutdown.clone();
+        tokio::select! {
+            _ = wait_stopped(&mut startup_shutdown) => {}
+            _ = async {
+                let commands: Vec<(&str, &str)> = COMMANDS.to_vec();
+                let _ = bot.api.set_my_commands(&commands).await;
+                match bot.api.get_me().await {
+                    Ok(me) => {
+                        tracing::info!(username = ?me.username, id = me.id, "telegram bot is running")
+                    }
+                    Err(error) => tracing::warn!(error = %error, "telegram getMe failed"),
+                }
+            } => {}
         }
-        bot.poll().await;
-    });
+        bot.poll(shutdown).await;
+    }))
 }
 
 /// Per-place mutexes, removed from the map as soon as the last waiter releases them.
@@ -264,6 +272,35 @@ impl<T> Drop for QueueWorker<T> {
     }
 }
 
+fn is_fatal_poll_error(error: &TelegramError) -> bool {
+    matches!(error.code, 401 | 404)
+}
+
+fn retry_delay(error: &TelegramError, backoff: Duration) -> Duration {
+    match error.retry_after {
+        Some(seconds) if seconds > 0 => Duration::from_secs(seconds),
+        _ => backoff.min(RETRY_MAX_BACKOFF),
+    }
+}
+
+async fn wait_stopped(shutdown: &mut watch::Receiver<bool>) {
+    if *shutdown.borrow() {
+        return;
+    }
+    let _ = shutdown.changed().await;
+}
+
+/// Sleep unless shutdown arrives first; returns true when it is time to stop.
+async fn wait_or_stop(shutdown: &mut watch::Receiver<bool>, delay: Duration) -> bool {
+    if *shutdown.borrow() {
+        return true;
+    }
+    tokio::select! {
+        _ = shutdown.changed() => true,
+        _ = tokio::time::sleep(delay) => false,
+    }
+}
+
 pub struct TelegramBot {
     state: AppState,
     api: TelegramApi,
@@ -284,21 +321,60 @@ impl TelegramBot {
         })
     }
 
-    async fn poll(self: &Arc<Self>) {
+    async fn poll(self: &Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         let mut offset: Option<i64> = None;
+        let mut backoff = RETRY_AFTER_FAILURE;
         loop {
-            match self.api.get_updates(offset, POLL_TIMEOUT_SECONDS).await {
+            if *shutdown.borrow() {
+                break;
+            }
+            let result = tokio::select! {
+                _ = wait_stopped(&mut shutdown) => break,
+                result = self.api.get_updates(offset, POLL_TIMEOUT_SECONDS) => result,
+            };
+            match result {
                 Ok(updates) => {
+                    backoff = RETRY_AFTER_FAILURE;
                     for update in updates {
                         offset = Some(update.update_id + 1);
                         self.enqueue(update).await;
                     }
                 }
                 Err(error) => {
-                    tracing::warn!(error = %error, "telegram poll failed");
-                    tokio::time::sleep(RETRY_AFTER_FAILURE).await;
+                    if is_fatal_poll_error(&error) {
+                        tracing::error!(error = %error, "telegram poll stopped: the bot token was refused");
+                        break;
+                    }
+                    let delay = retry_delay(&error, backoff);
+                    tracing::warn!(
+                        error = %error,
+                        delay_secs = delay.as_secs(),
+                        "telegram poll failed"
+                    );
+                    if wait_or_stop(&mut shutdown, delay).await {
+                        break;
+                    }
+                    if error.retry_after.is_none() {
+                        backoff = (backoff.saturating_mul(2)).min(RETRY_MAX_BACKOFF);
+                    }
                 }
             }
+        }
+        self.drain().await;
+        topics::drain(SHUTDOWN_DRAIN_TIMEOUT).await;
+    }
+
+    async fn drain(&self) {
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
+        loop {
+            if self.queues.inner.lock().unwrap().entries.is_empty() {
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                tracing::warn!("telegram: queued messages did not finish before shutdown");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
 
@@ -345,14 +421,21 @@ impl TelegramBot {
         };
         if let Some(created) = message.forum_topic_created.as_ref() {
             if let Some(thread_id) = thread {
+                let name = topics::normalize_topic_name(&created.name);
                 let place = PlaceKey {
                     chat: chat_id.to_string(),
                     thread: thread_id.to_string(),
                     user: from.id.to_string(),
                 };
                 let _ = self
-                    .resolve_chat_with_title(&place, &user, Some(&created.name))
+                    .resolve_chat_with_title(
+                        &place,
+                        &user,
+                        Some(&name),
+                        topics::metadata_for_topic(&name),
+                    )
                     .await;
+                self.remember_topic_title(&place, &name).await;
             }
             return Ok(());
         }
@@ -724,7 +807,7 @@ impl TelegramBot {
             .forum_topic_edited
             .as_ref()
             .and_then(|edit| edit.name.as_deref())
-            .map(str::trim)
+            .map(topics::normalize_topic_name)
             .filter(|name| !name.is_empty())
         else {
             return;
@@ -734,13 +817,39 @@ impl TelegramBot {
             thread: thread.map(|id| id.to_string()).unwrap_or_default(),
             user: from.id.to_string(),
         };
-        if let Some(chat) = self.owned_place_chat(&place, user.id).await {
-            let _ = repo::update_chat_title(&self.state.db, chat.id, Some(name)).await;
-        }
+        let Some((_, chat)) = self.owned_place(&place, user.id).await else {
+            return;
+        };
+        let chat_id = chat.id;
+        topics::with_chat_lock(chat_id, || async {
+            // Re-read inside the lock: archive or a newer title may have changed the place while
+            // this update waited.
+            let Some((existing, chat)) = self.owned_place(&place, user.id).await else {
+                return;
+            };
+            let current = chat
+                .title
+                .as_deref()
+                .map(topics::normalize_topic_name)
+                .unwrap_or_default();
+            // The title worker records metadata before releasing this lock, so an echoed service
+            // message matches both the normalized chat title and the stored topic name.
+            if topics::topic_title(&existing.metadata) == Some(name.as_str()) && current == name {
+                return;
+            }
+            let _ = repo::update_chat_title(&self.state.db, chat.id, Some(&name)).await;
+            let metadata = topics::with_topic_title(&existing.metadata, &name);
+            let _ =
+                repo::update_channel_place_metadata(&self.state.db, existing.id, metadata).await;
+        })
+        .await;
     }
 
-    /// The chat at this place, only when the resolved person owns it.
-    async fn owned_place_chat(&self, place: &PlaceKey, user_id: uuid::Uuid) -> Option<chat::Model> {
+    async fn owned_place(
+        &self,
+        place: &PlaceKey,
+        user_id: uuid::Uuid,
+    ) -> Option<(crate::entity::channel_place::Model, chat::Model)> {
         let existing = repo::find_channel_place(
             &self.state.db,
             channel::TELEGRAM,
@@ -755,7 +864,44 @@ impl TelegramBot {
             .await
             .ok()
             .flatten()?;
-        (chat.owner_id == user_id).then_some(chat)
+        (chat.owner_id == user_id).then_some((existing, chat))
+    }
+
+    /// The chat at this place, only when the resolved person owns it.
+    async fn owned_place_chat(&self, place: &PlaceKey, user_id: uuid::Uuid) -> Option<chat::Model> {
+        self.owned_place(place, user_id).await.map(|(_, chat)| chat)
+    }
+
+    async fn remember_topic_title(&self, place: &PlaceKey, name: &str) {
+        let Ok(Some(existing)) = repo::find_channel_place(
+            &self.state.db,
+            channel::TELEGRAM,
+            &place.chat,
+            &place.thread,
+            &place.user,
+        )
+        .await
+        else {
+            return;
+        };
+        let chat_id = existing.chat_id;
+        topics::with_chat_lock(chat_id, || async {
+            let Ok(Some(existing)) = repo::find_channel_place(
+                &self.state.db,
+                channel::TELEGRAM,
+                &place.chat,
+                &place.thread,
+                &place.user,
+            )
+            .await
+            else {
+                return;
+            };
+            let metadata = topics::with_topic_title(&existing.metadata, name);
+            let _ =
+                repo::update_channel_place_metadata(&self.state.db, existing.id, metadata).await;
+        })
+        .await;
     }
 
     async fn resolve_chat(
@@ -769,7 +915,7 @@ impl TelegramBot {
         } else {
             Some(icarus_core::title_of(text))
         };
-        self.resolve_chat_with_title(place, user, title.as_deref())
+        self.resolve_chat_with_title(place, user, title.as_deref(), json!({}))
             .await
     }
 
@@ -778,16 +924,9 @@ impl TelegramBot {
         place: &PlaceKey,
         user: &app_user::Model,
         title: Option<&str>,
+        metadata: serde_json::Value,
     ) -> Result<chat::Model, anyhow::Error> {
-        channel::resolve_place(
-            &self.state,
-            channel::TELEGRAM,
-            place,
-            user,
-            title,
-            json!({}),
-        )
-        .await
+        channel::resolve_place(&self.state, channel::TELEGRAM, place, user, title, metadata).await
     }
 
     async fn save_incoming(
@@ -863,7 +1002,7 @@ impl TelegramBot {
                 }
             }
             "rename" => {
-                let name = command.args.trim();
+                let name = topics::normalize_topic_name(&command.args);
                 if name.is_empty() {
                     bot_text(lang, "rename_needs_name", RENAME_NEEDS_NAME)
                 } else {
@@ -876,18 +1015,63 @@ impl TelegramBot {
                             .map(|from| from.id.to_string())
                             .unwrap_or_default(),
                     };
-                    if let Some(chat) = self.owned_place_chat(&place, user.id).await {
-                        let _ = repo::update_chat_title(&self.state.db, chat.id, Some(name)).await;
-                    }
-                    if let Some(thread_id) = thread
-                        && let Err(error) = self
-                            .api
-                            .edit_forum_topic(message.chat.id, thread_id, name)
+                    let rename = async {
+                        let Some((_, chat)) = self.owned_place(&place, user.id).await else {
+                            if let Some(thread_id) = thread
+                                && let Err(error) = self
+                                    .api
+                                    .edit_forum_topic(message.chat.id, thread_id, &name)
+                                    .await
+                            {
+                                tracing::debug!(error = %error, "telegram editForumTopic");
+                            }
+                            return;
+                        };
+                        let chat_id = chat.id;
+                        topics::with_chat_lock(chat_id, || async {
+                            let existing = repo::find_channel_place(
+                                &self.state.db,
+                                channel::TELEGRAM,
+                                &place.chat,
+                                &place.thread,
+                                &place.user,
+                            )
                             .await
-                    {
-                        tracing::debug!(error = %error, "telegram editForumTopic");
-                    }
-                    bot_text(lang, "topic_renamed", TOPIC_RENAMED).replace("{title}", name)
+                            .ok()
+                            .flatten();
+                            if let Some((_, chat)) = self.owned_place(&place, user.id).await {
+                                let _ =
+                                    repo::update_chat_title(&self.state.db, chat.id, Some(&name))
+                                        .await;
+                            }
+                            if let Some(thread_id) = thread {
+                                match self
+                                    .api
+                                    .edit_forum_topic(message.chat.id, thread_id, &name)
+                                    .await
+                                {
+                                    Ok(()) => {
+                                        if let Some(existing) = existing {
+                                            let metadata =
+                                                topics::with_topic_title(&existing.metadata, &name);
+                                            let _ = repo::update_channel_place_metadata(
+                                                &self.state.db,
+                                                existing.id,
+                                                metadata,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                    Err(error) => {
+                                        tracing::debug!(error = %error, "telegram editForumTopic")
+                                    }
+                                }
+                            }
+                        })
+                        .await;
+                    };
+                    rename.await;
+                    bot_text(lang, "topic_renamed", TOPIC_RENAMED).replace("{title}", &name)
                 }
             }
             _ => bot_text(lang, "help", HELP),
@@ -1146,6 +1330,30 @@ const ERROR: &str = "⚠️ The turn failed: {reason}";
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn poll_retry_delay_honours_retry_after_and_caps_backoff() {
+        let error = |code, retry_after| TelegramError {
+            code,
+            description: "test".to_owned(),
+            retry_after,
+        };
+        assert_eq!(
+            retry_delay(&error(429, Some(30)), Duration::from_secs(6)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            retry_delay(&error(500, None), Duration::from_secs(6)),
+            Duration::from_secs(6)
+        );
+        assert_eq!(
+            retry_delay(&error(500, None), Duration::from_secs(600)),
+            RETRY_MAX_BACKOFF
+        );
+        assert!(is_fatal_poll_error(&error(401, None)));
+        assert!(is_fatal_poll_error(&error(404, None)));
+        assert!(!is_fatal_poll_error(&error(429, Some(1))));
+    }
 
     #[tokio::test]
     async fn place_locks_are_removed_after_the_last_user() {

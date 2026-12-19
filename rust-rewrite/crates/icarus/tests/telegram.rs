@@ -2,16 +2,20 @@
 
 mod common;
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicI64, Ordering},
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::Duration,
 };
 
 use axum::{
     Json, Router,
     body::Bytes,
     extract::State,
-    http::{Request, StatusCode, Uri, header},
+    http::{Method, Request, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::any,
 };
@@ -19,7 +23,7 @@ use http_body_util::BodyExt;
 use icarus::{
     http::{AppState, router},
     repo,
-    telegram::{TelegramBot, api::TelegramApi},
+    telegram::{TelegramBot, api::TelegramApi, spawn},
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -37,6 +41,8 @@ struct FakeCall {
 struct FakeState {
     calls: Arc<Mutex<Vec<FakeCall>>>,
     next_message_id: Arc<AtomicI64>,
+    /// Method name -> Bot API error payload.
+    failures: Arc<Mutex<HashMap<String, Value>>>,
 }
 
 struct FakeBot {
@@ -49,6 +55,7 @@ impl FakeBot {
         let state = FakeState {
             calls: Arc::new(Mutex::new(Vec::new())),
             next_message_id: Arc::new(AtomicI64::new(100)),
+            failures: Arc::new(Mutex::new(HashMap::new())),
         };
         let app = Router::new()
             .fallback(any(fake_handler))
@@ -83,6 +90,40 @@ impl FakeBot {
                 .is_some_and(|text| text.contains(needle))
         })
     }
+
+    fn fail(&self, method: &str) {
+        self.state.failures.lock().unwrap().insert(
+            method.to_owned(),
+            json!({
+                "ok": false,
+                "error_code": 500,
+                "description": format!("{method} failed")
+            }),
+        );
+    }
+
+    fn fail_with(&self, method: &str, code: u16, retry_after: Option<u64>) {
+        let mut body = json!({
+            "ok": false,
+            "error_code": code,
+            "description": format!("{method} failed")
+        });
+        if let Some(seconds) = retry_after {
+            body["parameters"] = json!({"retry_after": seconds});
+        }
+        self.state
+            .failures
+            .lock()
+            .unwrap()
+            .insert(method.to_owned(), body);
+    }
+
+    fn call_count(&self, method: &str) -> usize {
+        self.calls()
+            .into_iter()
+            .filter(|call| call.method == method)
+            .count()
+    }
 }
 
 async fn fake_handler(State(state): State<FakeState>, uri: Uri, bytes: Bytes) -> Response {
@@ -104,13 +145,16 @@ async fn fake_handler(State(state): State<FakeState>, uri: Uri, bytes: Bytes) ->
         method: method.clone(),
         body: body.clone(),
     });
+    if let Some(failure) = state.failures.lock().unwrap().get(&method).cloned() {
+        return Json(failure).into_response();
+    }
     match method.as_str() {
         "getMe" => {
             Json(json!({"ok": true, "result": {"id": 1, "username": "test_bot"}})).into_response()
         }
-        "setMyCommands" | "editMessageText" | "sendChatAction" | "editForumTopic" => {
-            Json(json!({"ok": true, "result": true})).into_response()
-        }
+        "setMyCommands" | "editMessageText" | "sendChatAction" | "editForumTopic"
+        | "deleteForumTopic" => Json(json!({"ok": true, "result": true})).into_response(),
+        "getUpdates" => Json(json!({"ok": true, "result": []})).into_response(),
         "sendMessage" | "sendPhoto" | "sendDocument" => {
             let id = state.next_message_id.fetch_add(1, Ordering::SeqCst);
             Json(json!({"ok": true, "result": {"message_id": id}})).into_response()
@@ -176,6 +220,72 @@ async fn panel_detail(fixture: &Fixture, login: &str, id: &str) -> Value {
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn panel_patch(fixture: &Fixture, login: &str, id: &str, body: Value) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(Method::PATCH)
+        .uri(format!("/api/chats/{id}"))
+        .header("Remote-User", login)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let response = call(fixture.state.clone(), request).await;
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, body)
+}
+
+async fn wait_for_call(fake: &FakeBot, method: &str, predicate: impl Fn(&FakeCall) -> bool) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if fake
+                .calls()
+                .iter()
+                .any(|call| call.method == method && predicate(call))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {method}"));
+}
+
+async fn wait_for_count(fake: &FakeBot, method: &str, expected: usize) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if fake.call_count(method) >= expected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {expected} calls of {method}"));
+}
+
+async fn wait_for_place_title(
+    db: &sea_orm::DatabaseConnection,
+    chat_id: uuid::Uuid,
+    expected: &str,
+) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let places = repo::channel_places_for_chat(db, chat_id).await.unwrap();
+            if places
+                .iter()
+                .any(|place| place.metadata["topic_title"] == expected)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for topic_title {expected}"));
 }
 
 async fn panel_send(fixture: &Fixture, login: &str, id: &str, text: &str) -> String {
@@ -410,4 +520,369 @@ async fn topics_are_separate_chats(pool: sqlx::PgPool) {
             .iter()
             .any(|call| call.method == "sendMessage" && call.body["message_thread_id"] == 42)
     );
+}
+
+#[sqlx::test(migrations = false)]
+async fn no_username_unknown_and_guest_are_refused(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    person(&fixture, "alice", "alice_tg").await;
+    let guest = repo::find_or_create_user(&fixture.db, "guest", "guest")
+        .await
+        .unwrap();
+    repo::update_user_profile(&fixture.db, guest.id, Some(Some("guest_tg")), Some("en"))
+        .await
+        .unwrap();
+    let fake = FakeBot::start().await;
+    let bot = TelegramBot::new(
+        fixture.state.clone(),
+        TelegramApi::new(&fake.base, "test-token"),
+    );
+
+    let mut no_username = private_message(1, 700, "", "hello");
+    no_username["from"] = json!({"id": 700});
+    bot.handle_update(update_json(no_username)).await;
+    bot.handle_update(update_json(private_message(2, 701, "nobody_tg", "hello")))
+        .await;
+    bot.handle_update(update_json(private_message(3, 702, "guest_tg", "hello")))
+        .await;
+
+    assert!(
+        fixture.prompts().is_empty(),
+        "refusals must not start a turn"
+    );
+    assert!(panel_chats(&fixture, "alice").await.is_empty());
+    let texts: Vec<String> = fake
+        .messages()
+        .into_iter()
+        .filter_map(|body| body["text"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(texts.len(), 3, "{texts:?}");
+    assert!(texts[2].contains("do not have access"), "{texts:?}");
+}
+
+#[sqlx::test(migrations = false)]
+async fn topic_title_and_archive_follow_panel_and_plugin_changes(pool: sqlx::PgPool) {
+    let fake = FakeBot::start().await;
+    let base = fake.base.clone();
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.telegram_token = Some("test-token".to_owned());
+        config.telegram_api_base = base;
+    })
+    .await;
+    person(&fixture, "alice", "alice_tg").await;
+    fixture.enable("titles").await;
+    let bot = TelegramBot::new(
+        fixture.state.clone(),
+        TelegramApi::new(&fake.base, "test-token"),
+    );
+
+    let mut created = private_message(40, 700, "alice_tg", "");
+    created.as_object_mut().unwrap().remove("text");
+    created["message_thread_id"] = json!(42);
+    created["forum_topic_created"] = json!({"name": "Initial topic"});
+    bot.handle_update(update_json(created)).await;
+    let mut topic = private_message(41, 700, "alice_tg", "topic hello");
+    topic["message_thread_id"] = json!(42);
+    topic["is_topic_message"] = json!(true);
+    bot.handle_update(update_json(topic)).await;
+
+    let chats = panel_chats(&fixture, "alice").await;
+    assert_eq!(chats.len(), 1);
+    let chat_id = chats[0]["chatId"].as_str().unwrap().to_owned();
+    let chat_uuid = uuid::Uuid::parse_str(&chat_id).unwrap();
+    assert_eq!(chats[0]["title"], "Initial topic");
+    let places = repo::channel_places_for_chat(&fixture.db, chat_uuid)
+        .await
+        .unwrap();
+    assert_eq!(places[0].metadata["topic_title"], "Initial topic");
+
+    // Renaming in the panel renames the Telegram topic and records the applied name.
+    let (status, renamed) = panel_patch(
+        &fixture,
+        "alice",
+        &chat_id,
+        json!({"title": "Garden notes"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    assert_eq!(renamed["title"], "Garden notes");
+    wait_for_call(&fake, "editForumTopic", |call| {
+        call.body["chat_id"] == 900
+            && call.body["message_thread_id"] == 42
+            && call.body["name"] == "Garden notes"
+    })
+    .await;
+    wait_for_place_title(&fixture.db, chat_uuid, "Garden notes").await;
+
+    // Telegram echoes our own rename: the chat and the topic must not be touched again.
+    let edits_before = fake.call_count("editForumTopic");
+    let mut echoed = private_message(42, 700, "alice_tg", "");
+    echoed.as_object_mut().unwrap().remove("text");
+    echoed["message_thread_id"] = json!(42);
+    echoed["forum_topic_edited"] = json!({"name": "Garden notes"});
+    bot.handle_update(update_json(echoed)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(fake.call_count("editForumTopic"), edits_before);
+    let detail = panel_detail(&fixture, "alice", &chat_id).await;
+    assert_eq!(detail["title"], "Garden notes");
+
+    // A title that normalizes differently is applied to the topic, but Telegram's echo must not
+    // rewrite the raw chat title stored for the panel.
+    let raw_title = "Wide   title";
+    let (status, _) = panel_patch(&fixture, "alice", &chat_id, json!({"title": raw_title})).await;
+    assert_eq!(status, StatusCode::OK);
+    wait_for_call(&fake, "editForumTopic", |call| {
+        call.body["name"] == "Wide title"
+    })
+    .await;
+    wait_for_place_title(&fixture.db, chat_uuid, "Wide title").await;
+    let edits_before_echo = fake.call_count("editForumTopic");
+    let mut normalized_echo = private_message(45, 700, "alice_tg", "");
+    normalized_echo.as_object_mut().unwrap().remove("text");
+    normalized_echo["message_thread_id"] = json!(42);
+    normalized_echo["forum_topic_edited"] = json!({"name": "Wide title"});
+    bot.handle_update(update_json(normalized_echo)).await;
+    let detail = panel_detail(&fixture, "alice", &chat_id).await;
+    assert_eq!(detail["title"], raw_title);
+    assert_eq!(fake.call_count("editForumTopic"), edits_before_echo);
+
+    // /rename in Telegram changes both the panel and the topic and records the applied name.
+    let mut renamed_by_command = private_message(44, 700, "alice_tg", "/rename Command name");
+    renamed_by_command["message_thread_id"] = json!(42);
+    bot.handle_update(update_json(renamed_by_command)).await;
+    wait_for_call(&fake, "editForumTopic", |call| {
+        call.body["name"] == "Command name"
+    })
+    .await;
+    let detail = panel_detail(&fixture, "alice", &chat_id).await;
+    assert_eq!(detail["title"], "Command name");
+    wait_for_place_title(&fixture.db, chat_uuid, "Command name").await;
+    let edits_before_user = fake.call_count("editForumTopic");
+
+    // A person renames the topic in Telegram: the panel follows, Telegram is not called back.
+    let mut user_renamed = private_message(43, 700, "alice_tg", "");
+    user_renamed.as_object_mut().unwrap().remove("text");
+    user_renamed["message_thread_id"] = json!(42);
+    user_renamed["forum_topic_edited"] = json!({"name": "My own name"});
+    bot.handle_update(update_json(user_renamed)).await;
+    let detail = panel_detail(&fixture, "alice", &chat_id).await;
+    assert_eq!(detail["title"], "My own name");
+    assert_eq!(fake.call_count("editForumTopic"), edits_before_user);
+    wait_for_place_title(&fixture.db, chat_uuid, "My own name").await;
+
+    // The AI rename tool goes through the same engine hook.
+    let token = fixture.state.plugins.issue_token(chat_uuid);
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/internal/tools/rename_chat")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(
+            json!({"token": token, "arguments": {"title": "AI title"}}).to_string(),
+        ))
+        .unwrap();
+    let response = icarus::http::internal(fixture.state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    wait_for_call(&fake, "editForumTopic", |call| {
+        call.body["name"] == "AI title" && call.body["message_thread_id"] == 42
+    })
+    .await;
+    wait_for_place_title(&fixture.db, chat_uuid, "AI title").await;
+
+    // Archiving deletes the topic; restoring and archiving again do not call Telegram again.
+    let (status, archived) =
+        panel_patch(&fixture, "alice", &chat_id, json!({"archived": true})).await;
+    assert_eq!(status, StatusCode::OK, "{archived}");
+    assert_eq!(archived["archived"], true);
+    wait_for_call(&fake, "deleteForumTopic", |call| {
+        call.body["chat_id"] == 900 && call.body["message_thread_id"] == 42
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if repo::channel_places_for_chat(&fixture.db, chat_uuid)
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the topic place must be removed after deletion");
+    let deletes = fake.call_count("deleteForumTopic");
+
+    panel_patch(&fixture, "alice", &chat_id, json!({"archived": false})).await;
+    panel_patch(&fixture, "alice", &chat_id, json!({"archived": true})).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(fake.call_count("deleteForumTopic"), deletes);
+}
+
+#[sqlx::test(migrations = false)]
+async fn telegram_topic_failures_do_not_break_panel_changes(pool: sqlx::PgPool) {
+    let fake = FakeBot::start().await;
+    fake.fail("editForumTopic");
+    fake.fail("deleteForumTopic");
+    let base = fake.base.clone();
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.telegram_token = Some("test-token".to_owned());
+        config.telegram_api_base = base;
+    })
+    .await;
+    person(&fixture, "alice", "alice_tg").await;
+    let bot = TelegramBot::new(
+        fixture.state.clone(),
+        TelegramApi::new(&fake.base, "test-token"),
+    );
+    let mut topic = private_message(41, 700, "alice_tg", "topic hello");
+    topic["message_thread_id"] = json!(42);
+    topic["is_topic_message"] = json!(true);
+    bot.handle_update(update_json(topic)).await;
+    let chats = panel_chats(&fixture, "alice").await;
+    let chat_id = chats[0]["chatId"].as_str().unwrap().to_owned();
+    let chat_uuid = uuid::Uuid::parse_str(&chat_id).unwrap();
+
+    let (status, renamed) =
+        panel_patch(&fixture, "alice", &chat_id, json!({"title": "Garden"})).await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    assert_eq!(renamed["title"], "Garden");
+    wait_for_count(&fake, "editForumTopic", 1).await;
+    let places = repo::channel_places_for_chat(&fixture.db, chat_uuid)
+        .await
+        .unwrap();
+    assert_eq!(places.len(), 1);
+    assert!(places[0].metadata.get("topic_title").is_none());
+
+    let (status, archived) =
+        panel_patch(&fixture, "alice", &chat_id, json!({"archived": true})).await;
+    assert_eq!(status, StatusCode::OK, "{archived}");
+    assert_eq!(archived["archived"], true);
+    wait_for_count(&fake, "deleteForumTopic", 1).await;
+    let places = repo::channel_places_for_chat(&fixture.db, chat_uuid)
+        .await
+        .unwrap();
+    assert_eq!(places.len(), 1, "a failed delete keeps the place mapping");
+}
+
+#[sqlx::test(migrations = false)]
+async fn poll_stops_on_auth_failure(pool: sqlx::PgPool) {
+    let fake = FakeBot::start().await;
+    let base = fake.base.clone();
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.telegram_token = Some("test-token".to_owned());
+        config.telegram_api_base = base;
+    })
+    .await;
+    fake.fail_with("getUpdates", 401, None);
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let handle = spawn(fixture.state.clone(), shutdown_rx).expect("a token starts the bot");
+    tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("the bot did not stop after 401")
+        .unwrap();
+    assert!(fake.call_count("getUpdates") >= 1);
+}
+
+#[sqlx::test(migrations = false)]
+async fn shutdown_interrupts_retry_after_sleep(pool: sqlx::PgPool) {
+    let fake = FakeBot::start().await;
+    let base = fake.base.clone();
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.telegram_token = Some("test-token".to_owned());
+        config.telegram_api_base = base;
+    })
+    .await;
+    fake.fail_with("getUpdates", 429, Some(30));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let handle = spawn(fixture.state.clone(), shutdown_rx).expect("a token starts the bot");
+    wait_for_count(&fake, "getUpdates", 1).await;
+    // Let the 429 response arrive and the bot enter the 30-second retry sleep.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(fake.call_count("getUpdates"), 1);
+    shutdown_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("shutdown did not interrupt the retry sleep")
+        .unwrap();
+}
+
+#[sqlx::test(migrations = false)]
+async fn group_messages_are_ignored(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    person(&fixture, "alice", "alice_tg").await;
+    let fake = FakeBot::start().await;
+    let bot = TelegramBot::new(
+        fixture.state.clone(),
+        TelegramApi::new(&fake.base, "test-token"),
+    );
+
+    bot.handle_update(update_json(json!({
+        "message_id": 50,
+        "chat": {"id": -100900, "type": "group"},
+        "from": {"id": 700, "username": "alice_tg"},
+        "text": "hello group"
+    })))
+    .await;
+
+    assert!(fixture.prompts().is_empty());
+    assert!(panel_chats(&fixture, "alice").await.is_empty());
+    assert!(fake.messages().is_empty());
+}
+
+#[sqlx::test(migrations = false)]
+async fn openai_title_fills_an_empty_chat_and_renames_the_topic(pool: sqlx::PgPool) {
+    let fake = FakeBot::start().await;
+    let base = fake.base.clone();
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.telegram_token = Some("test-token".to_owned());
+        config.telegram_api_base = base;
+    })
+    .await;
+    let alice_id = person(&fixture, "alice", "alice_tg").await;
+    let chat = repo::create_chat(&fixture.db, alice_id, "conv-openai", "sess", None)
+        .await
+        .unwrap();
+    repo::create_chat_item(&fixture.db, &chat).await.unwrap();
+    repo::create_channel_place(
+        &fixture.db,
+        "telegram",
+        "900",
+        "42",
+        "700",
+        chat.id,
+        json!({"topic_title": "Old topic"}),
+    )
+    .await
+    .unwrap();
+
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-icarus-conversation-id", "conv-openai")
+        .body(axum::body::Body::from(
+            json!({
+                "messages": [{"role": "user", "content": "openai title"}],
+                "stream": false
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = call(fixture.state.clone(), request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let updated = repo::find_chat(&fixture.db, chat.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let title = updated.title.unwrap_or_default();
+    assert!(!title.is_empty());
+    wait_for_call(&fake, "editForumTopic", |call| {
+        call.body["name"] == title.as_str() && call.body["message_thread_id"] == 42
+    })
+    .await;
+    wait_for_place_title(&fixture.db, chat.id, &title).await;
 }

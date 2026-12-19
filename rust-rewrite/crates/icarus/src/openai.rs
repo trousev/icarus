@@ -316,9 +316,16 @@ async fn resolve_chat(
         .map_err(ApiError::db)?
     {
         if chat.title.as_deref().is_none_or(str::is_empty) {
-            return repo::update_chat_title(&state.db, chat.id, Some(&title))
+            let updated = repo::update_chat_title(&state.db, chat.id, Some(&title))
                 .await
-                .map_err(ApiError::db);
+                .map_err(ApiError::db)?;
+            crate::telegram::topics::spawn_title_change(
+                &state.config,
+                &state.db,
+                updated.id,
+                &title,
+            );
+            return Ok(updated);
         }
         return Ok(chat);
     }

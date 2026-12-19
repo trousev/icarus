@@ -119,7 +119,8 @@ impl App {
         };
         // A provider saved before its catalog was stored gets one refresh at boot.
         providers_api::spawn_refresh(state.clone());
-        telegram::spawn(state.clone());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let telegram_task = telegram::spawn(state.clone(), shutdown_rx);
         if let Some(path) = state.config.bridge_socket.clone() {
             let bridge = state.clone();
             tokio::spawn(async move {
@@ -132,6 +133,12 @@ impl App {
         axum::serve(listener, router)
             .with_graceful_shutdown(shutdown_signal())
             .await?;
+        // Stop accepting Telegram updates and let the queued messages finish before the database
+        // and the pi containers are torn down.
+        let _ = shutdown_tx.send(true);
+        if let Some(task) = telegram_task {
+            let _ = task.await;
+        }
         // Stop the pi containers while the database is still reachable; leftover containers would
         // only wait for the next startup cleanup otherwise.
         if let Err(error) = pi.shutdown(&self.db).await {
