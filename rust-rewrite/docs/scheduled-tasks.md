@@ -12,8 +12,11 @@ prompt and a schedule**:
 - one row in the left panel, like every artifact, with its own clock icon so a recurring task is
   distinct from a static document;
 - the row opens the artifact itself;
-- the right-hand panel keeps the existing Artifact chat and History and adds **Schedule** (the
-  prompt and repeat rule) and **Runs** (chats started by the schedule);
+- the right-hand panel keeps the existing Artifact chat and History and, only for a scheduled
+  task, adds **Schedule** (the prompt and repeat rule) and **Runs** (chats started by the
+  schedule);
+- an ordinary artifact stays a plain document: it has only **Chat** and **History**, no saved
+  prompt, no schedule fields, and neither the panel nor the API lets it acquire a schedule;
 - access, sharing, folders, pins, rename, history and version restore are artifact behaviour and
   need no second model.
 
@@ -25,7 +28,8 @@ but neither the panel nor the API lets them write into a scheduled-run chat.
 ## The artifact screen
 
 Default: the artifact document fills the main pane. The right panel is closed. The pencil button
-opens the right panel on **Chat**. The tab pill in the panel header has four modes:
+opens the right panel on **Chat**. The tab pill in the panel header has two modes for an ordinary
+artifact (**Chat**, **History**) and four for a scheduled task:
 
 ```
 ┌──────────────────────────────────────┬─────────────────────────────┐
@@ -40,10 +44,10 @@ opens the right panel on **Chat**. The tab pill in the panel header has four mod
 
 - **Chat** — the existing hidden edit chat, unchanged (streaming, attachments, personas).
 - **History** — the existing artifact versions and restore flow, unchanged.
-- **Schedule** — the prompt editor and repeat rule. For an ordinary artifact the same tab turns
-  it into a scheduled task and switches its sidebar icon to the clock. A scheduled artifact gets
-  the fourth tab.
-- **Runs** — chats started by scheduled runs, newest first. A row is titled with the change note
+- **Schedule** — the prompt editor and repeat rule of a scheduled task; the tab exists only on
+  scheduled tasks, which are created through the confirmed tools below.
+- **Runs** — chats started by scheduled runs, newest first; like Schedule, only on scheduled
+  tasks. A row is titled with the change note
   of the version the run published (the same title History shows), with its description, run
   time, status (running / done / failed) and error text if any. A run that changed nothing says
   so instead of leaving the time and status as an orphaned heading. Clicking a row opens that
@@ -96,10 +100,11 @@ descriptive subtitles. Fields are stacked only where the narrow panel needs it:
 - Next/last run are formatted in the browser's local time. A failed last run shows the error
   text politely in place; a missing last run says it has not run yet.
 
-For an ordinary artifact the Schedule tab starts with an empty prompt and defaults to Daily at
-09:00; saving it creates the schedule. Deleting the schedule is not a separate destructive
-flow in this iteration — the artifact itself can still be deleted from its existing artifact
-controls. (Artifact deletion remains the owner-only action.)
+The Schedule tab belongs to scheduled tasks only. Ordinary artifacts have no Schedule tab, and
+the schedule endpoints refuse them (`this artifact has no schedule`) instead of turning them
+into tasks. There is no delete-the-schedule flow in this iteration — the artifact itself can
+still be deleted from its existing artifact controls. (Artifact deletion remains the
+owner-only action.)
 
 ## Runs tab
 
@@ -164,8 +169,9 @@ is the same artifact working copy used by the edit chat, so the model sees the p
 
 ## Permissions and edge cases
 
-- Viewing the schedule and runs follows the artifact role: viewer reads, editor edits the
-  schedule, owner shares/deletes. Guests are refused by the plugin page gate as everywhere.
+- Viewing the schedule and runs of a scheduled task follows the artifact role: viewer reads,
+  editor edits the schedule, owner shares/deletes. Ordinary artifacts have no schedule; guests
+  are refused by the plugin page gate as everywhere.
 - The schedule job runs as the installation, but creates and runs the chat as the artifact
   owner; the engine validates that the chat belongs to that owner.
 - A deleted artifact cascades its runs and schedule; a deleted run chat is removed from the list.

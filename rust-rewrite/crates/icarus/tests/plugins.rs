@@ -5290,6 +5290,97 @@ async fn artifact_tool_updates_are_authored_by_icarus(pool: sqlx::PgPool) {
     assert_eq!(versions[1]["mine"], true);
 }
 
+async fn create_scheduled_artifact_via_tools(
+    fixture: &Fixture,
+    title: &str,
+    prompt: &str,
+    schedule: Value,
+    timezone: &str,
+) -> String {
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/chats",
+        Some(json!({"title": "Ordinary chat"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let chat_id: Uuid = body(response).await["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let owner = repo::find_or_create_user(&fixture.db, "local", "local")
+        .await
+        .unwrap()
+        .id;
+    let draft = Uuid::new_v4().to_string();
+    let dir = fixture.user_workspace(owner).join("drafts").join(&draft);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("index.html"),
+        "<article><h1>Task</h1><p>Nothing yet.</p></article>",
+    )
+    .unwrap();
+    let token = fixture.state.plugins.issue_token(chat_id);
+    let (status, out) = internal(
+        fixture.state.clone(),
+        "/internal/tools/propose_scheduled_task",
+        json!({
+            "token": token,
+            "arguments": {
+                "title": title,
+                "local_html": format!("drafts/{draft}/index.html"),
+                "prompt": prompt,
+                "schedule": schedule,
+                "timezone": timezone,
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(out["isError"], false, "{out}");
+    let proposal_id: Uuid = fixture
+        .db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!(
+                "select id from plugin_artifact.artifact_schedule_proposal where chat_id = '{chat_id}'"
+            ),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "id")
+        .unwrap();
+    repo::append_user_message(&fixture.db, chat_id, "yes, create it")
+        .await
+        .unwrap();
+    let (_, confirmed) = internal(
+        fixture.state.clone(),
+        "/internal/tools/confirm_scheduled_task",
+        json!({"token": token, "arguments": {"proposal_id": proposal_id.to_string()}}),
+    )
+    .await;
+    assert_eq!(confirmed["isError"], false, "{confirmed}");
+    let list = call(
+        fixture.state.clone(),
+        "GET",
+        "/api/plugins/artifact/data/artifacts",
+        None,
+    )
+    .await;
+    let list = body(list).await;
+    list["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|artifact| artifact["title"] == title)
+        .and_then(|artifact| artifact["itemId"].as_str())
+        .unwrap_or_else(|| panic!("the scheduled artifact is listed: {list}"))
+        .to_owned()
+}
+
 #[sqlx::test(migrations = false)]
 async fn artifact_schedule_crud_validates_and_computes_the_next_run(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
@@ -5307,39 +5398,29 @@ async fn artifact_schedule_crud_validates_and_computes_the_next_run(pool: sqlx::
     let status = response.status();
     let created = body(response).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
-    let item_id = created["itemId"].as_str().unwrap().to_owned();
+    let ordinary_item = created["itemId"].as_str().unwrap().to_owned();
     assert_eq!(created["scheduled"], false);
-    let item_uuid: Uuid = item_id.parse().unwrap();
-    let ordinary_item = repo::find_panel_item(&fixture.db, item_uuid)
+    let item_uuid: Uuid = ordinary_item.parse().unwrap();
+    let ordinary_panel_item = repo::find_panel_item(&fixture.db, item_uuid)
         .await
         .unwrap()
         .unwrap();
     assert!(
-        ordinary_item
+        ordinary_panel_item
             .icon
             .as_deref()
             .is_some_and(|icon| icon.contains("M14 2.5")),
         "an ordinary artifact keeps the document icon"
     );
 
-    // An ordinary artifact starts unconfigured; the default is a daily rule.
-    let initial = call(
-        fixture.state.clone(),
-        "GET",
-        &format!("/api/plugins/artifact/data/artifacts/{item_id}/schedule"),
-        None,
-    )
-    .await;
-    assert_eq!(initial.status(), StatusCode::OK);
-    let initial = body(initial).await;
-    assert_eq!(initial["configured"], false);
-    assert_eq!(initial["schedule"]["kind"], "daily");
-
-    // Saving a prompt and a daily rule computes the next run in the task's time zone.
+    // An ordinary artifact has no schedule or saved prompt: every schedule endpoint refuses it.
+    let schedule_url = format!("/api/plugins/artifact/data/artifacts/{ordinary_item}/schedule");
+    let initial = call(fixture.state.clone(), "GET", &schedule_url, None).await;
+    assert_eq!(initial.status(), StatusCode::BAD_REQUEST);
     let response = call(
         fixture.state.clone(),
         "PATCH",
-        &format!("/api/plugins/artifact/data/artifacts/{item_id}/schedule"),
+        &schedule_url,
         Some(json!({
             "prompt": "Check my parcels and update the list.",
             "schedule": {"kind": "daily", "time": "09:00"},
@@ -5348,14 +5429,57 @@ async fn artifact_schedule_crud_validates_and_computes_the_next_run(pool: sqlx::
         })),
     )
     .await;
-    let status = response.status();
-    let saved = body(response).await;
-    assert_eq!(status, StatusCode::OK, "{saved}");
-    assert_eq!(saved["configured"], true);
-    assert_eq!(saved["prompt"], "Check my parcels and update the list.");
-    assert_eq!(saved["timezone"], "Europe/Dublin");
-    assert_eq!(saved["enabled"], true);
-    assert!(saved["nextRunAt"].as_i64().unwrap() > 0);
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let preview = call(
+        fixture.state.clone(),
+        "POST",
+        &format!("{schedule_url}/preview"),
+        Some(json!({
+            "schedule": {"kind": "daily", "time": "09:00"},
+            "timezone": "Europe/Dublin",
+            "enabled": true,
+        })),
+    )
+    .await;
+    assert_eq!(preview.status(), StatusCode::BAD_REQUEST);
+    let runs = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{ordinary_item}/runs"),
+        None,
+    )
+    .await;
+    assert_eq!(runs.status(), StatusCode::BAD_REQUEST);
+    let detail = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{ordinary_item}"),
+        None,
+    )
+    .await;
+    assert_eq!(body(detail).await["scheduled"], false);
+    let ordinary_panel_item = repo::find_panel_item(&fixture.db, item_uuid)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        ordinary_panel_item
+            .icon
+            .as_deref()
+            .is_some_and(|icon| icon.contains("M14 2.5")),
+        "refused schedule edits leave the ordinary artifact icon alone"
+    );
+
+    // A scheduled task already carries its prompt and rule when it is created.
+    let item_id = create_scheduled_artifact_via_tools(
+        &fixture,
+        "Parcel task",
+        "Check my parcels and update the list.",
+        json!({"kind": "daily", "time": "09:00"}),
+        "Europe/Dublin",
+    )
+    .await;
+    let item_uuid: Uuid = item_id.parse().unwrap();
     let task_item = repo::find_panel_item(&fixture.db, item_uuid)
         .await
         .unwrap()
@@ -5365,7 +5489,7 @@ async fn artifact_schedule_crud_validates_and_computes_the_next_run(pool: sqlx::
             .icon
             .as_deref()
             .is_some_and(|icon| icon.contains(r#"<circle cx="12" cy="12" r="9">"#)),
-        "scheduling an artifact gives it the task clock icon"
+        "a scheduled artifact has the task clock icon"
     );
     let detail = call(
         fixture.state.clone(),
@@ -5375,12 +5499,22 @@ async fn artifact_schedule_crud_validates_and_computes_the_next_run(pool: sqlx::
     )
     .await;
     assert_eq!(body(detail).await["scheduled"], true);
+    let schedule_url = format!("/api/plugins/artifact/data/artifacts/{item_id}/schedule");
+    let initial = call(fixture.state.clone(), "GET", &schedule_url, None).await;
+    assert_eq!(initial.status(), StatusCode::OK);
+    let initial = body(initial).await;
+    assert_eq!(initial["configured"], true);
+    assert_eq!(initial["prompt"], "Check my parcels and update the list.");
+    assert_eq!(initial["schedule"]["kind"], "daily");
+    assert_eq!(initial["timezone"], "Europe/Dublin");
+    assert_eq!(initial["enabled"], true);
+    assert!(initial["nextRunAt"].as_i64().unwrap() > 0);
 
     // Preview returns the same next run and refuses garbage with a human message.
     let preview = call(
         fixture.state.clone(),
         "POST",
-        &format!("/api/plugins/artifact/data/artifacts/{item_id}/schedule/preview"),
+        &format!("{schedule_url}/preview"),
         Some(json!({
             "schedule": {"kind": "weekly", "time": "08:30", "weekdays": [1, 3]},
             "timezone": "Europe/Dublin",
@@ -5394,7 +5528,7 @@ async fn artifact_schedule_crud_validates_and_computes_the_next_run(pool: sqlx::
     let bad_time = call(
         fixture.state.clone(),
         "POST",
-        &format!("/api/plugins/artifact/data/artifacts/{item_id}/schedule/preview"),
+        &format!("{schedule_url}/preview"),
         Some(json!({
             "schedule": {"kind": "daily", "time": "8:00"},
             "timezone": "UTC",
@@ -5407,7 +5541,7 @@ async fn artifact_schedule_crud_validates_and_computes_the_next_run(pool: sqlx::
     let bad_weekdays = call(
         fixture.state.clone(),
         "PATCH",
-        &format!("/api/plugins/artifact/data/artifacts/{item_id}/schedule"),
+        &schedule_url,
         Some(json!({
             "prompt": "Check my parcels.",
             "schedule": {"kind": "weekly", "time": "09:00", "weekdays": []},
@@ -5421,7 +5555,7 @@ async fn artifact_schedule_crud_validates_and_computes_the_next_run(pool: sqlx::
     let empty_prompt = call(
         fixture.state.clone(),
         "PATCH",
-        &format!("/api/plugins/artifact/data/artifacts/{item_id}/schedule"),
+        &schedule_url,
         Some(json!({
             "prompt": "   ",
             "schedule": {"kind": "daily", "time": "09:00"},
@@ -5435,7 +5569,7 @@ async fn artifact_schedule_crud_validates_and_computes_the_next_run(pool: sqlx::
     let past_once = call(
         fixture.state.clone(),
         "PATCH",
-        &format!("/api/plugins/artifact/data/artifacts/{item_id}/schedule"),
+        &schedule_url,
         Some(json!({
             "prompt": "Check my parcels.",
             "schedule": {"kind": "once", "date": "2020-01-01", "time": "09:00"},
@@ -5449,7 +5583,7 @@ async fn artifact_schedule_crud_validates_and_computes_the_next_run(pool: sqlx::
     let bad_zone = call(
         fixture.state.clone(),
         "PATCH",
-        &format!("/api/plugins/artifact/data/artifacts/{item_id}/schedule"),
+        &schedule_url,
         Some(json!({
             "prompt": "Check my parcels.",
             "schedule": {"kind": "daily", "time": "09:00"},
@@ -5464,7 +5598,7 @@ async fn artifact_schedule_crud_validates_and_computes_the_next_run(pool: sqlx::
     let paused = call(
         fixture.state.clone(),
         "PATCH",
-        &format!("/api/plugins/artifact/data/artifacts/{item_id}/schedule"),
+        &schedule_url,
         Some(json!({
             "prompt": "Check my parcels and update the list.",
             "schedule": {"kind": "daily", "time": "09:00"},
@@ -5497,31 +5631,24 @@ async fn scheduled_artifact_runs_in_a_read_only_chat_and_records_failures(pool: 
     fixture.enable("artifact").await;
     let mock = mock_model(r#"{"title":"Initial","description":"Starts empty."}"#).await;
     mock_provider(&fixture, &mock).await;
-    let response = call(
-        fixture.state.clone(),
-        "POST",
-        "/api/plugins/artifact/data/artifacts",
-        Some(json!({"title": "Parcels"})),
+    let item_id = create_scheduled_artifact_via_tools(
+        &fixture,
+        "Parcels",
+        "Check my parcels and update the list.",
+        json!({"kind": "daily", "time": "09:00"}),
+        "UTC",
     )
     .await;
-    let created = body(response).await;
-    let item_id = created["itemId"].as_str().unwrap().to_owned();
+    let detail = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}"),
+        None,
+    )
+    .await;
+    let created = body(detail).await;
     let artifact_id = created["artifactId"].as_str().unwrap().to_owned();
     let edit_chat: Uuid = created["chatId"].as_str().unwrap().parse().unwrap();
-
-    let response = call(
-        fixture.state.clone(),
-        "PATCH",
-        &format!("/api/plugins/artifact/data/artifacts/{item_id}/schedule"),
-        Some(json!({
-            "prompt": "Check my parcels and update the list.",
-            "schedule": {"kind": "daily", "time": "09:00"},
-            "timezone": "UTC",
-            "enabled": true,
-        })),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
 
     // Pretend the schedule is due and run the plugin's job once.
     fixture
