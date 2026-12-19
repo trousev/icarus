@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+# Restore a legacy Icarus export into a fresh local installation and start the service.
+#
+#   ./script/restore --from ../exported
+#   ./script/restore --from ../exported --port 8082
+#   ./script/restore --from ../exported --no-start
+#
+# Stops running Icarus services, removes the local database/data directory, builds the service,
+# applies the schema from scratch through the importer, imports the export, and starts the
+# service on 127.0.0.1:8080 in the background. The database is embedded PostgreSQL in
+# ~/.icarus/data (or ~/.icarus/data-<port> for another port).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+INVOKED_PWD="$PWD"
+cd "$ROOT"
+
+say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
+warn() { printf '\033[33m[!]\033[0m %s\n' "$*" >&2; }
+die() { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+./script/restore --from <export-dir> [--port <port>] [--no-start]
+
+  --from <dir>   legacy export folder (Icarus legacy export v1); required
+  --port <port>  listen on <port> instead of 8080
+  --no-start     restore the database, do not start the service
+  -h, --help     this help
+EOF
+}
+
+# .env: first rust-rewrite/.env, then ../.env (the root of the old Icarus), as in ./script/server.
+load_env() {
+  local file="$1" line key value
+  [ -f "$file" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    case "$line" in '' | \#*) continue ;; esac
+    case "$line" in export\ *) line="${line#export }" ;; esac
+    case "$line" in *=*) ;; *) continue ;; esac
+    key="${line%%=*}"
+    value="${line#*=}"
+    case "$key" in '' | *[!A-Za-z0-9_]*) continue ;; esac
+    [ -z "${!key+x}" ] || continue
+    case "$value" in
+    \"*\") value="${value#\"}"; value="${value%\"}" ;;
+    \'*\') value="${value#\'}"; value="${value%\'}" ;;
+    esac
+    export "$key=$value"
+  done <"$file"
+}
+load_env "$ROOT/.env"
+load_env "$ROOT/../.env"
+
+FROM=''
+API_PORT=8080
+START=1
+while [ $# -gt 0 ]; do
+  case "$1" in
+  --from)
+    shift
+    [ $# -gt 0 ] || die 'no directory after --from'
+    FROM="$1"
+    ;;
+  --from=*)
+    FROM="${1#--from=}"
+    ;;
+  --port)
+    shift
+    [ $# -gt 0 ] || die 'no port after --port'
+    API_PORT="$1"
+    ;;
+  --port=*)
+    API_PORT="${1#--port=}"
+    ;;
+  --no-start)
+    START=0
+    ;;
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  *) die "unknown argument: $1 (see --help)" ;;
+  esac
+  shift
+done
+
+[ -n "$FROM" ] || die '--from <export-dir> is required (see --help)'
+case "$FROM" in
+/*) ;;
+*) FROM="$INVOKED_PWD/$FROM" ;;
+esac
+FROM="$(cd "$FROM" 2>/dev/null && pwd)" || die "export directory not found: $FROM"
+[ -f "$FROM/manifest.json" ] || die "not an Icarus export folder (no manifest.json): $FROM"
+[ -f "$FROM/installation.json" ] || die "not an Icarus export folder (no installation.json): $FROM"
+
+case "$API_PORT" in '' | *[!0-9]*) die "--port takes a number, not '$API_PORT'" ;; esac
+
+DATA_HOME="${HOME:?HOME is not set}/.icarus"
+if [ "$API_PORT" = 8080 ]; then
+  ICARUS_DATA_DIR="${ICARUS_DATA_DIR:-$DATA_HOME/data}"
+else
+  ICARUS_DATA_DIR="${ICARUS_DATA_DIR:-$DATA_HOME/data-$API_PORT}"
+fi
+CONFIG="${ICARUS_CONFIG:-$ROOT/config.development.yaml}"
+[ -f "$CONFIG" ] || die "no configuration file: $CONFIG"
+
+say "export: $FROM"
+say "data:   $ICARUS_DATA_DIR"
+say "port:   $API_PORT"
+
+# --- stop every running Icarus service and its embedded cluster ------------------------------
+say 'stopping Icarus services'
+if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  (cd "$ROOT" && docker compose down --remove-orphans --timeout 5 >/dev/null 2>&1) || true
+  # A leftover pi container from an older run would hold the old database's workspace.
+  docker ps -aq --filter 'name=^icarus-pi-' 2>/dev/null | xargs -r docker rm -f >/dev/null 2>&1 || true
+fi
+
+stop_pid() {
+  local pid="$1" name="$2" i
+  [ -n "$pid" ] || return 0
+  kill -0 "$pid" 2>/dev/null || return 0
+  say "stopping $name (pid $pid)"
+  kill "$pid" 2>/dev/null || true
+  for i in $(seq 1 50); do
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 0.1
+  done
+  kill -9 "$pid" 2>/dev/null || true
+}
+
+# All service binaries are named `icarus`, regardless of which checkout started them.
+for pid in $(pgrep -x icarus 2>/dev/null || true); do
+  stop_pid "$pid" 'icarus service'
+done
+for pid in $(pgrep -f '(^|/)target/(debug|release)/icarus( |$)' 2>/dev/null || true); do
+  stop_pid "$pid" 'icarus service'
+done
+
+if [ -f "$ICARUS_DATA_DIR/pg/postmaster.pid" ]; then
+  pgpid="$(head -n 1 "$ICARUS_DATA_DIR/pg/postmaster.pid" 2>/dev/null || true)"
+  stop_pid "$pgpid" 'embedded PostgreSQL'
+fi
+
+# --- fresh database and data directory --------------------------------------------------------
+say "removing $ICARUS_DATA_DIR"
+rm -rf "$ICARUS_DATA_DIR"
+mkdir -p "$ICARUS_DATA_DIR"
+
+# --- build and run migrations + import from scratch -------------------------------------------
+say 'building the service'
+ICARUS_VERSION="$(./script/version)" ./script/limit cargo build --package icarus
+
+IMPORT_LOG="$ICARUS_DATA_DIR/import.log"
+say 'applying migrations from scratch and importing the export'
+if ! env ICARUS_DATA_DIR="$ICARUS_DATA_DIR" ICARUS_CONFIG="$CONFIG" \
+  ./target/debug/icarus --embedded import "$FROM" --no-backup >"$IMPORT_LOG" 2>&1; then
+  tail -n 60 "$IMPORT_LOG" >&2 || true
+  die "import failed; full log: $IMPORT_LOG"
+fi
+grep -E '^(Import:|Imported:|Skipped|Unsupported:|verify |error:|warning:)' "$IMPORT_LOG" || true
+say "full import log: $IMPORT_LOG"
+
+if [ "$START" = 0 ]; then
+  say 'restore complete; service not started (--no-start)'
+  exit 0
+fi
+
+# --- build the panel and start the service in the background ---------------------------------
+say 'building the panel'
+./script/panel --release >/dev/null
+
+PI_IMAGE="$(./script/pi-image)"
+LOG="$ICARUS_DATA_DIR/server.log"
+say "starting the service on 127.0.0.1:$API_PORT"
+SERVICE_ENV=(
+  "ICARUS_ADDR=127.0.0.1:$API_PORT"
+  "ICARUS_DATA_DIR=$ICARUS_DATA_DIR"
+  "ICARUS_PI_IMAGE=$PI_IMAGE"
+  "ICARUS_CONFIG=$CONFIG"
+  "ICARUS_PI_ORPHANS=own"
+)
+nohup setsid env "${SERVICE_ENV[@]}" ./target/debug/icarus --embedded \
+  >>"$LOG" 2>&1 </dev/null &
+API_PID=$!
+echo "$API_PID" >"$ICARUS_DATA_DIR/server.pid"
+
+deadline=$((SECONDS + 120))
+until curl -fsS -m 1 "http://127.0.0.1:$API_PORT/api/health" >/dev/null 2>&1; do
+  if ! kill -0 "$API_PID" 2>/dev/null; then
+    tail -n 80 "$LOG" >&2 || true
+    die 'the service exited before answering (see the log above)'
+  fi
+  if [ "$SECONDS" -ge "$deadline" ]; then
+    tail -n 80 "$LOG" >&2 || true
+    die 'the service did not answer within 120 seconds'
+  fi
+  sleep 0.5
+done
+
+say "restored: $FROM"
+say "panel:    http://127.0.0.1:$API_PORT"
+say "database: embedded, $ICARUS_DATA_DIR/pg"
+say "log:      $LOG"
+say "pid:      $API_PID"
