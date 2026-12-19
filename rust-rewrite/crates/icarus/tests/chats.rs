@@ -1200,6 +1200,44 @@ async fn chat_list_paginates_with_a_stable_cursor(pool: sqlx::PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn panel_status_returns_a_page_not_the_whole_sidebar(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let pinned = create_id(fixture.state.clone(), "Pinned").await;
+    let pinned = patch(fixture.state.clone(), pinned, json!({ "pinned": true })).await;
+    assert_eq!(pinned.status(), StatusCode::OK);
+    let archived = create_id(fixture.state.clone(), "Archived").await;
+    let archived = patch(fixture.state.clone(), archived, json!({ "archived": true })).await;
+    assert_eq!(archived.status(), StatusCode::OK);
+    for index in 0..31 {
+        create_id(fixture.state.clone(), &format!("Chat {index}")).await;
+    }
+
+    let request = Request::builder()
+        .uri("/api/panel/status")
+        .body(Body::empty())
+        .unwrap();
+    let response = call(fixture.state.clone(), request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let snapshot = body(response).await;
+    assert_eq!(snapshot["items"].as_array().unwrap().len(), 30);
+    assert!(snapshot["nextCursor"].is_string());
+    assert_eq!(snapshot["pinnedCount"], 1);
+    assert_eq!(snapshot["archivedCount"], 1);
+    assert!(snapshot["cursor"].is_string());
+
+    let cursor = snapshot["nextCursor"].as_str().unwrap();
+    let request = Request::builder()
+        .uri(format!("/api/panel/items?cursor={cursor}"))
+        .body(Body::empty())
+        .unwrap();
+    let page = body(call(fixture.state.clone(), request).await).await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 3);
+    assert!(page["nextCursor"].is_null());
+    assert_eq!(page["pinnedCount"], 1);
+    assert_eq!(page["archivedCount"], 1);
+}
+
+#[sqlx::test(migrations = false)]
 async fn chat_list_archive_filter_and_limit_bounds(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     let active = create_id(fixture.state.clone(), "Active").await;

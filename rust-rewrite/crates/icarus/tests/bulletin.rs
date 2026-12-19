@@ -258,6 +258,48 @@ async fn snapshot_and_live_events_cover_sidebar_changes(pool: sqlx::PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn snapshot_event_is_paginated_like_the_sidebar(pool: sqlx::PgPool) {
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.panel_dev_user = None;
+        config.panel_dev_role = None;
+    })
+    .await;
+    let state = fixture.state.clone();
+    signed_in(&fixture, "alice", "user").await;
+    let pinned = create_chat(&state, "alice", "Pinned").await;
+    let pinned = call(
+        state.clone(),
+        "PATCH",
+        &format!("/api/panel/items/{pinned}"),
+        Some("alice"),
+        Some(json!({ "pinned": true })),
+    )
+    .await;
+    assert_eq!(pinned.status(), StatusCode::OK);
+    let archived = create_chat(&state, "alice", "Archived").await;
+    let archived = call(
+        state.clone(),
+        "PATCH",
+        &format!("/api/panel/items/{archived}"),
+        Some("alice"),
+        Some(json!({ "archived": true })),
+    )
+    .await;
+    assert_eq!(archived.status(), StatusCode::OK);
+    for index in 0..31 {
+        create_chat(&state, "alice", &format!("Chat {index}")).await;
+    }
+
+    let mut stream = Sse::connect(state, "alice", None).await;
+    let snapshot = stream.next().await;
+    assert_eq!(kinds(&snapshot), "snapshot");
+    assert_eq!(snapshot["items"].as_array().unwrap().len(), 30);
+    assert!(snapshot["nextCursor"].is_string());
+    assert_eq!(snapshot["pinnedCount"], 1);
+    assert_eq!(snapshot["archivedCount"], 1);
+}
+
+#[sqlx::test(migrations = false)]
 async fn a_turn_announces_working_and_unread(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     let state = fixture.state.clone();

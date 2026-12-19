@@ -119,6 +119,8 @@ a { color: inherit; }
   height: 100dvh;
   display: grid;
   grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  overflow: hidden;
   transition: grid-template-columns .24s var(--ease);
 }
 .sidebar {
@@ -127,6 +129,8 @@ a { color: inherit; }
   display: flex;
   flex-direction: column;
   min-width: 0;
+  min-height: 0;
+  overflow: hidden;
   background: var(--surface);
   border-right: 1px solid var(--border);
   transition: transform .24s var(--ease), opacity .18s var(--ease);
@@ -257,6 +261,7 @@ a { color: inherit; }
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 6px 8px 12px;
 }
 .chat-group-label {

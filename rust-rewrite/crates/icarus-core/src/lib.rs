@@ -444,20 +444,33 @@ pub struct PanelSnapshot {
     pub folders: Vec<ChatFolder>,
     /// Opaque cursor: pass it back as `since` or `Last-Event-ID` to resume.
     pub cursor: String,
+    /// Cursor for the next page of sidebar items, if the snapshot did not include every item.
+    pub next_cursor: Option<String>,
+    /// How many visible pinned items exist (not just the snapshot page).
+    pub pinned_count: usize,
+    /// How many visible archived items exist (not just the snapshot page).
+    pub archived_count: usize,
 }
 
 /// One event of the sidebar bulletin across all of a person's conversations.
 /// Item events carry the whole row as the receiver is allowed to see it, so applying one
 /// is an idempotent upsert. `seq` is the resident stream position; the SSE `id` is the cursor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum PanelEvent {
-    /// Full state: the first event on an open, or the answer when a cursor cannot be replayed.
+    /// Sidebar state: the first page on an open, or the answer when a cursor cannot be replayed.
     Snapshot {
         seq: u64,
         cursor: String,
         items: Vec<PanelItem>,
         folders: Vec<ChatFolder>,
+        next_cursor: Option<String>,
+        pinned_count: usize,
+        archived_count: usize,
     },
     Created {
         seq: u64,
