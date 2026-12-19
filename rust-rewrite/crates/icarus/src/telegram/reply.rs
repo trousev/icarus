@@ -91,7 +91,7 @@ impl TelegramReply {
         if !self.tail.trim().is_empty() {
             self.finish("").await;
         }
-        let text = format!("⚠️ {message}");
+        let text = warning_text(message);
         let _ = self
             .api
             .send_message(self.chat_id, &text, self.thread_id, self.anchor, None)
@@ -281,10 +281,31 @@ pub async fn deliver_files(
     errors
 }
 
+/// A failure message with one leading warning sign; localized strings may already carry one.
+fn warning_text(message: &str) -> String {
+    let message = message.trim_start();
+    if message.starts_with("⚠️") {
+        message.to_owned()
+    } else {
+        format!("⚠️ {message}")
+    }
+}
+
 pub fn describe_error(error: &TelegramError) -> String {
     match error.code {
         401 => "Telegram rejected the bot token".to_owned(),
         413 => "Telegram refused the upload: the file is too large".to_owned(),
         _ => format!("Telegram: {}", error.description),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::warning_text;
+
+    #[test]
+    fn failure_message_gets_one_warning_sign() {
+        assert_eq!(warning_text("the turn failed"), "⚠️ the turn failed");
+        assert_eq!(warning_text("⚠️ already warned"), "⚠️ already warned");
     }
 }

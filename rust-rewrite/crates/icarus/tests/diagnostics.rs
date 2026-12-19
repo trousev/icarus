@@ -127,8 +127,11 @@ async fn diagnostics_reports_docker_and_image_failures(pool: sqlx::PgPool) {
 #[sqlx::test(migrations = false)]
 async fn diagnostics_lists_discrepancies_and_per_user_counts(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
-    let instance = open_instance(&fixture, "alice", "icarus-pi-missing").await;
-    fixture.runtime.add_container("icarus-pi-orphan", true);
+    let prefix = fixture.state.pi.instance_prefix();
+    let missing = format!("{prefix}missing");
+    let orphan = format!("{prefix}orphan");
+    let instance = open_instance(&fixture, "alice", &missing).await;
+    fixture.runtime.add_container(&orphan, true);
 
     let response = get(&fixture, "/api/diagnostics").await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -141,13 +144,13 @@ async fn diagnostics_lists_discrepancies_and_per_user_counts(pool: sqlx::PgPool)
     let discrepancies = body["discrepancies"].as_array().unwrap();
     assert!(discrepancies.iter().any(|item| {
         item["kind"] == "missing"
-            && item["container"] == "icarus-pi-missing"
+            && item["container"] == missing
             && item["chatId"] == instance.chat_id.to_string()
     }));
     assert!(
         discrepancies
             .iter()
-            .any(|item| item["kind"] == "orphaned" && item["container"] == "icarus-pi-orphan")
+            .any(|item| item["kind"] == "orphaned" && item["container"] == orphan)
     );
     let alice = body["users"]
         .as_array()
@@ -161,18 +164,27 @@ async fn diagnostics_lists_discrepancies_and_per_user_counts(pool: sqlx::PgPool)
 #[sqlx::test(migrations = false)]
 async fn watchdog_removes_an_orphan_container(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
-    fixture.runtime.add_container("icarus-pi-orphan", true);
+    let orphan = format!("{}orphan", fixture.state.pi.instance_prefix());
+    fixture.runtime.add_container(&orphan, true);
 
     fixture.state.pi.watchdog_once(&fixture.db).await.unwrap();
-    assert!(
-        fixture
-            .runtime
-            .removed()
-            .contains(&"icarus-pi-orphan".to_owned())
-    );
+    assert!(fixture.runtime.removed().contains(&orphan));
     let status = fixture.state.pi.watchdog_status();
     assert_eq!(status.last_ok, Some(true));
     assert!(status.last_run_at.is_some());
+}
+
+#[sqlx::test(migrations = false)]
+async fn watchdog_ignores_containers_of_another_installation(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let foreign = "icarus-pi-anotherinstallation-orphan";
+    fixture.runtime.add_container(foreign, true);
+
+    fixture.state.pi.watchdog_once(&fixture.db).await.unwrap();
+    assert!(
+        !fixture.runtime.removed().contains(&foreign.to_owned()),
+        "a watchdog must not touch another installation's container"
+    );
 }
 
 #[sqlx::test(migrations = false)]

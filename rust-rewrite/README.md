@@ -148,7 +148,7 @@ Config besides `DATABASE_URL` and `ICARUS_ADDR`:
 | `ICARUS_DATA_VOLUME` | not set | the named volume `ICARUS_DATA_DIR` is a mount of; pi is started on the host daemon and needs the volume's host path |
 | `ICARUS_UID`, `ICARUS_GID` | `1000` | who the service and pi run as, and who owns the data |
 | `ICARUS_PI_IMAGE` | `icarus-pi:<product version>` | the pi image |
-| `ICARUS_PI_ORPHANS` | `all` | `own` removes at start only this installation's pi containers, not every `icarus-pi-*` (`./script/server` sets it) |
+| `ICARUS_PI_ORPHANS` | `own` | `own` removes only this installation's pi containers; `all` removes every `icarus-pi-*` (only for an installation that owns the daemon) |
 | `ICARUS_API_KEY` | not set | when set, `/v1` requires `Authorization: Bearer` |
 | `ICARUS_CONFIG` | `config.yaml` | the YAML config of the service; `./script/server` substitutes `config.development.yaml` |
 | `ICARUS_TELEGRAM_API_BASE` | `https://api.telegram.org` | Bot API base, overridable for tests and a local stand |
@@ -484,11 +484,12 @@ When a new instance starts and on every watchdog tick the limits are checked: wh
 the oldest by `last_active_at` are killed (LRU), and the row gets `stop_reason = 'limit'`.
 `last_active_at` is updated on an accepted prompt and after `agent_settled`. An idle container
 (`now - last_active_at >= idle_timeout_seconds`) gets `stop_reason = 'idle'`. A container that died on
-its own gets `stop_reason = 'exited'` on the next turn or tick; at service start every `icarus-pi-*`
-container is removed (an update leaves no garbage), and the open rows get `stop_reason = 'restart'`.
-Container names carry a tag of the data directory (`icarus-pi-<tag>-…`), so with `ICARUS_PI_ORPHANS=own`
-a start removes only its installation's containers: `./script/server` sets it, because another instance
-on the same daemon (another port, a copy of the database with the same chat ids) may be running a chat.
+its own gets `stop_reason = 'exited'` on the next turn or tick; at service start the containers of the
+previous run are removed and the open rows get `stop_reason = 'restart'`. Container names carry a tag
+of the data directory (`icarus-pi-<tag>-…`), and by default the startup cleanup and every watchdog
+tick touch only that prefix, so another instance on the same daemon (another port, a copy of the
+database with the same chat ids) keeps its chats alive. `ICARUS_PI_ORPHANS=all` opts into the old
+host-wide cleanup of every `icarus-pi-*` container for an installation that owns the daemon.
 
 The watchdog is a background tokio task in `App::serve`; on every tick it re-reads the settings, so
 `pi.idle_timeout_seconds` and `pi.watchdog_interval_seconds` apply without a restart. The memory cap is

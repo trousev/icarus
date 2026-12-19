@@ -59,7 +59,8 @@ pub struct Pi {
     /// of a crashed run away from another installation on the same docker daemon — another data
     /// directory, and a chat id alone does not tell them apart (a copy of the database keeps them).
     container_prefix: String,
-    /// Clean up only this installation's containers (`ICARUS_PI_ORPHANS=own`, the dev script).
+    /// Clean up only this installation's containers (`ICARUS_PI_ORPHANS=all` opts into the
+    /// host-wide cleanup for installations that own the whole Docker daemon).
     orphans_own: bool,
     data_dir: PathBuf,
     /// The same data as the host docker sees it: named volume mountpoints, not our paths.
@@ -783,10 +784,15 @@ impl Pi {
         }
     }
 
-    /// Remove the containers of the previous run, close their rows and check the image. An
-    /// installation says whether it removes every `icarus-pi-*` (an update leaves no garbage) or
-    /// only its own (two instances on one daemon, each with a copy of the database). The database
-    /// rows are closed even when Docker is down: a previous process cannot own them anyway.
+    /// The name prefix of this installation's containers (`icarus-pi-<tag>-`).
+    pub fn instance_prefix(&self) -> &str {
+        &self.container_prefix
+    }
+
+    /// Remove the containers of the previous run, close their rows and check the image. By
+    /// default only this installation's `icarus-pi-<tag>-*` containers are removed; `all` removes
+    /// every `icarus-pi-*` (for an installation that owns the daemon). The database rows are
+    /// closed even when Docker is down: a previous process cannot own them anyway.
     pub async fn cleanup_stale(&self, db: &DatabaseConnection) -> anyhow::Result<()> {
         let at = Utc::now().to_rfc3339();
         let mut errors = Vec::new();
