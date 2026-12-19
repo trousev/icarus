@@ -1,7 +1,5 @@
 //! The panel: the sidebar of objects, the screens and the conversation.
 
-use std::collections::HashSet;
-
 use gloo_timers::future::TimeoutFuture;
 use icarus_core::{ChatFolder, ChatSummary, Profile};
 use icarus_panel_kit::chat::{ChatMenu, ChatRow, Conversation};
@@ -12,6 +10,7 @@ use wasm_bindgen::JsCast;
 
 use crate::admin::{AdminController, AdminDetail, AdminNav};
 use crate::api::{self, PluginSummary};
+use crate::folder_menu::FolderMenu;
 use crate::i18n::{has_locale_override, is_locale, set_locale, tr};
 use crate::icons::{
     ArrowLeftIcon, ChevronLeftIcon, ChevronUpIcon, MenuIcon, PlusIcon, SearchIcon, XIcon,
@@ -77,12 +76,45 @@ fn settings_sections(admin: bool) -> Vec<SettingsEntry> {
     sections
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum MenuTarget {
+    Item(String),
+    Folder(String),
+}
+
 #[derive(Clone)]
-struct ItemMenuState {
-    item_id: String,
+struct MenuState {
+    target: MenuTarget,
     right: f64,
     top: f64,
     bottom: f64,
+}
+
+fn menu_anchor(event: &web_sys::MouseEvent) -> (f64, f64, f64) {
+    match event
+        .current_target()
+        .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+    {
+        Some(target) => {
+            let rect = target.get_bounding_client_rect();
+            let width = js::window()
+                .inner_width()
+                .ok()
+                .and_then(|value| value.as_f64())
+                .unwrap_or(0.0);
+            let height = js::window()
+                .inner_height()
+                .ok()
+                .and_then(|value| value.as_f64())
+                .unwrap_or(0.0);
+            (
+                (width - rect.right()).max(8.0),
+                rect.bottom() + 6.0,
+                height - rect.top() + 6.0,
+            )
+        }
+        None => (8.0, 0.0, 0.0),
+    }
 }
 
 #[component]
@@ -95,10 +127,9 @@ pub fn App() -> impl IntoView {
     let collapsed = RwSignal::new(false);
     let drawer = RwSignal::new(false);
     let mobile = RwSignal::new(js::is_mobile());
-    let menu = RwSignal::new(None::<ItemMenuState>);
+    let menu = RwSignal::new(None::<MenuState>);
     let pinned_collapsed = RwSignal::new(false);
     let archived_collapsed = RwSignal::new(false);
-    let collapsed_folders = RwSignal::new(HashSet::<String>::new());
     let dragged_item_id = RwSignal::new(None::<String>);
     let drop_target = RwSignal::new(None::<String>);
     let profile_menu = RwSignal::new(false);
@@ -109,6 +140,12 @@ pub fn App() -> impl IntoView {
     let items_version = RwSignal::new(0u32);
     let chat_query = RwSignal::new(String::new());
     let search_results = RwSignal::new(None::<Vec<ChatSummary>>);
+    let next_cursor = RwSignal::new(None::<String>);
+    let pinned_count = RwSignal::new(0usize);
+    let archived_count = RwSignal::new(0usize);
+    let search_next_cursor = RwSignal::new(None::<String>);
+    let loading_more = RwSignal::new(false);
+    let search_loading_more = RwSignal::new(false);
     let search_input = NodeRef::<leptos::html::Input>::new();
     // A plugin object (the artifact chat) may rename its item or create another one.
     window_event_listener(
@@ -213,11 +250,15 @@ pub fn App() -> impl IntoView {
         let _ = items_version.get();
         leptos::task::spawn_local(async move {
             let (items_result, folders_result) =
-                futures_join(api::list_items(), api::list_folders()).await;
-            if let Ok(list) = items_result {
+                futures_join(api::list_items(None), api::list_folders()).await;
+            if let Ok(page) = items_result {
                 let active = active_id.get_untracked();
+                next_cursor.set(page.next_cursor);
+                pinned_count.set(page.pinned_count);
+                archived_count.set(page.archived_count);
                 items.set(
-                    list.into_iter()
+                    page.items
+                        .into_iter()
                         .map(|mut item| {
                             if item.chat_id.as_deref() == active.as_deref() {
                                 item.unread = false;
@@ -239,6 +280,7 @@ pub fn App() -> impl IntoView {
         let query = chat_search.get();
         if query.is_empty() {
             search_results.set(None);
+            search_next_cursor.set(None);
             return;
         }
         let _ = items_version.get();
@@ -247,12 +289,105 @@ pub fn App() -> impl IntoView {
             if chat_search.get_untracked() != query {
                 return;
             }
-            match api::search_items(&query).await {
-                Ok(found) if chat_search.get_untracked() == query => {
-                    search_results.set(Some(found));
+            match api::search_items(&query, None).await {
+                Ok(page) if chat_search.get_untracked() == query => {
+                    search_next_cursor.set(page.next_cursor);
+                    search_results.set(Some(page.items));
                 }
                 Ok(_) => {}
                 Err(cause) => error.set(Some(cause)),
+            }
+        });
+    });
+
+    let load_more_items = move || {
+        if loading_more.get_untracked() {
+            return;
+        }
+        let Some(cursor) = next_cursor.get_untracked() else {
+            return;
+        };
+        loading_more.set(true);
+        leptos::task::spawn_local(async move {
+            match api::list_items(Some(&cursor)).await {
+                Ok(page) => {
+                    let active = active_id.get_untracked();
+                    next_cursor.set(page.next_cursor);
+                    pinned_count.set(page.pinned_count);
+                    archived_count.set(page.archived_count);
+                    items.update(|list| {
+                        for mut item in page.items {
+                            if item.chat_id.as_deref() == active.as_deref() {
+                                item.unread = false;
+                            }
+                            if !list.iter().any(|current| current.id == item.id) {
+                                list.push(item);
+                            }
+                        }
+                    });
+                }
+                Err(cause) => error.set(Some(cause)),
+            }
+            loading_more.set(false);
+        });
+    };
+
+    let load_more_search = move || {
+        if search_loading_more.get_untracked() {
+            return;
+        }
+        let Some(cursor) = search_next_cursor.get_untracked() else {
+            return;
+        };
+        let query = chat_search.get_untracked();
+        if query.is_empty() {
+            return;
+        }
+        search_loading_more.set(true);
+        leptos::task::spawn_local(async move {
+            match api::search_items(&query, Some(&cursor)).await {
+                Ok(page) if chat_search.get_untracked() == query => {
+                    search_next_cursor.set(page.next_cursor);
+                    search_results.update(|current| {
+                        if let Some(list) = current {
+                            for item in page.items {
+                                if !list.iter().any(|current| current.id == item.id) {
+                                    list.push(item);
+                                }
+                            }
+                        }
+                    });
+                }
+                Ok(_) => {}
+                Err(cause) => error.set(Some(cause)),
+            }
+            search_loading_more.set(false);
+        });
+    };
+
+    // If the first page does not fill the sidebar there is nothing to scroll yet: top it up
+    // until the list scrolls or there are no more pages.
+    Effect::new(move |_| {
+        let _ = items.get().len();
+        let _ = search_results.get().map(|results| results.len());
+        let _ = next_cursor.get();
+        let _ = search_next_cursor.get();
+        let _ = loading_more.get();
+        let _ = search_loading_more.get();
+        crate::js::request_animation_frame(move || {
+            let Some(nav) = web_sys::window()
+                .and_then(|window| window.document())
+                .and_then(|document| document.get_element_by_id("chatNav"))
+            else {
+                return;
+            };
+            if nav.client_height() == 0 || nav.scroll_height() > nav.client_height() + 24 {
+                return;
+            }
+            if chat_query.get_untracked().trim().is_empty() {
+                load_more_items();
+            } else {
+                load_more_search();
             }
         });
     });
@@ -510,12 +645,18 @@ pub fn App() -> impl IntoView {
     let patch_item = move |item: ChatSummary, changes: api::ItemChangesOwned| {
         leptos::task::spawn_local(async move {
             match api::update_item(&item.id, &changes).await {
-                Ok(updated) => items.update(|list| {
-                    if let Some(current) = list.iter_mut().find(|current| current.id == updated.id)
-                    {
-                        *current = updated;
+                Ok(updated) => {
+                    items.update(|list| {
+                        if let Some(current) =
+                            list.iter_mut().find(|current| current.id == updated.id)
+                        {
+                            *current = updated;
+                        }
+                    });
+                    if let Ok(list) = api::list_folders().await {
+                        folders.set(list);
                     }
-                }),
+                }
                 Err(cause) => error.set(Some(cause)),
             }
         });
@@ -539,9 +680,24 @@ pub fn App() -> impl IntoView {
     };
     let move_to_folder = move |item: ChatSummary, folder: ChatFolder| {
         menu.set(None);
-        collapsed_folders.update(|set| {
-            set.remove(&folder.id);
-        });
+        if folder.collapsed {
+            let id = folder.id.clone();
+            folders.update(|list| {
+                if let Some(current) = list.iter_mut().find(|current| current.id == id) {
+                    current.collapsed = false;
+                }
+            });
+            let id = folder.id.clone();
+            leptos::task::spawn_local(async move {
+                let changes = api::FolderChanges {
+                    collapsed: Some(false),
+                    ..Default::default()
+                };
+                if let Err(cause) = api::update_folder(&id, &changes).await {
+                    error.set(Some(cause));
+                }
+            });
+        }
         patch_item(
             item,
             api::ItemChangesOwned {
@@ -588,18 +744,77 @@ pub fn App() -> impl IntoView {
                             current.pinned = false;
                         }
                     });
-                    collapsed_folders.update(|set| {
-                        set.remove(&folder.id);
-                    });
+                    if let Ok(list) = api::list_folders().await {
+                        folders.set(list);
+                    }
                 }
                 Err(cause) => error.set(Some(cause)),
             }
         });
     };
-    let toggle_folder = move |id: String| {
-        collapsed_folders.update(|set| {
-            if !set.remove(&id) {
-                set.insert(id);
+    let toggle_folder = move |folder: ChatFolder| {
+        let id = folder.id.clone();
+        let next = !folder.collapsed;
+        folders.update(|list| {
+            if let Some(current) = list.iter_mut().find(|current| current.id == id) {
+                current.collapsed = next;
+            }
+        });
+        let id = folder.id.clone();
+        let previous = folder.collapsed;
+        leptos::task::spawn_local(async move {
+            let changes = api::FolderChanges {
+                collapsed: Some(next),
+                ..Default::default()
+            };
+            if let Err(cause) = api::update_folder(&id, &changes).await {
+                folders.update(|list| {
+                    if let Some(current) = list.iter_mut().find(|current| current.id == id) {
+                        current.collapsed = previous;
+                    }
+                });
+                error.set(Some(cause));
+            }
+        });
+    };
+    let rename_folder = move |folder: ChatFolder, name: String| {
+        menu.set(None);
+        let name = name.trim().to_owned();
+        if name.is_empty() || name == folder.name {
+            return;
+        }
+        leptos::task::spawn_local(async move {
+            let changes = api::FolderChanges {
+                name: Some(name),
+                ..Default::default()
+            };
+            match api::update_folder(&folder.id, &changes).await {
+                Ok(updated) => folders.update(|list| {
+                    if let Some(current) = list.iter_mut().find(|current| current.id == updated.id)
+                    {
+                        *current = updated;
+                    }
+                }),
+                Err(cause) => error.set(Some(cause)),
+            }
+        });
+    };
+    let delete_folder = move |folder: ChatFolder| {
+        menu.set(None);
+        let id = folder.id.clone();
+        leptos::task::spawn_local(async move {
+            match api::delete_folder(&id).await {
+                Ok(()) => {
+                    folders.update(|list| list.retain(|folder| folder.id != id));
+                    items.update(|list| {
+                        for item in list {
+                            if item.folder_id.as_deref() == Some(id.as_str()) {
+                                item.folder_id = None;
+                            }
+                        }
+                    });
+                }
+                Err(cause) => error.set(Some(cause)),
             }
         });
     };
@@ -683,38 +898,15 @@ pub fn App() -> impl IntoView {
         }
     };
 
-    let open_menu = move |item: ChatSummary, event: web_sys::MouseEvent| {
+    let open_menu = move |target: MenuTarget, event: web_sys::MouseEvent| {
         event.stop_propagation();
-        if menu.get().map(|state| state.item_id) == Some(item.id.clone()) {
+        if menu.get().is_some_and(|state| state.target == target) {
             menu.set(None);
             return;
         }
-        let (right, top, bottom) = match event
-            .current_target()
-            .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
-        {
-            Some(target) => {
-                let rect = target.get_bounding_client_rect();
-                let width = js::window()
-                    .inner_width()
-                    .ok()
-                    .and_then(|value| value.as_f64())
-                    .unwrap_or(0.0);
-                let height = js::window()
-                    .inner_height()
-                    .ok()
-                    .and_then(|value| value.as_f64())
-                    .unwrap_or(0.0);
-                (
-                    (width - rect.right()).max(8.0),
-                    rect.bottom() + 6.0,
-                    height - rect.top() + 6.0,
-                )
-            }
-            None => (8.0, 0.0, 0.0),
-        };
-        menu.set(Some(ItemMenuState {
-            item_id: item.id,
+        let (right, top, bottom) = menu_anchor(&event);
+        menu.set(Some(MenuState {
+            target,
             right,
             top,
             bottom,
@@ -732,7 +924,9 @@ pub fn App() -> impl IntoView {
         } else {
             object_id.get().as_deref() == Some(id.as_str())
         };
-        let menu_open = menu.get().map(|state| state.item_id == id).unwrap_or(false);
+        let menu_open = menu
+            .get()
+            .is_some_and(|state| state.target == MenuTarget::Item(id.clone()));
         let is_dragging = dragged_item_id.get().as_deref() == Some(id.as_str());
         let for_open = item.clone();
         let for_menu = item.clone();
@@ -744,7 +938,9 @@ pub fn App() -> impl IntoView {
                 menu_open=menu_open
                 dragging=is_dragging
                 on_open=Callback::new(move |_| open_item(for_open.clone()))
-                on_menu=Callback::new(move |event| open_menu(for_menu.clone(), event))
+                on_menu=Callback::new(move |event| {
+                    open_menu(MenuTarget::Item(for_menu.id.clone()), event)
+                })
                 on_drag_start=Callback::new(move |event| start_item_drag(event, for_drag.clone()))
                 on_drag_end=Callback::new(move |_| end_item_drag())
             />
@@ -1083,6 +1279,25 @@ pub fn App() -> impl IntoView {
                                     id="chatNav"
                                     aria-label=move || tr("Chat history")
                                     hidden=move || !(is_chat.get() || is_object.get())
+                                    on:scroll=move |event: web_sys::Event| {
+                                        let Some(target) = event
+                                            .current_target()
+                                            .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+                                        else {
+                                            return;
+                                        };
+                                        let remaining = target.scroll_height()
+                                            - target.scroll_top()
+                                            - target.client_height();
+                                        if remaining > 160 {
+                                            return;
+                                        }
+                                        if searching.get_untracked() {
+                                            load_more_search();
+                                        } else {
+                                            load_more_items();
+                                        }
+                                    }
                                 >
                                     {move || {
                                         if searching.get() {
@@ -1093,10 +1308,15 @@ pub fn App() -> impl IntoView {
                                         let _ = active_id.get();
                                         let _ = object_id.get();
                                         let show_pinned = !pinned_items.get().is_empty()
+                                            || pinned_count.get() > 0
                                             || dragged_item_id.get().is_some();
                                         show_pinned
                                             .then(|| {
                                                 let active = drop_target.get().as_deref() == Some("pinned");
+                                                let pinned = pinned_items.get();
+                                                let unloaded = pinned.is_empty()
+                                                    && pinned_count.get() > 0
+                                                    && next_cursor.get().is_some();
                                                 view! {
                                                     <section
                                                         class=if active { "chat-section drop-active" } else { "chat-section" }
@@ -1122,11 +1342,20 @@ pub fn App() -> impl IntoView {
                                                         />
                                                         {(!pinned_collapsed.get())
                                                             .then(|| {
-                                                                pinned_items
-                                                                    .get()
-                                                                    .into_iter()
-                                                                    .map(row)
-                                                                    .collect_view()
+                                                                if unloaded {
+                                                                    view! {
+                                                                        <div class="folder-empty">
+                                                                            {move || tr("Loading…")}
+                                                                        </div>
+                                                                    }
+                                                                        .into_any()
+                                                                } else {
+                                                                    pinned
+                                                                        .into_iter()
+                                                                        .map(row)
+                                                                        .collect_view()
+                                                                        .into_any()
+                                                                }
                                                             })}
                                                     </section>
                                                 }
@@ -1140,7 +1369,8 @@ pub fn App() -> impl IntoView {
                                         let _ = dragged_item_id.get();
                                         let _ = active_id.get();
                                         let _ = object_id.get();
-                                        let _ = collapsed_folders.get();
+                                        let _ = folders.get();
+                                        let _ = items.get();
                                         Some(sorted_folders
                                             .get()
                                             .into_iter()
@@ -1154,12 +1384,18 @@ pub fn App() -> impl IntoView {
                                                             && item.folder_id.as_ref() == Some(&folder.id)
                                                     })
                                                     .collect();
-                                                let is_collapsed = collapsed_folders.get().contains(&folder.id);
+                                                let is_collapsed = folder.collapsed;
                                                 let active = drop_target.get().as_deref() == Some(folder.id.as_str());
+                                                let folder_menu_open = menu
+                                                    .get()
+                                                    .is_some_and(|state| {
+                                                        state.target == MenuTarget::Folder(folder.id.clone())
+                                                    });
                                                 let folder_for_drop = folder.id.clone();
-                                                let folder_for_leave = folder.id.clone();
-                                                let folder_for_toggle = folder.id.clone();
                                                 let folder_for_drag = folder.id.clone();
+                                                let folder_for_leave = folder.id.clone();
+                                                let folder_for_collapse = folder.clone();
+                                                let folder_for_menu = folder.id.clone();
                                                 view! {
                                                     <section
                                                         class=if active { "chat-section drop-active" } else { "chat-section" }
@@ -1179,19 +1415,39 @@ pub fn App() -> impl IntoView {
                                                             label=folder.name.clone()
                                                             collapsed=is_collapsed
                                                             on_toggle=Callback::new(move |_| {
-                                                                toggle_folder(folder_for_toggle.clone())
+                                                                toggle_folder(folder_for_collapse.clone())
                                                             })
+                                                            on_menu=Callback::new(move |event| {
+                                                                open_menu(
+                                                                    MenuTarget::Folder(folder_for_menu.clone()),
+                                                                    event,
+                                                                )
+                                                            })
+                                                            menu_open=folder_menu_open
                                                             drop_active=active
                                                         />
                                                         {(!is_collapsed)
                                                             .then(|| {
-                                                                if folder_items.is_empty() {
-                                                                    view! {
-                                                                        <div class="folder-empty">
-                                                                            {move || tr("The folder is empty")}
-                                                                        </div>
+                                                                let loaded = folder_items.len();
+                                                                let total = folder.item_count.max(0) as usize;
+                                                                let more = total > loaded
+                                                                    && next_cursor.get().is_some();
+                                                                if loaded == 0 {
+                                                                    if more {
+                                                                        view! {
+                                                                            <div class="folder-empty">
+                                                                                {move || tr("Loading…")}
+                                                                            </div>
+                                                                        }
+                                                                            .into_any()
+                                                                    } else {
+                                                                        view! {
+                                                                            <div class="folder-empty">
+                                                                                {move || tr("The folder is empty")}
+                                                                            </div>
+                                                                        }
+                                                                            .into_any()
                                                                     }
-                                                                        .into_any()
                                                                 } else {
                                                                     folder_items
                                                                         .into_iter()
@@ -1257,14 +1513,18 @@ pub fn App() -> impl IntoView {
                                             return None;
                                         }
                                         let archived = archived_items.get();
-                                        if archived.is_empty() {
+                                        let total = archived_count.get().max(archived.len());
+                                        if total == 0 {
                                             return None;
                                         }
                                         let _ = menu.get();
                                         let _ = active_id.get();
                                         let _ = object_id.get();
                                         let collapsed = archived_collapsed.get();
-                                        let label = format!("{} ({})", tr("Archive"), archived.len());
+                                        let label = format!("{} ({})", tr("Archive"), total);
+                                        let unloaded = archived.is_empty()
+                                            && total > 0
+                                            && next_cursor.get().is_some();
                                         Some(view! {
                                             <section class="chat-section">
                                                 <SectionHeader
@@ -1275,7 +1535,18 @@ pub fn App() -> impl IntoView {
                                                     })
                                                 />
                                                 {(!collapsed)
-                                                    .then(|| archived.into_iter().map(row).collect_view())}
+                                                    .then(|| {
+                                                        if unloaded {
+                                                            view! {
+                                                                <div class="folder-empty">
+                                                                    {move || tr("Loading…")}
+                                                                </div>
+                                                            }
+                                                                .into_any()
+                                                        } else {
+                                                            archived.into_iter().map(row).collect_view().into_any()
+                                                        }
+                                                    })}
                                             </section>
                                         })
                                     }}
@@ -1296,6 +1567,20 @@ pub fn App() -> impl IntoView {
                                                 }
                                                 None => None,
                                             }}
+                                        })
+                                    }}
+                                    {move || {
+                                        let loading = if searching.get() {
+                                            search_loading_more.get()
+                                        } else {
+                                            loading_more.get()
+                                        };
+                                        loading.then(|| {
+                                            view! {
+                                                <div class="chat-loading" role="status">
+                                                    {move || tr("Loading…")}
+                                                </div>
+                                            }
                                         })
                                     }}
                                 </nav>
@@ -1561,22 +1846,17 @@ pub fn App() -> impl IntoView {
             }
         }}
         {move || {
-            menu.get()
-                .and_then(|state| {
-                    items
-                        .get()
-                        .into_iter()
-                        .find(|item| item.id == state.item_id)
-                        .map(|item| (state, item))
-                })
-                .map(|(state, item)| {
+            let state = menu.get()?;
+            match state.target.clone() {
+                MenuTarget::Item(id) => {
+                    let item = items.get().into_iter().find(|item| item.id == id)?;
                     let item_for_pin = item.clone();
                     let item_for_rename = item.clone();
                     let item_for_move = item.clone();
                     let item_for_create = item.clone();
                     let item_for_remove = item.clone();
                     let item_for_archive = item.clone();
-                    view! {
+                    Some(view! {
                         <div class="chat-menu-scrim" on:click=move |_| menu.set(None)></div>
                         <ChatMenu
                             chat=item
@@ -1595,8 +1875,29 @@ pub fn App() -> impl IntoView {
                             on_archive=Callback::new(move |_| toggle_archive(item_for_archive.clone()))
                         />
                     }
-                        .into_any()
-                })
+                        .into_any())
+                }
+                MenuTarget::Folder(id) => {
+                    let folder = folders.get().into_iter().find(|folder| folder.id == id)?;
+                    let folder_for_rename = folder.clone();
+                    let folder_for_delete = folder.clone();
+                    Some(view! {
+                        <div class="chat-menu-scrim" on:click=move |_| menu.set(None)></div>
+                        <FolderMenu
+                            folder=folder
+                            right=state.right
+                            top=state.top
+                            bottom=state.bottom
+                            above=state.bottom < state.top
+                            on_rename=Callback::new(move |name| {
+                                rename_folder(folder_for_rename.clone(), name)
+                            })
+                            on_delete=Callback::new(move |_| delete_folder(folder_for_delete.clone()))
+                        />
+                    }
+                        .into_any())
+                }
+            }
         }}
     }
 }

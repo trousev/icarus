@@ -20,6 +20,7 @@ use axum::{
 };
 use icarus_core::{
     Access, ChatAttachment, ChatDetail, ChatFolder, ChatMessage, ChatSummary, ChatTool, ObjectRole,
+    PanelItemPage,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::{broadcast, mpsc};
@@ -71,6 +72,34 @@ pub struct CreateFolderRequest {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct UpdateFolderRequest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    collapsed: Option<bool>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteFolderResponse {
+    ok: bool,
+    id: String,
+    moved_chats: u64,
+}
+
+fn clean_folder_name(raw: &str) -> Result<String, ApiError> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err(ApiError::bad_request("empty folder name"));
+    }
+    if name.chars().count() > 64 {
+        return Err(ApiError::bad_request("folder name is too long"));
+    }
+    Ok(name.to_owned())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UpdateChatRequest {
     #[serde(default)]
     title: Option<String>,
@@ -91,18 +120,27 @@ where
     Option::<Uuid>::deserialize(deserializer).map(Some)
 }
 
+const DEFAULT_PAGE_SIZE: usize = 30;
+const MAX_PAGE_SIZE: usize = 100;
+
 #[derive(Deserialize, Default)]
 pub struct ListQuery {
     #[serde(default)]
     q: String,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    archived: Option<bool>,
 }
 
 pub async fn list(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<ListQuery>,
-) -> Result<Json<Vec<ChatSummary>>, ApiError> {
-    collect(state, headers, false, &query.q).await
+) -> Result<Json<PanelItemPage>, ApiError> {
+    collect(state, headers, false, &query).await
 }
 
 /// `GET /api/chats`: only chat items, for a caller that asks for conversations rather than for
@@ -111,18 +149,40 @@ pub async fn chats(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<ListQuery>,
-) -> Result<Json<Vec<ChatSummary>>, ApiError> {
-    collect(state, headers, true, &query.q).await
+) -> Result<Json<PanelItemPage>, ApiError> {
+    collect(state, headers, true, &query).await
+}
+
+fn parse_cursor(raw: &str) -> Result<(i64, Uuid), ApiError> {
+    let (millis, id) = raw
+        .split_once(':')
+        .ok_or_else(|| ApiError::bad_request("invalid cursor"))?;
+    let millis = millis
+        .parse::<i64>()
+        .map_err(|_| ApiError::bad_request("invalid cursor"))?;
+    let id = Uuid::parse_str(id).map_err(|_| ApiError::bad_request("invalid cursor"))?;
+    Ok((millis, id))
 }
 
 async fn collect(
     state: AppState,
     headers: HeaderMap,
     only_chats: bool,
-    query: &str,
-) -> Result<Json<Vec<ChatSummary>>, ApiError> {
+    query: &ListQuery,
+) -> Result<Json<PanelItemPage>, ApiError> {
     let user = access::member(&state, &headers).await?;
-    let needle = repo::normalize_search(query);
+    let needle = repo::normalize_search(&query.q);
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_PAGE_SIZE)
+        .clamp(1, MAX_PAGE_SIZE);
+    let cursor = query
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map(parse_cursor)
+        .transpose()?;
     let items = repo::list_all_panel_items(&state.db)
         .await
         .map_err(ApiError::db)?;
@@ -174,6 +234,12 @@ async fn collect(
             shown.pinned = false;
             shown.archived = false;
         }
+        if query
+            .archived
+            .is_some_and(|archived| shown.archived != archived)
+        {
+            continue;
+        }
         let view = item_view(&shown, chat, working);
         let title_matches = repo::normalize_search(&view.title).contains(&needle);
         let message_matches =
@@ -183,10 +249,32 @@ async fn collect(
         }
         // A chat item follows its conversation: a turn touches the chat, not the panel row.
         let touched = chat.map(|chat| chat.updated_at).unwrap_or(item.updated_at);
-        out.push((touched, view));
+        out.push((touched.timestamp_millis(), item.id, view));
     }
-    out.sort_by_key(|item| std::cmp::Reverse(item.0));
-    Ok(Json(out.into_iter().map(|(_, item)| item).collect()))
+    out.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
+    let pinned_count = out
+        .iter()
+        .filter(|(_, _, item)| item.pinned && !item.archived)
+        .count();
+    let archived_count = out.iter().filter(|(_, _, item)| item.archived).count();
+    if let Some((cursor_millis, cursor_id)) = cursor {
+        out.retain(|(millis, id, _)| {
+            *millis < cursor_millis || (*millis == cursor_millis && *id < cursor_id)
+        });
+    }
+    let has_more = out.len() > limit;
+    let page: Vec<_> = out.into_iter().take(limit).collect();
+    let next_cursor = if has_more {
+        page.last().map(|(millis, id, _)| format!("{millis}:{id}"))
+    } else {
+        None
+    };
+    Ok(Json(PanelItemPage {
+        items: page.into_iter().map(|(_, _, view)| view).collect(),
+        next_cursor,
+        pinned_count,
+        archived_count,
+    }))
 }
 
 pub async fn item(
@@ -222,7 +310,17 @@ pub async fn folders(
     let folders = repo::list_folders(&state.db, user.id)
         .await
         .map_err(ApiError::db)?;
-    Ok(Json(folders.iter().map(folder_view).collect()))
+    let counts: HashMap<Uuid, i64> = repo::folder_item_counts(&state.db, user.id)
+        .await
+        .map_err(ApiError::db)?
+        .into_iter()
+        .collect();
+    Ok(Json(
+        folders
+            .iter()
+            .map(|folder| folder_view(folder, *counts.get(&folder.id).unwrap_or(&0)))
+            .collect(),
+    ))
 }
 
 pub async fn create_folder(
@@ -230,11 +328,8 @@ pub async fn create_folder(
     headers: HeaderMap,
     Json(request): Json<CreateFolderRequest>,
 ) -> Result<Response, ApiError> {
-    let name = request.name.trim();
-    if name.is_empty() {
-        return Err(ApiError::bad_request("empty folder name"));
-    }
     let user = access::member(&state, &headers).await?;
+    let name = clean_folder_name(&request.name)?;
     let item = match (request.item_id, request.chat_id) {
         (Some(id), _) => {
             Some(item_for(&state, id, Viewer::User(user.id), ObjectRole::Owner).await?)
@@ -250,7 +345,8 @@ pub async fn create_folder(
         }
         (None, None) => None,
     };
-    let folder = repo::create_folder(&state.db, user.id, name)
+    let has_item = item.is_some();
+    let folder = repo::create_folder(&state.db, user.id, &name)
         .await
         .map_err(ApiError::db)?;
     if let Some(item) = item {
@@ -258,7 +354,79 @@ pub async fn create_folder(
             .await
             .map_err(ApiError::db)?;
     }
-    Ok((StatusCode::CREATED, Json(folder_view(&folder))).into_response())
+    Ok((
+        StatusCode::CREATED,
+        Json(folder_view(&folder, i64::from(has_item))),
+    )
+        .into_response())
+}
+
+/// Rename a folder or store whether it is collapsed. The caller must own the folder.
+pub async fn update_folder(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(request): Json<UpdateFolderRequest>,
+) -> Result<Json<ChatFolder>, ApiError> {
+    let user = access::member(&state, &headers).await?;
+    let folder = repo::find_folder(&state.db, id)
+        .await
+        .map_err(ApiError::db)?
+        .filter(|folder| folder.owner_id == user.id)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "folder not found"))?;
+    if request.name.is_none() && request.collapsed.is_none() {
+        return Err(ApiError::bad_request("nothing to change"));
+    }
+    let name = request.name.as_deref().map(clean_folder_name).transpose()?;
+    let folder = repo::update_folder(
+        &state.db,
+        folder.id,
+        user.id,
+        name.as_deref(),
+        request.collapsed,
+    )
+    .await
+    .map_err(|error| match error {
+        sea_orm::DbErr::RecordNotFound(_) => {
+            ApiError::new(StatusCode::NOT_FOUND, "folder not found")
+        }
+        error => ApiError::db(error),
+    })?;
+    let count = repo::folder_item_counts(&state.db, user.id)
+        .await
+        .map_err(ApiError::db)?
+        .into_iter()
+        .find(|(folder_id, _)| *folder_id == folder.id)
+        .map(|(_, count)| count)
+        .unwrap_or(0);
+    Ok(Json(folder_view(&folder, count)))
+}
+
+/// Delete a folder. Its items return to the inbox; their history is untouched.
+pub async fn delete_folder(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<DeleteFolderResponse>, ApiError> {
+    let user = access::member(&state, &headers).await?;
+    let folder = repo::find_folder(&state.db, id)
+        .await
+        .map_err(ApiError::db)?
+        .filter(|folder| folder.owner_id == user.id)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "folder not found"))?;
+    let moved_chats = repo::delete_folder(&state.db, folder.id, user.id)
+        .await
+        .map_err(|error| match error {
+            sea_orm::DbErr::RecordNotFound(_) => {
+                ApiError::new(StatusCode::NOT_FOUND, "folder not found")
+            }
+            error => ApiError::db(error),
+        })?;
+    Ok(Json(DeleteFolderResponse {
+        ok: true,
+        id: folder.id.to_string(),
+        moved_chats,
+    }))
 }
 
 /// Rename, pin or move a chat. Fields missing from the body stay unchanged.
@@ -700,10 +868,12 @@ fn item_view(item: &panel_item::Model, chat: Option<&chat::Model>, working: bool
     }
 }
 
-fn folder_view(folder: &chat_folder::Model) -> ChatFolder {
+fn folder_view(folder: &chat_folder::Model, item_count: i64) -> ChatFolder {
     ChatFolder {
         id: folder.id.to_string(),
         name: folder.name.clone(),
+        collapsed: folder.collapsed,
+        item_count,
     }
 }
 
