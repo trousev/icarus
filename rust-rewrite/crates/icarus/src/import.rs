@@ -1173,11 +1173,11 @@ impl<'a> Importer<'a> {
                 .await?;
                 exec(
                     self.db,
-                    "insert into panel_item (id, owner_id, kind, plugin, chat_id, title, icon, created_at, updated_at)
-                     values ($1, $2, 'artifact.html', 'artifact', $3, $4, null, $5::timestamptz, $6::timestamptz)
+                    "insert into panel_item (id, owner_id, kind, plugin, chat_id, title, icon, scheduled, created_at, updated_at)
+                     values ($1, $2, 'artifact.html', 'artifact', $3, $4, null, true, $5::timestamptz, $6::timestamptz)
                      on conflict (id) do update
                      set owner_id = excluded.owner_id, chat_id = excluded.chat_id, title = excluded.title,
-                         created_at = excluded.created_at, updated_at = excluded.updated_at",
+                         scheduled = true, created_at = excluded.created_at, updated_at = excluded.updated_at",
                     [
                         Value::Uuid(Some(item_id)),
                         Value::Uuid(Some(user_id)),

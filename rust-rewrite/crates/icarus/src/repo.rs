@@ -983,6 +983,21 @@ pub async fn touch_panel_item(
     item.update(db).await
 }
 
+/// Mark a plugin item as a recurring task or back to a plain one.
+pub async fn set_panel_item_scheduled(
+    db: &DatabaseConnection,
+    id: Uuid,
+    scheduled: bool,
+) -> Result<panel_item::Model, DbErr> {
+    let mut item: panel_item::ActiveModel = panel_item::Entity::find_by_id(id)
+        .one(db)
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("panel_item".to_owned()))?
+        .into();
+    item.scheduled = Set(scheduled);
+    item.update(db).await
+}
+
 pub async fn set_panel_item_pinned(
     db: &DatabaseConnection,
     user_id: Uuid,

@@ -449,6 +449,7 @@ impl Objects for WorldObjects {
                 icon: None,
                 pinned: false,
                 archived: false,
+                scheduled: false,
                 folder_id: None,
             };
             created.items.insert(item.id, item);
@@ -473,6 +474,7 @@ impl Objects for WorldObjects {
             icon: icon.map(str::to_owned),
             pinned: false,
             archived: false,
+            scheduled: false,
             folder_id: None,
         };
         self.created
@@ -481,6 +483,19 @@ impl Objects for WorldObjects {
             .items
             .insert(item.id, item.clone());
         Ok(item)
+    }
+
+    async fn set_scheduled(&self, id: Uuid, scheduled: bool) -> Result<()> {
+        let mut created = self
+            .created
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let item = created
+            .items
+            .get_mut(&id)
+            .ok_or_else(|| anyhow::anyhow!("this item is not yours"))?;
+        item.scheduled = scheduled;
+        Ok(())
     }
 
     async fn item(&self, id: Uuid) -> Result<Option<ItemRef>> {
@@ -505,6 +520,7 @@ impl Objects for WorldObjects {
             icon: None,
             pinned: false,
             archived: false,
+            scheduled: false,
             folder_id: None,
         }))
     }

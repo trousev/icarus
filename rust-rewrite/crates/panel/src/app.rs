@@ -112,6 +112,39 @@ struct MenuState {
     bottom: f64,
 }
 
+/// A recurring task with no pin or user folder lives in the virtual "Tasks" section.
+fn is_task_item(item: &ChatSummary) -> bool {
+    item.scheduled
+        && !item.shared_with_me
+        && !item.pinned
+        && item.folder_id.is_none()
+        && !item.archived
+}
+
+/// Shared objects without their own layout live in the virtual "Shared With Me" section.
+fn is_shared_item(item: &ChatSummary) -> bool {
+    item.shared_with_me && !item.pinned && item.folder_id.is_none() && !item.archived
+}
+
+/// "Recent" holds ordinary unfiled owned items; tasks and shared objects never land there.
+fn is_recent_item(item: &ChatSummary) -> bool {
+    !item.shared_with_me
+        && !item.scheduled
+        && !item.pinned
+        && item.folder_id.is_none()
+        && !item.archived
+}
+
+/// Each virtual section only accepts the kind of item that belongs in it.
+fn drop_allowed(item: &ChatSummary, target: &str) -> bool {
+    match target {
+        "tasks" => item.scheduled && !item.shared_with_me,
+        "recent" => !item.scheduled && !item.shared_with_me,
+        "shared" => item.shared_with_me,
+        _ => true,
+    }
+}
+
 fn menu_anchor(event: &web_sys::MouseEvent) -> (f64, f64, f64) {
     match event
         .current_target()
@@ -152,6 +185,7 @@ pub fn App() -> impl IntoView {
     let menu = RwSignal::new(None::<MenuState>);
     let new_chat_menu = RwSignal::new(false);
     let pinned_collapsed = RwSignal::new(false);
+    let tasks_collapsed = RwSignal::new(false);
     let shared_collapsed = RwSignal::new(false);
     let archived_collapsed = RwSignal::new(false);
     let dragged_item_id = RwSignal::new(None::<String>);
@@ -244,22 +278,25 @@ pub fn App() -> impl IntoView {
             .filter(|item| item.pinned && !item.archived)
             .collect::<Vec<_>>()
     });
+    let task_items = Memo::new(move |_| {
+        items
+            .get()
+            .into_iter()
+            .filter(is_task_item)
+            .collect::<Vec<_>>()
+    });
     let shared_items = Memo::new(move |_| {
         items
             .get()
             .into_iter()
-            .filter(|item| {
-                item.shared_with_me && !item.pinned && item.folder_id.is_none() && !item.archived
-            })
+            .filter(is_shared_item)
             .collect::<Vec<_>>()
     });
     let recent_items = Memo::new(move |_| {
         items
             .get()
             .into_iter()
-            .filter(|item| {
-                !item.shared_with_me && !item.pinned && item.folder_id.is_none() && !item.archived
-            })
+            .filter(is_recent_item)
             .collect::<Vec<_>>()
     });
     let archived_items = Memo::new(move |_| {
@@ -967,6 +1004,13 @@ pub fn App() -> impl IntoView {
         if !allowed {
             return;
         }
+        if let Some(id) = dragged_item_id.get() {
+            if let Some(item) = items.get_untracked().into_iter().find(|item| item.id == id) {
+                if !drop_allowed(&item, &target) {
+                    return;
+                }
+            }
+        }
         event.prevent_default();
         if let Some(transfer) = event.data_transfer() {
             transfer.set_drop_effect("move");
@@ -993,12 +1037,28 @@ pub fn App() -> impl IntoView {
         let Some(item) = items.get().into_iter().find(|item| item.id == id) else {
             return;
         };
+        if !drop_allowed(&item, &target) {
+            return;
+        }
         if target == "pinned" {
             if !item.pinned {
                 patch_item(
                     item,
                     api::ItemChangesOwned {
                         pinned: Some(true),
+                        ..Default::default()
+                    },
+                );
+            }
+            return;
+        }
+        if target == "tasks" {
+            if item.scheduled && (item.pinned || item.folder_id.is_some()) {
+                patch_item(
+                    item,
+                    api::ItemChangesOwned {
+                        pinned: Some(false),
+                        folder_id: Some(None),
                         ..Default::default()
                     },
                 );
@@ -1630,6 +1690,56 @@ pub fn App() -> impl IntoView {
                                         let _ = dragged_item_id.get();
                                         let _ = active_id.get();
                                         let _ = object_id.get();
+                                        let tasks = task_items.get();
+                                        let dragging_task = dragged_item_id
+                                            .get()
+                                            .and_then(|id| {
+                                                items
+                                                    .get()
+                                                    .into_iter()
+                                                    .find(|item| item.id == id)
+                                            })
+                                            .is_some_and(|item| item.scheduled && !item.shared_with_me);
+                                        if tasks.is_empty() && !dragging_task {
+                                            return None;
+                                        }
+                                        let active = drop_target.get().as_deref() == Some("tasks");
+                                        Some(view! {
+                                            <section
+                                                class=if active { "chat-section drop-active" } else { "chat-section" }
+                                                on:dragover=move |event: web_sys::DragEvent| {
+                                                    allow_item_drop(event, "tasks".to_owned())
+                                                }
+                                                on:dragleave=move |event: web_sys::DragEvent| {
+                                                    if !js::related_target_inside(&event) {
+                                                        leave_item_drop("tasks".to_owned())
+                                                    }
+                                                }
+                                                on:drop=move |event: web_sys::DragEvent| {
+                                                    drop_item(event, "tasks".to_owned())
+                                                }
+                                            >
+                                                <SectionHeader
+                                                    label=tr("Tasks")
+                                                    collapsed=tasks_collapsed.get()
+                                                    on_toggle=Callback::new(move |_| {
+                                                        tasks_collapsed.update(|value| *value = !*value)
+                                                    })
+                                                    drop_active=active
+                                                />
+                                                {(!tasks_collapsed.get())
+                                                    .then(|| tasks.into_iter().map(row).collect_view())}
+                                            </section>
+                                        })
+                                    }}
+                                    {move || {
+                                        if searching.get() {
+                                            return None;
+                                        }
+                                        let _ = menu.get();
+                                        let _ = dragged_item_id.get();
+                                        let _ = active_id.get();
+                                        let _ = object_id.get();
                                         let shared = shared_items.get();
                                         let dragging_shared = dragged_item_id
                                             .get()
@@ -2184,5 +2294,82 @@ mod tests {
             capabilities_path("unknown", &[page("personas", "personas")]),
             None
         );
+    }
+
+    fn panel_item(
+        pinned: bool,
+        scheduled: bool,
+        shared_with_me: bool,
+        folder: Option<&str>,
+        archived: bool,
+    ) -> ChatSummary {
+        ChatSummary {
+            id: "item".to_owned(),
+            kind: "artifact.html".to_owned(),
+            plugin: Some("artifact".to_owned()),
+            chat_id: None,
+            icon: None,
+            title: "Item".to_owned(),
+            unread: false,
+            working: false,
+            pinned,
+            archived,
+            scheduled,
+            folder_id: folder.map(str::to_owned),
+            shared_with_me,
+            channel: None,
+            private: false,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn scheduled_task_is_only_in_tasks_pin_folder_or_archive() {
+        let free = panel_item(false, true, false, None, false);
+        assert!(is_task_item(&free));
+        assert!(!is_recent_item(&free));
+        assert!(!is_shared_item(&free));
+
+        let pinned_task = panel_item(true, true, false, None, false);
+        assert!(!is_task_item(&pinned_task));
+        assert!(!is_recent_item(&pinned_task));
+
+        let folded = panel_item(false, true, false, Some("folder"), false);
+        assert!(!is_task_item(&folded));
+        assert!(!is_recent_item(&folded));
+
+        let archived = panel_item(false, true, false, None, true);
+        assert!(!is_task_item(&archived));
+        assert!(!is_recent_item(&archived));
+    }
+
+    #[test]
+    fn ordinary_unfiled_item_stays_in_recent_and_shared_stays_shared() {
+        let ordinary = panel_item(false, false, false, None, false);
+        assert!(!is_task_item(&ordinary));
+        assert!(is_recent_item(&ordinary));
+        assert!(!is_shared_item(&ordinary));
+
+        let shared = panel_item(false, true, true, None, false);
+        assert!(!is_task_item(&shared));
+        assert!(!is_recent_item(&shared));
+        assert!(is_shared_item(&shared));
+    }
+
+    #[test]
+    fn drop_targets_accept_only_matching_items() {
+        let task = panel_item(false, true, false, None, false);
+        let shared_task = panel_item(false, true, true, None, false);
+        let ordinary = panel_item(false, false, false, None, false);
+        assert!(drop_allowed(&task, "tasks"));
+        assert!(!drop_allowed(&ordinary, "tasks"));
+        assert!(!drop_allowed(&shared_task, "tasks"));
+        assert!(!drop_allowed(&task, "recent"));
+        assert!(!drop_allowed(&shared_task, "recent"));
+        assert!(drop_allowed(&ordinary, "recent"));
+        assert!(drop_allowed(&task, "pinned"));
+        assert!(drop_allowed(&task, "folder-id"));
+        assert!(drop_allowed(&shared_task, "shared"));
+        assert!(!drop_allowed(&ordinary, "shared"));
     }
 }

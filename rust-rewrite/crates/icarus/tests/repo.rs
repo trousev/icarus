@@ -288,13 +288,21 @@ async fn owner_layout_migrates_to_personal_state(pool: sqlx::PgPool) {
     let chat = repo::create_chat(&db, alice.id, "conv-1", "pi-1", Some("Pinned"))
         .await
         .unwrap();
-    let item = repo::create_chat_item(&db, &chat).await.unwrap();
+    // The old schema has no `scheduled` column yet, so insert the legacy row directly.
     db.execute_unprepared(&format!(
-        "update panel_item set pinned = true, archived = true, folder_id = '{}' where id = '{}'",
-        folder.id, item.id
+        "insert into panel_item (id, owner_id, kind, chat_id)
+         values ('{}', '{}', 'chat', '{}')",
+        chat.id, alice.id, chat.id
     ))
     .await
     .unwrap();
+    db.execute_unprepared(&format!(
+        "update panel_item set pinned = true, archived = true, folder_id = '{}' where id = '{}'",
+        folder.id, chat.id
+    ))
+    .await
+    .unwrap();
+    let item = chat;
 
     icarus::migration::Migrator::up(&db, None).await.unwrap();
     assert!(
@@ -311,7 +319,7 @@ async fn owner_layout_migrates_to_personal_state(pool: sqlx::PgPool) {
     assert!(state.archived);
     assert_eq!(state.folder_id, Some(folder.id));
 
-    icarus::migration::Migrator::down(&db, Some(1))
+    icarus::migration::Migrator::down(&db, Some(2))
         .await
         .unwrap();
     assert!(
