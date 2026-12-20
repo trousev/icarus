@@ -443,7 +443,9 @@ pub fn object(item: PanelItem) -> AnyView {
     let history_tab_ref = NodeRef::<leptos::html::Button>::new();
     let schedule_tab_ref = NodeRef::<leptos::html::Button>::new();
     let runs_tab_ref = NodeRef::<leptos::html::Button>::new();
-    let scheduled = Signal::derive(move || data.get().is_some_and(|artifact| artifact.scheduled));
+    // Memo, not Signal::derive: a data reload must not re-run the `then` view and rebuild
+    // RunsPanel, which would drop the selected run chat back to the run list.
+    let scheduled = Memo::new(move |_| data.get().is_some_and(|artifact| artifact.scheduled));
     let alive = Alive::new();
     {
         let alive = alive.clone();

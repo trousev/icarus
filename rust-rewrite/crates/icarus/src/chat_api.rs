@@ -179,7 +179,6 @@ async fn collect(
     query: &ListQuery,
 ) -> Result<Json<PanelItemPage>, ApiError> {
     let user = access::member(&state, &headers).await?;
-    let needle = repo::normalize_search(&query.q);
     let limit = query
         .limit
         .unwrap_or(DEFAULT_PAGE_SIZE)
@@ -191,7 +190,29 @@ async fn collect(
         .filter(|raw| !raw.is_empty())
         .map(parse_cursor)
         .transpose()?;
-    let mut out = collect_visible(&state, &user, only_chats, &needle, query.archived).await?;
+    let page = collect_page(
+        &state,
+        &user,
+        only_chats,
+        &query.q,
+        query.archived,
+        cursor,
+        limit,
+    )
+    .await?;
+    Ok(Json(page))
+}
+
+async fn collect_page(
+    state: &AppState,
+    user: &app_user::Model,
+    only_chats: bool,
+    needle: &str,
+    archived: Option<bool>,
+    cursor: Option<(i64, Uuid)>,
+    limit: usize,
+) -> Result<PanelItemPage, ApiError> {
+    let mut out = collect_visible(state, user, only_chats, needle, archived).await?;
     let pinned_count = out
         .iter()
         .filter(|(_, _, item)| item.pinned && !item.archived)
@@ -209,12 +230,12 @@ async fn collect(
     } else {
         None
     };
-    Ok(Json(PanelItemPage {
+    Ok(PanelItemPage {
         items: page.into_iter().map(|(_, _, view)| view).collect(),
         next_cursor,
         pinned_count,
         archived_count,
-    }))
+    })
 }
 
 async fn collect_visible(
@@ -276,8 +297,7 @@ async fn collect_visible(
         if archived.is_some_and(|archived| layout.is_some_and(|state| state.archived) != archived) {
             continue;
         }
-        // A chat item follows its conversation: a turn touches the chat, not the panel row.
-        let touched = chat.map(|chat| chat.updated_at).unwrap_or(item.updated_at);
+        let touched = repo::item_touched(item, chat);
         let view = item_view(
             item,
             layout,
@@ -335,24 +355,24 @@ async fn snapshot_folders(
         .collect())
 }
 
-/// `GET /api/panel/status`: the whole sidebar as one consistent snapshot plus a cursor.
-/// A panel opened or reconnected replaces its sidebar with this and resumes `/api/panel/events`.
+/// `GET /api/panel/status`: the first page of the sidebar as one consistent snapshot plus the
+/// bulletin cursor that resumes `/api/panel/events`. Further pages use the same cursor as
+/// `/api/panel/items`.
 pub async fn status(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<PanelSnapshot>, ApiError> {
     let user = access::member(&state, &headers).await?;
     let mark = state.panel.seq();
-    let items = collect_visible(&state, &user, false, "", None)
-        .await?
-        .into_iter()
-        .map(|(_, _, item)| item)
-        .collect();
+    let page = collect_page(&state, &user, false, "", None, None, DEFAULT_PAGE_SIZE).await?;
     let folders = snapshot_folders(&state, &user).await?;
     Ok(Json(PanelSnapshot {
-        items,
+        items: page.items,
         folders,
         cursor: state.panel.cursor(mark),
+        next_cursor: page.next_cursor,
+        pinned_count: page.pinned_count,
+        archived_count: page.archived_count,
     }))
 }
 
@@ -388,17 +408,17 @@ pub async fn bulletin_events(
     let (initial, live) = match bus.subscribe(user.id, resume.as_deref()) {
         Subscription::Replay { events, live } => (events, Some(live)),
         Subscription::Snapshot { mark, live } => {
-            let items = collect_visible(&state, &user, false, "", None)
-                .await?
-                .into_iter()
-                .map(|(_, _, item)| item)
-                .collect();
+            let page =
+                collect_page(&state, &user, false, "", None, None, DEFAULT_PAGE_SIZE).await?;
             let folders = snapshot_folders(&state, &user).await?;
             let snapshot = PanelEvent::Snapshot {
                 seq: mark,
                 cursor: bus.cursor(mark),
-                items,
+                items: page.items,
                 folders,
+                next_cursor: page.next_cursor,
+                pinned_count: page.pinned_count,
+                archived_count: page.archived_count,
             };
             (vec![snapshot], Some(live))
         }
@@ -461,10 +481,7 @@ pub async fn item(
         Some(chat) => state.pi.is_busy(chat.id).await,
         None => false,
     };
-    let touched = chat
-        .as_ref()
-        .map(|chat| chat.updated_at)
-        .unwrap_or(item.updated_at);
+    let touched = repo::item_touched(&item, chat.as_ref());
     Ok(Json(item_view(
         &item,
         layout.as_ref(),
@@ -715,10 +732,7 @@ pub async fn update(
         Some(chat) => state.pi.is_busy(chat.id).await,
         None => false,
     };
-    let touched = chat
-        .as_ref()
-        .map(|chat| chat.updated_at)
-        .unwrap_or(item.updated_at);
+    let touched = repo::item_touched(&item, chat.as_ref());
     Ok(Json(item_view(
         &item,
         layout.as_ref(),

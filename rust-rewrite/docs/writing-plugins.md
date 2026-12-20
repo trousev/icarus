@@ -334,7 +334,7 @@ let item = call.objects
 ```
 
 `kind` must start with your plugin id. The panel stores it together with the icon and the host
-plugin; `rename_item` changes the title the sidebar shows. A panel crate renders the object
+plugin; `rename_item` changes the title the sidebar shows and `touch_item` moves it to the top of the sidebar after its content changes. A panel crate renders the object
 through the `panel-plugins` set:
 
 ```rust
@@ -621,7 +621,7 @@ pub fn pages() -> Vec<Page> {
 
 The page uses the kit (`icarus_panel_kit`: `tr/trp/trn`, `parts`, `icons`, `http`) and fetches its
 own data; the panel renders it in "AI capabilities" and builds the navigation from
-`GET /api/plugins`, so a page appears exactly when its plugin is on and the person's level is enough.
+`GET /api/plugin-pages`, so a page appears exactly when its plugin is on and the person's level is enough.
 The server checks the same level independently.
 
 Texts: write English and wrap it (`tr("…")`, `trp("… {name}", …)`, `trn(…)`); add the Russian

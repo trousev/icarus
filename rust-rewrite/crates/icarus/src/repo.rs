@@ -2,7 +2,7 @@
 
 use std::{collections::HashMap, time::Duration};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
     DatabaseTransaction, DbErr, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
@@ -866,6 +866,16 @@ pub async fn create_panel_item(
     .await
 }
 
+/// The moment the sidebar sorts an item by. A chat row follows its conversation; any other
+/// object follows its own row, not the hidden chat behind it.
+pub fn item_touched(item: &panel_item::Model, chat: Option<&chat::Model>) -> DateTime<Utc> {
+    if item.kind == "chat" {
+        chat.map(|chat| chat.updated_at).unwrap_or(item.updated_at)
+    } else {
+        item.updated_at
+    }
+}
+
 /// Every item the owner sees in the panel, most recently touched first.
 pub async fn list_panel_items(
     db: &DatabaseConnection,
@@ -959,6 +969,20 @@ pub async fn panel_item_states_for_item(
 }
 
 /// Pin or unpin an item in one person's sidebar. This does not change the "Recent" order.
+/// Mark a plugin object as changed without renaming it: it moves to the top of the sidebar.
+pub async fn touch_panel_item(
+    db: &DatabaseConnection,
+    id: Uuid,
+) -> Result<panel_item::Model, DbErr> {
+    let mut item: panel_item::ActiveModel = panel_item::Entity::find_by_id(id)
+        .one(db)
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("panel_item".to_owned()))?
+        .into();
+    item.updated_at = Set(Utc::now());
+    item.update(db).await
+}
+
 pub async fn set_panel_item_pinned(
     db: &DatabaseConnection,
     user_id: Uuid,
@@ -1196,13 +1220,29 @@ pub async fn save_history(
     txn.commit().await
 }
 
+fn normalize_timestamp(timestamp: i64) -> i64 {
+    if timestamp < 1_000_000_000_000 {
+        timestamp * 1000
+    } else {
+        timestamp
+    }
+}
+
+fn message_timestamp(message: &Value) -> Option<i64> {
+    message["timestamp"].as_i64().map(normalize_timestamp)
+}
+
 /// Replace the history snapshot of one pi session, keeping earlier sessions and clear dividers.
+/// With `preserve_errors`, a failed turn's synthetic rows survive a snapshot that pi does not
+/// know about: the error note is reattached to the matching assistant message, and salvaged
+/// user/error rows that the snapshot dropped are reinserted in timestamp order.
 pub async fn save_history_session(
     db: &DatabaseConnection,
     chat_id: Uuid,
     session_id: &str,
     messages: &[Value],
     unread: bool,
+    preserve_errors: bool,
 ) -> Result<(), DbErr> {
     let txn = db.begin().await?;
     let existing = chat_message::Entity::find()
@@ -1210,6 +1250,27 @@ pub async fn save_history_session(
         .order_by_asc(chat_message::Column::Seq)
         .all(&txn)
         .await?;
+    // A turn that died after pi accepted it carries synthetic rows pi's snapshot does not
+    // know about. Carry their error note over to the matching assistant message, or keep the
+    // whole salvaged row in timestamp order when the snapshot dropped it.
+    let mut preserve: Vec<(i64, i32, Value)> = Vec::new();
+    if preserve_errors {
+        for row in existing
+            .iter()
+            .filter(|row| row.session_id.as_deref() == Some(session_id))
+        {
+            let error_note = row.role == "assistant" && row.payload["icarusError"] == true;
+            let salvaged_user = row.payload["icarusSalvaged"] == true;
+            if !error_note && !salvaged_user {
+                continue;
+            }
+            let timestamp = row.payload["timestamp"]
+                .as_i64()
+                .map(normalize_timestamp)
+                .unwrap_or_else(|| row.created_at.timestamp_millis());
+            preserve.push((timestamp, row.seq, row.payload.clone()));
+        }
+    }
     let mut retained: Vec<chat_message::Model> = Vec::new();
     for row in existing {
         let belongs_to_session =
@@ -1225,8 +1286,42 @@ pub async fn save_history_session(
         .exec(&txn)
         .await?;
 
+    let mut payloads = messages.to_vec();
+    let mut unmatched: Vec<(i64, i32, Value)> = Vec::new();
+    for (timestamp, seq, mut payload) in preserve {
+        if payload["role"] == "assistant" && payload["icarusError"] == true {
+            let error = payload["errorMessage"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            if let Some(message) = payloads.iter_mut().find(|message| {
+                message["role"] == "assistant" && message_timestamp(message) == Some(timestamp)
+            }) {
+                if let Some(object) = message.as_object_mut() {
+                    object.insert("stopReason".to_owned(), serde_json::json!("error"));
+                    object.insert("errorMessage".to_owned(), serde_json::json!(error));
+                    object.insert("icarusError".to_owned(), serde_json::json!(true));
+                }
+                continue;
+            }
+        }
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("timestamp".to_owned(), serde_json::json!(timestamp));
+        }
+        unmatched.push((timestamp, seq, payload));
+    }
+    unmatched.sort_by_key(|(timestamp, seq, _)| (*timestamp, *seq));
+    for (timestamp, _, payload) in unmatched {
+        let position = payloads
+            .iter()
+            .rposition(|message| message_timestamp(message).is_some_and(|value| value <= timestamp))
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        payloads.insert(position, payload);
+    }
+
     let start_seq = retained.last().map(|row| row.seq + 1).unwrap_or(0);
-    let rows: Vec<chat_message::ActiveModel> = messages
+    let rows: Vec<chat_message::ActiveModel> = payloads
         .iter()
         .enumerate()
         .map(|(offset, payload)| chat_message::ActiveModel {

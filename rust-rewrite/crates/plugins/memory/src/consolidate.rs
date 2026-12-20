@@ -3,7 +3,8 @@
 //! been validated; the writes and their history snapshots commit in one transaction.
 //!
 //! Candidates come from embedding distance inside one target (one person's personal memory or
-//! one group's memory), never across scopes. Memories that were never used are not deleted here:
+//! one group's memory), never across scopes. Imported legacy files keep their own section and
+//! are left alone: consolidation only merges the five built-in shelves. Memories that were never used are not deleted here:
 //! `last_used_at` informs people in the panel, it is not an eviction clock.
 
 use std::collections::{HashMap, HashSet};
@@ -112,6 +113,8 @@ pub async fn run(call: Call, log: JobLog) -> anyhow::Result<()> {
               and a.embedding_dim = b.embedding_dim
               and a.embedding_model = b.embedding_model
              where (a.embedding <=> b.embedding) < $1
+               and a.section in ('identity', 'preferences', 'people', 'projects', 'general')
+               and b.section in ('identity', 'preferences', 'people', 'projects', 'general')
              order by (a.embedding <=> b.embedding) asc
              limit 1000",
             [Value::Double(Some(CANDIDATE_DISTANCE))],
@@ -560,13 +563,18 @@ fn validate_plan(
                 if text.chars().count() > TEXT_LIMIT {
                     return Err(format!("update for {} is too long", action.id));
                 }
-                let section = action
-                    .section
-                    .clone()
-                    .unwrap_or_else(|| entries[&action.id].section.clone());
-                if !SECTIONS.contains(&section.as_str()) {
-                    return Err(format!("unknown section `{section}`"));
-                }
+                let current = entries[&action.id].section.clone();
+                let section = if SECTIONS.contains(&current.as_str()) {
+                    let chosen = action.section.clone().unwrap_or_else(|| current.clone());
+                    if !SECTIONS.contains(&chosen.as_str()) {
+                        return Err(format!("unknown section `{chosen}`"));
+                    }
+                    chosen
+                } else {
+                    // An imported file keeps its own name; the shelf enum only moves the
+                    // five built-in shelves.
+                    current
+                };
                 changes.insert(action.id, Change::Update { text, section });
             }
             "remove" => {

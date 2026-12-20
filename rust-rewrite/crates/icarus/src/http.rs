@@ -109,7 +109,12 @@ fn api(state: AppState) -> Router {
         )
         .route("/api/attachments/{id}", get(chat_api::download))
         .route("/api/workspace/files", get(workspace_files::list))
-        .route("/api/workspace/file", get(workspace_files::preview))
+        .route(
+            "/api/workspace/file",
+            get(workspace_files::preview)
+                .patch(workspace_files::rename)
+                .delete(workspace_files::remove),
+        )
         .route("/api/workspace/image", get(workspace_files::image))
         .route("/api/chat/image", get(local_files::image))
         .route("/api/chat/file", get(local_files::file))
@@ -172,6 +177,7 @@ fn api(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(3 * 1024 * 1024)),
         )
         .route("/api/plugins", get(plugins_api::list))
+        .route("/api/plugin-pages", get(plugins_api::pages))
         .route("/api/plugins/{id}", patch(plugins_api::toggle))
         .route(
             "/api/plugins/{id}/settings",

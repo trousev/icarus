@@ -790,7 +790,8 @@ async fn update(call: &Call, args: UpdateArgs) -> Result<ToolOut> {
     let title = args
         .title
         .map_or_else(|| row.title.clone(), |title| title_or(&title));
-    if title != row.title {
+    let renamed = title != row.title;
+    if renamed {
         call.objects
             .rename_item(row.item_id, &title)
             .await
@@ -808,6 +809,12 @@ async fn update(call: &Call, args: UpdateArgs) -> Result<ToolOut> {
     let version = if snapshot == before {
         None
     } else {
+        if !renamed {
+            call.objects
+                .touch_item(row.item_id)
+                .await
+                .context("touching the artifact's panel item")?;
+        }
         Some(record_version(call, row.id, Some(&before), &snapshot, None).await?)
     };
     Ok(ToolOut::text(format!(
@@ -1768,6 +1775,10 @@ async fn update_schedule(
         .update(call.db.conn())
         .await
         .map_err(RouteError::from)?;
+    call.objects
+        .touch_item(row.item_id)
+        .await
+        .map_err(RouteError::from)?;
     // Keep the task clock icon on the scheduled artifact's sidebar row.
     call.db
         .conn()
@@ -2061,6 +2072,10 @@ async fn update_html(
         .update(call.db.conn())
         .await
         .map_err(RouteError::from)?;
+    call.objects
+        .touch_item(row.item_id)
+        .await
+        .map_err(RouteError::from)?;
     let after = Snapshot::of(&row);
     record_version(&call, row.id, Some(&before), &after, author)
         .await
@@ -2166,6 +2181,10 @@ async fn restore(
     active.updated_at = Set(Utc::now());
     let row = active
         .update(call.db.conn())
+        .await
+        .map_err(RouteError::from)?;
+    call.objects
+        .touch_item(row.item_id)
         .await
         .map_err(RouteError::from)?;
     record_version(&call, row.id, Some(&before), &target, author)

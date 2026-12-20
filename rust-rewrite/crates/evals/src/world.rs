@@ -555,6 +555,18 @@ impl Objects for WorldObjects {
         Ok(())
     }
 
+    async fn touch_item(&self, id: Uuid) -> Result<()> {
+        let created = self
+            .created
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if created.items.contains_key(&id) {
+            Ok(())
+        } else {
+            anyhow::bail!("the eval world has no item {id}")
+        }
+    }
+
     async fn rename_chat(&self, chat: Uuid, title: &str) -> Result<()> {
         let mut state = self.state();
         let Some(known) = state.chat.as_mut().filter(|known| known.id == chat) else {

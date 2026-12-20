@@ -207,7 +207,7 @@ Plugins are trusted code, as migrations are today.
 
 `Objects` is a typed layer over what `repo.rs` already does, in plugin terms rather than SeaORM
 models: `create_chat`, `chat`, `chats(filter)`, `history`, `rename_chat`, `set_folder`,
-`set_pinned`, `folders`, `create_item`, `item`, `rename_item`, `users`, `groups`, `members`. The
+`set_pinned`, `folders`, `create_item`, `item`, `rename_item`, `touch_item`, `users`, `groups`, `members`. The
 implementation reuses the caller's `Access`: a person's plugin renames their own chat and gets
 `None` for someone else's, exactly like `chat_api` today. Acting as the service is only possible
 for install-scoped jobs, and that path is explicit (`user: None`).
@@ -379,8 +379,9 @@ The UI decision is Leptos components in a plugin's own UI crate. The mechanics:
   settings form), and a nested service at the same prefix would swallow them. The router's state is
   `RouteHost`: a handler asks for its own `Call` (`env.call("personas", &headers)`) and the host
   refuses a guest, a disabled plugin and an unknown id in one place.
-- The panel asks `GET /api/plugins` for `{id, enabled, pages, …}` and renders only pages of enabled
-  plugins the person may see. The server enforces the same access independently.
+- The panel asks `GET /api/plugin-pages` for the enabled pages the signed-in person may see; the
+  full `GET /api/plugins` list and its switches stay the administrator's. The server enforces the
+  same access independently.
 - Nav: the "AI capabilities" group (`app.rs`) has Providers, the administrator's **Plugins** row and
   one row per plugin page. The "MCP"/"Modules soon" placeholders are gone.
 
@@ -422,7 +423,7 @@ every compiled plugin (D9).
 | **titles** | `Tools`, `Objects`, `Events`, `Settings`, `Model` | A `rename_chat` tool the model calls, and a `turn.settled` handler that refines the engine's placeholder with the cheap model. The legacy sentinel request (`http/title.ts`) is now a tool plus an event. |
 | **personas** | `Schema`, `Objects`, `Prompt(Soul)`, `Prompt(Rules)`, `Ui` | Personas of its own schema assigned to nobody, one person, a group or everyone; edit rights follow the audience; a chat keeps the persona it was created with. Until one applies the soul is empty and that is a valid installation (D7). |
 | **websearch** | `Schema`, `Secrets`, `Tools`, `Prompt(Rules)`, `Ui` | Search and page reading over many providers: the administrator's order and priorities in the plugin's own schema, keys in the vault, quarantines and seven-day counters, two tools and their page. |
-| **memory** | `Schema`, `Objects`, `Prompt(Context)`, `Tools`, `Model`, `PluginApi`, `Ui`, `Jobs`, `Events`, `Settings` | Durable facts in five shelves and two scopes; a write is personal by default, and a group write needs either the person's explicit request for a named group or a group entry a search returned being corrected or extended; writes are embedded, exact duplicates are normalized by a unique index, and a near-duplicate stops `add_memory` with the existing entry so the model updates it or passes `distinct = true`; `search_memory` is a pgvector similarity search over the newest 10,000 entries, reranked by meaning and edit date; `last_used_at` records the last prompt appearance and is never an eviction clock; a quiet `turn.settled` timer (30 minutes by default, per-person setting to change or disable) has the cheap model review only the messages new since the last review, requires a verbatim quote from a person's message, rejects Icarus's advice, and writes personal entries only through the same add/update paths with a per-chat watermark; hidden chats are skipped and failures are logged in the extraction state without advancing the watermark; a manager page shows scopes and files, deletes selected entries, keeps a history snapshot per change and restores a version; the "i" button beside History recommends embedding models. Its on-demand **Reindex Knowledge** job re-embeds rows after the embedding model changes, and the daily **Consolidate Memory** job reviews embedding-neighbour clusters with the cheap model, validates the whole plan, and applies merges/removals in one transaction with a `consolidate` history snapshot; both logs appear on Maintenance. |
+| **memory** | `Schema`, `Objects`, `Prompt(Context)`, `Tools`, `Model`, `PluginApi`, `Ui`, `Jobs`, `Events`, `Settings` | Durable facts in five shelves and two scopes; a write is personal by default, and a group write needs either the person's explicit request for a named group or a group entry a search returned being corrected or extended; writes are embedded, exact duplicates are normalized by a unique index, and a near-duplicate stops `add_memory` with the existing entry so the model updates it or passes `distinct = true`; `search_memory` is a pgvector similarity search over the newest 10,000 entries, reranked by meaning and edit date; `last_used_at` records the last prompt appearance and is never an eviction clock; a quiet `turn.settled` timer (30 minutes by default, per-person setting to change or disable) has the cheap model review only the messages new since the last review, requires a verbatim quote from a person's message, rejects Icarus's advice, and writes personal entries only through the same add/update paths with a per-chat watermark; hidden chats are skipped and failures are logged in the extraction state without advancing the watermark; imported files keep one legacy file per memory file (`people:vita.md`) with the old description in `memory_file`, and search matches both fact text and file name/description so a file-level question brings that file's facts along; a manager page shows scopes and files, deletes selected entries, keeps a history snapshot per change and restores a version; the "i" button beside History recommends embedding models. Its on-demand **Reindex Knowledge** job re-embeds rows after the embedding model changes, and the daily **Consolidate Memory** job reviews embedding-neighbour clusters with the cheap model, validates the whole plan, and applies merges/removals in one transaction with a `consolidate` history snapshot; both logs appear on Maintenance. |
 | **recall** | `Prompt(Context)`, `PluginApi`, `requires = ["memory"]` | A plugin that borrows another's API: a context section built from `memory.recent(...)` through the host, switched on with its requirement. |
 | **artifact** | `Schema`, `Objects`, `Tools`, `Prompt(Context)`, `Prompt(Rules)`, `Model`, `Ui` | A panel object (`artifact.html`) that is not a chat, its hidden chat, and the document published into the plugin's table: `publish_artifact`, `update_artifact` and `fetch_artifact` move it between the table and a workspace working copy edited with pi's own `read`, `edit` and `write`. A new artifact is created only on the person's explicit request; ordinary answers, tables and pictures stay in the chat. Every published version is snapshotted; a cheap one-shot model turns the diff into the change note shown in the history tab, and a restore adds a new current version without rewriting old ones. |
 
@@ -478,7 +479,7 @@ renamed the chat, and that the tool result came back to the model.
   role is what pi starts from.
 - `model_client.rs`: the one-shot client and its audit.
 - `plugin_engine.rs`: the service's implementation of the host's `Engine` and `Objects`.
-- `plugins_api.rs`: `GET/PATCH /api/plugins`, `GET/PUT /api/plugins/{id}/settings`,
+- `plugins_api.rs`: `GET/PATCH /api/plugins`, `GET /api/plugin-pages`, `GET/PUT /api/plugins/{id}/settings`,
   `GET /api/prompt/preview`, `POST /internal/turn`, `POST /internal/tools/{name}`.
 - `pi.rs`/`container.rs`: the session manifest, the plugin extension list and environment, the
   bridge socket mount and token, and `main`-role provider selection.
@@ -489,7 +490,7 @@ renamed the chat, and that the tool result came back to the model.
 - `access.rs`: the signed-in person lookup moved here, so the host's engine can use it too.
 - `icarus-core`: `Access` and `ProviderRole` for both sides.
 - `panel`: the kit crate, the page crates and the `panel-plugins` set, `Route::Plugins` and
-  `Route::PluginPage`, the Plugins screen, the nav built from `GET /api/plugins`.
+  `Route::PluginPage`, the Plugins screen, the nav built from `GET /api/plugin-pages`.
 
 ## Phases
 

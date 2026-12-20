@@ -18,7 +18,8 @@ use anyhow::{Context, bail};
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, TransactionTrait,
-    entity::prelude::PgVector, sea_query::Value,
+    entity::prelude::PgVector,
+    sea_query::{ArrayType, Value},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
@@ -1147,12 +1148,18 @@ impl<'a> Importer<'a> {
                 } else {
                     Utc::now().to_rfc3339()
                 };
+                let updated = task
+                    .last_run_at
+                    .clone()
+                    .filter(|value| DateTime::parse_from_rfc3339(value).is_ok())
+                    .unwrap_or_else(|| created.clone());
                 let conversation = format!("task:{}:{}", user.external_id, task.id);
                 exec(
                     self.db,
                     "insert into chat (id, owner_id, conversation_id, pi_session_id, title, last_channel, read_only, private, created_at, updated_at)
-                     values ($1, $2, $3, $4, $5, 'web', false, false, $6::timestamptz, now())
-                     on conflict (conversation_id) do update set title = excluded.title, owner_id = excluded.owner_id",
+                     values ($1, $2, $3, $4, $5, 'web', false, false, $6::timestamptz, $7::timestamptz)
+                     on conflict (conversation_id) do update
+                     set title = excluded.title, owner_id = excluded.owner_id, updated_at = excluded.updated_at",
                     [
                         Value::Uuid(Some(chat_id)),
                         Value::Uuid(Some(user_id)),
@@ -1160,20 +1167,24 @@ impl<'a> Importer<'a> {
                         val(Uuid::new_v4().to_string()),
                         val(&title),
                         val(created.clone()),
+                        val(updated.clone()),
                     ],
                 )
                 .await?;
                 exec(
                     self.db,
                     "insert into panel_item (id, owner_id, kind, plugin, chat_id, title, icon, created_at, updated_at)
-                     values ($1, $2, 'artifact.html', 'artifact', $3, $4, null, $5::timestamptz, now())
-                     on conflict (id) do update set owner_id = excluded.owner_id, chat_id = excluded.chat_id, title = excluded.title",
+                     values ($1, $2, 'artifact.html', 'artifact', $3, $4, null, $5::timestamptz, $6::timestamptz)
+                     on conflict (id) do update
+                     set owner_id = excluded.owner_id, chat_id = excluded.chat_id, title = excluded.title,
+                         created_at = excluded.created_at, updated_at = excluded.updated_at",
                     [
                         Value::Uuid(Some(item_id)),
                         Value::Uuid(Some(user_id)),
                         Value::Uuid(Some(chat_id)),
                         val(&title),
                         val(created.clone()),
+                        val(updated.clone()),
                     ],
                 )
                 .await?;
@@ -1183,10 +1194,12 @@ impl<'a> Importer<'a> {
                     "insert into plugin_artifact.artifact
                      (id, owner_id, item_id, chat_id, title, html, files, created_at, updated_at,
                       schedule_prompt, schedule, schedule_timezone, schedule_enabled, next_run_at)
-                     values ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, now(), $9, $10, $11, $12, $13::timestamptz)
+                     values ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, $9::timestamptz, $10, $11, $12, $13, $14::timestamptz)
                      on conflict (id) do update
-                     set title = excluded.title, html = excluded.html, schedule_prompt = excluded.schedule_prompt,
-                         schedule = excluded.schedule, schedule_timezone = excluded.schedule_timezone,
+                     set title = excluded.title, html = excluded.html,
+                         created_at = excluded.created_at, updated_at = excluded.updated_at,
+                         schedule_prompt = excluded.schedule_prompt, schedule = excluded.schedule,
+                         schedule_timezone = excluded.schedule_timezone,
                          schedule_enabled = excluded.schedule_enabled, next_run_at = excluded.next_run_at",
                     [
                         Value::Uuid(Some(artifact_id)),
@@ -1197,6 +1210,7 @@ impl<'a> Importer<'a> {
                         val(&html),
                         json_val(files.clone()),
                         val(created.clone()),
+                        val(updated),
                         opt_val(Some(task.prompt.clone())),
                         json_val(schedule.clone()),
                         val(&timezone),
@@ -1403,28 +1417,6 @@ impl<'a> Importer<'a> {
             );
             let artifact_id =
                 stable_id("artifact", &format!("{}:{}", artifact.owner, artifact.slug));
-            if legacy_chat_key.is_none() {
-                let conversation = format!("artifact:{}:{}", artifact.owner, artifact.slug);
-                let created = artifact
-                    .created_at
-                    .clone()
-                    .unwrap_or_else(|| Utc::now().to_rfc3339());
-                exec(
-                    self.db,
-                    "insert into chat (id, owner_id, conversation_id, pi_session_id, title, last_channel, read_only, private, created_at, updated_at)
-                     values ($1, $2, $3, $4, $5, 'web', false, false, $6::timestamptz, now())
-                     on conflict (conversation_id) do update set title = excluded.title",
-                    [
-                        Value::Uuid(Some(chat_id)),
-                        Value::Uuid(Some(owner_id)),
-                        val(&conversation),
-                        val(Uuid::new_v4().to_string()),
-                        val(&artifact.title),
-                        val(created),
-                    ],
-                )
-                .await?;
-            }
             let created = artifact
                 .created_at
                 .clone()
@@ -1433,11 +1425,33 @@ impl<'a> Importer<'a> {
                 .updated_at
                 .clone()
                 .unwrap_or_else(|| created.clone());
+            if legacy_chat_key.is_none() {
+                let conversation = format!("artifact:{}:{}", artifact.owner, artifact.slug);
+                exec(
+                    self.db,
+                    "insert into chat (id, owner_id, conversation_id, pi_session_id, title, last_channel, read_only, private, created_at, updated_at)
+                     values ($1, $2, $3, $4, $5, 'web', false, false, $6::timestamptz, $7::timestamptz)
+                     on conflict (conversation_id) do update
+                     set title = excluded.title, created_at = excluded.created_at, updated_at = excluded.updated_at",
+                    [
+                        Value::Uuid(Some(chat_id)),
+                        Value::Uuid(Some(owner_id)),
+                        val(&conversation),
+                        val(Uuid::new_v4().to_string()),
+                        val(&artifact.title),
+                        val(created.clone()),
+                        val(updated.clone()),
+                    ],
+                )
+                .await?;
+            }
             exec(
                 self.db,
                 "insert into panel_item (id, owner_id, kind, plugin, chat_id, title, icon, created_at, updated_at)
                  values ($1, $2, 'artifact.html', 'artifact', $3, $4, null, $5::timestamptz, $6::timestamptz)
-                 on conflict (id) do update set owner_id = excluded.owner_id, chat_id = excluded.chat_id, title = excluded.title",
+                 on conflict (id) do update
+                 set owner_id = excluded.owner_id, chat_id = excluded.chat_id, title = excluded.title,
+                     created_at = excluded.created_at, updated_at = excluded.updated_at",
                 [
                     Value::Uuid(Some(item_id)),
                     Value::Uuid(Some(owner_id)),
@@ -1477,7 +1491,8 @@ impl<'a> Importer<'a> {
                  values ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, $9::timestamptz)
                  on conflict (id) do update
                  set owner_id = excluded.owner_id, item_id = excluded.item_id, chat_id = excluded.chat_id,
-                     title = excluded.title, html = excluded.html, files = excluded.files, updated_at = excluded.updated_at",
+                     title = excluded.title, html = excluded.html, files = excluded.files,
+                     created_at = excluded.created_at, updated_at = excluded.updated_at",
                 [
                     Value::Uuid(Some(artifact_id)),
                     Value::Uuid(Some(owner_id)),
@@ -2164,7 +2179,7 @@ impl<'a> Importer<'a> {
                 continue;
             };
             let dir = self.user_dir(&user.external_id).join("memory");
-            let checksum = dir_hash(&dir);
+            let checksum = memory_checksum(&dir);
             let source_id = format!("personal:{}", user.external_id);
             if self
                 .checkpoint_matches("memory", &source_id, &checksum)
@@ -2182,7 +2197,7 @@ impl<'a> Importer<'a> {
         }
         if let Some(group_id) = family_group {
             let dir = self.dir.join("shared-memory");
-            let checksum = dir_hash(&dir);
+            let checksum = memory_checksum(&dir);
             let source_id = "shared:family".to_owned();
             if self
                 .checkpoint_matches("memory", &source_id, &checksum)
@@ -2235,10 +2250,65 @@ impl<'a> Importer<'a> {
             return Ok(0);
         }
         let index = read_optional_json::<MemoryIndex>(&dir.join("index.json"))?.unwrap_or_default();
+        let target_condition = match group_id {
+            Some(group_id) => format!("scope = 'group' and group_id = '{group_id}'"),
+            None => format!("scope = 'personal' and owner_id = '{target_owner}'"),
+        };
+        // The previous importer stored facts in the five shelves and kept a baseline import
+        // snapshot per shelf. Remove those imported rows once so the file-per-file layout can
+        // replace them without leaving stale prefixed facts behind.
+        let old_versions = self
+            .db
+            .query_all_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                format!(
+                    "select section, items from plugin_memory.memory_version
+                     where {target_condition} and kind = 'import'
+                       and section in ('identity', 'preferences', 'people', 'projects', 'general')"
+                ),
+            ))
+            .await?;
+        for row in old_versions {
+            let section: String = row.try_get("", "section")?;
+            let items: Vec<String> = row
+                .try_get::<Json>("", "items")
+                .ok()
+                .and_then(|value| serde_json::from_value(value).ok())
+                .unwrap_or_default();
+            if !items.is_empty() {
+                exec(
+                    self.db,
+                    &format!(
+                        "delete from plugin_memory.memory_entry
+                         where {target_condition} and section = $1 and text = any($2::text[])"
+                    ),
+                    [
+                        val(&section),
+                        Value::Array(
+                            ArrayType::String,
+                            Some(Box::new(items.iter().map(val).collect())),
+                        ),
+                    ],
+                )
+                .await?;
+            }
+        }
+        exec(
+            self.db,
+            &format!(
+                "delete from plugin_memory.memory_version
+                 where {target_condition} and kind = 'import'
+                   and section in ('identity', 'preferences', 'people', 'projects', 'general')"
+            ),
+            [],
+        )
+        .await?;
+
         let mut inserted = 0u64;
         let mut section_texts: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        // Entries are tracked per section for a baseline history snapshot.
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        // Each legacy file becomes one new memory file; its facts are stored under that file
+        // name as the section, so the panel and search see one file per legacy file.
         for file in index.files {
             let relative = file.path.trim_start_matches('/');
             if relative.is_empty() || relative.split('/').any(|part| part == "..") {
@@ -2252,17 +2322,9 @@ impl<'a> Importer<'a> {
                 ));
                 continue;
             };
-            let section = memory_section(relative);
-            let stem = Path::new(relative)
-                .file_stem()
-                .and_then(|name| name.to_str())
-                .unwrap_or("")
-                .to_owned();
-            let prefix = if relative.starts_with("people/") || relative.starts_with("projects/") {
-                Some(stem)
-            } else {
-                None
-            };
+            let file_name = memory_file_name(relative);
+            let description = memory_file_description(&file.description, &memory_heading(&text));
+            let mut file_row_written = false;
             let mut in_frontmatter = text.starts_with("---");
             for (line_index, raw_line) in text.lines().enumerate() {
                 let raw_trim = raw_line.trim();
@@ -2291,21 +2353,68 @@ impl<'a> Importer<'a> {
                 if cleaned.is_empty() {
                     continue;
                 }
-                let mut entry_text = match &prefix {
-                    Some(prefix) if !cleaned.to_lowercase().starts_with(&prefix.to_lowercase()) => {
-                        format!("{prefix}: {cleaned}")
-                    }
-                    _ => cleaned,
-                };
+                let mut entry_text = cleaned;
                 if entry_text.chars().count() > 2000 {
                     entry_text = entry_text.chars().take(2000).collect();
                     self.warn(format!(
                         "memory line in `{relative}` was truncated to 2000 characters"
                     ));
                 }
-                let dedup = entry_text.trim().to_lowercase();
+                let old_text = legacy_prefixed_memory_entry(relative, &entry_text);
+                let old_id = stable_id(
+                    "memory",
+                    &format!(
+                        "{scope}:{}:{}:{}:{}",
+                        group_id
+                            .map(|id| id.to_string())
+                            .unwrap_or_else(|| target_owner.to_string()),
+                        relative,
+                        line_index,
+                        old_text
+                    ),
+                );
+                let dedup = (file_name.clone(), entry_text.trim().to_lowercase());
                 if !seen.insert(dedup) {
+                    // A duplicate line from another file is not stored again; still remove the
+                    // row the previous importer created for this source line.
+                    exec(
+                        self.db,
+                        "delete from plugin_memory.memory_entry where id = $1",
+                        [Value::Uuid(Some(old_id))],
+                    )
+                    .await?;
                     continue;
+                }
+                if !file_row_written {
+                    let file_id = stable_id(
+                        "memory-file",
+                        &format!(
+                            "{scope}:{}:{}",
+                            group_id
+                                .map(|id| id.to_string())
+                                .unwrap_or_else(|| target_owner.to_string()),
+                            relative
+                        ),
+                    );
+                    exec(
+                        self.db,
+                        "insert into plugin_memory.memory_file
+                         (id, owner_id, group_id, scope, name, description, updated_at)
+                         values ($1, $2, $3, $4, $5, $6, now())
+                         on conflict (id) do update
+                         set name = excluded.name, description = excluded.description,
+                             updated_at = now()",
+                        [
+                            Value::Uuid(Some(file_id)),
+                            Value::Uuid(owner_id),
+                            Value::Uuid(group_id),
+                            val(scope),
+                            val(&file_name),
+                            val(&description),
+                        ],
+                    )
+                    .await?;
+                    file_row_written = true;
                 }
                 let date = file
                     .line_dates
@@ -2325,6 +2434,16 @@ impl<'a> Importer<'a> {
                         entry_text
                     ),
                 );
+                // An earlier import stored people/projects facts with a stem prefix. Remove that
+                // row before writing the file-named one so re-running the import upgrades cleanly.
+                if old_id != id {
+                    exec(
+                        self.db,
+                        "delete from plugin_memory.memory_entry where id = $1",
+                        [Value::Uuid(Some(old_id))],
+                    )
+                    .await?;
+                }
                 match exec_rows(
                     self.db,
                     "insert into plugin_memory.memory_entry
@@ -2337,7 +2456,7 @@ impl<'a> Importer<'a> {
                         Value::Uuid(owner_id),
                         Value::Uuid(group_id),
                         val(scope),
-                        val(section),
+                        val(&file_name),
                         val(&entry_text),
                         val(date),
                     ],
@@ -2355,15 +2474,62 @@ impl<'a> Importer<'a> {
                     Err(error) => return Err(error),
                 }
                 section_texts
-                    .entry(section.to_owned())
+                    .entry(file_name.clone())
                     .or_default()
                     .push(entry_text);
             }
+        }
+        // Remove files that disappeared from the legacy index, then drop stale lines from the
+        // files that remain. Only rows owned by this imported directory are touched.
+        let existing_files = self
+            .db
+            .query_all_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                format!("select name from plugin_memory.memory_file where {target_condition}"),
+            ))
+            .await?;
+        for row in existing_files {
+            let name: String = row.try_get("", "name")?;
+            if section_texts.contains_key(&name) {
+                continue;
+            }
+            exec(
+                self.db,
+                &format!(
+                    "delete from plugin_memory.memory_entry
+                     where {target_condition} and section = $1"
+                ),
+                [val(&name)],
+            )
+            .await?;
+            exec(
+                self.db,
+                &format!(
+                    "delete from plugin_memory.memory_file
+                     where {target_condition} and name = $1"
+                ),
+                [val(&name)],
+            )
+            .await?;
         }
         for (section, texts) in section_texts {
             if texts.is_empty() {
                 continue;
             }
+            let current_texts = Value::Array(
+                ArrayType::String,
+                Some(Box::new(texts.iter().map(val).collect())),
+            );
+            exec(
+                self.db,
+                &format!(
+                    "delete from plugin_memory.memory_entry
+                     where {target_condition} and section = $1
+                       and not (text = any($2::text[]))"
+                ),
+                [val(&section), current_texts],
+            )
+            .await?;
             let version_id = stable_id(
                 "memory-version",
                 &format!(
@@ -2924,19 +3090,72 @@ fn strip_age_tag(line: &str) -> String {
     line.to_owned()
 }
 
-fn memory_section(relative: &str) -> &'static str {
-    let lower = relative.to_lowercase();
-    if lower == "identity.md" || lower.ends_with("/identity.md") {
-        "identity"
-    } else if lower == "preferences.md" || lower.ends_with("/preferences.md") {
-        "preferences"
-    } else if lower.starts_with("people/") {
-        "people"
-    } else if lower.starts_with("projects/") {
-        "projects"
-    } else {
-        "general"
+/// The import mapping changed from shelves to one file per legacy file; this version tag makes
+/// an existing import re-run once and upgrade its rows.
+fn memory_checksum(dir: &Path) -> String {
+    format!("files-v2:{}", dir_hash(dir))
+}
+
+/// A legacy path becomes the new memory file name: `people/vita.md` -> `people:vita.md`.
+fn memory_file_name(relative: &str) -> String {
+    relative.replace('/', ":")
+}
+
+fn memory_heading(text: &str) -> String {
+    let mut in_frontmatter = text.starts_with("---");
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if in_frontmatter {
+            if index == 0 && line == "---" {
+                continue;
+            }
+            if line == "---" {
+                in_frontmatter = false;
+            }
+            continue;
+        }
+        if let Some(heading) = line.strip_prefix('#') {
+            let heading = heading.trim_start_matches('#').trim();
+            if !heading.is_empty() {
+                return heading.chars().take(200).collect();
+            }
+        }
     }
+    String::new()
+}
+
+fn memory_file_description(metadata: &str, heading: &str) -> String {
+    let metadata = metadata.trim();
+    let heading = heading.trim();
+    if metadata.is_empty() {
+        return heading.to_owned();
+    }
+    if heading.is_empty() || metadata.to_lowercase().contains(&heading.to_lowercase()) {
+        metadata.to_owned()
+    } else {
+        format!("{metadata} — {heading}")
+    }
+}
+
+/// What the previous importer stored for a people/projects line (a stem prefix), so a re-import
+/// can delete the old row with a different deterministic id.
+fn legacy_prefixed_memory_entry(relative: &str, cleaned: &str) -> String {
+    if !relative.starts_with("people/") && !relative.starts_with("projects/") {
+        return cleaned.to_owned();
+    }
+    let stem = Path::new(relative)
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    let mut entry = if !cleaned.to_lowercase().starts_with(&stem.to_lowercase()) {
+        format!("{stem}: {cleaned}")
+    } else {
+        cleaned.to_owned()
+    };
+    if entry.chars().count() > 2000 {
+        entry = entry.chars().take(2000).collect();
+    }
+    entry
 }
 
 fn normalize_skill_name(raw: &str) -> Option<String> {

@@ -86,6 +86,8 @@ pub trait Objects: Send + Sync {
     async fn item(&self, id: Uuid) -> Result<Option<ItemRef>>;
     /// Change the title the sidebar shows for an item of this plugin's own kind.
     async fn rename_item(&self, id: Uuid, title: &str) -> Result<()>;
+    /// Mark an item of this plugin's own kind as changed, moving it to the top of the sidebar.
+    async fn touch_item(&self, id: Uuid) -> Result<()>;
     async fn history(&self, chat: Uuid) -> Result<Vec<MessageRef>>;
     async fn rename_chat(&self, chat: Uuid, title: &str) -> Result<()>;
     async fn set_folder(&self, chat: Uuid, folder: Option<Uuid>) -> Result<()>;

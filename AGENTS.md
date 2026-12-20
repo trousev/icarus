@@ -96,6 +96,11 @@ machine down with it; the agent sandbox gives pi and all its children 4 GB, so t
 leaves 1 GB for pi. A bare `cargo build` keeps the jobs limit but not the cgroup — wrap it when
 it is a full workspace build: `./script/limit cargo build --release`.
 
+`cargo build` waits on a global OS lock, so build separately from running: run `cargo build`
+first, then `cargo run` / `cargo test` in a separate command. Do not chain build and run in one
+shell invocation with a fixed timeout — startup time is unpredictable and can hit the 60-second
+tool timeout while waiting for the build lock.
+
 ## Language
 
 The project language is English: code, identifiers, comments, doc comments, test names,

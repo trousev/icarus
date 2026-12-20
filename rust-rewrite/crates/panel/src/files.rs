@@ -1,16 +1,19 @@
 //! The workspace files panel in a chat: the lazy file tree on top and the file preview below.
 //!
-//! It is read-only: the only chrome is the open button over the chat and the close button in
-//! the panel header. The tree remembers expanded folders and the selected file while the panel
-//! is closed; opening it or a finished turn refreshes the loaded folders.
+//! The only chrome is the open button over the chat and the close button in the panel header.
+//! Each row has a hover menu to rename or delete the file or folder (a folder goes with all its
+//! contents). The tree remembers expanded folders and the selected file while the panel is
+//! closed; opening it or a finished turn refreshes the loaded folders.
 
 use std::collections::{HashMap, HashSet};
 
+use crate::i18n::{tr, trp};
 use icarus_core::{WorkspaceEntry, WorkspaceListing, WorkspacePreview};
 use icarus_panel_kit::alive::Alive;
 use icarus_panel_kit::chat::Markdown;
-use icarus_panel_kit::i18n::tr;
-use icarus_panel_kit::icons::{ChevronRightIcon, FileIcon, FilesIcon, FolderIcon, XIcon};
+use icarus_panel_kit::icons::{
+    ChevronRightIcon, DotsIcon, FileIcon, FilesIcon, FolderIcon, PencilIcon, TrashIcon, XIcon,
+};
 use icarus_panel_kit::markdown::percent_encode;
 use leptos::prelude::*;
 use wasm_bindgen::{JsCast, JsValue};
@@ -24,6 +27,59 @@ struct Row {
     name: String,
     depth: usize,
     kind: String,
+}
+
+/// The entry whose action menu is open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileTarget {
+    path: String,
+    name: String,
+    dir: bool,
+}
+
+/// Coordinates for the fixed action menu: distance from the right edge and the anchor's edges.
+fn menu_anchor(event: &web_sys::MouseEvent) -> (f64, f64, f64) {
+    match event
+        .current_target()
+        .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+    {
+        Some(target) => {
+            let rect = target.get_bounding_client_rect();
+            let width = crate::js::window()
+                .inner_width()
+                .ok()
+                .and_then(|value| value.as_f64())
+                .unwrap_or(0.0);
+            let height = crate::js::window()
+                .inner_height()
+                .ok()
+                .and_then(|value| value.as_f64())
+                .unwrap_or(0.0);
+            (
+                (width - rect.right()).max(8.0),
+                rect.bottom() + 6.0,
+                height - rect.top() + 6.0,
+            )
+        }
+        None => (8.0, 0.0, 0.0),
+    }
+}
+
+/// Map a path inside a renamed entry to its new prefix.
+fn replace_prefix(path: &str, old: &str, new: &str) -> Option<String> {
+    if path == old {
+        return Some(new.to_owned());
+    }
+    let rest = path.strip_prefix(old)?.strip_prefix('/')?;
+    Some(format!("{new}/{rest}"))
+}
+
+/// Whether a path is the entry itself or lies inside it.
+fn path_under(path: &str, root: &str) -> bool {
+    path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Flatten the expanded folders into rows, depth-first in listing order.
@@ -126,6 +182,10 @@ pub fn WorkspaceFiles(
     let loading_root = RwSignal::new(false);
     let refresh_seq = StoredValue::new(0u64);
     let preview_seq = StoredValue::new(0u64);
+    let tree_rev = RwSignal::new(0u32);
+    let menu = RwSignal::new(None::<(FileTarget, f64, f64, f64)>);
+    let menu_error = RwSignal::new(None::<String>);
+    let menu_busy = RwSignal::new(false);
     let alive = Alive::new();
     {
         let alive = alive.clone();
@@ -168,6 +228,7 @@ pub fn WorkspaceFiles(
             return;
         }
         let _ = refresh.get();
+        let _ = tree_rev.get();
         let seq = refresh_seq.get_value() + 1;
         refresh_seq.set_value(seq);
         let alive = alive_refresh.clone();
@@ -291,6 +352,118 @@ pub fn WorkspaceFiles(
         load_preview.run((entry.path, false));
     });
 
+    let alive_rename = alive.clone();
+    let rename_entry = Callback::new(move |(target, new_name): (FileTarget, String)| {
+        if menu_busy.get_untracked() {
+            return;
+        }
+        menu_busy.set(true);
+        menu_error.set(None);
+        let alive = alive_rename.clone();
+        leptos::task::spawn_local(async move {
+            let result = api::rename_workspace_entry(&target.path, &new_name).await;
+            if !alive.is_alive() {
+                return;
+            }
+            menu_busy.set(false);
+            match result {
+                Ok(()) => {
+                    let parent = target
+                        .path
+                        .rsplit_once('/')
+                        .map(|(parent, _)| parent)
+                        .unwrap_or("");
+                    let new_path = if parent.is_empty() {
+                        new_name.clone()
+                    } else {
+                        format!("{parent}/{new_name}")
+                    };
+                    if let Some(current) = selected.get_untracked() {
+                        if let Some(remapped) = replace_prefix(&current, &target.path, &new_path) {
+                            selected.set(Some(remapped.clone()));
+                            load_preview.run((remapped, true));
+                        }
+                    }
+                    expanded.update(|set| {
+                        let remapped: HashSet<String> = set
+                            .iter()
+                            .map(|path| {
+                                replace_prefix(path, &target.path, &new_path)
+                                    .unwrap_or_else(|| path.clone())
+                            })
+                            .collect();
+                        *set = remapped;
+                    });
+                    menu.set(None);
+                    tree_rev.update(|value| *value += 1);
+                }
+                Err(cause) => menu_error.set(Some(cause)),
+            }
+        });
+    });
+
+    let alive_delete = alive.clone();
+    let delete_entry = Callback::new(move |target: FileTarget| {
+        if menu_busy.get_untracked() {
+            return;
+        }
+        menu_busy.set(true);
+        menu_error.set(None);
+        let alive = alive_delete.clone();
+        leptos::task::spawn_local(async move {
+            let result = api::delete_workspace_entry(&target.path).await;
+            if !alive.is_alive() {
+                return;
+            }
+            menu_busy.set(false);
+            match result {
+                Ok(()) => {
+                    if let Some(current) = selected.get_untracked() {
+                        if path_under(&current, &target.path) {
+                            preview_seq.set_value(preview_seq.get_value() + 1);
+                            selected.set(None);
+                            preview.set(None);
+                            preview_error.set(None);
+                            preview_loading.set(false);
+                        }
+                    }
+                    expanded.update(|set| {
+                        set.retain(|path| !path_under(path, &target.path));
+                    });
+                    menu.set(None);
+                    tree_rev.update(|value| *value += 1);
+                }
+                Err(cause) => menu_error.set(Some(cause)),
+            }
+        });
+    });
+
+    let close_menu = Callback::new(move |_| {
+        menu.set(None);
+        menu_error.set(None);
+    });
+
+    let clear_menu_error = Callback::new(move |_| {
+        menu_error.set(None);
+    });
+
+    let open_entry_menu =
+        Callback::new(move |(target, event): (FileTarget, web_sys::MouseEvent)| {
+            event.stop_propagation();
+            if menu
+                .get_untracked()
+                .as_ref()
+                .is_some_and(|(open, _, _, _)| *open == target)
+            {
+                menu.set(None);
+                menu_error.set(None);
+                return;
+            }
+            let (right, top, bottom) = menu_anchor(&event);
+            menu_error.set(None);
+            menu.set(Some((target, right, top, bottom)));
+        });
+
     let rows = Memo::new(move |_| {
         let listings = listings.get();
         let expanded = expanded.get();
@@ -325,7 +498,10 @@ pub fn WorkspaceFiles(
                     aria-label=move || tr("Close files")
                     title=move || tr("Close files")
                     aria-controls="filesPanel"
-                    on:click=move |_| open.set(false)
+                    on:click=move |_| {
+                        open.set(false);
+                        close_menu.run(());
+                    }
                 >
                     <XIcon />
                 </button>
@@ -396,34 +572,82 @@ pub fn WorkspaceFiles(
                                         }
                                             .into_any();
                                     }
-                                    if row.kind == "dir" {
+                                    let is_dir = row.kind == "dir";
+                                    let target = FileTarget {
+                                        path: row.path.clone(),
+                                        name: row.name.clone(),
+                                        dir: is_dir,
+                                    };
+                                    let target_for_state = target.clone();
+                                    let target_for_click = target.clone();
+                                    let label_a = row.name.clone();
+                                    let label_b = row.name.clone();
+                                    let more_class = move || {
+                                        let open = menu
+                                            .get()
+                                            .is_some_and(|(entry, _, _, _)| entry == target_for_state);
+                                        if open {
+                                            "files-row-more is-open"
+                                        } else {
+                                            "files-row-more"
+                                        }
+                                    };
+                                    let more_button = view! {
+                                        <button
+                                            class=more_class
+                                            type="button"
+                                            aria-label=move || {
+                                                if is_dir {
+                                                    trp("Folder actions: {name}", &[("name", &label_a)])
+                                                } else {
+                                                    trp("File actions: {name}", &[("name", &label_a)])
+                                                }
+                                            }
+                                            title=move || {
+                                                if is_dir {
+                                                    trp("Folder actions: {name}", &[("name", &label_b)])
+                                                } else {
+                                                    trp("File actions: {name}", &[("name", &label_b)])
+                                                }
+                                            }
+                                            aria-haspopup="menu"
+                                            on:click=move |event| {
+                                                open_entry_menu.run((target_for_click.clone(), event))
+                                            }
+                                        >
+                                            <DotsIcon />
+                                        </button>
+                                    };
+                                    if is_dir {
                                         let path_class = row.path.clone();
                                         let path_expanded = row.path.clone();
                                         let path_click = row.path.clone();
                                         return view! {
-                                            <button
-                                                class=move || {
-                                                    if expanded.get().contains(&path_class) {
-                                                        "files-row is-dir is-expanded"
-                                                    } else {
-                                                        "files-row is-dir"
+                                            <div class="files-row-wrap" style=style>
+                                                <button
+                                                    class=move || {
+                                                        if expanded.get().contains(&path_class) {
+                                                            "files-row is-dir is-expanded"
+                                                        } else {
+                                                            "files-row is-dir"
+                                                        }
                                                     }
-                                                }
-                                                type="button"
-                                                style=style
-                                                aria-expanded=move || {
-                                                    expanded.get().contains(&path_expanded).to_string()
-                                                }
-                                                on:click=move |_| toggle_dir.run(path_click.clone())
-                                            >
-                                                <span class="files-row-chevron" aria-hidden="true">
-                                                    <ChevronRightIcon />
-                                                </span>
-                                                <span class="files-row-icon" aria-hidden="true">
-                                                    <FolderIcon />
-                                                </span>
-                                                <span class="files-row-name">{row.name.clone()}</span>
-                                            </button>
+                                                    type="button"
+                                                    aria-expanded=move || {
+                                                        expanded.get().contains(&path_expanded).to_string()
+                                                    }
+                                                    on:click=move |_| toggle_dir.run(path_click.clone())
+                                                >
+                                                    <span class="files-row-chevron" aria-hidden="true">
+                                                        <ChevronRightIcon />
+                                                    </span>
+                                                    <span class="files-row-icon" aria-hidden="true">
+                                                        <FolderIcon />
+                                                    </span>
+                                                    <span class="files-row-name">{row.name.clone()}</span>
+                                                </button>
+                                                {more_button}
+                                            </div>
                                         }
                                             .into_any();
                                     }
@@ -449,18 +673,20 @@ pub fn WorkspaceFiles(
                                         view! { <FileIcon /> }.into_any()
                                     };
                                     view! {
-                                        <button
-                                            class=class
-                                            type="button"
-                                            style=style
-                                            on:click=move |_| select_file.run(entry.clone())
-                                        >
-                                            <span class="files-row-chevron" aria-hidden="true"></span>
-                                            <span class="files-row-icon" aria-hidden="true">
-                                                {icon}
-                                            </span>
-                                            <span class="files-row-name">{row.name.clone()}</span>
-                                        </button>
+                                        <div class="files-row-wrap" style=style>
+                                            <button
+                                                class=class
+                                                type="button"
+                                                on:click=move |_| select_file.run(entry.clone())
+                                            >
+                                                <span class="files-row-chevron" aria-hidden="true"></span>
+                                                <span class="files-row-icon" aria-hidden="true">
+                                                    {icon}
+                                                </span>
+                                                <span class="files-row-name">{row.name.clone()}</span>
+                                            </button>
+                                            {more_button}
+                                        </div>
                                     }
                                         .into_any()
                                 }}
@@ -562,6 +788,208 @@ pub fn WorkspaceFiles(
                 </section>
             </aside>
         </Show>
+        {move || {
+            if !open.get() {
+                return None;
+            }
+            let (target, right, top, bottom) = menu.get()?;
+            let rename_target = target.clone();
+            let delete_target = target.clone();
+            Some(view! {
+                <div class="chat-menu-scrim" on:click=move |_| close_menu.run(())></div>
+                <FileMenu
+                    target=target
+                    right=right
+                    top=top
+                    bottom=bottom
+                    above=bottom < top
+                    error=Signal::derive(move || menu_error.get())
+                    busy=Signal::derive(move || menu_busy.get())
+                    on_rename=Callback::new(move |name| {
+                        rename_entry.run((rename_target.clone(), name))
+                    })
+                    on_delete=Callback::new(move |_| delete_entry.run(delete_target.clone()))
+                    on_close=close_menu
+                    on_clear_error=clear_menu_error
+                />
+            })
+        }}
+    }
+}
+
+/// The row action menu: rename in place or delete after a confirmation. A folder's delete
+/// confirmation says that everything inside it goes too.
+#[component]
+fn FileMenu(
+    target: FileTarget,
+    right: f64,
+    top: f64,
+    bottom: f64,
+    above: bool,
+    error: Signal<Option<String>>,
+    busy: Signal<bool>,
+    on_rename: Callback<String>,
+    on_delete: Callback<()>,
+    on_close: Callback<()>,
+    on_clear_error: Callback<()>,
+) -> impl IntoView {
+    let mode = RwSignal::new("menu");
+    let name = RwSignal::new(target.name.clone());
+    let target_name = target.name.clone();
+    let is_dir = target.dir;
+    let rename_input = NodeRef::<leptos::html::Input>::new();
+    let anchor = if above {
+        format!("right: {right}px; bottom: {bottom}px;")
+    } else {
+        format!("right: {right}px; top: {top}px;")
+    };
+    let style = format!("{anchor} max-width: calc(100vw - {}px);", right + 8.0);
+
+    Effect::new(move |_| {
+        if mode.get() != "rename" {
+            return;
+        }
+        let input = rename_input;
+        crate::js::request_animation_frame(move || {
+            if let Some(input) = input.get() {
+                let _ = input.focus();
+            }
+        });
+    });
+
+    let submit = Callback::new(move |event: web_sys::SubmitEvent| {
+        event.prevent_default();
+        let clean = name.get_untracked().trim().to_owned();
+        if clean.is_empty() {
+            return;
+        }
+        on_rename.run(clean);
+    });
+
+    view! {
+        <div
+            class="chat-menu"
+            role="menu"
+            style=style
+            on:keydown=move |event: web_sys::KeyboardEvent| {
+                if event.key() == "Escape" {
+                    event.prevent_default();
+                    event.stop_propagation();
+                    on_close.run(());
+                }
+            }
+        >
+            {move || match mode.get() {
+                "rename" => view! {
+                    <form class="chat-rename" on:submit=move |event| submit.run(event)>
+                        <input
+                            node_ref=rename_input
+                            type="text"
+                            prop:value=move || name.get()
+                            maxlength="255"
+                            aria-label=move || tr("New name")
+                            on:input=move |event| name.set(event_target_value(&event))
+                        />
+                        {move || {
+                            error
+                                .get()
+                                .map(|cause| {
+                                    view! {
+                                        <p class="folder-confirm-note files-error">{cause}</p>
+                                    }
+                                })
+                        }}
+                        <button type="submit" disabled=move || busy.get()>
+                            {move || tr("Save")}
+                        </button>
+                    </form>
+                }
+                    .into_any(),
+                "delete" => {
+                    let label = target_name.clone();
+                    view! {
+                        <div class="folder-confirm">
+                            <p class="folder-confirm-text">
+                                {if is_dir {
+                                    trp(
+                                        "Delete the folder “{name}”?",
+                                        &[("name", label.as_str())],
+                                    )
+                                } else {
+                                    trp("Delete the file “{name}”?", &[("name", label.as_str())])
+                                }}
+                            </p>
+                            {is_dir
+                                .then(|| {
+                                    view! {
+                                        <p class="folder-confirm-note">
+                                            {move || tr("The folder and everything inside it will be deleted.")}
+                                        </p>
+                                    }
+                                })}
+                            {move || {
+                                error
+                                    .get()
+                                    .map(|cause| {
+                                        view! {
+                                            <p class="folder-confirm-note files-error">{cause}</p>
+                                        }
+                                    })
+                            }}
+                            <div class="folder-confirm-actions">
+                                <button
+                                    class="folder-confirm-btn"
+                                    type="button"
+                                    on:click=move |_| {
+                                        on_clear_error.run(());
+                                        mode.set("menu");
+                                    }
+                                >
+                                    {move || tr("Cancel")}
+                                </button>
+                                <button
+                                    class="folder-confirm-btn is-danger"
+                                    type="button"
+                                    disabled=move || busy.get()
+                                    on:click=move |_| on_delete.run(())
+                                >
+                                    {move || tr("Delete")}
+                                </button>
+                            </div>
+                        </div>
+                    }
+                        .into_any()
+                }
+                _ => view! {
+                    <button
+                        class="chat-menu-item"
+                        type="button"
+                        role="menuitem"
+                        autofocus="true"
+                        on:click=move |_| {
+                            on_clear_error.run(());
+                            mode.set("rename");
+                        }
+                    >
+                        <PencilIcon />
+                        <span class="chat-menu-label">{move || tr("Rename")}</span>
+                    </button>
+                    <button
+                        class="chat-menu-item"
+                        type="button"
+                        role="menuitem"
+                        on:click=move |_| {
+                            on_clear_error.run(());
+                            mode.set("delete");
+                        }
+                    >
+                        <TrashIcon />
+                        <span class="chat-menu-label">{move || tr("Delete")}</span>
+                    </button>
+                }
+                    .into_any(),
+            }}
+        </div>
     }
 }
 
@@ -734,6 +1162,25 @@ mod tests {
         );
         let merged = merge_listings(fresh, &current, &expanded);
         assert_eq!(merged["docs"].entries[0].name, "new.md");
+    }
+
+    #[test]
+    fn rename_prefix_maps_the_entry_and_its_descendants_only() {
+        assert_eq!(
+            replace_prefix("docs/guide.md", "docs", "guides"),
+            Some("guides/guide.md".to_owned())
+        );
+        assert_eq!(
+            replace_prefix("docs", "docs", "guides"),
+            Some("guides".to_owned())
+        );
+        assert_eq!(replace_prefix("docs2/a.md", "docs", "guides"), None);
+        assert_eq!(replace_prefix("notes.md", "docs", "guides"), None);
+
+        assert!(path_under("docs", "docs"));
+        assert!(path_under("docs/deep/leaf.txt", "docs"));
+        assert!(!path_under("docs2", "docs"));
+        assert!(!path_under("notes.md", "docs"));
     }
 
     #[test]

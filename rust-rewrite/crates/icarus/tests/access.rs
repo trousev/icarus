@@ -165,6 +165,111 @@ async fn a_user_chats_but_does_not_manage_people(pool: sqlx::PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn a_user_opens_plugin_pages_but_not_the_admin_sides(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("personas").await;
+    fixture.enable("skills").await;
+    fixture.enable("artifact").await;
+    fixture.enable("websearch").await;
+    signed_in(&fixture, "alice", "user").await;
+    signed_in(&fixture, "stranger", "guest").await;
+    let state = fixture.state.clone();
+
+    // The full plugin list and its switches stay the administrator's.
+    let admin_list = call(state.clone(), "GET", "/api/plugins", None, None).await;
+    assert_eq!(admin_list.status(), StatusCode::OK);
+    let user_list = call(state.clone(), "GET", "/api/plugins", Some("alice"), None).await;
+    assert_eq!(user_list.status(), StatusCode::FORBIDDEN);
+
+    // A user gets only enabled pages at their level, without WebSearch.
+    let pages = call(
+        state.clone(),
+        "GET",
+        "/api/plugin-pages",
+        Some("alice"),
+        None,
+    )
+    .await;
+    assert_eq!(pages.status(), StatusCode::OK);
+    let pages = body(pages).await;
+    let listed: Vec<(&str, &str)> = pages
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|page| {
+            (
+                page["plugin"].as_str().unwrap(),
+                page["id"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert!(listed.contains(&("personas", "personas")));
+    assert!(listed.contains(&("skills", "skills")));
+    assert!(listed.contains(&("artifact", "artifacts")));
+    assert!(!listed.iter().any(|(plugin, _)| *plugin == "websearch"));
+
+    let guest_pages = call(
+        state.clone(),
+        "GET",
+        "/api/plugin-pages",
+        Some("stranger"),
+        None,
+    )
+    .await;
+    assert_eq!(guest_pages.status(), StatusCode::FORBIDDEN);
+
+    // A user opens and writes the regular plugin pages.
+    for uri in [
+        "/api/plugins/personas/data/overview",
+        "/api/plugins/skills/data/overview",
+        "/api/plugins/artifact/data/artifacts",
+    ] {
+        let response = call(state.clone(), "GET", uri, Some("alice"), None).await;
+        assert_eq!(response.status(), StatusCode::OK, "GET {uri}");
+    }
+    let created = call(
+        state.clone(),
+        "POST",
+        "/api/plugins/personas/data/personas",
+        Some("alice"),
+        Some(json!({
+            "name": "Regular",
+            "instruction": "Speak plainly.",
+            "target": {"kind": "user"},
+        })),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::OK, "{}", body(created).await);
+
+    // A guest cannot open a plugin page.
+    let guest_page = call(
+        state.clone(),
+        "GET",
+        "/api/plugins/personas/data/overview",
+        Some("stranger"),
+        None,
+    )
+    .await;
+    assert_eq!(guest_page.status(), StatusCode::FORBIDDEN);
+
+    // Providers, plugin switches, maintenance and the WebSearch page stay the administrator's.
+    for (method, uri, body) in [
+        ("GET", "/api/providers", None),
+        ("GET", "/api/providers/roles", None),
+        ("GET", "/api/maintenance", None),
+        (
+            "PATCH",
+            "/api/plugins/personas",
+            Some(json!({ "enabled": false })),
+        ),
+        ("GET", "/api/plugins/websearch/data/overview", None),
+    ] {
+        let response = call(state.clone(), method, uri, Some("alice"), body).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {uri}");
+    }
+}
+
+#[sqlx::test(migrations = false)]
 async fn an_admin_changes_access_levels(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     let alice = signed_in(&fixture, "alice", "guest").await;

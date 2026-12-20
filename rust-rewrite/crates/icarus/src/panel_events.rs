@@ -249,11 +249,7 @@ pub async fn emit_item_with_busy(
         (Some(chat), Some(busy)) => busy.is_busy(chat.id),
         _ => false,
     };
-    let touched = chat
-        .as_ref()
-        .map(|chat| chat.updated_at)
-        .unwrap_or(item.updated_at)
-        .timestamp_millis();
+    let touched = repo::item_touched(&item, chat.as_ref()).timestamp_millis();
     let states = repo::panel_item_states_for_item(db, item_id).await?;
     let (kind, object_id) = permissions::item_object(&item);
     let audience = permissions::audience(db, &kind, object_id, item.owner_id).await?;
@@ -280,7 +276,7 @@ pub async fn emit_item_for_user(
     change: ItemChange,
 ) -> Result<(), sea_orm::DbErr> {
     emit_item_for_user_with(
-        db_of(state),
+        &state.db,
         Some(&state.pi),
         &state.panel,
         user,
@@ -288,10 +284,6 @@ pub async fn emit_item_for_user(
         change,
     )
     .await
-}
-
-fn db_of(state: &AppState) -> &DatabaseConnection {
-    &state.db
 }
 
 pub async fn emit_item_for_user_with(
@@ -326,11 +318,7 @@ pub async fn emit_item_for_user_with_busy(
         (Some(chat), Some(busy)) => busy.is_busy(chat.id),
         _ => false,
     };
-    let touched = chat
-        .as_ref()
-        .map(|chat| chat.updated_at)
-        .unwrap_or(item.updated_at)
-        .timestamp_millis();
+    let touched = repo::item_touched(&item, chat.as_ref()).timestamp_millis();
     let layout = repo::panel_item_state(db, item_id, user).await?;
     let view = item_view(
         &item,
