@@ -290,3 +290,204 @@ async fn previews_cover_text_markdown_image_binary_and_active_content(pool: sqlx
     let bob = call(state.clone(), "GET", &file_uri("data.json"), Some("bob")).await;
     assert_eq!(bob.status(), StatusCode::NOT_FOUND);
 }
+
+async fn call_json(
+    state: AppState,
+    method: &str,
+    uri: &str,
+    user: Option<&str>,
+    body: Value,
+) -> Response {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("Content-Type", "application/json");
+    if let Some(user) = user {
+        builder = builder.header("Remote-User", user);
+    }
+    router(state)
+        .oneshot(builder.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = false)]
+async fn files_and_folders_can_be_renamed_and_deleted_recursively(pool: sqlx::PgPool) {
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.panel_dev_user = None;
+        config.panel_dev_role = None;
+    })
+    .await;
+    let state = fixture.state.clone();
+    let alice = signed_in(&fixture, "alice", "user").await;
+    signed_in(&fixture, "bob", "user").await;
+    signed_in(&fixture, "guest", "guest").await;
+
+    let workspace = fixture.user_workspace(alice);
+    std::fs::create_dir_all(workspace.join("docs/deep")).unwrap();
+    std::fs::write(workspace.join("notes.md"), "hello").unwrap();
+    std::fs::write(workspace.join("other.md"), "other").unwrap();
+    std::fs::write(workspace.join("docs/guide.md"), "guide").unwrap();
+    std::fs::write(workspace.join("docs/deep/leaf.txt"), "leaf").unwrap();
+    std::fs::create_dir_all(workspace.join(".git")).unwrap();
+    std::fs::write(workspace.join(".git/config"), "secret").unwrap();
+    let outside = fixture.data_dir.join("outside-dir");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("keep.txt"), "keep").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, workspace.join("escape-dir")).unwrap();
+
+    // Rename a file: content follows the new name and the old path is gone.
+    let response = call_json(
+        state.clone(),
+        "PATCH",
+        &file_uri("notes.md"),
+        Some("alice"),
+        serde_json::json!({"name": "renamed.md"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(!workspace.join("notes.md").exists());
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("renamed.md")).unwrap(),
+        "hello"
+    );
+
+    // Rename a folder: its descendants move with it.
+    let response = call_json(
+        state.clone(),
+        "PATCH",
+        &file_uri("docs"),
+        Some("alice"),
+        serde_json::json!({"name": "guides"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(!workspace.join("docs").exists());
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("guides/deep/leaf.txt")).unwrap(),
+        "leaf"
+    );
+
+    // A rename onto an existing entry is refused and leaves both untouched.
+    let response = call_json(
+        state.clone(),
+        "PATCH",
+        &file_uri("renamed.md"),
+        Some("alice"),
+        serde_json::json!({"name": "other.md"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("renamed.md")).unwrap(),
+        "hello"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("other.md")).unwrap(),
+        "other"
+    );
+
+    // Invalid names, hidden paths, symlink escapes, guests and other people are refused.
+    for name in [
+        "",
+        "..",
+        "a/b",
+        ".git",
+        "node_modules",
+        ".DS_Store",
+        "bad\nname",
+    ] {
+        let response = call_json(
+            state.clone(),
+            "PATCH",
+            &file_uri("renamed.md"),
+            Some("alice"),
+            serde_json::json!({"name": name}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{name:?}");
+    }
+    let response = call_json(
+        state.clone(),
+        "PATCH",
+        &file_uri(".git/config"),
+        Some("alice"),
+        serde_json::json!({"name": "stolen"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = call_json(
+        state.clone(),
+        "PATCH",
+        &file_uri("escape-dir"),
+        Some("alice"),
+        serde_json::json!({"name": "escape2"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = call_json(
+        state.clone(),
+        "PATCH",
+        &file_uri("renamed.md"),
+        Some("guest"),
+        serde_json::json!({"name": "guest.md"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = call_json(
+        state.clone(),
+        "PATCH",
+        &file_uri("renamed.md"),
+        Some("bob"),
+        serde_json::json!({"name": "bob.md"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // Delete a file and a whole folder; hidden paths, the root and symlinks stay protected.
+    let response = call(
+        state.clone(),
+        "DELETE",
+        &file_uri("other.md"),
+        Some("alice"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(!workspace.join("other.md").exists());
+
+    let response = call(state.clone(), "DELETE", &file_uri("guides"), Some("alice")).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(!workspace.join("guides").exists());
+
+    for path in [".git/config", ".git", "", "escape-dir"] {
+        let response = call(state.clone(), "DELETE", &file_uri(path), Some("alice")).await;
+        assert!(
+            matches!(
+                response.status(),
+                StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND
+            ),
+            "{path}"
+        );
+    }
+    assert!(workspace.join(".git/config").exists());
+    assert!(outside.join("keep.txt").exists());
+
+    let response = call(
+        state.clone(),
+        "DELETE",
+        &file_uri("renamed.md"),
+        Some("guest"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = call(
+        state.clone(),
+        "DELETE",
+        &file_uri("renamed.md"),
+        Some("bob"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(workspace.join("renamed.md").exists());
+}

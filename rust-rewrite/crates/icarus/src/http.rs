@@ -109,7 +109,12 @@ fn api(state: AppState) -> Router {
         )
         .route("/api/attachments/{id}", get(chat_api::download))
         .route("/api/workspace/files", get(workspace_files::list))
-        .route("/api/workspace/file", get(workspace_files::preview))
+        .route(
+            "/api/workspace/file",
+            get(workspace_files::preview)
+                .patch(workspace_files::rename)
+                .delete(workspace_files::remove),
+        )
         .route("/api/workspace/image", get(workspace_files::image))
         .route("/api/chat/image", get(local_files::image))
         .route("/api/chat/file", get(local_files::file))
