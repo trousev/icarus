@@ -9,7 +9,7 @@ use sea_orm::DatabaseConnection;
 
 use crate::{
     Call, Command, Event, LocalFile, Manifest, Migration, Result, RouteHost, Section, SettingDef,
-    Tool, ToolMode,
+    Tool, ToolCollection, ToolMode, ToolVisibility,
 };
 
 /// A page in "AI capabilities". The markup is the panel crate's (D3); the service declares the id
@@ -275,6 +275,46 @@ pub trait Plugin: Send + Sync + 'static {
     /// Needs `Tools`.
     fn tools(&self) -> Vec<Tool> {
         Vec::new()
+    }
+
+    /// How much of this plugin's tool collection the prompt shows. Brief and normal are the
+    /// cheap defaults; a plugin that wants its tools described up front can ask for more.
+    fn tool_visibility(&self) -> ToolVisibility {
+        ToolVisibility::Normal
+    }
+
+    /// Extra tool collections this plugin contributes for this caller (for example one per MCP
+    /// server). The tool descriptors travel to pi and their calls come back to
+    /// [`Plugin::call_collection_tool`].
+    async fn tool_collections(&self, _call: &Call) -> Vec<ToolCollection> {
+        Vec::new()
+    }
+
+    /// Resolve one collection by name for `get_tools`: the default checks this plugin's
+    /// collections; a plugin that discovers tools lazily (MCP) can probe and answer here.
+    async fn describe_collection(
+        &self,
+        call: &Call,
+        collection_name: &str,
+    ) -> Result<Option<ToolCollection>> {
+        let wanted = collection_name.trim().to_lowercase();
+        Ok(self
+            .tool_collections(call)
+            .await
+            .into_iter()
+            .find(|collection| collection.name.to_lowercase() == wanted))
+    }
+
+    /// Invoke a tool from one of this plugin's [`Plugin::tool_collections`]. `Ok(None)` means
+    /// the tool is not this plugin's; `Ok(Some(..))` is the tool result, and `Err` is a real
+    /// failure the model should see.
+    async fn call_collection_tool(
+        &self,
+        _call: &Call,
+        _tool_name: &str,
+        _arguments: serde_json::Value,
+    ) -> Result<Option<crate::ToolOut>> {
+        Ok(None)
     }
 
     /// Needs `Commands`. Slash commands shown in the palette and accepted in Telegram.

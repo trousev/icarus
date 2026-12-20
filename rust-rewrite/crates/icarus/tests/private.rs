@@ -211,6 +211,21 @@ async fn private_chat_hides_write_tools_and_refuses_them_server_side(pool: sqlx:
         title: chat.title.clone(),
         private: true,
     };
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            "insert into plugin_mcp.server
+                (id, owner_id, name, description, transport, auth, url, command, args,
+                 header_name, prefix, target_kind, target_id, enabled, tools, created_at, updated_at)
+             values ('44444444-4444-4444-8444-444444444499', '{}', 'Echo',
+                     'Answers pong.', 'http', 'none', 'http://127.0.0.1:9/mcp', '', '[]'::jsonb,
+                     'Authorization', 'Bearer', 'user', '{}', true,
+                     '[{{\"name\":\"ping\",\"description\":\"Answers pong\"}}]'::jsonb,
+                     now(), now())",
+            user.id, user.id
+        ))
+        .await
+        .unwrap();
 
     let session = fixture
         .state
@@ -231,7 +246,14 @@ async fn private_chat_hides_write_tools_and_refuses_them_server_side(pool: sqlx:
             .map(|extension| extension.file)
             .collect::<Vec<_>>()
     );
-    for present in ["search_memory", "web_search", "web_fetch", "clock_now"] {
+    for present in [
+        "get_tools",
+        "get_tool_schema",
+        "search_memory",
+        "web_search",
+        "web_fetch",
+        "clock_now",
+    ] {
         assert!(
             session.tools.iter().any(|name| name == present),
             "missing read tool {present}: {:?}",
@@ -247,8 +269,6 @@ async fn private_chat_hides_write_tools_and_refuses_them_server_side(pool: sqlx:
         "fetch_artifact",
         "propose_scheduled_task",
         "confirm_scheduled_task",
-        "mcp_tools",
-        "mcp_call",
         "subagent",
         "skill_writer",
         "rename_chat",
@@ -283,6 +303,16 @@ async fn private_chat_hides_write_tools_and_refuses_them_server_side(pool: sqlx:
         "the normal memory rules leaked: {}",
         session.prompt
     );
+    assert!(
+        !session.prompt.contains("### Echo"),
+        "the MCP collection leaked into a private prompt: {}",
+        session.prompt
+    );
+    assert!(
+        !session.tools.iter().any(|name| name.starts_with("mcp__")),
+        "an MCP tool leaked into a private session: {:?}",
+        session.tools
+    );
 
     // The host guard holds even when the bridge calls any write tool directly.
     for (name, args) in [
@@ -298,8 +328,8 @@ async fn private_chat_hides_write_tools_and_refuses_them_server_side(pool: sqlx:
             "skill_writer",
             json!({"name": "nope", "description": "Nope", "body": "Nope"}),
         ),
-        ("mcp_call", json!({"server": "x", "tool": "y"})),
         ("rename_chat", json!({"title": "Nope"})),
+        ("mcp__echo__ping", json!({})),
     ] {
         let out = fixture
             .state

@@ -158,7 +158,10 @@ fn assert_report_sums(value: &Json) {
                 let chars = block["chars"].as_u64().unwrap() as usize;
                 assert_eq!(chars, text.chars().count(), "block chars");
                 assert_eq!(block["tokensEstimate"], chars.div_ceil(4));
-                assert!(matches!(block["kind"].as_str(), Some("section" | "tool")));
+                assert!(matches!(
+                    block["kind"].as_str(),
+                    Some("section" | "collection" | "tool")
+                ));
                 assert!(block.get("heading").is_none());
                 block_chars += chars;
             }
@@ -560,11 +563,28 @@ async fn context_report_matches_session_and_never_mutates(pool: sqlx::PgPool) {
         .iter()
         .map(|block| block["title"].as_str().unwrap())
         .collect();
-    assert_eq!(titles, ["hybrid_rust", "hybrid_ext"]);
+    assert_eq!(titles, ["Hybrid"]);
+    assert_eq!(hybrid["blocks"][0]["kind"], "collection");
     let clock = source(&report, "tools", "clock").expect("clock source");
     assert_eq!(clock["name"], "Clock");
-    assert_eq!(clock["blocks"][0]["title"], "clock_now");
-    assert_eq!(clock["blocks"][0]["kind"], "tool");
+    assert_eq!(clock["blocks"][0]["title"], "Clock");
+    assert_eq!(clock["blocks"][0]["kind"], "collection");
+    assert!(
+        clock["blocks"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("- `clock_now`"),
+        "{clock}"
+    );
+    let engine = source(&report, "tools", "engine").expect("system tools source");
+    assert_eq!(engine["name"], "System");
+    assert!(
+        engine["blocks"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("`get_tools`"),
+        "{engine}"
+    );
 
     let prompt = report["prompt"].as_str().unwrap();
     let clock_at = prompt.find("- `clock_now`").unwrap();

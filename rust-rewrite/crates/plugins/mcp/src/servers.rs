@@ -9,7 +9,7 @@ use chrono::Utc;
 use icarus_plugin_api::{Access, Call, GroupRef, Result};
 use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::entity::server::{self, Entity};
@@ -167,6 +167,8 @@ pub fn slug(name: &str, taken: &mut Vec<String>) -> String {
 pub struct ToolView {
     pub name: String,
     pub description: String,
+    #[serde(default)]
+    pub schema: Value,
 }
 
 pub fn tools_of(row: &server::Model) -> Vec<ToolView> {
@@ -180,6 +182,11 @@ pub fn tools_of(row: &server::Model) -> Vec<ToolView> {
                     Some(ToolView {
                         name,
                         description: item["description"].as_str().unwrap_or_default().to_owned(),
+                        schema: if item["schema"].is_null() {
+                            icarus_plugin_api::empty_schema()
+                        } else {
+                            item["schema"].clone()
+                        },
                     })
                 })
                 .collect()
@@ -372,6 +379,9 @@ pub fn normalize(call: &Call, write: &ServerWrite, groups: &[GroupRef]) -> Resul
     if name.chars().count() > 80 {
         anyhow::bail!("the name is longer than 80 characters");
     }
+    if name.eq_ignore_ascii_case("tools") {
+        anyhow::bail!("the name `Tools` is reserved for the built-in tool collection");
+    }
     let transport = match write.transport.trim() {
         "" | "http" => "http",
         "stdin" => "stdin",
@@ -531,22 +541,4 @@ pub async fn set_tools(call: &Call, id: Uuid, tools: &[ToolView]) -> Result<()> 
 pub async fn remove(call: &Call, id: Uuid) -> Result<()> {
     Entity::delete_by_id(id).exec(call.db.conn()).await?;
     Ok(())
-}
-
-/// The tools as the model reads them in the prompt: `name — description`, one per line.
-pub fn catalog(row: &server::Model) -> Option<String> {
-    let tools = tools_of(row);
-    (!tools.is_empty()).then(|| {
-        tools
-            .iter()
-            .map(|tool| {
-                if tool.description.is_empty() {
-                    format!("  - {}", tool.name)
-                } else {
-                    format!("  - {}: {}", tool.name, tool.description)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    })
 }

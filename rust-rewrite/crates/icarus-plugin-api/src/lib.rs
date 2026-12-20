@@ -7,6 +7,7 @@
 //! caller, the resolved settings and the few engine doors the plugin declared.
 
 pub mod call;
+pub mod collection;
 pub mod command;
 pub mod db;
 pub mod event;
@@ -30,6 +31,10 @@ pub use schemars::{JsonSchema, schema_for};
 pub use serde_json::{Value, json};
 
 pub use call::Call;
+pub use collection::{
+    GET_TOOL_SCHEMA, GET_TOOLS, SYSTEM_TOOLS_DESCRIPTION, ToolCollection, ToolVisibility,
+    empty_schema, system_collection, system_tools,
+};
 pub use command::{Command, CommandOut};
 pub use db::Db;
 pub use event::Event;

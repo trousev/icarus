@@ -572,15 +572,54 @@ impl Objects for WorldObjects {
     }
 
     async fn touch_item(&self, id: Uuid) -> Result<()> {
-        let created = self
+        if self
             .created
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if created.items.contains_key(&id) {
-            Ok(())
-        } else {
-            anyhow::bail!("the eval world has no item {id}")
+            .unwrap_or_else(|poison| poison.into_inner())
+            .items
+            .contains_key(&id)
+        {
+            return Ok(());
         }
+        // A case may seed a plugin object row directly in its SQL (artifact has `item_id`);
+        // the panel item exists in the engine, so touching it is not an error.
+        let schema = self.db.schema();
+        if !schema.is_empty() {
+            let tables = self
+                .db
+                .conn()
+                .query_all_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "select table_name from information_schema.columns
+                     where table_schema = $1 and column_name = 'item_id'",
+                    [schema.to_owned().into()],
+                ))
+                .await?;
+            for row in tables {
+                let Ok(table) = row.try_get::<String>("", "table_name") else {
+                    continue;
+                };
+                let quoted = table.replace('"', "\"\"");
+                let exists = self
+                    .db
+                    .conn()
+                    .query_one_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Postgres,
+                        format!(
+                            "select owner_id from \"{schema}\".\"{quoted}\" where item_id = $1"
+                        ),
+                        [id.into()],
+                    ))
+                    .await?;
+                if let Some(row) = exists
+                    && let Some(user) = self.user.as_ref()
+                    && row.try_get::<Uuid>("", "owner_id").ok() == Some(user.id)
+                {
+                    return Ok(());
+                }
+            }
+        }
+        anyhow::bail!("the eval world has no item {id}")
     }
 
     async fn rename_chat(&self, chat: Uuid, title: &str) -> Result<()> {

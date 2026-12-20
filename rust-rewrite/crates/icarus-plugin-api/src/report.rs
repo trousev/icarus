@@ -16,7 +16,7 @@ pub struct RenderedBlock {
     pub id: String,
     pub part: &'static str,
     pub source: &'static str,
-    /// `section` or `tool`.
+    /// `section` or `collection`.
     pub kind: &'static str,
     pub title: String,
     pub text: String,
@@ -156,7 +156,7 @@ impl PromptReport {
 
         let mut schema_chars = 0usize;
         let mut tools = Vec::new();
-        for tool in &prompt.tools {
+        for tool in prompt.all_tools() {
             if tool.schema.is_null() {
                 continue;
             }
@@ -194,6 +194,7 @@ fn effective_source(source: &'static str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collection::{ToolCollection, ToolVisibility};
     use crate::prompt::{Section, ToolInfo};
 
     fn names(id: &str) -> Option<String> {
@@ -201,6 +202,20 @@ mod tests {
             "memory" => Some("Memory".to_owned()),
             "personas" => Some("Personalities".to_owned()),
             _ => None,
+        }
+    }
+
+    fn tool(
+        name: &str,
+        description: &str,
+        schema: serde_json::Value,
+        plugin: &'static str,
+    ) -> ToolInfo {
+        ToolInfo {
+            name: name.to_owned(),
+            description: description.to_owned(),
+            schema,
+            plugin,
         }
     }
 
@@ -215,20 +230,26 @@ mod tests {
         let prompt = Prompt {
             soul: vec![soul],
             context: vec![memory],
-            tools: vec![
-                ToolInfo {
-                    name: "add_memory".to_owned(),
-                    description: "Remember a fact".to_owned(),
-                    schema: serde_json::json!({"type": "object", "properties": {"text": {"type": "string"}}}),
-                    plugin: "memory",
-                },
-                ToolInfo {
-                    name: "clock_now".to_owned(),
-                    description: "The current time".to_owned(),
-                    schema: serde_json::Value::Null,
-                    plugin: "clock",
-                },
-            ],
+            collections: vec![ToolCollection::new(
+                "Memory",
+                "Facts.",
+                ToolVisibility::Described,
+                vec![
+                    tool(
+                        "add_memory",
+                        "Remember a fact",
+                        serde_json::json!({"type": "object", "properties": {"text": {"type": "string"}}}),
+                        "memory",
+                    ),
+                    tool(
+                        "clock_now",
+                        "The current time",
+                        serde_json::Value::Null,
+                        "clock",
+                    ),
+                ],
+                "memory",
+            )],
             rules: vec![rule],
         };
         let report = PromptReport::from_prompt(&prompt, names);
@@ -273,7 +294,7 @@ mod tests {
         assert_eq!(context.sources[0].name, "Memory");
         let tools = &report.parts[2];
         let source_ids: Vec<&str> = tools.sources.iter().map(|source| source.id).collect();
-        assert_eq!(source_ids, ["memory", "clock"]);
+        assert_eq!(source_ids, ["memory"]);
         let rules = &report.parts[3];
         assert_eq!(rules.sources[0].id, "engine");
         assert_eq!(rules.sources[0].name, "System");
@@ -286,7 +307,7 @@ mod tests {
         assert_eq!(schema.source, "memory");
         assert_eq!(
             schema.schema,
-            serde_json::to_string(&prompt.tools[0].schema).unwrap()
+            serde_json::to_string(&prompt.all_tools().next().unwrap().schema).unwrap()
         );
         assert_eq!(report.tool_schemas.chars, schema.chars);
         assert_eq!(
@@ -298,25 +319,43 @@ mod tests {
     #[test]
     fn non_adjacent_blocks_of_one_source_merge_in_render_order() {
         let prompt = Prompt {
-            tools: vec![
-                ToolInfo {
-                    name: "memory_rust".to_owned(),
-                    description: "A Rust tool".to_owned(),
-                    schema: serde_json::json!({"type": "object"}),
-                    plugin: "memory",
-                },
-                ToolInfo {
-                    name: "clock_now".to_owned(),
-                    description: "An extension tool".to_owned(),
-                    schema: serde_json::Value::Null,
-                    plugin: "clock",
-                },
-                ToolInfo {
-                    name: "memory_second".to_owned(),
-                    description: "Another Rust tool".to_owned(),
-                    schema: serde_json::Value::Null,
-                    plugin: "memory",
-                },
+            collections: vec![
+                ToolCollection::new(
+                    "Memory",
+                    "Facts.",
+                    ToolVisibility::Normal,
+                    vec![tool(
+                        "memory_rust",
+                        "A Rust tool",
+                        serde_json::json!({"type": "object"}),
+                        "memory",
+                    )],
+                    "memory",
+                ),
+                ToolCollection::new(
+                    "Clock",
+                    "Time.",
+                    ToolVisibility::Normal,
+                    vec![tool(
+                        "clock_now",
+                        "An extension tool",
+                        serde_json::Value::Null,
+                        "clock",
+                    )],
+                    "clock",
+                ),
+                ToolCollection::new(
+                    "More memory",
+                    "More.",
+                    ToolVisibility::Normal,
+                    vec![tool(
+                        "memory_second",
+                        "Another Rust tool",
+                        serde_json::Value::Null,
+                        "memory",
+                    )],
+                    "memory",
+                ),
             ],
             ..Prompt::default()
         };
@@ -330,21 +369,16 @@ mod tests {
             .iter()
             .map(|block| block.title.as_str())
             .collect();
-        assert_eq!(titles, ["memory_rust", "memory_second"]);
+        assert_eq!(titles, ["Memory", "More memory"]);
         let clock = &tools.sources[1];
-        assert_eq!(clock.blocks[0].title, "clock_now");
-        // The report blocks preserve the rendered tool order.
-        let all_blocks: Vec<&str> = tools
-            .sources
-            .iter()
-            .flat_map(|source| source.blocks.iter())
-            .map(|block| block.title.as_str())
-            .collect();
-        assert_eq!(all_blocks.len(), 3);
-        // For the first block of the part, the heading prefix is on the first tool.
+        assert_eq!(clock.blocks[0].title, "Clock");
         assert_eq!(
             memory.blocks[0].text,
-            "## Tools\n- `memory_rust` — A Rust tool"
+            "## Tools\n### Memory\nFacts.\nTools:\n- `memory_rust`"
+        );
+        assert_eq!(
+            clock.blocks[0].text,
+            "\n\n### Clock\nTime.\nTools:\n- `clock_now`"
         );
     }
 

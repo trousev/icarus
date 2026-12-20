@@ -1,5 +1,6 @@
 //! The system prompt as the host assembles it.
 
+use crate::collection::ToolCollection;
 use crate::manifest::PromptPart;
 use crate::report::RenderedBlock;
 
@@ -70,7 +71,7 @@ pub struct ToolInfo {
 pub struct Prompt {
     pub soul: Vec<Section>,
     pub context: Vec<Section>,
-    pub tools: Vec<ToolInfo>,
+    pub collections: Vec<ToolCollection>,
     pub rules: Vec<Section>,
 }
 
@@ -95,7 +96,7 @@ impl Prompt {
     }
 
     /// The exact partition behind [`Prompt::render`]. Every rendered character belongs to a real
-    /// section or tool block: part headings, `### title` lines, intra-part newlines and the
+    /// section or collection block: part headings, `### title` lines, intra-part newlines and the
     /// `\n\n` between top-level blocks are attached to the block they introduce or follow.
     /// Concatenating the `text` values in order reproduces [`Prompt::render`] byte for byte.
     pub fn render_blocks(&self) -> Vec<RenderedBlock> {
@@ -121,20 +122,20 @@ impl Prompt {
             paragraphs.push(group_blocks("context", &self.context));
         }
 
-        if !self.tools.is_empty() {
-            let mut blocks = Vec::with_capacity(self.tools.len());
-            for (index, tool) in self.tools.iter().enumerate() {
-                let line = format!("- `{}` — {}", tool.name, tool.description);
+        if !self.collections.is_empty() {
+            let mut blocks = Vec::with_capacity(self.collections.len());
+            for (index, collection) in self.collections.iter().enumerate() {
+                let rendered = collection.render();
                 let text = if index == 0 {
-                    format!("## Tools\n{line}")
+                    format!("## Tools\n{rendered}")
                 } else {
-                    format!("\n{line}")
+                    format!("\n\n{rendered}")
                 };
                 blocks.push(PendingBlock {
                     part: "tools",
-                    source: tool.plugin,
-                    kind: "tool",
-                    title: tool.name.clone(),
+                    source: collection.source,
+                    kind: "collection",
+                    title: collection.name.clone(),
                     text,
                 });
             }
@@ -179,8 +180,15 @@ impl Prompt {
         fnv1a(self.render().as_bytes())
     }
 
+    /// Every tool in every collection, in render order.
+    pub fn all_tools(&self) -> impl Iterator<Item = &ToolInfo> {
+        self.collections
+            .iter()
+            .flat_map(|collection| collection.tools.iter())
+    }
+
     pub fn tool_names(&self) -> Vec<String> {
-        self.tools.iter().map(|tool| tool.name.clone()).collect()
+        self.all_tools().map(|tool| tool.name.clone()).collect()
     }
 }
 
@@ -228,6 +236,7 @@ pub(crate) fn fnv1a(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collection::ToolVisibility;
 
     fn concat(prompt: &Prompt) -> String {
         prompt
@@ -237,23 +246,35 @@ mod tests {
             .collect()
     }
 
+    fn collection(name: &str, visibility: ToolVisibility, tools: Vec<ToolInfo>) -> ToolCollection {
+        ToolCollection::new(name, "What it does.", visibility, tools, "memory")
+    }
+
+    fn tool(name: &str, description: &str) -> ToolInfo {
+        ToolInfo {
+            name: name.to_owned(),
+            description: description.to_owned(),
+            schema: serde_json::json!({"type": "object"}),
+            plugin: "memory",
+        }
+    }
+
     #[test]
     fn render_orders_soul_context_tools_rules() {
         let prompt = Prompt {
             soul: vec![Section::soul("Who you are", "You are Icarus.")],
             context: vec![Section::context("Memory", "Nothing yet.")],
-            tools: vec![ToolInfo {
-                name: "rename_chat".to_owned(),
-                description: "Name the chat".to_owned(),
-                schema: serde_json::json!({"type": "object"}),
-                plugin: "titles",
-            }],
+            collections: vec![collection(
+                "Titles",
+                ToolVisibility::Described,
+                vec![tool("rename_chat", "Name the chat")],
+            )],
             rules: vec![Section::rules("Language", "Answer in Russian.")],
         };
         assert_eq!(
             prompt.render(),
             "You are Icarus.\n\n## Context\n### Memory\nNothing yet.\n\n\
-             ## Tools\n- `rename_chat` — Name the chat\n\n## Rules\n### Language\nAnswer in Russian."
+             ## Tools\n### Titles\nWhat it does.\nTools:\n- `rename_chat` — Name the chat\n\n## Rules\n### Language\nAnswer in Russian."
         );
         assert_eq!(concat(&prompt), prompt.render());
         let blocks = prompt.render_blocks();
@@ -265,16 +286,53 @@ mod tests {
         assert_eq!(blocks[1].part, "context");
         assert_eq!(blocks[1].text, "## Context\n### Memory\nNothing yet.\n\n");
         assert_eq!(blocks[2].part, "tools");
-        assert_eq!(blocks[2].kind, "tool");
-        assert_eq!(blocks[2].title, "rename_chat");
-        assert_eq!(blocks[2].source, "titles");
+        assert_eq!(blocks[2].kind, "collection");
+        assert_eq!(blocks[2].title, "Titles");
+        assert_eq!(blocks[2].source, "memory");
         assert_eq!(
             blocks[2].text,
-            "## Tools\n- `rename_chat` — Name the chat\n\n"
+            "## Tools\n### Titles\nWhat it does.\nTools:\n- `rename_chat` — Name the chat\n\n"
         );
         assert_eq!(blocks[3].part, "rules");
         assert_eq!(blocks[3].text, "## Rules\n### Language\nAnswer in Russian.");
         assert_eq!(blocks[3].id, "rules::0");
+    }
+
+    #[test]
+    fn visibility_levels_render_the_right_amount() {
+        let tools = vec![
+            tool("a", "First"),
+            ToolInfo {
+                name: "b".to_owned(),
+                description: "Second".to_owned(),
+                schema: serde_json::Value::Null,
+                plugin: "memory",
+            },
+        ];
+        assert_eq!(
+            collection("C", ToolVisibility::Brief, tools.clone()).render(),
+            "### C\nWhat it does."
+        );
+        assert_eq!(
+            collection("C", ToolVisibility::Normal, tools.clone()).render(),
+            "### C\nWhat it does.\nTools:\n- `a`\n- `b`"
+        );
+        assert_eq!(
+            collection("C", ToolVisibility::Described, tools.clone()).render(),
+            "### C\nWhat it does.\nTools:\n- `a` — First\n- `b` — Second"
+        );
+        assert_eq!(
+            collection("C", ToolVisibility::Full, tools).render(),
+            "### C\nWhat it does.\nTools:\n- `a` — First\n  Schema: {\"type\":\"object\"}\n- `b` — Second\n  Schema: (not available)"
+        );
+    }
+
+    #[test]
+    fn described_view_omits_schemas() {
+        let view = collection("C", ToolVisibility::Brief, vec![tool("a", "First")]).described();
+        assert!(view.contains("Collection: C"), "{view}");
+        assert!(view.contains("- `a` — First"), "{view}");
+        assert!(!view.contains("Schema"), "{view}");
     }
 
     #[test]
@@ -389,32 +447,44 @@ mod tests {
     }
 
     #[test]
-    fn multiple_tools_share_the_heading_and_keep_order() {
+    fn multiple_collections_keep_their_order_and_share_the_heading() {
         let prompt = Prompt {
-            tools: vec![
-                ToolInfo {
-                    name: "a".to_owned(),
-                    description: "First".to_owned(),
-                    schema: serde_json::json!({"type": "object"}),
-                    plugin: "memory",
-                },
-                ToolInfo {
-                    name: "b".to_owned(),
-                    description: "Second".to_owned(),
-                    schema: serde_json::Value::Null,
-                    plugin: "clock",
-                },
+            collections: vec![
+                ToolCollection::new(
+                    "Memory",
+                    "Facts.",
+                    ToolVisibility::Normal,
+                    vec![tool("a", "First")],
+                    "memory",
+                ),
+                ToolCollection::new(
+                    "Clock",
+                    "Time.",
+                    ToolVisibility::Described,
+                    vec![tool("b", "Second")],
+                    "clock",
+                ),
             ],
             ..Prompt::default()
         };
-        assert_eq!(prompt.render(), "## Tools\n- `a` — First\n- `b` — Second");
+        assert_eq!(
+            prompt.render(),
+            "## Tools\n### Memory\nFacts.\nTools:\n- `a`\n\n### Clock\nTime.\nTools:\n- `b` — Second"
+        );
         assert_eq!(concat(&prompt), prompt.render());
         let blocks = prompt.render_blocks();
-        assert_eq!(blocks[0].text, "## Tools\n- `a` — First");
+        assert_eq!(
+            blocks[0].text,
+            "## Tools\n### Memory\nFacts.\nTools:\n- `a`"
+        );
         assert_eq!(blocks[0].source, "memory");
-        assert_eq!(blocks[1].text, "\n- `b` — Second");
+        assert_eq!(
+            blocks[1].text,
+            "\n\n### Clock\nTime.\nTools:\n- `b` — Second"
+        );
         assert_eq!(blocks[1].source, "clock");
-        assert_eq!(blocks[1].title, "b");
+        assert_eq!(blocks[1].title, "Clock");
+        assert_eq!(prompt.tool_names(), ["a", "b"]);
     }
 
     #[test]
@@ -425,12 +495,11 @@ mod tests {
                 Section::context("C1", "Context one"),
                 Section::context("", "Context two"),
             ],
-            tools: vec![ToolInfo {
-                name: "t".to_owned(),
-                description: "Tool".to_owned(),
-                schema: serde_json::json!({"type": "object"}),
-                plugin: "memory",
-            }],
+            collections: vec![collection(
+                "C",
+                ToolVisibility::Full,
+                vec![tool("t", "Tool")],
+            )],
             rules: vec![Section::rules("R", "Rule")],
         };
         let blocks = prompt.render_blocks();

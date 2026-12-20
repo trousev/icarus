@@ -3,7 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use icarus_plugin_api::{
-    ABI, Capability, Command, Extension, Job, Manifest, PageDef, Plugin, SettingDef, Tool,
+    ABI, Capability, Command, Extension, GET_TOOL_SCHEMA, GET_TOOLS, Job, Manifest, PageDef,
+    Plugin, SettingDef, Tool,
 };
 
 /// One compiled plugin with every list the host needs, taken once at startup.
@@ -158,12 +159,31 @@ fn check_items(manifest: &Manifest, plugin: &Registered) -> anyhow::Result<()> {
     if !schemas.is_empty() && !manifest.has(Capability::Schema) {
         anyhow::bail!("plugin `{id}` has migrations without the Schema capability");
     }
+    if manifest.name.eq_ignore_ascii_case("tools") {
+        anyhow::bail!("plugin `{id}` uses the reserved collection name `Tools`");
+    }
     for tool in &plugin.tools {
         if !tool.has_handler() {
             anyhow::bail!(
                 "plugin `{id}` declares the tool `{}` without a handler",
                 tool.name
             );
+        }
+        if tool.name == GET_TOOLS || tool.name == GET_TOOL_SCHEMA {
+            anyhow::bail!(
+                "plugin `{id}` declares the reserved system tool `{}`",
+                tool.name
+            );
+        }
+    }
+    for extension in &plugin.extensions {
+        for (name, _, _) in extension.tools {
+            if *name == GET_TOOLS || *name == GET_TOOL_SCHEMA {
+                anyhow::bail!(
+                    "plugin `{id}` declares the reserved system tool `{name}` in extension `{}`",
+                    extension.file
+                );
+            }
         }
     }
     for command in &plugin.commands {

@@ -1,6 +1,6 @@
 //! MCP: the servers the agent may use, shared with a person, a group or everyone.
 //!
-//! The connection is the service's, not pi's: `mcp_call` runs in Rust, so a call can wait for the
+//! The connection is the service's, not pi's: MCP tools run in Rust, so a call can wait for the
 //! person to sign in and then continue as if nothing happened. OAuth belongs to one person even
 //! when the server belongs to a group; a bearer token belongs to the server and travels with it.
 
@@ -15,10 +15,9 @@ use std::{sync::Arc, time::Duration};
 
 use axum::Router;
 use icarus_plugin_api::{
-    ABI, Access, Call, Capability, JsonSchema, Manifest, Migration, PageDef, Plugin, PromptPart,
-    Result, RouteHost, Section, SessionFile, Tool, ToolOut, schema_of,
+    ABI, Access, Call, Capability, Manifest, Migration, PageDef, Plugin, Result, RouteHost,
+    SessionFile, ToolCollection, ToolInfo, ToolOut, ToolVisibility, empty_schema,
 };
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{auth::Outcome, entity::server, servers::ToolView};
@@ -54,7 +53,6 @@ static MANIFEST: Manifest = Manifest {
         Capability::Schema,
         Capability::Secrets,
         Capability::Tools,
-        Capability::Prompt(PromptPart::Context),
         Capability::Ui,
         Capability::Session,
     ],
@@ -84,23 +82,6 @@ const INDEX_SERVER_NAME: &str = "create unique index server_name on server (lowe
 const INDEX_SERVER_TARGET: &str = "create index server_target on server (target_kind, target_id)";
 
 const WAIT: Duration = Duration::from_secs(10 * 60);
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct ToolsArgs {
-    /// The server's name exactly as the MCP list shows it.
-    server: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct CallArgs {
-    /// The server's name exactly as the MCP list shows it.
-    server: String,
-    /// The tool name, as `mcp_tools` returned it.
-    tool: String,
-    /// The arguments object the tool's schema describes; `{}` when it takes none.
-    #[serde(default)]
-    arguments: serde_json::Map<String, Value>,
-}
 
 async fn wait_for(env: &routes::Env, call: &Call, row: &server::Model) -> Result<String> {
     let user = call.user_id()?;
@@ -208,6 +189,56 @@ async fn call_tool(
     }
 }
 
+fn slugs_for(rows: &[&server::Model]) -> Vec<String> {
+    let mut taken = Vec::new();
+    rows.iter()
+        .map(|row| servers::slug(&row.name, &mut taken))
+        .collect()
+}
+
+fn qualified(slug: &str, tool: &str) -> String {
+    format!("mcp__{slug}__{tool}")
+}
+
+fn tools_for(_row: &server::Model, slug: &str, tools: &[ToolView]) -> Vec<ToolInfo> {
+    tools
+        .iter()
+        .map(|tool| ToolInfo {
+            name: qualified(slug, &tool.name),
+            description: tool.description.clone(),
+            schema: if tool.schema.is_null() {
+                empty_schema()
+            } else {
+                tool.schema.clone()
+            },
+            plugin: "mcp",
+        })
+        .collect()
+}
+
+fn collection_for(row: &server::Model, slug: &str) -> ToolCollection {
+    let tools = if row.transport == "http" {
+        tools_for(row, slug, &servers::tools_of(row))
+    } else {
+        Vec::new()
+    };
+    ToolCollection::new(
+        row.name.clone(),
+        row.description.clone(),
+        ToolVisibility::Brief,
+        tools,
+        "mcp",
+    )
+}
+
+fn collections_for(rows: &[&server::Model]) -> Vec<ToolCollection> {
+    let slugs = slugs_for(rows);
+    rows.iter()
+        .zip(slugs.iter())
+        .map(|(row, slug)| collection_for(row, slug))
+        .collect()
+}
+
 #[icarus_plugin_api::async_trait]
 impl Plugin for Mcp {
     fn manifest(&self) -> &'static Manifest {
@@ -230,105 +261,82 @@ impl Plugin for Mcp {
         Some(routes::router(self.env.clone()))
     }
 
-    fn tools(&self) -> Vec<Tool> {
-        let list_env = self.env.clone();
-        let call_env = self.env.clone();
-        vec![
-            Tool::write(
-                "mcp_tools",
-                "List the tools of an MCP server. Call it before `mcp_call` when the server's tools are not in the prompt.",
-            )
-            .schema(schema_of::<ToolsArgs>())
-            .handle(move |args: ToolsArgs, call: Call| {
-                let env = list_env.clone();
-                async move {
-                    let row = match servers::find_enabled(&call, &args.server).await {
-                        Ok(row) => row,
-                        Err(error) => return Ok(ToolOut::error(format!("{error:#}"))),
-                    };
-                    match list_tools(&env, &call, &row).await {
-                        Ok(tools) if tools.is_empty() => Ok(ToolOut::text(format!(
-                            "The MCP server `{}` announced no tools.",
-                            row.name
-                        ))),
-                        Ok(tools) => {
-                            let mut text = format!("Tools of `{}`:\n", row.name);
-                            for tool in tools {
-                                text.push_str(&format!("- {}: {}\n", tool.name, tool.description));
-                            }
-                            Ok(ToolOut::text(text))
-                        }
-                        Err(error) => Ok(ToolOut::error(format!("{error:#}"))),
-                    }
-                }
-            }),
-            Tool::write(
-                "mcp_call",
-                "Call a tool on an MCP server. Use the server name from the MCP list and the tool name `mcp_tools` returned.",
-            )
-            .schema(schema_of::<CallArgs>())
-            .handle(move |args: CallArgs, call: Call| {
-                let env = call_env.clone();
-                async move {
-                    let row = match servers::find_enabled(&call, &args.server).await {
-                        Ok(row) => row,
-                        Err(error) => return Ok(ToolOut::error(format!("{error:#}"))),
-                    };
-                    if row.transport == "stdin" {
-                        return Ok(ToolOut::error(format!(
-                            "the server `{}` runs in the conversation container; call its `mcp__` tools directly",
-                            row.name
-                        )));
-                    }
-                    match call_tool(
-                        &env,
-                        &call,
-                        &row,
-                        &args.tool,
-                        Value::Object(args.arguments),
-                    )
-                    .await
-                    {
-                        Ok(text) => Ok(ToolOut::text(text)),
-                        Err(error) => Ok(ToolOut::error(format!("{error:#}"))),
-                    }
-                }
-            }),
-        ]
-    }
-
-    async fn prompt(&self, call: &Call) -> Vec<Section> {
+    async fn tool_collections(&self, call: &Call) -> Vec<ToolCollection> {
         if call.private || call.access < Access::User || call.user.is_none() {
             return Vec::new();
         }
         let Ok((rows, _)) = servers::visible_servers(call).await else {
             return Vec::new();
         };
-        let rows: Vec<&server::Model> = rows
+        let rows: Vec<&server::Model> = rows.iter().filter(|row| row.enabled).collect();
+        collections_for(&rows)
+    }
+
+    async fn describe_collection(
+        &self,
+        call: &Call,
+        collection_name: &str,
+    ) -> Result<Option<ToolCollection>> {
+        if call.private || call.access < Access::User || call.user.is_none() {
+            return Ok(None);
+        }
+        let (rows, _) = servers::visible_servers(call).await?;
+        let rows: Vec<&server::Model> = rows.iter().filter(|row| row.enabled).collect();
+        let wanted = collection_name.trim().to_lowercase();
+        let Some(index) = rows
             .iter()
-            .filter(|row| row.enabled && row.transport == "http")
-            .collect();
-        if rows.is_empty() {
-            return Vec::new();
+            .position(|row| row.name.to_lowercase() == wanted)
+        else {
+            return Ok(None);
+        };
+        let row = rows[index];
+        let slugs = slugs_for(&rows);
+        let slug = &slugs[index];
+        if row.transport == "http" && servers::tools_of(row).is_empty() {
+            let probed = list_tools(&self.env, call, row).await?;
+            let tools = tools_for(row, slug, &probed);
+            return Ok(Some(ToolCollection::new(
+                row.name.clone(),
+                row.description.clone(),
+                ToolVisibility::Brief,
+                tools,
+                "mcp",
+            )));
         }
-        let mut text = String::from(
-            "The person may use these remote MCP servers. Ask for their tools with `mcp_tools` when the list is not given, then call them through `mcp_call` with the server name and the tool name; never invent a tool name.\n",
-        );
-        for row in rows {
-            text.push_str(&format!("\n- {}:", row.name));
-            if !row.description.is_empty() {
-                text.push(' ');
-                text.push_str(&row.description);
-            }
-            match servers::catalog(row) {
-                Some(tools) => {
-                    text.push('\n');
-                    text.push_str(&tools);
-                }
-                None => text.push_str(" (tools not known yet: call `mcp_tools`)"),
-            }
+        Ok(Some(collection_for(row, slug)))
+    }
+
+    async fn call_collection_tool(
+        &self,
+        call: &Call,
+        tool_name: &str,
+        arguments: Value,
+    ) -> Result<Option<ToolOut>> {
+        if !tool_name.starts_with("mcp__") {
+            return Ok(None);
         }
-        vec![Section::context("MCP servers", text).order(30)]
+        if call.private || call.access < Access::User || call.user.is_none() {
+            return Ok(Some(ToolOut::error(
+                "no MCP servers are available in this conversation",
+            )));
+        }
+        let (rows, _) = servers::visible_servers(call).await?;
+        let rows: Vec<&server::Model> = rows.iter().filter(|row| row.enabled).collect();
+        let slugs = slugs_for(&rows);
+        for (row, slug) in rows.iter().zip(slugs.iter()) {
+            if row.transport != "http" {
+                continue;
+            }
+            let prefix = format!("mcp__{slug}__");
+            let Some(raw) = tool_name.strip_prefix(&prefix) else {
+                continue;
+            };
+            return match call_tool(&self.env, call, row, raw, arguments).await {
+                Ok(text) => Ok(Some(ToolOut::text(text))),
+                Err(error) => Ok(Some(ToolOut::error(format!("{error:#}")))),
+            };
+        }
+        Ok(None)
     }
 
     async fn session_files(&self, call: &Call) -> Result<Vec<SessionFile>> {
@@ -338,13 +346,14 @@ impl Plugin for Mcp {
         let Ok((rows, _)) = servers::visible_servers(call).await else {
             return Ok(Vec::new());
         };
-        let mut taken = Vec::new();
+        let enabled: Vec<&server::Model> = rows.iter().filter(|row| row.enabled).collect();
+        let slugs = slugs_for(&enabled);
         let mut entries = serde_json::Map::new();
-        for row in rows
+        for (row, name) in enabled
             .iter()
-            .filter(|row| row.enabled && row.transport == "stdin")
+            .zip(slugs.iter())
+            .filter(|(row, _)| row.transport == "stdin")
         {
-            let name = servers::slug(&row.name, &mut taken);
             let mut entry = json!({
                 "command": row.command,
                 "args": servers::args_of(row),
@@ -357,7 +366,7 @@ impl Plugin for Mcp {
             if !description.is_empty() {
                 entry["description"] = Value::String(description);
             }
-            entries.insert(name, entry);
+            entries.insert(name.clone(), entry);
         }
         if entries.is_empty() {
             return Ok(Vec::new());

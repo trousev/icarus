@@ -608,16 +608,10 @@ async fn the_prompt_is_the_persona_the_priority_order_chose(pool: sqlx::PgPool) 
     assert!(!text.contains("service"), "{text}");
     assert!(text.contains("## Context"), "{text}");
     assert!(text.contains("You keep a durable memory"), "{text}");
-    assert!(
-        text.contains(
-            "- `rename_chat` — Rename the current chat, only when the person asks for a new name"
-        ),
-        "{text}"
-    );
-    assert!(
-        text.contains("- `add_memory` — Remember a durable fact"),
-        "{text}"
-    );
+    assert!(text.contains("### AI titles"), "{text}");
+    assert!(text.contains("- `rename_chat`"), "{text}");
+    assert!(text.contains("### Memory"), "{text}");
+    assert!(text.contains("- `add_memory`"), "{text}");
     assert!(text.contains("## Rules"), "{text}");
     assert!(text.contains("Language"), "{text}");
 
@@ -1084,9 +1078,21 @@ async fn tools_run_in_the_service_and_the_bridge_delivers_the_prompt(pool: sqlx:
     assert_eq!(status, StatusCode::OK);
     let prompt = first["prompt"].as_str().expect("the prompt is sent once");
     assert!(prompt.contains("rename_chat"), "{first}");
-    assert_eq!(first["tools"], json!(["rename_chat"]));
-    assert_eq!(first["toolDefs"][0]["name"], "rename_chat");
-    assert_eq!(first["toolDefs"][0]["schema"]["type"], "object");
+    assert_eq!(
+        first["tools"],
+        json!(["get_tools", "get_tool_schema", "rename_chat"])
+    );
+    let rename = first["toolDefs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "rename_chat")
+        .expect("rename_chat is declared");
+    assert_eq!(rename["schema"]["type"], "object");
+    assert!(
+        prompt.contains("`get_tools`") && prompt.contains("`get_tool_schema`"),
+        "{prompt}"
+    );
     // The clock is switched off: nothing is appended to the user message.
     assert_eq!(first["context"], "");
 
@@ -1121,6 +1127,31 @@ async fn tools_run_in_the_service_and_the_bridge_delivers_the_prompt(pool: sqlx:
         .unwrap()
         .unwrap();
     assert_eq!(renamed.title.as_deref(), Some("Deploy notes"));
+
+    // The system tools expose a collection at described level and one tool's schema.
+    let (_, listed) = internal(
+        fixture.state.clone(),
+        "/internal/tools/get_tools",
+        json!({"token": token, "arguments": {"collection_name": "AI titles"}}),
+    )
+    .await;
+    assert_eq!(listed["isError"], false, "{listed}");
+    let listed = listed["content"][0]["text"].as_str().unwrap();
+    assert!(listed.contains("`rename_chat`"), "{listed}");
+    assert!(
+        listed.contains("Rename the current chat"),
+        "the described view has the tool description: {listed}"
+    );
+    let (_, schema) = internal(
+        fixture.state.clone(),
+        "/internal/tools/get_tool_schema",
+        json!({"token": token, "arguments": {"tool_name": "rename_chat"}}),
+    )
+    .await;
+    assert_eq!(schema["isError"], false, "{schema}");
+    let schema = schema["content"][0]["text"].as_str().unwrap();
+    assert!(schema.contains("Schema"), "{schema}");
+    assert!(schema.contains("\"title\""), "{schema}");
 
     // A bad token reads nothing and does nothing.
     let (status, out) = internal(
@@ -3715,7 +3746,10 @@ async fn clock_follows_the_profile_timezone_and_its_format_setting(pool: sqlx::P
     let manifest: Value =
         serde_json::from_str(&std::fs::read_to_string(agent.join("session.json")).unwrap())
             .unwrap();
-    assert_eq!(manifest["tools"], json!(["clock_now"]));
+    assert_eq!(
+        manifest["tools"],
+        json!(["get_tools", "get_tool_schema", "clock_now"])
+    );
     assert_eq!(manifest["context"], session.context);
 
     // The tool reads the saved zone and the format setting on every call.
@@ -4538,8 +4572,8 @@ async fn mcp_calls_a_tool_and_caches_what_the_server_announced(pool: sqlx::PgPoo
         .state
         .plugins
         .call_tool(
-            "mcp_tools",
-            json!({"server": "Echo"}),
+            "get_tools",
+            json!({"collection_name": "Echo"}),
             Some(local.clone()),
             Access::User,
             None,
@@ -4547,15 +4581,52 @@ async fn mcp_calls_a_tool_and_caches_what_the_server_announced(pool: sqlx::PgPoo
         .await
         .unwrap();
     assert!(!tools.is_error, "{tools:?}");
-    assert!(tools.text.contains("ping"), "{tools:?}");
+    assert!(tools.text.contains("mcp__echo__ping"), "{tools:?}");
     assert!(tools.text.contains("Answers pong"), "{tools:?}");
+
+    // The brief collection in the prompt hides tool names; the bridge's callable definitions
+    // pick up the probed tool on the next turn.
+    let session = fixture
+        .state
+        .plugins
+        .session(Some(local.clone()), Access::User, None)
+        .await
+        .unwrap();
+    assert!(session.prompt.contains("### Echo"), "{}", session.prompt);
+    assert!(
+        !session.prompt.contains("mcp__echo__ping"),
+        "brief collection leaked its tool name into the prompt: {}",
+        session.prompt
+    );
+    assert!(session.tools.contains(&"mcp__echo__ping".to_owned()));
+    assert!(
+        session
+            .tool_defs
+            .iter()
+            .any(|tool| tool.name == "mcp__echo__ping" && tool.schema["type"] == "object")
+    );
+
+    let schema = fixture
+        .state
+        .plugins
+        .call_tool(
+            "get_tool_schema",
+            json!({"tool_name": "mcp__echo__ping"}),
+            Some(local.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!schema.is_error, "{schema:?}");
+    assert!(schema.text.contains("\"type\": \"object\""), "{schema:?}");
 
     let out = fixture
         .state
         .plugins
         .call_tool(
-            "mcp_call",
-            json!({"server": "Echo", "tool": "ping", "arguments": {}}),
+            "mcp__echo__ping",
+            json!({}),
             Some(local),
             Access::User,
             None,
@@ -4568,6 +4639,10 @@ async fn mcp_calls_a_tool_and_caches_what_the_server_announced(pool: sqlx::PgPoo
     // The announcement is kept: the details page and the next prompt read it without a call.
     let overview = mcp_overview(&fixture, "local").await;
     assert_eq!(mcp_server(&overview, "Echo")["tools"][0]["name"], "ping");
+    assert_eq!(
+        mcp_server(&overview, "Echo")["tools"][0]["schema"]["type"],
+        "object"
+    );
 }
 
 #[sqlx::test(migrations = false)]
@@ -4909,8 +4984,8 @@ async fn mcp_oauth_holds_the_call_until_the_person_cancels(pool: sqlx::PgPool) {
     let waiting = tokio::spawn(async move {
         plugins
             .call_tool(
-                "mcp_call",
-                json!({"server": "GitLab", "tool": "ping", "arguments": {}}),
+                "mcp__gitlab__ping",
+                json!({}),
                 Some(alice_for_call),
                 Access::User,
                 Some(chat),
@@ -5007,8 +5082,8 @@ async fn mcp_oauth_resumes_the_call_after_the_person_signs_in(pool: sqlx::PgPool
     let waiting = tokio::spawn(async move {
         plugins
             .call_tool(
-                "mcp_call",
-                json!({"server": "GitLab", "tool": "ping", "arguments": {}}),
+                "mcp__gitlab__ping",
+                json!({}),
                 Some(alice_for_call),
                 Access::User,
                 Some(chat),

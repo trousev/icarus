@@ -111,7 +111,7 @@ impl Plugin for Clock {
         vec![
             Section::rules(
                 "Time",
-                "The latest user message may end with a `Now:` marker: the person's local date and part of the day. Treat it as true when the request depends on time. When an exact time, time zone or arithmetic with time matters, call `clock_now`; the marker has no clock time. The marker is silent background: never mention the weekday, date, or time of day in greetings, small talk or any reply that does not need them.",
+                "The latest user message may end with a `Now:` marker: the person's local date and part of the day. Treat it as true when the request depends on time. When an exact time, time zone or arithmetic with time matters, call `clock_now`; the marker has no clock time. The marker is silent background: never mention the weekday, date, time of day, or a time-of-day greeting such as “good morning” or “good evening” in greetings, small talk or any reply that does not need them.",
             )
             .order(10),
         ]

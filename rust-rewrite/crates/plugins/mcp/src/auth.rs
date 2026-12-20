@@ -1,6 +1,6 @@
 //! Who is waiting for a sign-in, and the flows the panel may be showing.
 //!
-//! A chat's `mcp_call` creates a waiter and blocks on it. The panel polls the waiter to show the
+//! A chat's MCP call creates a waiter and blocks on it. The panel polls the waiter to show the
 //! card, starts the flow through `/oauth/start`, and the authorization callback either finishes
 //! the waiter or the person cancels it. Nothing here reaches the model: it only ever sees the
 //! tool result after the person decided.
