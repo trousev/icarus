@@ -32,7 +32,7 @@ pub struct DraftAttachment {
 #[component]
 pub fn ChatRow(
     chat: ChatSummary,
-    active: bool,
+    #[prop(into)] active: Signal<bool>,
     menu_open: bool,
     dragging: bool,
     on_open: Callback<()>,
@@ -44,33 +44,27 @@ pub fn ChatRow(
     let title = chat.title.clone();
     let is_chat = chat.kind == "chat";
     let icon = chat.icon.clone();
-    let dot = if chat.working {
-        " is-working"
-    } else if chat.unread && !active {
-        " is-unread"
-    } else {
-        ""
-    };
+    let working = chat.working;
+    let unread = chat.unread;
     let row_class = format!(
         "chat-row{}{}",
         if menu_open { " menu-open" } else { "" },
         if dragging { " dragging" } else { "" }
     );
-    let item_class = match (active, is_chat) {
-        (true, true) => "chat-item active",
-        (true, false) => "chat-item active is-object",
-        (false, true) => "chat-item",
-        (false, false) => "chat-item is-object",
-    };
     let archived = chat.archived;
     let private = chat.private;
     view! {
         <div class=row_class data-chat-id=id>
             <button
-                class=item_class
+                class=move || match (active.get(), is_chat) {
+                    (true, true) => "chat-item active",
+                    (true, false) => "chat-item active is-object",
+                    (false, true) => "chat-item",
+                    (false, false) => "chat-item is-object",
+                }
                 type="button"
                 draggable=if archived { "false" } else { "true" }
-                aria-current=active.then_some("page")
+                aria-current=move || active.get().then_some("page")
                 on:click=move |_| on_open.run(())
                 on:dragstart=move |event: web_sys::DragEvent| {
                     if !archived {
@@ -83,7 +77,16 @@ pub fn ChatRow(
                     .then(|| {
                         view! {
                             <span class="chat-lead" aria-hidden="true">
-                                <span class=format!("chat-dot{dot}")></span>
+                                <span class=move || {
+                                    let dot = if working {
+                                        " is-working"
+                                    } else if unread && !active.get() {
+                                        " is-unread"
+                                    } else {
+                                        ""
+                                    };
+                                    format!("chat-dot{dot}")
+                                }></span>
                             </span>
                         }
                     })}
@@ -934,6 +937,57 @@ pub fn DraftTile(draft: DraftAttachment, on_remove: Callback<()>) -> impl IntoVi
     }
 }
 
+/// The identity of one rendered message: a new chat generation or a changed role/timestamp
+/// mounts a fresh component instead of reusing one whose captured props belong to another chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct MessageKey {
+    generation: u64,
+    index: usize,
+    role: u8,
+    ts: i64,
+}
+
+fn message_role_key(role: &str) -> u8 {
+    match role {
+        "user" => 1,
+        "assistant" => 2,
+        "divider" => 3,
+        "command" => 4,
+        _ => 0,
+    }
+}
+
+fn details_is_open(event: &web_sys::Event) -> bool {
+    event
+        .target()
+        .and_then(|target| target.dyn_into::<web_sys::HtmlDetailsElement>().ok())
+        .is_some_and(|details| details.open())
+}
+
+fn scroll_thread_to_bottom(thread: NodeRef<leptos::html::Section>, remaining: u8) {
+    crate::js::request_animation_frame(move || {
+        let Some(section) = thread.get_untracked() else {
+            return;
+        };
+        let height = section.scroll_height();
+        section.set_scroll_top(height);
+        if remaining <= 1 {
+            return;
+        }
+        crate::js::request_animation_frame(move || {
+            let Some(section) = thread.get_untracked() else {
+                return;
+            };
+            let next = section.scroll_height();
+            if next != height {
+                scroll_thread_to_bottom(thread, remaining - 1);
+            } else {
+                section.set_scroll_top(next);
+            }
+        });
+    });
+}
+
 #[component]
 pub fn MessageView(
     index: usize,
@@ -941,6 +995,10 @@ pub fn MessageView(
     /// The name of the persona the chat speaks with; "Icarus" when there is none.
     #[prop(into)]
     assistant_name: Signal<String>,
+    /// A turn is streaming in this chat: the last message changes on every delta, so its
+    /// markdown must not fill the render cache with every partial answer.
+    #[prop(into)]
+    streaming: Signal<bool>,
     on_image_click: Callback<ChatAttachment>,
     on_local_image_click: Callback<(String, String)>,
 ) -> impl IntoView {
@@ -1060,6 +1118,10 @@ pub fn MessageView(
                             view! {
                                 <Markdown
                                     text=text
+                                    cache=Signal::derive(move || {
+                                        !(streaming.get()
+                                            && messages.with(|list| list.len() == index + 1))
+                                    })
                                     on_local_image_click=on_local_image_click
                                 />
                             }
@@ -1110,13 +1172,24 @@ fn closest_class(mut node: Option<web_sys::Node>, class: &str) -> Option<web_sys
 #[component]
 pub fn Markdown(
     text: Signal<String>,
+    /// Whether the rendered HTML may be reused from the render cache; partial streaming
+    /// answers pass `false` so every delta does not evict stable messages.
+    #[prop(optional)]
+    cache: Option<Signal<bool>>,
     #[prop(optional)] on_local_image_click: Option<Callback<(String, String)>>,
 ) -> impl IntoView {
     let root = NodeRef::<leptos::html::Div>::new();
     let interactive = on_local_image_click.is_some();
     let click = on_local_image_click.unwrap_or_else(|| Callback::new(|_| {}));
+    let cache = cache.unwrap_or_else(|| Signal::derive(|| true));
     Effect::new(move |_| {
-        let html = markdown::render_with(&text.get(), &markdown_labels());
+        let labels = markdown_labels();
+        let source = text.get();
+        let html = if cache.get_untracked() {
+            markdown::render_with(&source, &labels)
+        } else {
+            markdown::render_without_cache(&source, &labels)
+        };
         let _ = crate::i18n::current();
         let Some(root) = root.get_untracked() else {
             return;
@@ -1349,8 +1422,9 @@ pub fn ToolGroup(
         entries.extend(tools.get());
         entries
     };
+    let open = RwSignal::new(false);
     view! {
-        <details class="tool-group">
+        <details class="tool-group" on:toggle=move |event: web_sys::Event| open.set(details_is_open(&event))>
             <summary class="tool-group-head">
                 <span class="tool-group-ic">
                     <ReasonIcon />
@@ -1378,7 +1452,9 @@ pub fn ToolGroup(
             </summary>
             <div class="tool-group-list">
                 {move || {
-                    entries().into_iter().map(|tool| view! { <ToolRow tool=tool /> }).collect_view()
+                    open.get().then(|| {
+                        entries().into_iter().map(|tool| view! { <ToolRow tool=tool /> }).collect_view()
+                    })
                 }}
             </div>
         </details>
@@ -1564,8 +1640,9 @@ fn SubagentRow(child: SubagentInfo) -> AnyView {
     let error = child.error.clone();
     let output = child.output.clone();
     let status_label = subagent_status_word(&status);
+    let open = RwSignal::new(false);
     view! {
-        <details class=class>
+        <details class=class on:toggle=move |event: web_sys::Event| open.set(details_is_open(&event))>
             <summary>
                 <span
                     class=if failed {
@@ -1596,8 +1673,11 @@ fn SubagentRow(child: SubagentInfo) -> AnyView {
                         }
                     })}
             </summary>
-            {has_detail
-                .then(|| {
+            {move || {
+                if !has_detail || !open.get() {
+                    return None;
+                }
+                Some(
                     view! {
                         <div class="tool-call-agent-body">
                             {error
@@ -1631,7 +1711,9 @@ fn SubagentRow(child: SubagentInfo) -> AnyView {
                                 })}
                         </div>
                     }
-                })}
+                    .into_any(),
+                )
+            }}
         </details>
     }
     .into_any()
@@ -1713,8 +1795,9 @@ pub fn ToolRow(tool: ChatTool) -> AnyView {
         .then(|| Some(detail.clone()).filter(|text| !text.trim().is_empty()))
         .flatten();
     let subagent_children = children.clone();
+    let open = RwSignal::new(false);
     view! {
-        <details class=class>
+        <details class=class on:toggle=move |event: web_sys::Event| open.set(details_is_open(&event))>
             <summary>
                 {if show_subagent {
                     if failed {
@@ -1767,32 +1850,40 @@ pub fn ToolRow(tool: ChatTool) -> AnyView {
                         }
                     })}
             </summary>
-            {show_subagent
-                .then(|| {
-                    view! {
-                        <div class="tool-call-agent-body">
-                            {subagent_text
-                                .clone()
-                                .map(|text| {
-                                    view! { <div class="tool-call-agent-text">{text}</div> }
-                                })}
-                            {(!subagent_children.is_empty())
-                                .then(|| {
-                                    view! {
-                                        <div class="tool-sub">
-                                            {subagent_children
-                                                .iter()
-                                                .cloned()
-                                                .map(|child| view! { <SubagentRow child=child /> })
-                                                .collect_view()}
-                                        </div>
-                                    }
-                                })}
-                        </div>
-                    }
-                })}
-            {generic_detail
-                .map(|text| view! { <div class="tool-call-body">{text}</div> })}
+            {move || {
+                if !has_detail || !open.get() {
+                    return None;
+                }
+                if show_subagent {
+                    return Some(
+                        view! {
+                            <div class="tool-call-agent-body">
+                                {subagent_text
+                                    .clone()
+                                    .map(|text| {
+                                        view! { <div class="tool-call-agent-text">{text}</div> }
+                                    })}
+                                {(!subagent_children.is_empty())
+                                    .then(|| {
+                                        view! {
+                                            <div class="tool-sub">
+                                                {subagent_children
+                                                    .iter()
+                                                    .cloned()
+                                                    .map(|child| view! { <SubagentRow child=child /> })
+                                                    .collect_view()}
+                                            </div>
+                                        }
+                                    })}
+                            </div>
+                        }
+                        .into_any(),
+                    );
+                }
+                generic_detail
+                    .clone()
+                    .map(|text| view! { <div class="tool-call-body">{text}</div> }.into_any())
+            }}
         </details>
     }
     .into_any()
@@ -2185,6 +2276,8 @@ struct ChatSignals {
     stopping: RwSignal<bool>,
     pending_chat_id: RwSignal<Option<String>>,
     is_private: RwSignal<bool>,
+    feed_generation: RwSignal<u64>,
+    loaded_chat: RwSignal<Option<String>>,
 }
 
 /// Fetch the chat's state and follow its live turn until the chat is idle. A turn that ends
@@ -2202,6 +2295,8 @@ async fn follow_chat(
         stopping,
         pending_chat_id,
         is_private,
+        feed_generation,
+        loaded_chat,
     } = signals;
     loop {
         if !alive.is_alive() || active_ref.get_untracked().as_deref() != Some(id.as_str()) {
@@ -2210,6 +2305,11 @@ async fn follow_chat(
         let detail = chat_api::get_chat(&id).await?;
         if !alive.is_alive() || active_ref.get_untracked().as_deref() != Some(id.as_str()) {
             return Ok(());
+        }
+        let switched = loaded_chat.with_untracked(|loaded| loaded.as_deref() != Some(id.as_str()));
+        if switched {
+            loaded_chat.set(Some(id.clone()));
+            feed_generation.update(|value| *value += 1);
         }
         messages.set(detail.messages);
         queue.set(detail.queue);
@@ -2287,6 +2387,8 @@ pub fn Conversation(
     let is_private = RwSignal::new(false);
     let private_signal = Signal::derive(move || is_private.get());
     let messages = RwSignal::new(Vec::<ChatMessage>::new());
+    let feed_generation = RwSignal::new(0u64);
+    let loaded_chat = RwSignal::new(None::<String>);
     let draft = RwSignal::new(String::new());
     let drafts = RwSignal::new(Vec::<DraftAttachment>::new());
     let pending_chat_id = RwSignal::new(None::<String>);
@@ -2355,6 +2457,7 @@ pub fn Conversation(
     Effect::new(move |_| {
         let Some(id) = chat_id.get() else {
             active_ref.set(None);
+            loaded_chat.set(None);
             load_ref.update(|value| *value += 1);
             messages.set(Vec::new());
             draft.set(String::new());
@@ -2397,6 +2500,8 @@ pub fn Conversation(
                     stopping,
                     pending_chat_id,
                     is_private,
+                    feed_generation,
+                    loaded_chat,
                 },
                 on_changed,
             )
@@ -2451,6 +2556,8 @@ pub fn Conversation(
                     stopping,
                     pending_chat_id,
                     is_private,
+                    feed_generation,
+                    loaded_chat,
                 },
                 on_changed,
             )
@@ -2507,17 +2614,14 @@ pub fn Conversation(
         }
     });
 
-    // The feed follows the last message.
+    // The feed follows the last message. `content-visibility: auto` materialises messages
+    // near the viewport a few frames later, so keep pinning to the bottom until the height
+    // stops changing instead of stopping after one estimated layout.
     Effect::new(move |_| {
         let _ = chat_id.get();
         let _ = messages.get();
         let _ = pending_chat_id.get();
-        let thread = thread_ref;
-        crate::js::request_animation_frame(move || {
-            if let Some(section) = thread.get_untracked() {
-                section.set_scroll_top(section.scroll_height());
-            }
-        });
+        scroll_thread_to_bottom(thread_ref, 8);
     });
 
     // The image viewer owns the keyboard while it is open.
@@ -2780,6 +2884,8 @@ pub fn Conversation(
                             });
                         }
                         active_ref.set(Some(created.id.clone()));
+                        loaded_chat.set(Some(created.id.clone()));
+                        feed_generation.update(|value| *value += 1);
                         chat = Some(created.id.clone());
                         messages.set(Vec::new());
                         if let Some(on_created) = on_created {
@@ -2927,6 +3033,8 @@ pub fn Conversation(
                                     stopping,
                                     pending_chat_id,
                                     is_private,
+                                    feed_generation,
+                                    loaded_chat,
                                 },
                                 on_changed,
                             )
@@ -2947,6 +3055,8 @@ pub fn Conversation(
                             stopping,
                             pending_chat_id,
                             is_private,
+                            feed_generation,
+                            loaded_chat,
                         },
                         on_changed,
                     )
@@ -3063,6 +3173,8 @@ pub fn Conversation(
                                     stopping,
                                     pending_chat_id,
                                     is_private,
+                                    feed_generation,
+                                    loaded_chat,
                                 },
                                 on_changed,
                             )
@@ -3149,6 +3261,8 @@ pub fn Conversation(
                                     stopping,
                                     pending_chat_id,
                                     is_private,
+                                    feed_generation,
+                                    loaded_chat,
                                 },
                                 on_changed,
                             )
@@ -3299,14 +3413,28 @@ pub fn Conversation(
                             view! {
                                 <div class="messages" id="messages">
                                     <For
-                                        each=move || 0..messages.get().len()
-                                        key=|index| *index
-                                        let:index
+                                        each=move || {
+                                            let generation = feed_generation.get();
+                                            messages.with(|list| {
+                                                list.iter()
+                                                    .enumerate()
+                                                    .map(|(index, message)| MessageKey {
+                                                        generation,
+                                                        index,
+                                                        role: message_role_key(&message.role),
+                                                        ts: message.ts,
+                                                    })
+                                                    .collect::<Vec<_>>()
+                                            })
+                                        }
+                                        key=|message_key| *message_key
+                                        let:key
                                     >
                                         <MessageView
-                                            index=index
+                                            index=key.index
                                             messages=messages
                                             assistant_name=assistant_name
+                                            streaming=Signal::derive(move || typing.get())
                                             on_image_click=Callback::new(move |attachment: ChatAttachment| {
                                                 open_image(attachment)
                                             })

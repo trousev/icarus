@@ -844,7 +844,13 @@ a { color: inherit; }
 
 .messages { display: flex; flex-direction: column; gap: 26px; }
 
-.msg { display: grid; gap: 7px; justify-items: start; }
+.msg {
+  display: grid;
+  gap: 7px;
+  justify-items: start;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+}
 .msg.user { justify-items: end; }
 .msg-head { display: flex; align-items: center; gap: 8px; }
 .msg.user .msg-head { flex-direction: row-reverse; }

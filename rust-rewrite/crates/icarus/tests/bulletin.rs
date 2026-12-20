@@ -355,6 +355,17 @@ async fn a_turn_announces_working_and_unread(pool: sqlx::PgPool) {
     let cleared = stream.next().await;
     assert_eq!(kinds(&cleared), "unread");
     assert_eq!(cleared["item"]["unread"], false);
+
+    let already_read = call(
+        state.clone(),
+        "POST",
+        &format!("/api/chats/{id}/read"),
+        Some("local"),
+        None,
+    )
+    .await;
+    assert_eq!(already_read.status(), StatusCode::NO_CONTENT);
+    stream.expect_quiet(Duration::from_millis(200)).await;
 }
 
 #[sqlx::test(migrations = false)]

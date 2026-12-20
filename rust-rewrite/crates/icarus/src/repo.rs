@@ -327,6 +327,21 @@ pub async fn find_chat(db: &DatabaseConnection, id: Uuid) -> Result<Option<chat:
     chat::Entity::find_by_id(id).one(db).await
 }
 
+/// The conversations behind a set of panel items, in one query instead of one per row.
+pub async fn find_chats(
+    db: &DatabaseConnection,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, chat::Model>, DbErr> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = chat::Entity::find()
+        .filter(chat::Column::Id.is_in(ids.to_vec()))
+        .all(db)
+        .await?;
+    Ok(rows.into_iter().map(|chat| (chat.id, chat)).collect())
+}
+
 pub async fn set_chat_last_channel(
     db: &DatabaseConnection,
     chat_id: Uuid,
@@ -783,17 +798,19 @@ pub async fn list_chats_by_owner(
         .await
 }
 
-/// The reply is ready: the chat becomes unread until it is opened.
-pub async fn mark_chat_read(db: &DatabaseConnection, chat_id: Uuid) -> Result<(), DbErr> {
-    chat::Entity::update_many()
+/// The reply is ready: the chat becomes unread until it is opened. Returns whether the row
+/// changed, so opening an already-read chat does not emit another sidebar event.
+pub async fn mark_chat_read(db: &DatabaseConnection, chat_id: Uuid) -> Result<bool, DbErr> {
+    let result = chat::Entity::update_many()
         .set(chat::ActiveModel {
             unread: Set(false),
             ..Default::default()
         })
         .filter(chat::Column::Id.eq(chat_id))
+        .filter(chat::Column::Unread.eq(true))
         .exec(db)
         .await?;
-    Ok(())
+    Ok(result.rows_affected > 0)
 }
 
 pub async fn update_chat_title(
