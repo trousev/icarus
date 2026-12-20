@@ -82,10 +82,6 @@ actions the sidebar offers for conversations.
 
 ![The object menu](object-menu.png)
 
-## The plugin page
-
-![The Artifacts page](plugin-page.png)
-
 ## Scheduled artifacts
 
 A scheduled task is an artifact created with a saved prompt and a repeat rule; it keeps all

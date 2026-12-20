@@ -26,13 +26,6 @@ pub struct ObjectPage {
 pub fn pages() -> Vec<Page> {
     vec![
         Page {
-            plugin: "artifact",
-            id: "artifacts",
-            title: "Artifacts",
-            min_access: Access::User,
-            view: || icarus_panel_plugin_artifact::page().into_any(),
-        },
-        Page {
             plugin: "personas",
             id: "personas",
             title: "Personality",

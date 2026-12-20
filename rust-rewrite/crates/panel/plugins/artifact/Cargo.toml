@@ -1,6 +1,6 @@
 [package]
 name = "icarus-panel-plugin-artifact"
-description = "The Artifacts page and the HTML artifact viewer"
+description = "The HTML artifact viewer"
 version = "0.1.0"
 edition = "2021"
 publish = false

@@ -205,7 +205,7 @@ async fn a_user_opens_plugin_pages_but_not_the_admin_sides(pool: sqlx::PgPool) {
         .collect();
     assert!(listed.contains(&("personas", "personas")));
     assert!(listed.contains(&("skills", "skills")));
-    assert!(listed.contains(&("artifact", "artifacts")));
+    assert!(!listed.iter().any(|(plugin, _)| *plugin == "artifact"));
     assert!(!listed.iter().any(|(plugin, _)| *plugin == "websearch"));
 
     let guest_pages = call(

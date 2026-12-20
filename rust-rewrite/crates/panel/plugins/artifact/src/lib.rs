@@ -1,4 +1,4 @@
-//! Artifacts: the page that lists them and the screen that renders one with its chat.
+//! Artifacts: the screen that renders an artifact with its chat.
 
 mod schedule;
 mod share;
@@ -7,12 +7,10 @@ use gloo_timers::future::TimeoutFuture;
 use icarus_core::{ObjectRole, PanelItem};
 use icarus_panel_kit::alive::Alive;
 use icarus_panel_kit::chat::Conversation;
-use icarus_panel_kit::chat_api::{update_item, ItemChangesOwned};
 use icarus_panel_kit::{
     http::{get, post_json, request_json},
     i18n::{current as current_language, format_time, tr, trn},
-    icons::{ArchiveIcon, MaximizeIcon, PencilIcon, ShareIcon, XIcon},
-    js,
+    icons::{MaximizeIcon, PencilIcon, ShareIcon, XIcon},
 };
 use leptos::ev;
 use leptos::prelude::*;
@@ -24,17 +22,10 @@ const DATA: &str = "/api/plugins/artifact/data";
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ArtifactView {
-    item_id: String,
     chat_id: String,
     title: String,
     role: ObjectRole,
     scheduled: bool,
-    archived: bool,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-struct ArtifactList {
-    artifacts: Vec<ArtifactView>,
 }
 
 fn artifact_tabs(scheduled: bool) -> Vec<&'static str> {
@@ -44,196 +35,6 @@ fn artifact_tabs(scheduled: bool) -> Vec<&'static str> {
         tabs.push("runs");
     }
     tabs
-}
-
-fn open_object(item_id: &str) {
-    js::go(&format!("/objects/{item_id}"), false);
-}
-
-fn artifact_card(
-    artifact: ArtifactView,
-    error: RwSignal<Option<String>>,
-    version: RwSignal<u32>,
-    alive: Alive,
-) -> AnyView {
-    let open_id = artifact.item_id.clone();
-    let action_id = artifact.item_id.clone();
-    let archived = artifact.archived;
-    let alive_action = alive.clone();
-    let action_label = if archived {
-        tr("Restore from archive")
-    } else {
-        tr("Move to archive")
-    };
-    view! {
-        <div class="artifact-card-row">
-            <button
-                class="artifact-card"
-                type="button"
-                on:click=move |_| open_object(&open_id)
-            >
-                <span class="artifact-card-kicker">{move || tr("HTML artifact")}</span>
-                <span class="artifact-card-title">{artifact.title.clone()}</span>
-            </button>
-            <button
-                class="artifact-card-action"
-                type="button"
-                title=action_label.clone()
-                aria-label=action_label.clone()
-                on:click=move |_| {
-                    let id = action_id.clone();
-                    let alive = alive_action.clone();
-                    leptos::task::spawn_local(async move {
-                        let changes = ItemChangesOwned {
-                            archived: Some(!archived),
-                            ..Default::default()
-                        };
-                        let result = update_item(&id, &changes).await;
-                        if !alive.is_alive() {
-                            return;
-                        }
-                        match result {
-                            Ok(_) => {
-                                error.set(None);
-                                version.update(|value| *value += 1);
-                            }
-                            Err(cause) => error.set(Some(cause)),
-                        }
-                    });
-                }
-            >
-                {if archived {
-                    view! { <RestoreIcon /> }.into_any()
-                } else {
-                    view! { <ArchiveIcon /> }.into_any()
-                }}
-                <span>{action_label.clone()}</span>
-            </button>
-        </div>
-    }
-    .into_any()
-}
-
-pub fn page() -> impl IntoView {
-    let data = RwSignal::new(None::<ArtifactList>);
-    let error = RwSignal::new(None::<String>);
-    let version = RwSignal::new(0u32);
-    let alive = Alive::new();
-    {
-        let alive = alive.clone();
-        on_cleanup(move || alive.dispose());
-    }
-
-    let alive_list = alive.clone();
-    Effect::new(move |_| {
-        let _ = version.get();
-        let alive = alive_list.clone();
-        leptos::task::spawn_local(async move {
-            let loaded = get::<ArtifactList>(&format!("{DATA}/artifacts")).await;
-            if !alive.is_alive() {
-                return;
-            }
-            match loaded {
-                Ok(list) => {
-                    error.set(None);
-                    data.set(Some(list));
-                }
-                Err(cause) => error.set(Some(cause)),
-            }
-        });
-    });
-
-    let alive_create = alive.clone();
-    let create = move |_| {
-        let alive = alive_create.clone();
-        leptos::task::spawn_local(async move {
-            let created =
-                post_json::<ArtifactView, _>(&format!("{DATA}/artifacts"), &serde_json::json!({}))
-                    .await;
-            if !alive.is_alive() {
-                return;
-            }
-            match created {
-                Ok(created) => open_object(&created.item_id),
-                Err(cause) => error.set(Some(cause)),
-            }
-        });
-    };
-
-    let alive_cards = alive.clone();
-    view! {
-        <div class="cap-head">
-            <h2 class="cap-title">{move || tr("Artifacts")}</h2>
-            <button class="cap-action" type="button" on:click=create>
-                {move || tr("New artifact")}
-            </button>
-        </div>
-        <p class="cap-lede">
-            {move || {
-                tr(
-                    "HTML reports that live in the left panel. A chat beside each one edits it on the fly.",
-                )
-            }}
-        </p>
-        {move || {
-            error
-                .get()
-                .map(|message| view! { <p class="admin-error" role="alert">{message}</p> })
-        }}
-        {move || {
-            data.get()
-                .map(|list| {
-                    let (archived, active): (Vec<_>, Vec<_>) = list
-                        .artifacts
-                        .into_iter()
-                        .partition(|artifact| artifact.archived);
-                    let active_view = if active.is_empty() {
-                        view! {
-                            <div class="empty-note">{move || tr("No artifacts yet.")}</div>
-                        }
-                            .into_any()
-                    } else {
-                        view! {
-                            <div class="artifact-cards">
-                                {active
-                                    .into_iter()
-                                    .map(|artifact| {
-                                        artifact_card(
-                                            artifact,
-                                            error,
-                                            version,
-                                            alive_cards.clone(),
-                                        )
-                                    })
-                                    .collect_view()}
-                            </div>
-                        }
-                            .into_any()
-                    };
-                    let archive_view = (!archived.is_empty()).then(|| {
-                        view! {
-                            <section class="artifact-archive">
-                                <h3 class="chat-group-label">{move || tr("Archive")}</h3>
-                                <div class="artifact-cards">
-                                    {archived
-                                        .into_iter()
-                                        .map(|artifact| {
-                                            artifact_card(
-                                                artifact,
-                                                error,
-                                                version,
-                                                alive_cards.clone(),
-                                            )
-                                        })
-                                        .collect_view()}
-                                </div>
-                            </section>
-                        }
-                    });
-                    view! { {active_view} {archive_view} }.into_any()
-                })
-        }}
-    }
 }
 
 #[derive(Clone, Debug, Deserialize)]

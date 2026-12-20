@@ -29,7 +29,7 @@ use chrono_tz::Tz;
 use icarus_core::TaskSchedule;
 use icarus_plugin_api::{
     ABI, Access, AccessGrantInput, Call, Capability, GeneralAccessInput, HostApi, Job, JobLog,
-    JsonSchema, Manifest, Migration, ObjectAccess, ObjectRole, PageDef, Plugin, PromptPart, Result,
+    JsonSchema, Manifest, Migration, ObjectAccess, ObjectRole, Plugin, PromptPart, Result,
     RouteError, RouteHost, Section, SubjectKind, Tool, ToolOut, schema_of,
 };
 use sea_orm::{
@@ -1362,10 +1362,6 @@ impl Plugin for Artifact {
             Migration::new("0006_artifact_schedule", ARTIFACT_SCHEDULE),
             Migration::new("0007_artifact_run_version", ARTIFACT_RUN_VERSION),
         ]
-    }
-
-    fn pages(&self) -> Vec<PageDef> {
-        vec![PageDef::user("artifacts")]
     }
 
     fn tools(&self) -> Vec<Tool> {
