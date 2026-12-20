@@ -1115,15 +1115,19 @@ pub fn App() -> impl IntoView {
 
     let row = move |item: ChatSummary| -> AnyView {
         let id = item.id.clone();
-        let chat_id = item.chat_id.clone();
-        let active = if item.kind == "chat" {
-            match (&chat_id, active_id.get()) {
-                (Some(chat_id), Some(open)) => chat_id == &open,
-                _ => false,
+        let active_id_kind = item.kind.clone();
+        let active_item_id = item.id.clone();
+        let active_chat_id = item.chat_id.clone();
+        let active = Signal::derive(move || {
+            if active_id_kind == "chat" {
+                match (&active_chat_id, active_id.get()) {
+                    (Some(chat_id), Some(open)) => chat_id == &open,
+                    _ => false,
+                }
+            } else {
+                object_id.get().as_deref() == Some(active_item_id.as_str())
             }
-        } else {
-            object_id.get().as_deref() == Some(id.as_str())
-        };
+        });
         let menu_open = menu
             .get()
             .is_some_and(|state| state.target == MenuTarget::Item(id.clone()));
@@ -1525,8 +1529,6 @@ pub fn App() -> impl IntoView {
                                         }
                                         let _ = menu.get();
                                         let _ = dragged_item_id.get();
-                                        let _ = active_id.get();
-                                        let _ = object_id.get();
                                         let show_pinned = !pinned_items.get().is_empty()
                                             || pinned_count.get() > 0
                                             || dragged_item_id.get().is_some();
@@ -1587,8 +1589,6 @@ pub fn App() -> impl IntoView {
                                         }
                                         let _ = menu.get();
                                         let _ = dragged_item_id.get();
-                                        let _ = active_id.get();
-                                        let _ = object_id.get();
                                         let _ = folders.get();
                                         let _ = items.get();
                                         Some(sorted_folders
@@ -1688,8 +1688,6 @@ pub fn App() -> impl IntoView {
                                         }
                                         let _ = menu.get();
                                         let _ = dragged_item_id.get();
-                                        let _ = active_id.get();
-                                        let _ = object_id.get();
                                         let tasks = task_items.get();
                                         let dragging_task = dragged_item_id
                                             .get()
@@ -1738,8 +1736,6 @@ pub fn App() -> impl IntoView {
                                         }
                                         let _ = menu.get();
                                         let _ = dragged_item_id.get();
-                                        let _ = active_id.get();
-                                        let _ = object_id.get();
                                         let shared = shared_items.get();
                                         let dragging_shared = dragged_item_id
                                             .get()
@@ -1804,8 +1800,6 @@ pub fn App() -> impl IntoView {
                                         }
                                         let _ = menu.get();
                                         let _ = dragged_item_id.get();
-                                        let _ = active_id.get();
-                                        let _ = object_id.get();
                                         let show_recent = !recent_items.get().is_empty()
                                             || dragged_item_id.get().is_some();
                                         show_recent
@@ -1854,8 +1848,6 @@ pub fn App() -> impl IntoView {
                                             return None;
                                         }
                                         let _ = menu.get();
-                                        let _ = active_id.get();
-                                        let _ = object_id.get();
                                         let collapsed = archived_collapsed.get();
                                         let label = format!("{} ({})", tr("Archive"), total);
                                         let unloaded = archived.is_empty()

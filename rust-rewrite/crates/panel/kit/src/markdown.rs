@@ -7,7 +7,64 @@
 //! then validates every local target against `/api/chat/file/meta` and replaces broken or
 //! forbidden images/files with an unavailable chip.
 
+use std::{
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
+};
+
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+
+/// Rendered messages kept across chat switches so reopening a conversation does not parse and
+/// rebuild the same markdown again. Bounded so a long session cannot grow without limit.
+const RENDER_CACHE_ENTRIES: usize = 128;
+const RENDER_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Default)]
+struct RenderCache {
+    entries: HashMap<(String, String), String>,
+    order: VecDeque<(String, String)>,
+    bytes: usize,
+}
+
+impl RenderCache {
+    fn get(&mut self, key: &(String, String)) -> Option<String> {
+        let html = self.entries.get(key)?.clone();
+        let position = self.order.iter().position(|known| known == key);
+        if let Some(found) = position.and_then(|index| self.order.remove(index)) {
+            self.order.push_back(found);
+        }
+        Some(html)
+    }
+
+    fn insert(&mut self, key: (String, String), html: String) {
+        if let Some(previous) = self.entries.remove(&key) {
+            self.bytes = self
+                .bytes
+                .saturating_sub(key.0.len() + key.1.len() + previous.len());
+            if let Some(index) = self.order.iter().position(|known| known == &key) {
+                self.order.remove(index);
+            }
+        }
+        let size = key.0.len() + key.1.len() + html.len();
+        self.bytes += size;
+        self.entries.insert(key.clone(), html);
+        self.order.push_back(key);
+        while self.order.len() > RENDER_CACHE_ENTRIES || self.bytes > RENDER_CACHE_BYTES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.bytes = self
+                    .bytes
+                    .saturating_sub(oldest.0.len() + oldest.1.len() + removed.len());
+            }
+        }
+    }
+}
+
+thread_local! {
+    static RENDER_CACHE: RefCell<RenderCache> = RefCell::new(RenderCache::default());
+}
 
 /// Localized strings the generated file cards need. The caller builds them with `tr()`.
 #[derive(Clone, Debug)]
@@ -45,8 +102,30 @@ pub fn render(text: &str) -> String {
     render_with(text, &Labels::english())
 }
 
-/// Renders one message with the labels of the active catalog.
+fn labels_key(labels: &Labels) -> String {
+    format!(
+        "{}\x1f{}\x1f{}\x1f{}",
+        labels.download, labels.open_image, labels.unavailable, labels.active_file
+    )
+}
+
+/// Renders one message with the labels of the active catalog, reusing the bounded cache.
 pub fn render_with(text: &str, labels: &Labels) -> String {
+    let key = (text.to_owned(), labels_key(labels));
+    if let Some(html) = RENDER_CACHE.with(|cache| cache.borrow_mut().get(&key)) {
+        return html;
+    }
+    let html = render_uncached(text, labels);
+    RENDER_CACHE.with(|cache| cache.borrow_mut().insert(key, html.clone()));
+    html
+}
+
+/// Renders a message without caching it, for streaming text that changes on every delta.
+pub fn render_without_cache(text: &str, labels: &Labels) -> String {
+    render_uncached(text, labels)
+}
+
+fn render_uncached(text: &str, labels: &Labels) -> String {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_STRIKETHROUGH);
@@ -556,6 +635,65 @@ mod tests {
     #[test]
     fn a_paragraph_is_a_paragraph() {
         assert_eq!(render("hello"), "<p>hello</p>\n");
+    }
+
+    #[test]
+    fn cached_render_keeps_labels_separate() {
+        use super::{render_with, Labels};
+        let en = Labels::english();
+        let mut other = Labels::english();
+        other.download = "Save {name}".to_owned();
+        let text = "[report](/workspace/report.txt)";
+        let first = render_with(text, &en);
+        let second = render_with(text, &other);
+        assert_ne!(first, second);
+        assert_eq!(render_with(text, &en), first);
+    }
+
+    #[test]
+    fn uncached_render_matches_cached_output_and_does_not_enter_cache() {
+        use super::{labels_key, render_with, render_without_cache, Labels, RENDER_CACHE};
+        let labels = Labels::english();
+        let text = "streaming text that is not cached";
+        let uncached = render_without_cache(text, &labels);
+        let key = (text.to_owned(), labels_key(&labels));
+        assert!(!RENDER_CACHE.with(|cache| cache.borrow().entries.contains_key(&key)));
+        assert_eq!(uncached, render_with(text, &labels));
+    }
+
+    #[test]
+    fn cache_replaces_duplicate_entries_and_evicts_by_count_and_bytes() {
+        use super::{RenderCache, RENDER_CACHE_BYTES, RENDER_CACHE_ENTRIES};
+        let mut cache = RenderCache::default();
+        let key = ("key".to_owned(), "labels".to_owned());
+        cache.insert(key.clone(), "short".to_owned());
+        cache.insert(key.clone(), "longer".to_owned());
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.order.len(), 1);
+        assert_eq!(cache.bytes, key.0.len() + key.1.len() + "longer".len());
+
+        for index in 0..=RENDER_CACHE_ENTRIES {
+            let key = (format!("k{index}"), "l".to_owned());
+            cache.insert(key, "x".to_owned());
+        }
+        assert!(cache.entries.len() <= RENDER_CACHE_ENTRIES);
+        assert_eq!(cache.entries.len(), cache.order.len());
+        assert!(cache.bytes <= RENDER_CACHE_BYTES);
+
+        let mut cache = RenderCache::default();
+        let big = "x".repeat(RENDER_CACHE_BYTES);
+        cache.insert(("big".to_owned(), "l".to_owned()), big);
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.bytes, 0);
+        assert!(cache.order.is_empty());
+
+        let mut cache = RenderCache::default();
+        let half_size = RENDER_CACHE_BYTES / 2 + 1;
+        let half = "x".repeat(half_size);
+        cache.insert(("a".to_owned(), "l".to_owned()), half.clone());
+        cache.insert(("b".to_owned(), "l".to_owned()), half);
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.bytes <= RENDER_CACHE_BYTES);
     }
 
     #[test]

@@ -279,16 +279,21 @@ async fn collect_visible(
         }
     }
 
+    let chat_ids: Vec<Uuid> = visible
+        .iter()
+        .filter(|item| !only_chats || item.kind == "chat")
+        .filter_map(|item| item.chat_id)
+        .collect();
+    let chats = repo::find_chats(&state.db, &chat_ids)
+        .await
+        .map_err(ApiError::db)?;
+
     let mut out = Vec::with_capacity(visible.len());
     for item in visible {
         if only_chats && item.kind != "chat" {
             continue;
         }
-        let chat = match item.chat_id {
-            Some(id) => repo::find_chat(&state.db, id).await.map_err(ApiError::db)?,
-            None => None,
-        };
-        let chat = chat.as_ref();
+        let chat = item.chat_id.and_then(|id| chats.get(&id));
         let working = match item.chat_id {
             Some(id) => state.pi.is_busy(id).await,
             None => false,
@@ -1611,10 +1616,12 @@ pub async fn mark_read(
 ) -> Result<StatusCode, ApiError> {
     let caller = optional_caller(&state, &headers).await?;
     let chat = chat_for(&state, id, &caller, ObjectRole::Viewer).await?;
-    repo::mark_chat_read(&state.db, chat.id)
+    let changed = repo::mark_chat_read(&state.db, chat.id)
         .await
         .map_err(ApiError::db)?;
-    announce_chat(&state, chat.id, ItemChange::Unread).await;
+    if changed {
+        announce_chat(&state, chat.id, ItemChange::Unread).await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

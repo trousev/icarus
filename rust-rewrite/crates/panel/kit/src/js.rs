@@ -258,7 +258,15 @@ pub fn make_local_images_static(root: &web_sys::Element) {
             parent.removeChild(button);
         });
     })(root)"#;
-    let function = js_sys::Function::new_with_args("root", SCRIPT);
+    thread_local! {
+        static STATICIZE: std::cell::RefCell<Option<js_sys::Function>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let function = STATICIZE.with(|slot| {
+        slot.borrow_mut()
+            .get_or_insert_with(|| js_sys::Function::new_with_args("root", SCRIPT))
+            .clone()
+    });
     let _ = function.call1(&JsValue::NULL, root.as_ref());
 }
 
@@ -366,6 +374,14 @@ pub fn decorate_local_files(root: &web_sys::Element, labels: &serde_json::Value)
     let Ok(labels) = js_sys::JSON::parse(&labels.to_string()) else {
         return;
     };
-    let function = js_sys::Function::new_with_args("root, labels", SCRIPT);
+    thread_local! {
+        static DECORATE: std::cell::RefCell<Option<js_sys::Function>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let function = DECORATE.with(|slot| {
+        slot.borrow_mut()
+            .get_or_insert_with(|| js_sys::Function::new_with_args("root, labels", SCRIPT))
+            .clone()
+    });
     let _ = function.call2(&JsValue::NULL, root.as_ref(), &labels);
 }

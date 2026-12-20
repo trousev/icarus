@@ -74,10 +74,21 @@ for (let index = 0; index < actions; index += 1) {
   console.log(JSON.stringify({ type: 'tool_execution_start', toolName: 'web_search', args: { query: 'q' + index } }));
 }
 console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text }], stopReason: 'stop' } }));
-setTimeout(() => {
+const finish = () => {
   if (log) fs.appendFileSync(log, JSON.stringify({ event: 'end' }) + '\\n');
   process.exitCode = code;
-}, sleep);
+};
+const gate = process.env.FAKE_PI_GATE;
+if (gate) {
+  const deadline = Date.now() + 10000;
+  const wait = () => {
+    if (fs.existsSync(gate) || Date.now() > deadline) finish();
+    else setTimeout(wait, 5);
+  };
+  setTimeout(wait, 5);
+} else {
+  setTimeout(finish, sleep);
+}
 `;
 
 /** The fake pi in a separate directory: we pass its path via ICARUS_SUBAGENT_PI. */
@@ -439,31 +450,44 @@ test('two tasks run and return a report: depth, arguments, progress', async () =
 
 test('the queue limits parallelism in a real run too', async () => {
   const fake = fakePi();
+  const gate = path.join(fake.dir, 'gate');
   await withEnv(
     {
       ICARUS_SUBAGENT_PI: fake.file,
       FAKE_PI_LOG: fake.log,
+      FAKE_PI_GATE: gate,
       ICARUS_SUBAGENT_CONCURRENCY: '2',
-      FAKE_PI_SLEEP_MS: '60',
     },
     async () => {
       const tool = loadTool();
       const tasks = Array.from({ length: 5 }, (_, index) => ({ agent: 'scout', task: `задача ${index}` }));
-      const result = await tool.execute('call-2', { tasks }, undefined, undefined, {
+      const running = tool.execute('call-2', { tasks }, undefined, undefined, {
         cwd: os.tmpdir(),
         model: { provider: 'p', id: 'm' },
       });
+
+      const deadline = Date.now() + 5000;
+      while (readLog(fake.log).filter((entry) => entry.event === 'start').length < 2) {
+        assert.ok(Date.now() < deadline, 'two children did not start');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      const waiting = readLog(fake.log);
+      assert.equal(
+        waiting.filter((entry) => entry.event === 'start').length,
+        2,
+        'the third task must wait in the queue',
+      );
+
+      fs.writeFileSync(gate, 'go');
+      const result = await running;
       const states = result.details.subagents as SubagentState[];
       assert.equal(states.length, 5);
       assert.ok(states.every((state) => state.status === 'ok'));
 
       const log = readLog(fake.log);
       assert.equal(log.filter((entry) => entry.event === 'start').length, 5);
-      // All five write to the same log: before the first "end", no more than two manage to start.
-      const firstEnd = log.findIndex((entry) => entry.event === 'end');
-      assert.ok(firstEnd > 0);
-      const startedBeforeEnd = log.slice(0, firstEnd).filter((entry) => entry.event === 'start').length;
-      assert.equal(startedBeforeEnd, 2, 'третья задача должна ждать в очереди');
+      assert.equal(peakFromLog(fake.log), 2, 'exactly two children ran in parallel');
     },
   );
 });
