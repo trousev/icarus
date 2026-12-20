@@ -25,7 +25,8 @@
 ## 2. What is measured
 
 Primary subject: exactly `Session.prompt` / `Prompt::render()` — the string pi receives, including
-the tool catalog (`## Tools`, `- \`name\` — description`) and lines for pi-extension tools. `hash` is
+the `## Tools` section with its tool collections shown at their visibility level
+(`brief` / `normal` / `described` / `full`). `hash` is
 the same FNV-1a-64 hex value as `Session.prompt_hash`. `Session.context` (the per-turn `Now: …` tail),
 attachments and other volatile turn text are outside the measurement.
 
@@ -43,10 +44,10 @@ blocks** and no `heading` kind. Structural group headings (`## Context`, `## Too
 
 - Parts in rendered order: `soul`, `context`, `tools`, `rules`.
 - Each surviving section is a `kind: "section"` block owned by its **source plugin**
-  (`section.source`); the engine language rule is owned by `engine`. Each tool line is a
-  `kind: "tool"` block owned by `ToolInfo.plugin` (including extension tools).
+  (`section.source`); the engine language rule is owned by `engine`. Each tool collection is a
+  `kind: "collection"` block owned by its plugin (or `engine` for the built-in `Tools` collection).
 - The `## …\n` heading of a part is a prefix on the first block of that part; the intra-part `\n`
-  joining a following section/tool is a prefix on that following block (or equivalently a suffix on
+  joining a following section/collection is a prefix on that following block (or equivalently a suffix on
   the preceding one, chosen once and tested); a section's `### title` and trimmed body stay together
   in its block. The `\n\n` separator between surviving top-level blocks is a trailing suffix on the
   previous block; the last block has no trailing separator. No character is unassigned.
@@ -58,7 +59,7 @@ blocks** and no `heading` kind. Structural group headings (`## Context`, `## Too
   context/rules.
 - Tool order is never changed. Group the report's sources by `(part, source)` preserving first
   appearance order, **not adjacent-only** (a plugin's Rust tools and extension tools can be
-  non-adjacent); blocks stay in their original render order and exact slices. The canonical
+  non-adjacent); collection blocks stay in their original render order and exact slices. The canonical
   concatenation invariant is defined on `render_blocks()` order; the report renders the blocks once,
   concatenates them for the prompt text and hash, and aggregates those same slices.
 

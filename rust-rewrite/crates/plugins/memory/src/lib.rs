@@ -1262,8 +1262,9 @@ impl Memory {
             "Memory",
             "You keep a durable memory about this person, but this is a private conversation: \
              memory is read-only.\n\
-             - You may call search_memory when the answer depends on what you remember about the \
-             person, their preferences, people or projects.\n\
+             - Call search_memory before answering any question about the person's preferences, \
+             people, projects or history, even when it sounds like ordinary advice; stored memory \
+             can decide the answer, so do not answer from general knowledge alone.\n\
              - You cannot add, update or remove memories in this conversation, and the write tools \
              are unavailable. Do not promise to remember, save, correct or forget anything. If the \
              person asks you to, say plainly that this private conversation cannot change memory \

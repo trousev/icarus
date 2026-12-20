@@ -100,11 +100,6 @@ pub async fn run(
     settings: &Settings,
     max_steps: usize,
 ) -> CaseRun {
-    let tools = if case.tools {
-        surface.openai_tools(world.private())
-    } else {
-        Vec::new()
-    };
     let mut steps = Vec::new();
     let mut messages = vec![json!({"role": "system", "content": system})];
     let mut error = None;
@@ -129,6 +124,13 @@ pub async fn run(
 
         let mut finished = false;
         for _ in 0..max_steps {
+            // Collections can grow during the turn (get_tools probes an MCP server), so the
+            // tool definitions are rebuilt before every model step.
+            let tools = if case.tools {
+                surface.openai_tools(settings, world, world.private()).await
+            } else {
+                Vec::new()
+            };
             let answer = match model.chat(&messages, &tools).await {
                 Ok(answer) => answer,
                 Err(error) => {

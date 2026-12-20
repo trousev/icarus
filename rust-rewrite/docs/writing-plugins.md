@@ -209,7 +209,37 @@ is neither in the prompt nor callable.
   new writing plugins.
 - Keep it short: pi's `execute` blocks the turn. Long work belongs in `Jobs` and `Events`.
 
-The host puts every declared tool into the prompt's catalog and the bridge registers it in pi;
+## Tool collections and visibility
+
+Tools are grouped into **tool collections**. A plugin that declares tools is one collection,
+named by its manifest `name` and described by its manifest `description`; MCP servers are one
+collection each. Each collection has a visibility level:
+
+| Level | What the prompt shows |
+|---|---|
+| `brief` | collection name and description |
+| `normal` (default) | name, description and tool names |
+| `described` | name, description, tool names and descriptions |
+| `full` | name, description, tool names, descriptions and every schema |
+
+A plugin chooses its level with `fn tool_visibility(&self) -> ToolVisibility`; MCP collections are
+always `brief`. Visibility controls what the **prompt text** shows; the callable definitions in
+pi's tool API still carry their schemas so the model can invoke the tools. The Tools section
+starts with the built-in **Tools** collection (`get_tools` and `get_tool_schema`):
+`get_tools(collection_name)` returns the collection's `described` view, and
+`get_tool_schema(tool_name)` returns one tool's JSON Schema. Everything is described once, in the
+Tools section, instead of duplicating tool descriptions in `Context`.
+
+A plugin with dynamic collections (MCP servers are one collection per server) overrides
+`tool_collections(&self, call)` to return descriptors, `describe_collection(&self, call, name)` to
+probe lazily for `get_tools`, and `call_collection_tool(&self, call, name, arguments)` to invoke
+them. The call handler returns `Ok(None)` when the name is not its own, `Ok(Some(out))` for a
+result (including `ToolOut::error`), and `Err` only for a real failure; the host refuses every
+dynamic collection call in a private conversation. Collection names are looked up by collection
+name (case-insensitive, trimmed), never by plugin id or source, so a plugin should not reuse
+another collection's name.
+
+The host puts every declared tool into the prompt collection and the bridge registers it in pi;
 `{name, description, schema}` travels to the container, so the schema must be plain JSON Schema
 (`schema_of::<T>()` gives you that from a `JsonSchema` struct).
 
@@ -527,9 +557,8 @@ fn extensions(&self) -> Vec<Extension> {
 - `Extension::tools` names the tools the extension registers itself, with their descriptions and
   `ToolMode` (`ReadOnly` or `Writes`). A plugin whose extensions include any writing tool is left out
   of a private conversation entirely, because pi registers an extension's tools as a unit. The host
-  adds their names to
-  the active set, next to pi's own tools, and their descriptions go into the prompt catalog. Do
-  **not** also declare them as Rust tools.
+  adds their names to the active set, next to pi's own tools, and includes them in the plugin's
+  tool collection. Do **not** also declare them as Rust tools.
 - Settings arrive as environment variables fixed at session start (D14):
   `ICARUS_PLUGIN_SAMPLE_FORMAT` per declared key (secrets excluded) and
   `ICARUS_PLUGIN_SAMPLE_SETTINGS` as one JSON object. A change applies to the next session; there

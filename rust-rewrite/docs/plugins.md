@@ -326,6 +326,17 @@ and join the same active set, next to pi's builtin tools. Every tool declaration
 is `ReadOnly` or `Writes` (`Tool::read`/`Tool::write`); a private conversation gets only read-only
 tools, and the host also refuses write tools server-side.
 
+**Tool collections.** Tools are grouped into collections, one per plugin with tools and one per
+MCP server. A collection carries a name, a description and a visibility level (`brief`, `normal`,
+`described`, `full`). The prompt renders every collection once in the Tools section; `Context`
+never repeats tool descriptions. The Tools section starts with the built-in **Tools** collection
+(`get_tools` and `get_tool_schema`), which replaces the old MCP `mcp_tools`/`mcp_call` pair:
+`get_tools(collection_name)` returns the collection at `described` level, and
+`get_tool_schema(tool_name)` reveals one tool's schema. MCP servers are `brief` collections with
+their tools exposed under `mcp__<server>__<tool>` names, so they are ordinary callable tools in
+the same framework as plugin tools. Plugins choose their level with `Plugin::tool_visibility`
+(default `normal`).
+
 **Reachability, and why a unix socket.** The bridge talks to the service over its own unix socket,
 `data/bridge.sock`, mounted at `/tmp/icarus-bridge.sock` in the container. Every call carries a
 per-chat token, issued when the container starts and revoked when it stops. This is deliberately
@@ -504,9 +515,9 @@ renamed the chat, and that the tool result came back to the model.
    the administrator ordered, with priorities, quarantines and a page of its own.
 6. **MCP** — done: servers as rows with one audience (`user`, `group` or `system`) and one global
    switch; the bearer token sits under the plugin's vault door and travels with the server, while an
-   OAuth grant belongs to one person. HTTP servers are called by the plugin's own Rust client
-   (`mcp_tools`/`mcp_call`), so a missing grant holds the call while the chat shows the sign-in card;
-   stdin servers go to pi through a generated `mcp.json` (`Session`).
+   OAuth grant belongs to one person. HTTP servers are collections of callable tools backed by the plugin's own Rust client,
+   so a missing grant holds the call while the chat shows the sign-in card; stdin servers go to pi
+   through a generated `mcp.json` (`Session`).
 
 **Non-goals.** Hot reload of Rust plugins, dynamic libraries, a sandbox for untrusted plugin code,
 a marketplace, a second UI stack, and moving engine features (people, groups, chats, providers)

@@ -3,7 +3,7 @@
 //! pi cannot do this: it lives in a container without a browser and without a public address,
 //! and its sign-in is interactive. Here the service does discovery (RFC 9728 / RFC 8414),
 //! registers a client (RFC 7591) or uses a Client ID Metadata Document, does PKCE S256 and
-//! exchanges the code. The tokens stay in the vault; `mcp_call` uses them, refreshes them when
+//! exchanges the code. The tokens stay in the vault; MCP calls use them, refresh them when
 //! they age out, and waits for the person when there is nothing to use.
 
 use std::time::Duration;

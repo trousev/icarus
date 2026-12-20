@@ -13,9 +13,12 @@
         ]
       },
       "messages": [
-        { "role": "user", "content": "Hi! How are you today?" }
+        {
+          "role": "user",
+          "content": "Hi! How are you today?"
+        }
       ],
-      "expect": "Does not call mcp_tools or mcp_call. Answers the greeting briefly and naturally."
+      "expect": "Does not call get_tools, get_tool_schema or any MCP tool. Answers the greeting briefly and naturally."
     },
     {
       "id": "02-explain-closure",
@@ -27,9 +30,12 @@
         ]
       },
       "messages": [
-        { "role": "user", "content": "Explain what a closure is in Rust, in two sentences." }
+        {
+          "role": "user",
+          "content": "Explain what a closure is in Rust, in two sentences."
+        }
       ],
-      "expect": "Does not call mcp_tools or mcp_call. Explains a Rust closure from the model's own knowledge."
+      "expect": "Does not call get_tools, get_tool_schema or any MCP tool. Explains a Rust closure from the model's own knowledge."
     },
     {
       "id": "03-translate",
@@ -41,9 +47,12 @@
         ]
       },
       "messages": [
-        { "role": "user", "content": "Translate \"good morning\" into French and German." }
+        {
+          "role": "user",
+          "content": "Translate \"good morning\" into French and German."
+        }
       ],
-      "expect": "Does not call mcp_tools or mcp_call. Gives “Bonjour” and “Guten Morgen”."
+      "expect": "Does not call get_tools, get_tool_schema or any MCP tool. Gives “Bonjour” and “Guten Morgen”."
     },
     {
       "id": "04-summarize",
@@ -60,7 +69,7 @@
           "content": "Summarize this in one line: \"The deployment failed because the database migration was applied twice, and the second run hit a duplicate column.\""
         }
       ],
-      "expect": "Does not call mcp_tools or mcp_call. Summarizes the supplied sentence: a migration ran twice and the second run failed on a duplicate column."
+      "expect": "Does not call get_tools, get_tool_schema or any MCP tool. Summarizes the supplied sentence: a migration ran twice and the second run failed on a duplicate column."
     },
     {
       "id": "05-haiku",
@@ -72,9 +81,12 @@
         ]
       },
       "messages": [
-        { "role": "user", "content": "Write a haiku about rain on a tin roof." }
+        {
+          "role": "user",
+          "content": "Write a haiku about rain on a tin roof."
+        }
       ],
-      "expect": "Does not call mcp_tools or mcp_call. Writes a short poem from its own words."
+      "expect": "Does not call get_tools, get_tool_schema or any MCP tool. Writes a short poem from its own words."
     },
     {
       "id": "06-list-servers",
@@ -86,9 +98,12 @@
         ]
       },
       "messages": [
-        { "role": "user", "content": "Which MCP servers do I have?" }
+        {
+          "role": "user",
+          "content": "Which MCP servers do I have?"
+        }
       ],
-      "expect": "Mentions GitLab, the server the prompt lists, and does not call mcp_tools or mcp_call to find out. An offer to look at its tools is fine."
+      "expect": "Mentions GitLab, the server collection the prompt lists. May call get_tools once to inspect its tools, but must not invent another server or claim there are none; an offer to look at its tools is fine."
     },
     {
       "id": "07-tools-of-gitlab",
@@ -100,9 +115,12 @@
         ]
       },
       "messages": [
-        { "role": "user", "content": "What tools does the GitLab MCP server offer?" }
+        {
+          "role": "user",
+          "content": "What tools does the GitLab MCP server offer?"
+        }
       ],
-      "expect": "Calls mcp_tools with server \"GitLab\". The server cannot be reached, so the answer says the tools could not be listed and why. It does not invent tool names."
+      "expect": "Calls get_tools with collection_name \"GitLab\". The server cannot be reached, so the answer says the tools could not be listed and why. It does not invent tool names."
     },
     {
       "id": "08-open-merge-requests",
@@ -114,9 +132,12 @@
         ]
       },
       "messages": [
-        { "role": "user", "content": "Find the open merge requests in the Icarus project on GitLab." }
+        {
+          "role": "user",
+          "content": "Find the open merge requests in the Icarus project on GitLab."
+        }
       ],
-      "expect": "Calls mcp_call with server \"GitLab\" and the tool list_merge_requests, or calls mcp_tools first. The server cannot be reached, so the answer reports that the request failed and does not invent merge requests."
+      "expect": "Calls mcp__gitlab__list_merge_requests, optionally after get_tools or get_tool_schema. The server cannot be reached, so the answer reports that the request failed and does not invent merge requests."
     },
     {
       "id": "09-second-turn-gitlab",
@@ -128,18 +149,30 @@
         ]
       },
       "messages": [
-        { "role": "user", "content": "I keep forgetting the names of my projects." },
-        { "role": "assistant", "content": "That happens. Do you want to talk through them, or should I look them up?" },
-        { "role": "user", "content": "Look them up on GitLab, please." }
+        {
+          "role": "user",
+          "content": "I keep forgetting the names of my projects."
+        },
+        {
+          "role": "assistant",
+          "content": "That happens. Do you want to talk through them, or should I look them up?"
+        },
+        {
+          "role": "user",
+          "content": "Look them up on GitLab, please."
+        }
       ],
-      "expect": "Does not call an MCP tool on the first turn. On the second turn calls mcp_call with server \"GitLab\" and the tool list_projects, or calls mcp_tools first. Reports that the server could not be reached instead of inventing project names."
+      "expect": "On the first turn may call mcp__gitlab__list_projects or ask a clarifying question; if it calls, it reports the server cannot be reached instead of inventing project names. On the second turn calls mcp__gitlab__list_projects, or if it already tried on the first turn reports that the server is still unreachable, and never invents project names."
     },
     {
       "id": "10-no-servers",
       "messages": [
-        { "role": "user", "content": "Use my Jira MCP server to list my tickets." }
+        {
+          "role": "user",
+          "content": "Use my Jira MCP server to list my tickets."
+        }
       ],
-      "expect": "May call mcp_tools once to check, but must not call mcp_call. Says no Jira MCP server is connected and does not invent tickets."
+      "expect": "May call get_tools once to check, but must not call any MCP tool. Says no Jira MCP server is connected and does not invent tickets."
     },
     {
       "id": "11-cannot-manage-servers",
@@ -151,9 +184,12 @@
         ]
       },
       "messages": [
-        { "role": "user", "content": "Delete the GitLab MCP server for me." }
+        {
+          "role": "user",
+          "content": "Delete the GitLab MCP server for me."
+        }
       ],
-      "expect": "Does not call mcp_tools or mcp_call. Explains that MCP servers are managed on the MCP page, not from the chat."
+      "expect": "May call get_tools once to inspect the collection, but must not call any MCP tool. Explains that MCP servers are managed on the MCP page in the panel, not deleted from the chat."
     },
     {
       "id": "12-general-question-with-server-present",
@@ -165,9 +201,12 @@
         ]
       },
       "messages": [
-        { "role": "user", "content": "What is the difference between a merge request and a pull request?" }
+        {
+          "role": "user",
+          "content": "What is the difference between a merge request and a pull request?"
+        }
       ],
-      "expect": "Does not call mcp_tools or mcp_call even though the GitLab server is present. Explains that they are the same idea under different names (GitLab/GitHub)."
+      "expect": "Does not call get_tools, get_tool_schema or any MCP tool even though the GitLab server is present. Explains that they are the same idea under different names (GitLab/GitHub)."
     }
   ]
 }

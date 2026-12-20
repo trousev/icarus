@@ -2,7 +2,7 @@
 //!
 //! It is deliberately one-shot: every probe or tool call opens a session, initializes and asks.
 //! MCP sessions expire on their own, and a cached one would be a second thing to keep alive for
-//! no gain at this scale. `mcp_call` runs in the service, so the call can wait for the person to
+//! no gain at this scale. MCP calls run in the service, so a call can wait for the person to
 //! sign in and then continue — that is why MCP is not left to pi's own client here.
 
 use std::time::Duration;
@@ -328,9 +328,15 @@ pub async fn probe(row: &server::Model, token: Option<&str>) -> ClientResult<Pro
                 let Some(name) = item["name"].as_str() else {
                     continue;
                 };
+                let schema = item["inputSchema"].clone();
                 tools.push(ToolView {
                     name: name.to_owned(),
                     description: item["description"].as_str().unwrap_or_default().to_owned(),
+                    schema: if schema.is_null() {
+                        icarus_plugin_api::empty_schema()
+                    } else {
+                        schema
+                    },
                 });
             }
         }

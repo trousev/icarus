@@ -10,8 +10,9 @@ use std::{
 
 use anyhow::{Context, bail};
 use icarus_plugin_api::{
-    Access, Call, Capability, Event, Extension, Plugin, Prompt, PromptPart, Section, SettingKind,
-    Settings, Tool, ToolInfo, ToolMode,
+    Access, Call, Capability, Event, Extension, GET_TOOL_SCHEMA, GET_TOOLS, Plugin, Prompt,
+    PromptPart, Section, SettingKind, Settings, Tool, ToolCollection, ToolInfo, ToolMode,
+    system_collection, system_tools,
 };
 use serde_json::{Map, Value, json};
 
@@ -320,6 +321,12 @@ impl Surface {
                     .map(|tool| (tool.name.clone(), tool))
                     .collect();
                 for (name, description, mode) in extension.tools {
+                    if *name == GET_TOOLS || *name == GET_TOOL_SCHEMA {
+                        bail!(
+                            "the pi extension `{}` declares the reserved system tool `{name}`",
+                            extension.file
+                        );
+                    }
                     let Some(tool) = by_name.remove(*name) else {
                         bail!(
                             "the pi extension `{}` declares `{name}` to the host but does not register it",
@@ -408,9 +415,8 @@ impl Surface {
                 case.language.as_deref().unwrap_or("en"),
             ));
         }
-        let private = world.private();
-        prompt.tools = if case.tools {
-            self.catalog(private)
+        prompt.collections = if case.tools {
+            self.collections(&settings, world).await
         } else {
             Vec::new()
         };
@@ -473,21 +479,60 @@ impl Surface {
 
     /// The tools as an OpenAI-compatible `tools` array. A private conversation gets no writing
     /// tools, matching the host's catalog and pi's excluded built-ins.
-    pub fn openai_tools(&self, private: bool) -> Vec<Value> {
+    pub async fn openai_tools(
+        &self,
+        settings: &Settings,
+        world: &World,
+        private: bool,
+    ) -> Vec<Value> {
         let extension_allowed = self.extensions_allowed(private);
-        self.definitions
+        let collections = self.collections(settings, world).await;
+        let mut definitions: Vec<(String, String, Value)> = self
+            .definitions
             .iter()
             .filter(|tool| match &tool.kind {
                 ToolKind::Extension { .. } => !private || (extension_allowed && !tool.writes),
                 _ => !private || !tool.writes,
             })
             .map(|tool| {
+                (
+                    tool.name.clone(),
+                    tool.description.clone(),
+                    tool.schema.clone(),
+                )
+            })
+            .collect();
+        if !collections.is_empty() {
+            for tool in system_tools() {
+                if !definitions.iter().any(|known| known.0 == tool.name) {
+                    definitions.push((tool.name, tool.description, tool.schema));
+                }
+            }
+            for collection in &collections {
+                if collection.source == "engine" {
+                    continue;
+                }
+                for tool in &collection.tools {
+                    if definitions.iter().any(|known| known.0 == tool.name) {
+                        continue;
+                    }
+                    definitions.push((
+                        tool.name.clone(),
+                        tool.description.clone(),
+                        parameters(tool.schema.clone()),
+                    ));
+                }
+            }
+        }
+        definitions
+            .into_iter()
+            .map(|(name, description, schema)| {
                 json!({
                     "type": "function",
                     "function": {
-                        "name": tool.name,
-                        "description": tool.description,
-                        "parameters": tool.schema,
+                        "name": name,
+                        "description": description,
+                        "parameters": schema,
                     },
                 })
             })
@@ -514,12 +559,76 @@ impl Surface {
         world: &World,
         setup: bool,
     ) -> anyhow::Result<(String, bool)> {
-        let definition = self
-            .definitions
-            .iter()
-            .find(|tool| tool.name == name)
-            .with_context(|| format!("the model called an unknown tool `{name}`"))?;
-        if !setup && world.private() && definition.writes {
+        let args: Value = if arguments.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(arguments)
+                .with_context(|| format!("the arguments of `{name}` are not JSON: {arguments}"))?
+        };
+        if name == GET_TOOLS || name == GET_TOOL_SCHEMA {
+            return Ok(self.call_system_tool(name, &args, settings, world).await);
+        }
+        if let Some(definition) = self.definitions.iter().find(|tool| tool.name == name) {
+            if !setup && world.private() && definition.writes {
+                return Ok((
+                    format!(
+                        "This is a private conversation: files and memory are read-only, so `{name}` is unavailable. Nothing was changed."
+                    ),
+                    true,
+                ));
+            }
+            return match &definition.kind {
+                ToolKind::Rust => {
+                    let tool = self
+                        .rust_tools
+                        .iter()
+                        .find(|tool| tool.name == name)
+                        .with_context(|| format!("the tool `{name}` has no handler"))?;
+                    let private = if setup { false } else { world.private() };
+                    let call = self.call_with_private(settings, world, private);
+                    match tool.call(args, call).await {
+                        Ok(out) => Ok((out.text, out.is_error)),
+                        Err(error) => Ok((format!("the tool `{name}` failed: {error}"), true)),
+                    }
+                }
+                ToolKind::Extension { file } => {
+                    let runner = self
+                        .runner
+                        .as_ref()
+                        .context("the plugin has no extension runner")?;
+                    let mut env =
+                        extension_env(self.plugin.manifest(), &self.plugin.settings(), settings);
+                    env.push((
+                        "EVAL_CWD".to_owned(),
+                        world.workspace().to_string_lossy().into_owned(),
+                    ));
+                    runner.call(file, name, &args, &env).await
+                }
+                ToolKind::Builtin(builtin) => builtin.call(name, &args, world),
+            };
+        }
+        // A dynamic collection tool (for example one exposed by an MCP server).
+        let private = if setup { false } else { world.private() };
+        let call = self.call_with_private(settings, world, private);
+        for collection in self.plugin.tool_collections(&call).await {
+            if !collection.tools.iter().any(|tool| tool.name == name) {
+                continue;
+            }
+            if !setup && world.private() {
+                return Ok((
+                    format!(
+                        "This is a private conversation: files and memory are read-only, so `{name}` is unavailable. Nothing was changed."
+                    ),
+                    true,
+                ));
+            }
+            return match self.plugin.call_collection_tool(&call, name, args).await {
+                Ok(Some(out)) => Ok((out.text, out.is_error)),
+                Ok(None) => anyhow::bail!("the model called an unknown tool `{name}`"),
+                Err(error) => Ok((format!("the tool `{name}` failed: {error}"), true)),
+            };
+        }
+        if !setup && world.private() {
             return Ok((
                 format!(
                     "This is a private conversation: files and memory are read-only, so `{name}` is unavailable. Nothing was changed."
@@ -527,41 +636,152 @@ impl Surface {
                 true,
             ));
         }
-        let args: Value = if arguments.trim().is_empty() {
-            json!({})
-        } else {
-            serde_json::from_str(arguments)
-                .with_context(|| format!("the arguments of `{name}` are not JSON: {arguments}"))?
-        };
-        match &definition.kind {
-            ToolKind::Rust => {
-                let tool = self
-                    .rust_tools
-                    .iter()
-                    .find(|tool| tool.name == name)
-                    .with_context(|| format!("the tool `{name}` has no handler"))?;
-                let private = if setup { false } else { world.private() };
-                let call = self.call_with_private(settings, world, private);
-                match tool.call(args, call).await {
-                    Ok(out) => Ok((out.text, out.is_error)),
-                    Err(error) => Ok((format!("the tool `{name}` failed: {error}"), true)),
+        // A lazy collection tool may not be listed yet (MCP discovered on demand).
+        match self.plugin.call_collection_tool(&call, name, args).await {
+            Ok(Some(out)) => Ok((out.text, out.is_error)),
+            Ok(None) => anyhow::bail!("the model called an unknown tool `{name}`"),
+            Err(error) => Ok((format!("the tool `{name}` failed: {error}"), true)),
+        }
+    }
+
+    /// The plugin's tool collection plus any dynamic collections, prefixed by the built-in Tools
+    /// collection when at least one collection exists.
+    async fn collections(&self, settings: &Settings, world: &World) -> Vec<ToolCollection> {
+        let private = world.private();
+        let call = self.call(settings, world);
+        let mut tools: Vec<ToolInfo> = self
+            .rust_tools
+            .iter()
+            .filter(|tool| !private || tool.mode == ToolMode::ReadOnly)
+            .map(|tool| ToolInfo {
+                name: tool.name.to_owned(),
+                description: tool.description.to_owned(),
+                schema: tool.schema.clone(),
+                plugin: self.plugin.manifest().id,
+            })
+            .collect();
+        if self.extensions_allowed(private) {
+            for extension in &self.extensions {
+                for (name, description, _) in extension.tools {
+                    if tools.iter().any(|known| known.name == *name) {
+                        continue;
+                    }
+                    tools.push(ToolInfo {
+                        name: (*name).to_owned(),
+                        description: (*description).to_owned(),
+                        schema: Value::Null,
+                        plugin: self.plugin.manifest().id,
+                    });
                 }
             }
-            ToolKind::Extension { file } => {
-                let runner = self
-                    .runner
-                    .as_ref()
-                    .context("the plugin has no extension runner")?;
-                let mut env =
-                    extension_env(self.plugin.manifest(), &self.plugin.settings(), settings);
-                env.push((
-                    "EVAL_CWD".to_owned(),
-                    world.workspace().to_string_lossy().into_owned(),
-                ));
-                runner.call(file, name, &args, &env).await
-            }
-            ToolKind::Builtin(builtin) => builtin.call(name, &args, world),
         }
+        let mut collections = Vec::new();
+        if !tools.is_empty() {
+            let manifest = self.plugin.manifest();
+            collections.push(ToolCollection::new(
+                manifest.name,
+                manifest.description,
+                self.plugin.tool_visibility(),
+                tools,
+                manifest.id,
+            ));
+        }
+        if self.plugin.manifest().has(Capability::Tools) {
+            for mut collection in self.plugin.tool_collections(&call).await {
+                collection.source = self.plugin.manifest().id;
+                collections.push(collection);
+            }
+        }
+        if !collections.is_empty() {
+            collections.insert(0, system_collection());
+        }
+        collections
+    }
+
+    async fn call_system_tool(
+        &self,
+        name: &str,
+        args: &Value,
+        settings: &Settings,
+        world: &World,
+    ) -> (String, bool) {
+        if name == GET_TOOLS {
+            let Some(collection_name) = args
+                .get("collection_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                return ("`collection_name` is required".to_owned(), true);
+            };
+            let collections = self.collections(settings, world).await;
+            let wanted = collection_name.to_lowercase();
+            if let Some(collection) = collections
+                .iter()
+                .find(|collection| collection.name.to_lowercase() == wanted)
+            {
+                if collection.source != "engine" && collection.tools.is_empty() {
+                    let call = self.call(settings, world);
+                    match self
+                        .plugin
+                        .describe_collection(&call, collection_name)
+                        .await
+                    {
+                        Ok(Some(probed)) => return (probed.described(), false),
+                        Ok(None) => {}
+                        Err(error) => return (format!("{error:#}"), true),
+                    }
+                }
+                return (collection.described(), false);
+            }
+            let call = self.call(settings, world);
+            match self
+                .plugin
+                .describe_collection(&call, collection_name)
+                .await
+            {
+                Ok(Some(collection)) => return (collection.described(), false),
+                Ok(None) => {}
+                Err(error) => return (format!("{error:#}"), true),
+            }
+            return (
+                format!("there is no tool collection `{collection_name}` in this conversation"),
+                true,
+            );
+        }
+        if name == GET_TOOL_SCHEMA {
+            let Some(tool_name) = args
+                .get("tool_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                return ("`tool_name` is required".to_owned(), true);
+            };
+            let collections = self.collections(settings, world).await;
+            for collection in &collections {
+                if let Some(tool) = collection.tools.iter().find(|tool| tool.name == tool_name) {
+                    let schema = if tool.schema.is_null() {
+                        "(not available)".to_owned()
+                    } else {
+                        serde_json::to_string_pretty(&tool.schema)
+                            .unwrap_or_else(|_| "{}".to_owned())
+                    };
+                    return (
+                        format!(
+                            "Tool: `{}`\nCollection: {}\nDescription: {}\nSchema:\n{}",
+                            tool.name, collection.name, tool.description, schema
+                        ),
+                        false,
+                    );
+                }
+            }
+            return (
+                format!("there is no tool `{tool_name}` in this conversation"),
+                true,
+            );
+        }
+        (format!("there is no system tool `{name}`"), true)
     }
 
     /// Per-turn volatile text the plugin contributes to the last user message.
@@ -667,43 +887,6 @@ impl Surface {
                     .iter()
                     .all(|(_, _, mode)| *mode == ToolMode::ReadOnly)
             })
-    }
-
-    fn catalog(&self, private: bool) -> Vec<ToolInfo> {
-        let mut tools: Vec<ToolInfo> = self
-            .rust_tools
-            .iter()
-            .filter(|tool| !private || tool.mode == ToolMode::ReadOnly)
-            .map(|tool| ToolInfo {
-                name: tool.name.to_owned(),
-                description: tool.description.to_owned(),
-                schema: tool.schema.clone(),
-                plugin: self.plugin.manifest().id,
-            })
-            .collect();
-        let extension_allowed = !private
-            || self.extensions.iter().all(|extension| {
-                extension
-                    .tools
-                    .iter()
-                    .all(|(_, _, mode)| *mode == ToolMode::ReadOnly)
-            });
-        if extension_allowed {
-            for extension in &self.extensions {
-                for (name, description, _) in extension.tools {
-                    if tools.iter().any(|known| known.name == *name) {
-                        continue;
-                    }
-                    tools.push(ToolInfo {
-                        name: (*name).to_owned(),
-                        description: (*description).to_owned(),
-                        schema: Value::Null,
-                        plugin: self.plugin.manifest().id,
-                    });
-                }
-            }
-        }
-        tools
     }
 }
 

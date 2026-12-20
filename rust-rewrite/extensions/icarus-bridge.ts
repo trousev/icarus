@@ -69,6 +69,14 @@ export default function (pi: any) {
   // own tools are never the host's to take back.
   let owned: string[] = [];
 
+  function applyActive(turn: any) {
+    const active = new Set(pi.getActiveTools());
+    for (const name of owned) active.delete(name);
+    owned = turn?.tools ?? [];
+    for (const name of owned) active.add(name);
+    pi.setActiveTools([...active]);
+  }
+
   function declare(tools: any[] | undefined) {
     for (const tool of tools ?? []) {
       if (registered.has(tool.name)) continue;
@@ -83,6 +91,12 @@ export default function (pi: any) {
             token: TOKEN,
             arguments: params,
           });
+          // get_tools may probe a lazy collection (an MCP server) and cache its tools; refresh
+          // the active set before the next model step so the discovered tool is callable now.
+          if (tool.name === "get_tools" || tool.name === "get_tool_schema") {
+            const next = await refresh();
+            applyActive(next);
+          }
           return { content: result.content ?? [], isError: Boolean(result.isError) };
         },
       });
@@ -117,11 +131,7 @@ export default function (pi: any) {
     const turn = await refresh();
     // The host adds its tools to pi's own set instead of replacing it: the harness brings extras,
     // it does not take the builtin coding tools away.
-    const active = new Set(pi.getActiveTools());
-    for (const name of owned) active.delete(name);
-    owned = turn?.tools ?? [];
-    for (const name of owned) active.add(name);
-    pi.setActiveTools([...active]);
+    applyActive(turn);
     // Returned every run: without an override pi falls back to its own coding-assistant prompt.
     return { systemPrompt: turn?.prompt ?? "" };
   });

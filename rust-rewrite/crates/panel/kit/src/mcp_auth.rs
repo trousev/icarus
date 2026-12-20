@@ -1,6 +1,6 @@
 //! The chat's MCP sign-in: a card while a call waits, and the browser dialog it opens.
 //!
-//! The model never sees this card. `mcp_call` holds the turn; this component polls the one
+//! The model never sees this card. An MCP tool call holds the turn; this component polls the one
 //! waiter the service has for the chat and offers the person the sign-in link. When the grant
 //! lands, the waiter is gone, the card disappears and the call continues on its own. Cancelling
 //! is the one decision the model hears about.

@@ -23,9 +23,10 @@ use axum::http::HeaderMap;
 use chrono::{DateTime, Utc};
 use icarus_core::Access;
 use icarus_plugin_api::{
-    Call, Capability, ChatRef, CommandOut, Db, Event, Extension, Job, JobLog, JobSchedule,
-    Manifest, Model, Prompt, PromptPart, PromptReport, Result, RouteError, RouteHost, Secrets,
-    Section, SessionFile, SettingDef, Settings, Tool, ToolInfo, ToolMode, ToolOut, Turns, UserRef,
+    Call, Capability, ChatRef, CommandOut, Db, Event, Extension, GET_TOOL_SCHEMA, GET_TOOLS, Job,
+    JobLog, JobSchedule, Manifest, Model, Prompt, PromptPart, PromptReport, Result, RouteError,
+    RouteHost, Secrets, Section, SessionFile, SettingDef, Settings, Tool, ToolCollection, ToolInfo,
+    ToolMode, ToolOut, Turns, UserRef, system_collection,
 };
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 use serde_json::{Value, json};
@@ -513,12 +514,20 @@ impl Host {
         if let Some(user) = &user {
             prompt.rules.push(language_rule(&user.language));
         }
-        prompt.tools = self.tool_catalog(access, chat.as_ref().is_some_and(|chat| chat.private));
+        prompt.collections = self
+            .collections(
+                user.as_ref(),
+                access,
+                chat.as_ref(),
+                read_only,
+                chat.as_ref().is_some_and(|chat| chat.private),
+            )
+            .await?;
         Ok(prompt)
     }
 
-    /// The complete prompt pi receives: the base prompt plus pi-extension tools, with the same
-    /// order and dedupe rules whether the session is real or inspected read-only.
+    /// The complete prompt pi receives: the same collections whether the session is real or
+    /// inspected read-only.
     async fn complete_prompt(
         &self,
         user: Option<UserRef>,
@@ -526,39 +535,28 @@ impl Host {
         chat: Option<ChatRef>,
         read_only: bool,
     ) -> anyhow::Result<Prompt> {
-        let private = chat.as_ref().is_some_and(|chat| chat.private);
-        let mut prompt = self.base_prompt(user, access, chat, read_only).await?;
-        let mut tools = prompt.tool_names();
-        for plugin in &self.registry.plugins {
-            if !self.enabled(plugin.id()) || !extensions_allowed(plugin, private) {
-                continue;
-            }
-            for extension in &plugin.extensions {
-                for (name, description, _) in extension.tools {
-                    if tools.iter().any(|known| known == name) {
-                        continue;
-                    }
-                    tools.push((*name).to_owned());
-                    prompt.tools.push(ToolInfo {
-                        name: (*name).to_owned(),
-                        description: (*description).to_owned(),
-                        schema: Value::Null,
-                        plugin: plugin.id(),
-                    });
-                }
-            }
-        }
-        Ok(prompt)
+        self.base_prompt(user, access, chat, read_only).await
     }
 
-    /// The tools this level may call: the prompt says what they do, the bridge declares them.
-    /// A private conversation only gets read-only tools.
-    fn tool_catalog(&self, access: Access, private: bool) -> Vec<ToolInfo> {
-        let mut tools = Vec::new();
-        for plugin in &self.registry.plugins {
+    /// Every visible tool collection, in dependency order: one per enabled plugin that declares
+    /// tools or extensions, plus any dynamic collections a plugin contributes (MCP servers), and
+    /// finally the built-in Tools collection with the discovery tools. A private conversation
+    /// only gets read-only tools.
+    async fn collections(
+        &self,
+        user: Option<&UserRef>,
+        access: Access,
+        chat: Option<&ChatRef>,
+        read_only: bool,
+        private: bool,
+    ) -> anyhow::Result<Vec<ToolCollection>> {
+        let mut collections = Vec::new();
+        for index in self.registry.order.clone() {
+            let plugin = &self.registry.plugins[index];
             if !self.enabled(plugin.id()) {
                 continue;
             }
+            let mut tools = Vec::new();
             for tool in &plugin.tools {
                 if tool.min_access > access || (private && tool.mode == ToolMode::Writes) {
                     continue;
@@ -570,8 +568,45 @@ impl Host {
                     plugin: plugin.id(),
                 });
             }
+            if extensions_allowed(plugin, private) {
+                for extension in &plugin.extensions {
+                    for (name, description, _) in extension.tools {
+                        if tools.iter().any(|known| known.name == *name) {
+                            continue;
+                        }
+                        tools.push(ToolInfo {
+                            name: (*name).to_owned(),
+                            description: (*description).to_owned(),
+                            schema: Value::Null,
+                            plugin: plugin.id(),
+                        });
+                    }
+                }
+            }
+            if !tools.is_empty() {
+                let manifest = plugin.manifest();
+                collections.push(ToolCollection::new(
+                    manifest.name,
+                    manifest.description,
+                    plugin.plugin.tool_visibility(),
+                    tools,
+                    plugin.id(),
+                ));
+            }
+            if plugin.manifest().has(Capability::Tools) {
+                let call = self
+                    .call_index(index, user.cloned(), access, chat.cloned(), read_only)
+                    .await?;
+                for mut collection in plugin.plugin.tool_collections(&call).await {
+                    collection.source = plugin.id();
+                    collections.push(collection);
+                }
+            }
         }
-        tools
+        if !collections.is_empty() {
+            collections.insert(0, system_collection());
+        }
+        Ok(collections)
     }
 
     pub fn tool(&self, name: &str) -> Option<(&Registered, &Tool)> {
@@ -656,30 +691,208 @@ impl Host {
         access: Access,
         chat: Option<ChatRef>,
     ) -> anyhow::Result<ToolOut> {
-        let (plugin, tool) = self
-            .tool(name)
-            .ok_or_else(|| anyhow::anyhow!("there is no tool `{name}`"))?;
-        if !self.enabled(plugin.id()) {
-            anyhow::bail!(
-                "the plugin `{}` that owns `{name}` is switched off",
-                plugin.id()
-            );
+        if name == GET_TOOLS || name == GET_TOOL_SCHEMA {
+            if access < Access::User {
+                anyhow::bail!("`{name}` needs the access level `user`");
+            }
+            return self.call_system_tool(name, args, user, access, chat).await;
         }
-        if tool.min_access > access {
-            anyhow::bail!(
-                "`{name}` needs the access level `{}`",
-                tool.min_access.role()
-            );
+        if let Some((plugin, tool)) = self.tool(name) {
+            if !self.enabled(plugin.id()) {
+                anyhow::bail!(
+                    "the plugin `{}` that owns `{name}` is switched off",
+                    plugin.id()
+                );
+            }
+            if tool.min_access > access {
+                anyhow::bail!(
+                    "`{name}` needs the access level `{}`",
+                    tool.min_access.role()
+                );
+            }
+            if chat.as_ref().is_some_and(|chat| chat.private) && tool.mode == ToolMode::Writes {
+                return Ok(ToolOut::error(format!(
+                    "This is a private conversation: files and memory are read-only, so `{name}` is unavailable. Nothing was changed."
+                )));
+            }
+            let call = self
+                .call_index(plugin.index, user, access, chat, false)
+                .await?;
+            return tool.call(args, call).await;
         }
-        if chat.as_ref().is_some_and(|chat| chat.private) && tool.mode == ToolMode::Writes {
+        let private = chat.as_ref().is_some_and(|chat| chat.private);
+        for index in self.registry.order.clone() {
+            let plugin = &self.registry.plugins[index];
+            if !self.enabled(plugin.id()) || !plugin.manifest().has(Capability::Tools) {
+                continue;
+            }
+            let call = self
+                .call_index(index, user.clone(), access, chat.clone(), false)
+                .await?;
+            let collections = plugin.plugin.tool_collections(&call).await;
+            if collections
+                .iter()
+                .any(|collection| collection.tools.iter().any(|tool| tool.name == name))
+            {
+                if private {
+                    return Ok(ToolOut::error(format!(
+                        "This is a private conversation: files and memory are read-only, so `{name}` is unavailable. Nothing was changed."
+                    )));
+                }
+                if let Some(out) = plugin
+                    .plugin
+                    .call_collection_tool(&call, name, args.clone())
+                    .await?
+                {
+                    return Ok(out);
+                }
+            }
+        }
+        if private {
             return Ok(ToolOut::error(format!(
                 "This is a private conversation: files and memory are read-only, so `{name}` is unavailable. Nothing was changed."
             )));
         }
-        let call = self
-            .call_index(plugin.index, user, access, chat, false)
-            .await?;
-        tool.call(args, call).await
+        // A lazy collection tool may not be listed yet (MCP tools discovered on demand): let
+        // each plugin that owns collection calls decide whether the name is its own. `None`
+        // means "not mine"; real errors from the owner reach the model unchanged.
+        for index in self.registry.order.clone() {
+            let plugin = &self.registry.plugins[index];
+            if !self.enabled(plugin.id()) || !plugin.manifest().has(Capability::Tools) {
+                continue;
+            }
+            let call = self
+                .call_index(index, user.clone(), access, chat.clone(), false)
+                .await?;
+            if let Some(out) = plugin
+                .plugin
+                .call_collection_tool(&call, name, args.clone())
+                .await?
+            {
+                return Ok(out);
+            }
+        }
+        anyhow::bail!("there is no tool `{name}`")
+    }
+
+    async fn call_system_tool(
+        &self,
+        name: &str,
+        args: Value,
+        user: Option<UserRef>,
+        access: Access,
+        chat: Option<ChatRef>,
+    ) -> anyhow::Result<ToolOut> {
+        let private = chat.as_ref().is_some_and(|chat| chat.private);
+        match name {
+            GET_TOOLS => {
+                let collection_name = args
+                    .get("collection_name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("`collection_name` is required"))?;
+                let wanted = collection_name.to_lowercase();
+                let system = system_collection();
+                if system.name.to_lowercase() == wanted {
+                    return Ok(ToolOut::text(system.described()));
+                }
+                let collections = self
+                    .collections(user.as_ref(), access, chat.as_ref(), false, private)
+                    .await?;
+                if let Some(collection) = collections
+                    .iter()
+                    .find(|collection| collection.name.to_lowercase() == wanted)
+                {
+                    if collection.source != "engine" && collection.tools.is_empty() {
+                        // A lazy collection (an MCP server whose tools were never listed):
+                        // ask its owner to probe now.
+                        if let Some(plugin) = self.plugin_for_collection(collection.source) {
+                            let call = self
+                                .call_index(plugin.index, user, access, chat, false)
+                                .await?;
+                            match plugin
+                                .plugin
+                                .describe_collection(&call, collection_name)
+                                .await
+                            {
+                                Ok(Some(probed)) => {
+                                    return Ok(ToolOut::text(probed.described()));
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
+                                    return Ok(ToolOut::error(format!("{error:#}")));
+                                }
+                            }
+                        }
+                    }
+                    return Ok(ToolOut::text(collection.described()));
+                }
+                // Collections not returned eagerly may still be resolved lazily by a plugin.
+                for index in self.registry.order.clone() {
+                    let plugin = &self.registry.plugins[index];
+                    if !self.enabled(plugin.id()) || !plugin.manifest().has(Capability::Tools) {
+                        continue;
+                    }
+                    let call = self
+                        .call_index(index, user.clone(), access, chat.clone(), false)
+                        .await?;
+                    match plugin
+                        .plugin
+                        .describe_collection(&call, collection_name)
+                        .await
+                    {
+                        Ok(Some(collection)) => {
+                            return Ok(ToolOut::text(collection.described()));
+                        }
+                        Ok(None) => {}
+                        Err(error) => return Ok(ToolOut::error(format!("{error:#}"))),
+                    }
+                }
+                Ok(ToolOut::error(format!(
+                    "there is no tool collection `{collection_name}` in this conversation"
+                )))
+            }
+            GET_TOOL_SCHEMA => {
+                let tool_name = args
+                    .get("tool_name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("`tool_name` is required"))?;
+                let collections = self
+                    .collections(user.as_ref(), access, chat.as_ref(), false, private)
+                    .await?;
+                for collection in &collections {
+                    if let Some(tool) = collection.tools.iter().find(|tool| tool.name == tool_name)
+                    {
+                        let schema = if tool.schema.is_null() {
+                            "(not available)".to_owned()
+                        } else {
+                            serde_json::to_string_pretty(&tool.schema)
+                                .unwrap_or_else(|_| "{}".to_owned())
+                        };
+                        return Ok(ToolOut::text(format!(
+                            "Tool: `{}`
+Collection: {}
+Description: {}
+Schema:
+{}",
+                            tool.name, collection.name, tool.description, schema
+                        )));
+                    }
+                }
+                Ok(ToolOut::error(format!(
+                    "there is no tool `{tool_name}` in this conversation"
+                )))
+            }
+            _ => anyhow::bail!("there is no system tool `{name}`"),
+        }
+    }
+
+    fn plugin_for_collection(&self, source: &str) -> Option<&Registered> {
+        let plugin = self.registry.by_id(source)?;
+        self.enabled(plugin.id()).then_some(plugin)
     }
 
     /// Everything a pi container needs, and the file the bridge seeds itself from.
@@ -815,8 +1028,7 @@ impl Host {
         // is the marker: nothing to register over the bridge.
         let tools = prompt.tool_names();
         let tool_defs: Vec<ToolInfo> = prompt
-            .tools
-            .iter()
+            .all_tools()
             .filter(|tool| !tool.schema.is_null())
             .cloned()
             .collect();
