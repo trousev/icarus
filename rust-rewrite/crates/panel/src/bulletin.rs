@@ -288,6 +288,7 @@ mod tests {
             pinned: false,
             archived: false,
             folder_id: None,
+            shared_with_me: false,
             channel: Some("web".to_owned()),
             private: false,
             updated_at,

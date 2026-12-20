@@ -139,7 +139,8 @@ async fn chats_have_owners_editors_viewers_and_general_access(pool: sqlx::PgPool
         StatusCode::FORBIDDEN
     );
 
-    // A viewer reads and sees the chat in the list, but cannot write or pin it.
+    // A viewer reads and sees the chat in the list, but cannot write the object itself.
+    // Sidebar layout (pin, archive, folders) is personal and allowed for any viewer.
     let response = grant(&state, "chat", id, "alice", "user", Some(bob), "viewer").await;
     assert_eq!(response.status(), StatusCode::OK);
     let view = body(response).await;
@@ -184,7 +185,28 @@ async fn chats_have_owners_editors_viewers_and_general_access(pool: sqlx::PgPool
         Some(json!({ "archived": true })),
     )
     .await;
-    assert_eq!(archive.status(), StatusCode::FORBIDDEN);
+    assert_eq!(archive.status(), StatusCode::OK);
+    let archived = body(archive).await;
+    assert_eq!(archived["archived"], true);
+    assert_eq!(archived["sharedWithMe"], true);
+    // The owner's sidebar is untouched by Bob's archive.
+    let alice_view = call(
+        state.clone(),
+        "GET",
+        &format!("/api/panel/items/{id}"),
+        Some("alice"),
+        None,
+    )
+    .await;
+    assert_eq!(body(alice_view).await["archived"], false);
+    call(
+        state.clone(),
+        "PATCH",
+        &format!("/api/panel/items/{id}"),
+        Some("bob"),
+        Some(json!({ "archived": false })),
+    )
+    .await;
 
     // An editor writes, including a message and a title change.
     assert_eq!(
@@ -211,7 +233,7 @@ async fn chats_have_owners_editors_viewers_and_general_access(pool: sqlx::PgPool
         Some(json!({ "archived": true })),
     )
     .await;
-    assert_eq!(archive.status(), StatusCode::FORBIDDEN);
+    assert_eq!(archive.status(), StatusCode::OK);
     let send = call(
         state.clone(),
         "POST",
@@ -370,6 +392,202 @@ async fn chats_have_owners_editors_viewers_and_general_access(pool: sqlx::PgPool
 }
 
 #[sqlx::test(migrations = false)]
+async fn shared_sidebar_layout_is_per_user(pool: sqlx::PgPool) {
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.panel_dev_user = None;
+        config.panel_dev_role = None;
+    })
+    .await;
+    let state = fixture.state.clone();
+    signed_in(&fixture, "alice", "user").await;
+    let bob = signed_in(&fixture, "bob", "user").await;
+    let id = create_chat(&state, "alice").await;
+    assert_eq!(
+        grant(&state, "chat", id, "alice", "user", Some(bob), "viewer")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    let alice_item = call(
+        state.clone(),
+        "GET",
+        &format!("/api/panel/items/{id}"),
+        Some("alice"),
+        None,
+    )
+    .await;
+    assert_eq!(body(alice_item).await["sharedWithMe"], false);
+    let bob_item = call(
+        state.clone(),
+        "GET",
+        &format!("/api/panel/items/{id}"),
+        Some("bob"),
+        None,
+    )
+    .await;
+    let bob_item = body(bob_item).await;
+    assert_eq!(bob_item["sharedWithMe"], true);
+    assert_eq!(bob_item["pinned"], false);
+    assert_eq!(bob_item["archived"], false);
+    assert_eq!(bob_item["folderId"], Value::Null);
+
+    // Bob pins and archives the shared chat in his own sidebar.
+    let pinned = call(
+        state.clone(),
+        "PATCH",
+        &format!("/api/panel/items/{id}"),
+        Some("bob"),
+        Some(json!({ "pinned": true })),
+    )
+    .await;
+    assert_eq!(pinned.status(), StatusCode::OK);
+    let pinned = body(pinned).await;
+    assert_eq!(pinned["pinned"], true);
+    assert_eq!(pinned["sharedWithMe"], true);
+    let alice_view = body(
+        call(
+            state.clone(),
+            "GET",
+            &format!("/api/panel/items/{id}"),
+            Some("alice"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(alice_view["pinned"], false);
+
+    let archived = call(
+        state.clone(),
+        "PATCH",
+        &format!("/api/panel/items/{id}"),
+        Some("bob"),
+        Some(json!({ "archived": true })),
+    )
+    .await;
+    assert_eq!(archived.status(), StatusCode::OK);
+    let archived = body(archived).await;
+    assert_eq!(archived["archived"], true);
+    assert_eq!(archived["pinned"], true);
+    let bob_live = call(state.clone(), "GET", "/api/chats", Some("bob"), None).await;
+    let bob_live = body(bob_live).await;
+    assert_eq!(bob_live["items"].as_array().unwrap().len(), 1);
+    assert_eq!(bob_live["items"][0]["archived"], true);
+    let bob_archived = call(
+        state.clone(),
+        "GET",
+        "/api/chats?archived=true",
+        Some("bob"),
+        None,
+    )
+    .await;
+    let bob_archived = body(bob_archived).await;
+    assert_eq!(bob_archived["items"].as_array().unwrap().len(), 1);
+    assert_eq!(bob_archived["items"][0]["archived"], true);
+    let alice_active = call(state.clone(), "GET", "/api/chats", Some("alice"), None).await;
+    let alice_active = body(alice_active).await;
+    assert_eq!(alice_active["items"].as_array().unwrap().len(), 1);
+    assert_eq!(alice_active["items"][0]["archived"], false);
+    assert_eq!(alice_active["items"][0]["pinned"], false);
+
+    // Bob restores it and puts it into his own folder; the folder unpins it.
+    call(
+        state.clone(),
+        "PATCH",
+        &format!("/api/panel/items/{id}"),
+        Some("bob"),
+        Some(json!({ "archived": false })),
+    )
+    .await;
+    let folder = call(
+        state.clone(),
+        "POST",
+        "/api/folders",
+        Some("bob"),
+        Some(json!({ "name": "Bob's folder", "itemId": id.to_string() })),
+    )
+    .await;
+    assert_eq!(folder.status(), StatusCode::CREATED);
+    let folder = body(folder).await;
+    let folder_id = folder["id"].as_str().unwrap().to_owned();
+    let bob_item = body(
+        call(
+            state.clone(),
+            "GET",
+            &format!("/api/panel/items/{id}"),
+            Some("bob"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(bob_item["folderId"], folder_id);
+    assert_eq!(bob_item["pinned"], false);
+    let alice_view = body(
+        call(
+            state.clone(),
+            "GET",
+            &format!("/api/panel/items/{id}"),
+            Some("alice"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(alice_view["folderId"], Value::Null);
+    assert_eq!(alice_view["pinned"], false);
+    let bob_folders = call(state.clone(), "GET", "/api/folders", Some("bob"), None).await;
+    assert_eq!(body(bob_folders).await[0]["itemCount"], 1);
+
+    // Revoking the grant hides the item, so the folder no longer counts it. Deleting the
+    // folder clears the leftover state row without reporting a hidden item as moved.
+    let revoked = call(
+        state.clone(),
+        "DELETE",
+        &format!("/api/access/chat/{id}/grants/user/{bob}"),
+        Some("alice"),
+        None,
+    )
+    .await;
+    assert_eq!(revoked.status(), StatusCode::OK);
+    let bob_folders = call(state.clone(), "GET", "/api/folders", Some("bob"), None).await;
+    assert_eq!(body(bob_folders).await[0]["itemCount"], 0);
+    let deleted = call(
+        state.clone(),
+        "DELETE",
+        &format!("/api/folders/{folder_id}"),
+        Some("bob"),
+        None,
+    )
+    .await;
+    assert_eq!(deleted.status(), StatusCode::OK);
+    assert_eq!(body(deleted).await["movedChats"], 0);
+
+    // Granting it again returns the item to "Shared With Me", clear of the deleted folder.
+    assert_eq!(
+        grant(&state, "chat", id, "alice", "user", Some(bob), "viewer")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let bob_item = body(
+        call(
+            state.clone(),
+            "GET",
+            &format!("/api/panel/items/{id}"),
+            Some("bob"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(bob_item["folderId"], Value::Null);
+    assert_eq!(bob_item["sharedWithMe"], true);
+    assert_eq!(bob_item["pinned"], false);
+}
+
+#[sqlx::test(migrations = false)]
 async fn artifacts_share_their_document_and_chat(pool: sqlx::PgPool) {
     let fixture = Fixture::with_config(pool, Vec::new(), |config| {
         config.panel_dev_user = None;
@@ -460,6 +678,31 @@ async fn artifacts_share_their_document_and_chat(pool: sqlx::PgPool) {
     )
     .await;
     assert_eq!(body(listed).await["artifacts"].as_array().unwrap().len(), 1);
+
+    // Archiving is personal: Bob archives his card without hiding the artifact from Alice.
+    let bob_archive = call(
+        state.clone(),
+        "PATCH",
+        &format!("/api/panel/items/{item_id}"),
+        Some("bob"),
+        Some(json!({ "archived": true })),
+    )
+    .await;
+    assert_eq!(bob_archive.status(), StatusCode::OK);
+    assert_eq!(body(bob_archive).await["archived"], true);
+    let bob_detail = call(state.clone(), "GET", &base, Some("bob"), None).await;
+    assert_eq!(body(bob_detail).await["archived"], true);
+    let alice_detail = call(state.clone(), "GET", &base, Some("alice"), None).await;
+    assert_eq!(body(alice_detail).await["archived"], false);
+    let restored = call(
+        state.clone(),
+        "PATCH",
+        &format!("/api/panel/items/{item_id}"),
+        Some("bob"),
+        Some(json!({ "archived": false })),
+    )
+    .await;
+    assert_eq!(restored.status(), StatusCode::OK);
     assert_eq!(
         call(
             state.clone(),

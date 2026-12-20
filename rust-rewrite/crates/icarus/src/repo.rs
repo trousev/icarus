@@ -1,6 +1,6 @@
 //! Database queries the service uses. No abstractions beyond these.
 
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use chrono::Utc;
 use sea_orm::{
@@ -13,7 +13,8 @@ use uuid::Uuid;
 
 use crate::entity::{
     ai_provider, ai_provider_model, app_group, app_user, channel_place, chat, chat_attachment,
-    chat_folder, chat_message, group_member, model_role, panel_item, pi_instance, service_setting,
+    chat_folder, chat_message, group_member, model_role, panel_item, panel_item_state, pi_instance,
+    service_setting,
 };
 use crate::providers::CatalogModel;
 use crate::{permissions, permissions::CHAT};
@@ -442,26 +443,6 @@ pub async fn list_folders(
         .await
 }
 
-/// How many panel items each of the owner's folders contains.
-pub async fn folder_item_counts(
-    db: &DatabaseConnection,
-    owner_id: Uuid,
-) -> Result<Vec<(Uuid, i64)>, DbErr> {
-    let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "select folder_id, count(*) as count from panel_item
-             where owner_id = $1 and folder_id is not null
-               and not archived and not pinned
-             group by folder_id",
-            [owner_id.into()],
-        ))
-        .await?;
-    rows.iter()
-        .map(|row| Ok((row.try_get("", "folder_id")?, row.try_get("", "count")?)))
-        .collect()
-}
-
 pub async fn find_folder(
     db: &DatabaseConnection,
     id: Uuid,
@@ -499,13 +480,13 @@ pub async fn delete_folder(
     owner_id: Uuid,
 ) -> Result<u64, DbErr> {
     let txn = db.begin().await?;
-    let moved = panel_item::Entity::update_many()
-        .set(panel_item::ActiveModel {
+    let moved = panel_item_state::Entity::update_many()
+        .set(panel_item_state::ActiveModel {
             folder_id: Set(None),
             ..Default::default()
         })
-        .filter(panel_item::Column::FolderId.eq(id))
-        .filter(panel_item::Column::OwnerId.eq(owner_id))
+        .filter(panel_item_state::Column::FolderId.eq(id))
+        .filter(panel_item_state::Column::UserId.eq(owner_id))
         .exec(&txn)
         .await?
         .rows_affected;
@@ -936,56 +917,149 @@ pub async fn update_panel_item_title(
     item.update(db).await
 }
 
-/// Pin or unpin an item. This does not change the "Recent" order.
+/// One person's layout for one item, absent when they have never arranged it.
+pub async fn panel_item_state(
+    db: &DatabaseConnection,
+    item_id: Uuid,
+    user_id: Uuid,
+) -> Result<Option<panel_item_state::Model>, DbErr> {
+    panel_item_state::Entity::find()
+        .filter(panel_item_state::Column::ItemId.eq(item_id))
+        .filter(panel_item_state::Column::UserId.eq(user_id))
+        .one(db)
+        .await
+}
+
+/// One person's layout for every item they have arranged, keyed by item id.
+pub async fn panel_item_states_for_user(
+    db: &DatabaseConnection,
+    user_id: Uuid,
+) -> Result<HashMap<Uuid, panel_item_state::Model>, DbErr> {
+    Ok(panel_item_state::Entity::find()
+        .filter(panel_item_state::Column::UserId.eq(user_id))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|state| (state.item_id, state))
+        .collect())
+}
+
+/// Every viewer's layout for one item, keyed by user id.
+pub async fn panel_item_states_for_item(
+    db: &DatabaseConnection,
+    item_id: Uuid,
+) -> Result<HashMap<Uuid, panel_item_state::Model>, DbErr> {
+    Ok(panel_item_state::Entity::find()
+        .filter(panel_item_state::Column::ItemId.eq(item_id))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|state| (state.user_id, state))
+        .collect())
+}
+
+/// Pin or unpin an item in one person's sidebar. This does not change the "Recent" order.
 pub async fn set_panel_item_pinned(
     db: &DatabaseConnection,
-    id: Uuid,
+    user_id: Uuid,
+    item_id: Uuid,
     pinned: bool,
-) -> Result<panel_item::Model, DbErr> {
-    let mut item: panel_item::ActiveModel = panel_item::Entity::find_by_id(id)
-        .one(db)
+) -> Result<panel_item_state::Model, DbErr> {
+    panel_item_state::Entity::insert(panel_item_state::ActiveModel {
+        item_id: Set(item_id),
+        user_id: Set(user_id),
+        pinned: Set(pinned),
+        archived: Set(false),
+        folder_id: Set(None),
+        updated_at: Set(Utc::now()),
+    })
+    .on_conflict(
+        OnConflict::columns([
+            panel_item_state::Column::ItemId,
+            panel_item_state::Column::UserId,
+        ])
+        .update_columns([
+            panel_item_state::Column::Pinned,
+            panel_item_state::Column::UpdatedAt,
+        ])
+        .to_owned(),
+    )
+    .exec_without_returning(db)
+    .await?;
+    panel_item_state(db, item_id, user_id)
         .await?
-        .ok_or_else(|| DbErr::RecordNotFound("panel_item".to_owned()))?
-        .into();
-    item.pinned = Set(pinned);
-    item.updated_at = Set(Utc::now());
-    item.update(db).await
+        .ok_or_else(|| DbErr::RecordNotFound("panel_item_state".to_owned()))
 }
 
-/// Move an item into or out of the archive. This does not change the "Recent" order.
+/// Move an item into or out of one person's archive. This does not change the "Recent" order.
 pub async fn set_panel_item_archived(
     db: &DatabaseConnection,
-    id: Uuid,
+    user_id: Uuid,
+    item_id: Uuid,
     archived: bool,
-) -> Result<panel_item::Model, DbErr> {
-    let mut item: panel_item::ActiveModel = panel_item::Entity::find_by_id(id)
-        .one(db)
+) -> Result<panel_item_state::Model, DbErr> {
+    panel_item_state::Entity::insert(panel_item_state::ActiveModel {
+        item_id: Set(item_id),
+        user_id: Set(user_id),
+        pinned: Set(false),
+        archived: Set(archived),
+        folder_id: Set(None),
+        updated_at: Set(Utc::now()),
+    })
+    .on_conflict(
+        OnConflict::columns([
+            panel_item_state::Column::ItemId,
+            panel_item_state::Column::UserId,
+        ])
+        .update_columns([
+            panel_item_state::Column::Archived,
+            panel_item_state::Column::UpdatedAt,
+        ])
+        .to_owned(),
+    )
+    .exec_without_returning(db)
+    .await?;
+    panel_item_state(db, item_id, user_id)
         .await?
-        .ok_or_else(|| DbErr::RecordNotFound("panel_item".to_owned()))?
-        .into();
-    item.archived = Set(archived);
-    item.updated_at = Set(Utc::now());
-    item.update(db).await
+        .ok_or_else(|| DbErr::RecordNotFound("panel_item_state".to_owned()))
 }
 
-/// Put an item into a folder (or remove it from one). As in the mockup, moving an item
+/// Put an item into one person's folder (or remove it). As in the mockup, moving an item
 /// into a folder unpins it: pinned items are shown in a separate section.
 pub async fn set_panel_item_folder(
     db: &DatabaseConnection,
-    id: Uuid,
+    user_id: Uuid,
+    item_id: Uuid,
     folder_id: Option<Uuid>,
-) -> Result<panel_item::Model, DbErr> {
-    let mut item: panel_item::ActiveModel = panel_item::Entity::find_by_id(id)
-        .one(db)
-        .await?
-        .ok_or_else(|| DbErr::RecordNotFound("panel_item".to_owned()))?
-        .into();
-    item.folder_id = Set(folder_id);
+) -> Result<panel_item_state::Model, DbErr> {
+    let mut conflict = vec![
+        panel_item_state::Column::FolderId,
+        panel_item_state::Column::UpdatedAt,
+    ];
     if folder_id.is_some() {
-        item.pinned = Set(false);
+        conflict.push(panel_item_state::Column::Pinned);
     }
-    item.updated_at = Set(Utc::now());
-    item.update(db).await
+    panel_item_state::Entity::insert(panel_item_state::ActiveModel {
+        item_id: Set(item_id),
+        user_id: Set(user_id),
+        pinned: Set(false),
+        archived: Set(false),
+        folder_id: Set(folder_id),
+        updated_at: Set(Utc::now()),
+    })
+    .on_conflict(
+        OnConflict::columns([
+            panel_item_state::Column::ItemId,
+            panel_item_state::Column::UserId,
+        ])
+        .update_columns(conflict)
+        .to_owned(),
+    )
+    .exec_without_returning(db)
+    .await?;
+    panel_item_state(db, item_id, user_id)
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("panel_item_state".to_owned()))
 }
 
 /// Record the user message before pi answers. A panel that reloads mid-turn still sees what it

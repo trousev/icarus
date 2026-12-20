@@ -366,6 +366,83 @@ async fn shared_viewers_get_title_but_not_owner_layout(pool: sqlx::PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn shared_viewer_layout_events_are_private(pool: sqlx::PgPool) {
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.panel_dev_user = None;
+        config.panel_dev_role = None;
+    })
+    .await;
+    let state = fixture.state.clone();
+    signed_in(&fixture, "alice", "user").await;
+    let bob = signed_in(&fixture, "bob", "user").await;
+    let id = create_chat(&state, "alice", "Shared").await;
+    let grant = call(
+        state.clone(),
+        "POST",
+        &format!("/api/access/chat/{id}/grants"),
+        Some("alice"),
+        Some(json!({
+            "subjectKind": "user",
+            "subjectId": bob.to_string(),
+            "role": "viewer",
+        })),
+    )
+    .await;
+    assert_eq!(grant.status(), StatusCode::OK);
+
+    let mut alice_stream = Sse::connect(state.clone(), "alice", None).await;
+    let alice_snapshot = alice_stream.next().await;
+    assert_eq!(kinds(&alice_snapshot), "snapshot");
+    assert_eq!(alice_snapshot["items"][0]["sharedWithMe"], false);
+    let mut bob_stream = Sse::connect(state.clone(), "bob", None).await;
+    let bob_snapshot = bob_stream.next().await;
+    assert_eq!(kinds(&bob_snapshot), "snapshot");
+    assert_eq!(bob_snapshot["items"][0]["sharedWithMe"], true);
+
+    let pinned = call(
+        state.clone(),
+        "PATCH",
+        &format!("/api/panel/items/{id}"),
+        Some("bob"),
+        Some(json!({ "pinned": true })),
+    )
+    .await;
+    assert_eq!(pinned.status(), StatusCode::OK);
+    let event = bob_stream.next().await;
+    assert_eq!(kinds(&event), "pinned");
+    assert_eq!(event["item"]["pinned"], true);
+    assert_eq!(event["item"]["sharedWithMe"], true);
+    alice_stream.expect_quiet(Duration::from_millis(150)).await;
+
+    let archived = call(
+        state.clone(),
+        "PATCH",
+        &format!("/api/panel/items/{id}"),
+        Some("bob"),
+        Some(json!({ "archived": true })),
+    )
+    .await;
+    assert_eq!(archived.status(), StatusCode::OK);
+    let event = bob_stream.next().await;
+    assert_eq!(kinds(&event), "archived");
+    assert_eq!(event["item"]["archived"], true);
+    assert_eq!(event["item"]["sharedWithMe"], true);
+    alice_stream.expect_quiet(Duration::from_millis(150)).await;
+
+    let alice_view = call(
+        state.clone(),
+        "GET",
+        &format!("/api/panel/items/{id}"),
+        Some("alice"),
+        None,
+    )
+    .await;
+    let alice_view = body(alice_view).await;
+    assert_eq!(alice_view["pinned"], false);
+    assert_eq!(alice_view["archived"], false);
+}
+
+#[sqlx::test(migrations = false)]
 async fn access_changes_resync_connected_viewers(pool: sqlx::PgPool) {
     let fixture = Fixture::with_config(pool, Vec::new(), |config| {
         config.panel_dev_user = None;

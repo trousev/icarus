@@ -15,7 +15,7 @@ impl MigrationTrait for Migration {
                 Table::alter()
                     .table(panel_item::Entity)
                     .add_column(
-                        ColumnDef::new(panel_item::Column::Archived)
+                        ColumnDef::new(Alias::new("archived"))
                             .boolean()
                             .not_null()
                             .default(false),
@@ -30,7 +30,7 @@ impl MigrationTrait for Migration {
             .alter_table(
                 Table::alter()
                     .table(panel_item::Entity)
-                    .drop_column(panel_item::Column::Archived)
+                    .drop_column(Alias::new("archived"))
                     .to_owned(),
             )
             .await
