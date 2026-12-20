@@ -1800,17 +1800,30 @@ impl<'a> Importer<'a> {
                         .is_some_and(|value| !value.trim().is_empty());
                     exec(
                         self.db,
-                        "insert into panel_item (id, owner_id, kind, plugin, chat_id, title, icon, pinned, archived, folder_id, created_at, updated_at)
-                         values ($1, $2, 'chat', null, $1, null, null, false, $3, $4, $5::timestamptz, $6::timestamptz)
+                        "insert into panel_item (id, owner_id, kind, plugin, chat_id, title, icon, created_at, updated_at)
+                         values ($1, $2, 'chat', null, $1, null, null, $3::timestamptz, $4::timestamptz)
                          on conflict (id) do update
-                         set owner_id = excluded.owner_id, archived = excluded.archived, folder_id = excluded.folder_id,
+                         set owner_id = excluded.owner_id, updated_at = excluded.updated_at",
+                        [
+                            Value::Uuid(Some(chat_id)),
+                            Value::Uuid(Some(user_id)),
+                            val(created.clone()),
+                            val(updated.clone()),
+                        ],
+                    )
+                    .await?;
+                    exec(
+                        self.db,
+                        "insert into panel_item_state (item_id, user_id, pinned, archived, folder_id, updated_at)
+                         values ($1, $2, false, $3, $4, $5::timestamptz)
+                         on conflict (item_id, user_id) do update
+                         set archived = excluded.archived, folder_id = excluded.folder_id,
                              updated_at = excluded.updated_at",
                         [
                             Value::Uuid(Some(chat_id)),
                             Value::Uuid(Some(user_id)),
                             Value::Bool(Some(archived)),
                             folder_id.map(|id| Value::Uuid(Some(id))).unwrap_or(Value::Uuid(None)),
-                            val(created.clone()),
                             val(updated.clone()),
                         ],
                     )

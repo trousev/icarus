@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::{
     chat_api::item_view,
-    entity::{chat, panel_item},
+    entity::panel_item,
     http::AppState,
     permissions,
     pi::{BusyChecker, Pi},
@@ -55,10 +55,6 @@ impl ItemChange {
             Self::Pinned => PanelEvent::Pinned { seq: 0, item },
             Self::Object => PanelEvent::Object { seq: 0, item },
         }
-    }
-
-    fn owner_only(self) -> bool {
-        matches!(self, Self::Archived | Self::Folder | Self::Pinned)
     }
 }
 
@@ -214,24 +210,6 @@ impl PanelBus {
     }
 }
 
-/// The `PanelItem` as one viewer may see it: another person's shared row does not carry the
-/// owner's layout (pin, archive, folder), exactly like `GET /api/panel/items`.
-fn projected_item(
-    item: &panel_item::Model,
-    chat: Option<&chat::Model>,
-    working: bool,
-    viewer: Uuid,
-) -> PanelItem {
-    let touched = repo::item_touched(item, chat).timestamp_millis();
-    let mut shown = item.clone();
-    if shown.owner_id != viewer {
-        shown.folder_id = None;
-        shown.pinned = false;
-        shown.archived = false;
-    }
-    item_view(&shown, chat, working, touched)
-}
-
 /// Emit the current row of one item to everyone allowed to see it.
 pub async fn emit_item(
     state: &AppState,
@@ -271,15 +249,86 @@ pub async fn emit_item_with_busy(
         (Some(chat), Some(busy)) => busy.is_busy(chat.id),
         _ => false,
     };
+    let touched = repo::item_touched(&item, chat.as_ref()).timestamp_millis();
+    let states = repo::panel_item_states_for_item(db, item_id).await?;
     let (kind, object_id) = permissions::item_object(&item);
-    let mut audience = permissions::audience(db, &kind, object_id, item.owner_id).await?;
-    if change.owner_only() {
-        audience.retain(|user| *user == item.owner_id);
-    }
+    let audience = permissions::audience(db, &kind, object_id, item.owner_id).await?;
     for user in audience {
-        let view = projected_item(&item, chat.as_ref(), working, user);
+        let view = item_view(
+            &item,
+            states.get(&user),
+            item.owner_id != user,
+            chat.as_ref(),
+            working,
+            touched,
+        );
         bus.publish_one(user, change.event(view));
     }
+    Ok(())
+}
+
+/// Emit an item's current row to one person only: sidebar layout (pin, archive, folder) is
+/// personal, so changing it must not reach other viewers of a shared object.
+pub async fn emit_item_for_user(
+    state: &AppState,
+    user: Uuid,
+    item_id: Uuid,
+    change: ItemChange,
+) -> Result<(), sea_orm::DbErr> {
+    emit_item_for_user_with(
+        &state.db,
+        Some(&state.pi),
+        &state.panel,
+        user,
+        item_id,
+        change,
+    )
+    .await
+}
+
+pub async fn emit_item_for_user_with(
+    db: &DatabaseConnection,
+    pi: Option<&Pi>,
+    bus: &PanelBus,
+    user: Uuid,
+    item_id: Uuid,
+    change: ItemChange,
+) -> Result<(), sea_orm::DbErr> {
+    let busy = pi.map(Pi::busy_checker);
+    emit_item_for_user_with_busy(db, busy.as_ref(), bus, user, item_id, change).await
+}
+
+pub async fn emit_item_for_user_with_busy(
+    db: &DatabaseConnection,
+    busy: Option<&BusyChecker>,
+    bus: &PanelBus,
+    user: Uuid,
+    item_id: Uuid,
+    change: ItemChange,
+) -> Result<(), sea_orm::DbErr> {
+    let _order = bus.emit_order.lock().await;
+    let Some(item) = repo::find_panel_item(db, item_id).await? else {
+        return Ok(());
+    };
+    let chat = match item.chat_id {
+        Some(id) => repo::find_chat(db, id).await?,
+        None => None,
+    };
+    let working = match (chat.as_ref(), busy) {
+        (Some(chat), Some(busy)) => busy.is_busy(chat.id),
+        _ => false,
+    };
+    let touched = repo::item_touched(&item, chat.as_ref()).timestamp_millis();
+    let layout = repo::panel_item_state(db, item_id, user).await?;
+    let view = item_view(
+        &item,
+        layout.as_ref(),
+        item.owner_id != user,
+        chat.as_ref(),
+        working,
+        touched,
+    );
+    bus.publish_one(user, change.event(view));
     Ok(())
 }
 

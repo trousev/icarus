@@ -731,6 +731,87 @@ async fn topic_title_and_archive_follow_panel_and_plugin_changes(pool: sqlx::PgP
 }
 
 #[sqlx::test(migrations = false)]
+async fn shared_viewer_archive_does_not_delete_the_telegram_topic(pool: sqlx::PgPool) {
+    let fake = FakeBot::start().await;
+    let base = fake.base.clone();
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.telegram_api_base = base;
+    })
+    .await;
+    fixture.set_telegram_token("test-token").await;
+    person(&fixture, "alice", "alice_tg").await;
+    let bob = person(&fixture, "bob", "bob_tg").await;
+    fixture.enable("titles").await;
+    let bot = TelegramBot::new(
+        fixture.state.clone(),
+        TelegramApi::new(&fake.base, "test-token"),
+    );
+
+    let mut created = private_message(40, 700, "alice_tg", "");
+    created.as_object_mut().unwrap().remove("text");
+    created["message_thread_id"] = json!(42);
+    created["forum_topic_created"] = json!({"name": "Initial topic"});
+    bot.handle_update(update_json(created)).await;
+    let mut topic = private_message(41, 700, "alice_tg", "topic hello");
+    topic["message_thread_id"] = json!(42);
+    topic["is_topic_message"] = json!(true);
+    bot.handle_update(update_json(topic)).await;
+
+    let chats = panel_chats(&fixture, "alice").await;
+    assert_eq!(chats.len(), 1);
+    let chat_id = chats[0]["chatId"].as_str().unwrap().to_owned();
+    let chat_uuid = uuid::Uuid::parse_str(&chat_id).unwrap();
+    assert_eq!(
+        repo::channel_places_for_chat(&fixture.db, chat_uuid)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let grant = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/access/chat/{chat_id}/grants"))
+        .header("Remote-User", "alice")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(
+            json!({
+                "subjectKind": "user",
+                "subjectId": bob.to_string(),
+                "role": "viewer",
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        call(fixture.state.clone(), grant).await.status(),
+        StatusCode::OK
+    );
+
+    // Bob archives the shared chat in his own sidebar; the owner's Telegram topic stays.
+    let (status, archived) =
+        panel_patch(&fixture, "bob", &chat_id, json!({"archived": true})).await;
+    assert_eq!(status, StatusCode::OK, "{archived}");
+    assert_eq!(archived["archived"], true);
+    assert_eq!(archived["sharedWithMe"], true);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(fake.call_count("deleteForumTopic"), 0);
+    assert_eq!(
+        repo::channel_places_for_chat(&fixture.db, chat_uuid)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // The owner's own archive still removes the topic.
+    let (status, archived) =
+        panel_patch(&fixture, "alice", &chat_id, json!({"archived": true})).await;
+    assert_eq!(status, StatusCode::OK, "{archived}");
+    wait_for_count(&fake, "deleteForumTopic", 1).await;
+}
+
+#[sqlx::test(migrations = false)]
 async fn telegram_topic_failures_do_not_break_panel_changes(pool: sqlx::PgPool) {
     let fake = FakeBot::start().await;
     fake.fail("editForumTopic");

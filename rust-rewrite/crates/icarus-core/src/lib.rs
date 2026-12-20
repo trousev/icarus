@@ -399,8 +399,12 @@ pub struct PanelItem {
     pub pinned: bool,
     /// The item is in the "Archive" section: out of the daily list, not deleted.
     pub archived: bool,
-    /// The item's folder; `None` means "Recent".
+    /// The item's folder; `None` means "Recent" for the owner and "Shared With Me" for a
+    /// shared object.
     pub folder_id: Option<String>,
+    /// The object belongs to someone else and is visible to the viewer through a grant.
+    /// Shared items without a pin, folder or archive live in the virtual "Shared With Me".
+    pub shared_with_me: bool,
     /// The channel of the last turn of a chat (`web`, `telegram`, `api`).
     pub channel: Option<String>,
     /// A private conversation: files and memory are read-only.

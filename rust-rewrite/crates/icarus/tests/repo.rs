@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use icarus::entity::{app_user, chat, chat_folder};
 use icarus::repo;
-use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, Set};
+use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseBackend, EntityTrait, Set, Statement};
 use sea_orm_migration::{MigratorTrait, SchemaManager};
 use uuid::Uuid;
 
@@ -277,6 +277,67 @@ async fn chat_title_and_updated_at_are_updated(pool: sqlx::PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn owner_layout_migrates_to_personal_state(pool: sqlx::PgPool) {
+    let db = sea_orm::DatabaseConnection::from(pool);
+    // Up to the migration before per-person layout: the panel item still has the old columns.
+    icarus::migration::Migrator::up(&db, Some(24))
+        .await
+        .unwrap();
+    let alice = user(&db, "alice").await;
+    let folder = repo::create_folder(&db, alice.id, "Design").await.unwrap();
+    let chat = repo::create_chat(&db, alice.id, "conv-1", "pi-1", Some("Pinned"))
+        .await
+        .unwrap();
+    let item = repo::create_chat_item(&db, &chat).await.unwrap();
+    db.execute_unprepared(&format!(
+        "update panel_item set pinned = true, archived = true, folder_id = '{}' where id = '{}'",
+        folder.id, item.id
+    ))
+    .await
+    .unwrap();
+
+    icarus::migration::Migrator::up(&db, None).await.unwrap();
+    assert!(
+        SchemaManager::new(&db)
+            .has_table("panel_item_state")
+            .await
+            .unwrap()
+    );
+    let state = repo::panel_item_state(&db, item.id, alice.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(state.pinned);
+    assert!(state.archived);
+    assert_eq!(state.folder_id, Some(folder.id));
+
+    icarus::migration::Migrator::down(&db, Some(1))
+        .await
+        .unwrap();
+    assert!(
+        !SchemaManager::new(&db)
+            .has_table("panel_item_state")
+            .await
+            .unwrap()
+    );
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "select pinned, archived, folder_id from panel_item where id = $1",
+            [item.id.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.try_get::<bool>("", "pinned").unwrap());
+    assert!(row.try_get::<bool>("", "archived").unwrap());
+    assert_eq!(
+        row.try_get::<Option<Uuid>>("", "folder_id").unwrap(),
+        Some(folder.id)
+    );
+}
+
+#[sqlx::test(migrations = false)]
 async fn folder_deletion_keeps_the_chat(pool: sqlx::PgPool) {
     let db = common::migrate(pool).await.unwrap();
     let alice = user(&db, "alice").await;
@@ -286,17 +347,17 @@ async fn folder_deletion_keeps_the_chat(pool: sqlx::PgPool) {
         .unwrap();
 
     let item = repo::create_chat_item(&db, &chat).await.unwrap();
-    let moved = repo::set_panel_item_folder(&db, item.id, Some(folder.id))
+    let moved = repo::set_panel_item_folder(&db, alice.id, item.id, Some(folder.id))
         .await
         .unwrap();
     assert_eq!(moved.folder_id, Some(folder.id));
 
-    let pinned = repo::set_panel_item_pinned(&db, item.id, true)
+    let pinned = repo::set_panel_item_pinned(&db, alice.id, item.id, true)
         .await
         .unwrap();
     assert!(pinned.pinned);
 
-    let archived = repo::set_panel_item_archived(&db, item.id, true)
+    let archived = repo::set_panel_item_archived(&db, alice.id, item.id, true)
         .await
         .unwrap();
     assert!(archived.archived);
@@ -306,7 +367,10 @@ async fn folder_deletion_keeps_the_chat(pool: sqlx::PgPool) {
         .await
         .unwrap();
 
-    let found = repo::find_panel_item(&db, item.id).await.unwrap().unwrap();
+    let found = repo::panel_item_state(&db, item.id, alice.id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(found.folder_id, None);
     assert!(found.pinned);
     assert!(found.archived);

@@ -15,5 +15,6 @@ pub mod key_use;
 pub mod model_role;
 pub mod object_access;
 pub mod panel_item;
+pub mod panel_item_state;
 pub mod pi_instance;
 pub mod service_setting;

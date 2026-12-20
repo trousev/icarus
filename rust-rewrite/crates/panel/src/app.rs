@@ -152,6 +152,7 @@ pub fn App() -> impl IntoView {
     let menu = RwSignal::new(None::<MenuState>);
     let new_chat_menu = RwSignal::new(false);
     let pinned_collapsed = RwSignal::new(false);
+    let shared_collapsed = RwSignal::new(false);
     let archived_collapsed = RwSignal::new(false);
     let dragged_item_id = RwSignal::new(None::<String>);
     let drop_target = RwSignal::new(None::<String>);
@@ -243,11 +244,22 @@ pub fn App() -> impl IntoView {
             .filter(|item| item.pinned && !item.archived)
             .collect::<Vec<_>>()
     });
+    let shared_items = Memo::new(move |_| {
+        items
+            .get()
+            .into_iter()
+            .filter(|item| {
+                item.shared_with_me && !item.pinned && item.folder_id.is_none() && !item.archived
+            })
+            .collect::<Vec<_>>()
+    });
     let recent_items = Memo::new(move |_| {
         items
             .get()
             .into_iter()
-            .filter(|item| !item.pinned && item.folder_id.is_none() && !item.archived)
+            .filter(|item| {
+                !item.shared_with_me && !item.pinned && item.folder_id.is_none() && !item.archived
+            })
             .collect::<Vec<_>>()
     });
     let archived_items = Memo::new(move |_| {
@@ -1006,6 +1018,19 @@ pub fn App() -> impl IntoView {
             }
             return;
         }
+        if target == "shared" {
+            if item.shared_with_me && (item.pinned || item.folder_id.is_some()) {
+                patch_item(
+                    item,
+                    api::ItemChangesOwned {
+                        pinned: Some(false),
+                        folder_id: Some(None),
+                        ..Default::default()
+                    },
+                );
+            }
+            return;
+        }
         if let Some(folder) = folders.get().into_iter().find(|folder| folder.id == target) {
             if item.folder_id.as_ref() != Some(&folder.id) || item.pinned {
                 move_to_folder(item, folder);
@@ -1596,6 +1621,72 @@ pub fn App() -> impl IntoView {
                                             })
                                             .collect_view()
                                             .into_any())
+                                    }}
+                                    {move || {
+                                        if searching.get() {
+                                            return None;
+                                        }
+                                        let _ = menu.get();
+                                        let _ = dragged_item_id.get();
+                                        let _ = active_id.get();
+                                        let _ = object_id.get();
+                                        let shared = shared_items.get();
+                                        let dragging_shared = dragged_item_id
+                                            .get()
+                                            .and_then(|id| {
+                                                items
+                                                    .get()
+                                                    .into_iter()
+                                                    .find(|item| item.id == id)
+                                            })
+                                            .is_some_and(|item| item.shared_with_me);
+                                        if shared.is_empty() && !dragging_shared {
+                                            return None;
+                                        }
+                                        let active = drop_target.get().as_deref() == Some("shared");
+                                        let collapsed = shared_collapsed.get();
+                                        Some(view! {
+                                            <section
+                                                class=if active { "chat-section drop-active" } else { "chat-section" }
+                                                on:dragover=move |event: web_sys::DragEvent| {
+                                                    allow_item_drop(event, "shared".to_owned())
+                                                }
+                                                on:dragleave=move |event: web_sys::DragEvent| {
+                                                    if !js::related_target_inside(&event) {
+                                                        leave_item_drop("shared".to_owned())
+                                                    }
+                                                }
+                                                on:drop=move |event: web_sys::DragEvent| {
+                                                    drop_item(event, "shared".to_owned())
+                                                }
+                                            >
+                                                <SectionHeader
+                                                    label=tr("Shared With Me")
+                                                    collapsed=collapsed
+                                                    on_toggle=Callback::new(move |_| {
+                                                        shared_collapsed.update(|value| *value = !*value)
+                                                    })
+                                                    drop_active=active
+                                                />
+                                                {(!collapsed)
+                                                    .then(|| {
+                                                        if shared.is_empty() {
+                                                            view! {
+                                                                <div class="folder-empty">
+                                                                    {move || tr("The folder is empty")}
+                                                                </div>
+                                                            }
+                                                                .into_any()
+                                                        } else {
+                                                            shared
+                                                                .into_iter()
+                                                                .map(row)
+                                                                .collect_view()
+                                                                .into_any()
+                                                        }
+                                                    })}
+                                            </section>
+                                        })
                                     }}
                                     {move || {
                                         if searching.get() {

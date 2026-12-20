@@ -26,12 +26,12 @@ impl MigrationTrait for Migration {
                     .col(text_null(panel_item::Column::Title))
                     .col(text_null(panel_item::Column::Icon))
                     .col(
-                        ColumnDef::new(panel_item::Column::Pinned)
+                        ColumnDef::new(Alias::new("pinned"))
                             .boolean()
                             .not_null()
                             .default(false),
                     )
-                    .col(uuid_null(panel_item::Column::FolderId))
+                    .col(uuid_null(Alias::new("folder_id")))
                     .col(timestamp_with_time_zone_default_now(
                         panel_item::Column::CreatedAt,
                     ))
@@ -55,8 +55,10 @@ impl MigrationTrait for Migration {
                     .foreign_key(
                         ForeignKey::create()
                             .name("panel_item_folder_fk")
-                            .from(panel_item::Entity, panel_item::Column::FolderId)
-                            .to(chat_folder::Entity, chat_folder::Column::Id)
+                            .from_tbl(panel_item::Entity)
+                            .from_col(Alias::new("folder_id"))
+                            .to_tbl(chat_folder::Entity)
+                            .to_col(chat_folder::Column::Id)
                             .on_delete(ForeignKeyAction::SetNull),
                     )
                     .check(Check::named(

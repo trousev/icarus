@@ -33,7 +33,9 @@ use crate::{
     api_error::ApiError,
     channel::{self, ATTACHMENT_NOTE},
     commands,
-    entity::{app_user, chat, chat_attachment, chat_folder, chat_message, panel_item},
+    entity::{
+        app_user, chat, chat_attachment, chat_folder, chat_message, panel_item, panel_item_state,
+    },
     http::AppState,
     panel_events::{self, ItemChange, Subscription},
     permissions::{self, Viewer},
@@ -257,6 +259,9 @@ async fn collect_visible(
             roles.contains_key(&(kind, object_id))
         })
         .collect();
+    let states = repo::panel_item_states_for_user(&state.db, user.id)
+        .await
+        .map_err(ApiError::db)?;
 
     let mut matched_chats = HashSet::new();
     if !needle.is_empty() {
@@ -288,18 +293,19 @@ async fn collect_visible(
             Some(id) => state.pi.is_busy(id).await,
             None => false,
         };
-        // Folder and pin belong to the person whose sidebar it is, not to a shared object's owner.
-        let mut shown = item.clone();
-        if shown.owner_id != user.id {
-            shown.folder_id = None;
-            shown.pinned = false;
-            shown.archived = false;
-        }
-        if archived.is_some_and(|archived| shown.archived != archived) {
+        let layout = states.get(&item.id);
+        if archived.is_some_and(|archived| layout.is_some_and(|state| state.archived) != archived) {
             continue;
         }
-        let touched = repo::item_touched(&shown, chat);
-        let view = item_view(&shown, chat, working, touched.timestamp_millis());
+        let touched = repo::item_touched(item, chat);
+        let view = item_view(
+            item,
+            layout,
+            item.owner_id != user.id,
+            chat,
+            working,
+            touched.timestamp_millis(),
+        );
         let title_matches = repo::normalize_search(&view.title).contains(&needle);
         let message_matches =
             item.kind == "chat" && item.chat_id.is_some_and(|id| matched_chats.contains(&id));
@@ -312,15 +318,37 @@ async fn collect_visible(
     Ok(out)
 }
 
-async fn snapshot_folders(state: &AppState, user_id: Uuid) -> Result<Vec<ChatFolder>, ApiError> {
-    let folders = repo::list_folders(&state.db, user_id)
+/// Visible items per folder for one person. A state row for an object whose grant was revoked
+/// must not inflate the count of an otherwise empty folder.
+async fn visible_folder_counts(
+    state: &AppState,
+    user: &app_user::Model,
+) -> Result<HashMap<Uuid, i64>, ApiError> {
+    let mut counts = HashMap::new();
+    for (_, _, item) in collect_visible(state, user, false, "", None).await? {
+        if item.archived || item.pinned {
+            continue;
+        }
+        let Some(folder_id) = item
+            .folder_id
+            .as_deref()
+            .and_then(|raw| Uuid::parse_str(raw).ok())
+        else {
+            continue;
+        };
+        *counts.entry(folder_id).or_insert(0) += 1;
+    }
+    Ok(counts)
+}
+
+async fn snapshot_folders(
+    state: &AppState,
+    user: &app_user::Model,
+) -> Result<Vec<ChatFolder>, ApiError> {
+    let folders = repo::list_folders(&state.db, user.id)
         .await
         .map_err(ApiError::db)?;
-    let counts: HashMap<Uuid, i64> = repo::folder_item_counts(&state.db, user_id)
-        .await
-        .map_err(ApiError::db)?
-        .into_iter()
-        .collect();
+    let counts = visible_folder_counts(state, user).await?;
     Ok(folders
         .iter()
         .map(|folder| folder_view(folder, *counts.get(&folder.id).unwrap_or(&0)))
@@ -337,7 +365,7 @@ pub async fn status(
     let user = access::member(&state, &headers).await?;
     let mark = state.panel.seq();
     let page = collect_page(&state, &user, false, "", None, None, DEFAULT_PAGE_SIZE).await?;
-    let folders = snapshot_folders(&state, user.id).await?;
+    let folders = snapshot_folders(&state, &user).await?;
     Ok(Json(PanelSnapshot {
         items: page.items,
         folders,
@@ -382,7 +410,7 @@ pub async fn bulletin_events(
         Subscription::Snapshot { mark, live } => {
             let page =
                 collect_page(&state, &user, false, "", None, None, DEFAULT_PAGE_SIZE).await?;
-            let folders = snapshot_folders(&state, user.id).await?;
+            let folders = snapshot_folders(&state, &user).await?;
             let snapshot = PanelEvent::Snapshot {
                 seq: mark,
                 cursor: bus.cursor(mark),
@@ -439,12 +467,10 @@ pub async fn item(
     Path(id): Path<Uuid>,
 ) -> Result<Json<ChatSummary>, ApiError> {
     let user = access::member(&state, &headers).await?;
-    let mut item = item_for(&state, id, Viewer::User(user.id), ObjectRole::Viewer).await?;
-    if item.owner_id != user.id {
-        item.folder_id = None;
-        item.pinned = false;
-        item.archived = false;
-    }
+    let item = item_for(&state, id, Viewer::User(user.id), ObjectRole::Viewer).await?;
+    let layout = repo::panel_item_state(&state.db, item.id, user.id)
+        .await
+        .map_err(ApiError::db)?;
     let chat = match item.chat_id {
         Some(chat_id) => repo::find_chat(&state.db, chat_id)
             .await
@@ -458,6 +484,8 @@ pub async fn item(
     let touched = repo::item_touched(&item, chat.as_ref());
     Ok(Json(item_view(
         &item,
+        layout.as_ref(),
+        item.owner_id != user.id,
         chat.as_ref(),
         working,
         touched.timestamp_millis(),
@@ -472,11 +500,7 @@ pub async fn folders(
     let folders = repo::list_folders(&state.db, user.id)
         .await
         .map_err(ApiError::db)?;
-    let counts: HashMap<Uuid, i64> = repo::folder_item_counts(&state.db, user.id)
-        .await
-        .map_err(ApiError::db)?
-        .into_iter()
-        .collect();
+    let counts = visible_folder_counts(&state, &user).await?;
     Ok(Json(
         folders
             .iter()
@@ -494,10 +518,10 @@ pub async fn create_folder(
     let name = clean_folder_name(&request.name)?;
     let item = match (request.item_id, request.chat_id) {
         (Some(id), _) => {
-            Some(item_for(&state, id, Viewer::User(user.id), ObjectRole::Owner).await?)
+            Some(item_for(&state, id, Viewer::User(user.id), ObjectRole::Viewer).await?)
         }
         (None, Some(id)) => {
-            let chat = chat_for(&state, id, &Caller::User(user.id), ObjectRole::Owner).await?;
+            let chat = chat_for(&state, id, &Caller::User(user.id), ObjectRole::Viewer).await?;
             Some(
                 repo::panel_item_for_chat(&state.db, chat.id)
                     .await
@@ -514,10 +538,10 @@ pub async fn create_folder(
     let view = folder_view(&folder, i64::from(has_item));
     panel_events::emit_folder_created(&state.panel, user.id, &view);
     if let Some(item) = item {
-        repo::set_panel_item_folder(&state.db, item.id, Some(folder.id))
+        repo::set_panel_item_folder(&state.db, user.id, item.id, Some(folder.id))
             .await
             .map_err(ApiError::db)?;
-        announce_item(&state, item.id, ItemChange::Folder).await;
+        announce_item_to_user(&state, user.id, item.id, ItemChange::Folder).await;
     }
     Ok((StatusCode::CREATED, Json(view)).into_response())
 }
@@ -553,12 +577,10 @@ pub async fn update_folder(
         }
         error => ApiError::db(error),
     })?;
-    let count = repo::folder_item_counts(&state.db, user.id)
-        .await
-        .map_err(ApiError::db)?
-        .into_iter()
-        .find(|(folder_id, _)| *folder_id == folder.id)
-        .map(|(_, count)| count)
+    let count = visible_folder_counts(&state, &user)
+        .await?
+        .get(&folder.id)
+        .copied()
         .unwrap_or(0);
     let view = folder_view(&folder, count);
     panel_events::emit_folder_updated(&state.panel, user.id, &view);
@@ -577,7 +599,14 @@ pub async fn delete_folder(
         .map_err(ApiError::db)?
         .filter(|folder| folder.owner_id == user.id)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "folder not found"))?;
-    let moved_chats = repo::delete_folder(&state.db, folder.id, user.id)
+    let folder_id = folder.id.to_string();
+    let moved_chats = collect_visible(&state, &user, false, "", None)
+        .await?
+        .into_iter()
+        .filter(|(_, _, item)| item.folder_id.as_deref() == Some(folder_id.as_str()))
+        .count() as u64;
+    // Clear every personal state row in the folder, including objects whose grant was revoked.
+    repo::delete_folder(&state.db, folder.id, user.id)
         .await
         .map_err(|error| match error {
             sea_orm::DbErr::RecordNotFound(_) => {
@@ -611,20 +640,8 @@ pub async fn update(
         .await
         .map_err(ApiError::db)?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "panel item not found"))?;
-    if (request.title.is_some()
-        || request.folder_id.is_some()
-        || request.pinned.is_some()
-        || request.archived.is_some())
-        && !role.can_write()
-    {
+    if request.title.is_some() && !role.can_write() {
         return Err(ApiError::forbidden("this item is read-only for you"));
-    }
-    if (request.folder_id.is_some() || request.pinned.is_some() || request.archived.is_some())
-        && !role.can_share()
-    {
-        return Err(ApiError::forbidden(
-            "only the owner can change the sidebar item",
-        ));
     }
     let mut item = item;
     let mut changed = Vec::new();
@@ -662,34 +679,48 @@ pub async fn update(
                 .filter(|folder| folder.owner_id == user.id)
                 .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "folder not found"))?;
         }
-        item = repo::set_panel_item_folder(&state.db, item.id, folder_id)
+        repo::set_panel_item_folder(&state.db, user.id, item.id, folder_id)
             .await
             .map_err(ApiError::db)?;
         changed.push(ItemChange::Folder);
     }
     if let Some(pinned) = request.pinned {
-        item = repo::set_panel_item_pinned(&state.db, item.id, pinned)
+        repo::set_panel_item_pinned(&state.db, user.id, item.id, pinned)
             .await
             .map_err(ApiError::db)?;
         changed.push(ItemChange::Pinned);
     }
     if let Some(archived) = request.archived {
-        let was_archived = item.archived;
-        item = repo::set_panel_item_archived(&state.db, item.id, archived)
+        let was_archived = repo::panel_item_state(&state.db, item.id, user.id)
+            .await
+            .map_err(ApiError::db)?
+            .is_some_and(|state| state.archived);
+        repo::set_panel_item_archived(&state.db, user.id, item.id, archived)
             .await
             .map_err(ApiError::db)?;
         changed.push(ItemChange::Archived);
         if archived
             && !was_archived
             && item.kind == "chat"
+            && item.owner_id == user.id
             && let Some(chat_id) = item.chat_id
         {
             topics::spawn_archive(&state.config, &state.keys, &state.db, chat_id).await;
         }
     }
     for change in changed {
-        announce_item(&state, item.id, change).await;
+        if matches!(
+            change,
+            ItemChange::Archived | ItemChange::Folder | ItemChange::Pinned
+        ) {
+            announce_item_to_user(&state, user.id, item.id, change).await;
+        } else {
+            announce_item(&state, item.id, change).await;
+        }
     }
+    let layout = repo::panel_item_state(&state.db, item.id, user.id)
+        .await
+        .map_err(ApiError::db)?;
 
     let chat = match item.chat_id {
         Some(chat_id) => repo::find_chat(&state.db, chat_id)
@@ -704,6 +735,8 @@ pub async fn update(
     let touched = repo::item_touched(&item, chat.as_ref());
     Ok(Json(item_view(
         &item,
+        layout.as_ref(),
+        item.owner_id != user.id,
         chat.as_ref(),
         working,
         touched.timestamp_millis(),
@@ -758,6 +791,8 @@ pub async fn create(
         StatusCode::CREATED,
         Json(item_view(
             &item,
+            None,
+            false,
             Some(&chat),
             false,
             chat.updated_at.timestamp_millis(),
@@ -1054,6 +1089,13 @@ async fn announce_item(state: &AppState, item_id: Uuid, change: ItemChange) {
     }
 }
 
+/// Best-effort bulletin announce of a personal sidebar layout change to its owner only.
+async fn announce_item_to_user(state: &AppState, user: Uuid, item_id: Uuid, change: ItemChange) {
+    if let Err(error) = panel_events::emit_item_for_user(state, user, item_id, change).await {
+        tracing::error!(error = %error, "panel bulletin");
+    }
+}
+
 async fn announce_chat(state: &AppState, chat_id: Uuid, change: ItemChange) {
     if let Err(error) = panel_events::emit_chat(state, chat_id, change).await {
         tracing::error!(error = %error, "panel bulletin");
@@ -1063,6 +1105,8 @@ async fn announce_chat(state: &AppState, chat_id: Uuid, change: ItemChange) {
 /// A panel row from its item and, for a chat item, the conversation behind it.
 pub(crate) fn item_view(
     item: &panel_item::Model,
+    layout: Option<&panel_item_state::Model>,
+    shared_with_me: bool,
     chat: Option<&chat::Model>,
     working: bool,
     updated_at: i64,
@@ -1087,9 +1131,12 @@ pub(crate) fn item_view(
         title,
         unread: chat.filter(|_| from_chat).is_some_and(|chat| chat.unread),
         working: working && from_chat,
-        pinned: item.pinned,
-        archived: item.archived,
-        folder_id: item.folder_id.map(|id| id.to_string()),
+        pinned: layout.is_some_and(|state| state.pinned),
+        archived: layout.is_some_and(|state| state.archived),
+        folder_id: layout
+            .and_then(|state| state.folder_id)
+            .map(|id| id.to_string()),
+        shared_with_me,
         channel: chat
             .filter(|_| from_chat)
             .map(|chat| chat.last_channel.clone()),

@@ -436,23 +436,22 @@ impl ObjectsImpl {
         Ok(permissions::role_for(&self.db, &kind, id, self.viewer()).await?)
     }
 
-    fn item_ref(&self, item: &panel_item::Model) -> ItemRef {
-        ItemRef {
+    async fn item_ref(&self, item: &panel_item::Model) -> anyhow::Result<ItemRef> {
+        let layout = match &self.user {
+            Some(user) => repo::panel_item_state(&self.db, item.id, user.id).await?,
+            None => None,
+        };
+        Ok(ItemRef {
             id: item.id,
             kind: item.kind.clone(),
             plugin: item.plugin.clone(),
             chat_id: item.chat_id,
             title: item.title.clone(),
             icon: item.icon.clone(),
-            pinned: item.pinned,
-            // Archive belongs to the owner's sidebar, not to a shared object's other viewers.
-            archived: item.archived
-                && self
-                    .user
-                    .as_ref()
-                    .is_some_and(|user| user.id == item.owner_id),
-            folder_id: item.folder_id,
-        }
+            pinned: layout.as_ref().is_some_and(|state| state.pinned),
+            archived: layout.as_ref().is_some_and(|state| state.archived),
+            folder_id: layout.and_then(|state| state.folder_id),
+        })
     }
 }
 
@@ -532,7 +531,7 @@ impl Objects for ObjectsImpl {
             ItemChange::Created,
         )
         .await;
-        Ok(self.item_ref(&item))
+        self.item_ref(&item).await
     }
 
     async fn item(&self, id: Uuid) -> anyhow::Result<Option<ItemRef>> {
@@ -540,7 +539,10 @@ impl Objects for ObjectsImpl {
             return Ok(None);
         };
         let role = self.item_role(&item).await?;
-        Ok(role.is_some().then(|| self.item_ref(&item)))
+        if role.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(self.item_ref(&item).await?))
     }
 
     async fn rename_item(&self, id: Uuid, title: &str) -> anyhow::Result<()> {
@@ -689,18 +691,25 @@ impl Objects for ObjectsImpl {
     }
 
     async fn set_folder(&self, chat_id: Uuid, folder: Option<Uuid>) -> anyhow::Result<()> {
-        let chat = self
-            .chat(chat_id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("this chat is not yours"))?;
-        let item = repo::panel_item_for_chat(&self.db, chat.id)
+        let user = self.myself()?;
+        if self.chat_role(chat_id).await?.is_none() {
+            anyhow::bail!("this chat is not yours");
+        }
+        let item = repo::panel_item_for_chat(&self.db, chat_id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("this chat has no panel item"))?;
-        repo::set_panel_item_folder(&self.db, item.id, folder).await?;
-        announce_item(
+        if let Some(folder) = folder {
+            repo::find_folder(&self.db, folder)
+                .await?
+                .filter(|folder| folder.owner_id == user.id)
+                .ok_or_else(|| anyhow::anyhow!("this folder is not yours"))?;
+        }
+        repo::set_panel_item_folder(&self.db, user.id, item.id, folder).await?;
+        announce_item_to_user(
             &self.db,
             self.pi.as_deref(),
             &self.panel,
+            user.id,
             item.id,
             ItemChange::Folder,
         )
@@ -709,18 +718,19 @@ impl Objects for ObjectsImpl {
     }
 
     async fn set_pinned(&self, chat_id: Uuid, pinned: bool) -> anyhow::Result<()> {
-        let chat = self
-            .chat(chat_id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("this chat is not yours"))?;
-        let item = repo::panel_item_for_chat(&self.db, chat.id)
+        let user = self.myself()?;
+        if self.chat_role(chat_id).await?.is_none() {
+            anyhow::bail!("this chat is not yours");
+        }
+        let item = repo::panel_item_for_chat(&self.db, chat_id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("this chat has no panel item"))?;
-        repo::set_panel_item_pinned(&self.db, item.id, pinned).await?;
-        announce_item(
+        repo::set_panel_item_pinned(&self.db, user.id, item.id, pinned).await?;
+        announce_item_to_user(
             &self.db,
             self.pi.as_deref(),
             &self.panel,
+            user.id,
             item.id,
             ItemChange::Pinned,
         )
@@ -852,6 +862,22 @@ async fn announce_item(
     change: ItemChange,
 ) {
     if let Err(error) = panel_events::emit_item_with(db, pi, bus, item_id, change).await {
+        tracing::error!(error = %error, "panel bulletin");
+    }
+}
+
+/// Announce a personal sidebar layout change to its owner only.
+async fn announce_item_to_user(
+    db: &DatabaseConnection,
+    pi: Option<&Pi>,
+    bus: &PanelBus,
+    user_id: Uuid,
+    item_id: Uuid,
+    change: ItemChange,
+) {
+    if let Err(error) =
+        panel_events::emit_item_for_user_with(db, pi, bus, user_id, item_id, change).await
+    {
         tracing::error!(error = %error, "panel bulletin");
     }
 }

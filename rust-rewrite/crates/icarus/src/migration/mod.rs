@@ -26,6 +26,7 @@ mod m20261219_000019_chat_folder_collapsed;
 mod m20261219_000019_chat_private;
 mod m20261219_000020_chat_last_channel_empty;
 mod m20261220_000020_import_checkpoint;
+mod m20261221_000021_panel_item_user_layout;
 
 pub struct Migrator;
 
@@ -57,6 +58,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261219_000019_chat_private::Migration),
             Box::new(m20261219_000020_chat_last_channel_empty::Migration),
             Box::new(m20261220_000020_import_checkpoint::Migration),
+            Box::new(m20261221_000021_panel_item_user_layout::Migration),
         ]
     }
 }

@@ -1,8 +1,9 @@
 //! A row in the left panel. A chat is one kind of item; a plugin may add kinds of its own.
 //!
-//! The item owns what the panel shows — title, pin, folder, archive, icon — while the conversation
-//! (messages, unread, the pi session) lives in `chat`. A chat without an item is hidden: it
-//! exists, but the sidebar never lists it.
+//! The item owns the shared object the panel shows — its title, icon, kind and plugin — while the
+//! conversation (messages, unread, the pi session) lives in `chat`. Per-person sidebar layout
+//! (pin, folder, archive) lives in `panel_item_state`. A chat without an item is hidden: it exists,
+//! but the sidebar never lists it.
 
 use sea_orm::entity::prelude::*;
 
@@ -22,9 +23,6 @@ pub struct Model {
     pub title: Option<String>,
     /// A custom icon: the SVG markup a plugin asked for.
     pub icon: Option<String>,
-    pub pinned: bool,
-    pub archived: bool,
-    pub folder_id: Option<Uuid>,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
 }
@@ -45,13 +43,6 @@ pub enum Relation {
         on_delete = "Cascade"
     )]
     Chat,
-    #[sea_orm(
-        belongs_to = "super::chat_folder::Entity",
-        from = "Column::FolderId",
-        to = "super::chat_folder::Column::Id",
-        on_delete = "SetNull"
-    )]
-    Folder,
 }
 
 impl Related<super::app_user::Entity> for Entity {
