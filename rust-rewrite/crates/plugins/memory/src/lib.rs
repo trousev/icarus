@@ -13,6 +13,7 @@
 //! never written by accident: the tool needs `scope = "group"` and a group name.
 
 use chrono::{DateTime, Utc};
+use std::collections::HashSet;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -151,6 +152,44 @@ create unique index if not exists memory_entry_group_normalized
     on memory_entry (group_id, lower(btrim(text))) where scope = 'group';
 ";
 
+/// Imported legacy memory files keep their own file names (`people:vita.md`), with the old
+/// description stored beside them so search can match a file by what it is about. The section
+/// check on `memory_entry` is relaxed because an imported file name is its section.
+const FILES: &str = "
+alter table memory_entry drop constraint if exists memory_entry_section_check;
+alter table memory_entry add constraint memory_entry_section_check
+    check (section in ('identity', 'preferences', 'people', 'projects', 'general')
+        or section like '%.md' or section like '%:%');
+
+drop index if exists memory_entry_personal_unique;
+drop index if exists memory_entry_group_unique;
+drop index if exists memory_entry_personal_normalized;
+drop index if exists memory_entry_group_normalized;
+create unique index if not exists memory_entry_personal_unique
+    on memory_entry (owner_id, section, text) where scope = 'personal';
+create unique index if not exists memory_entry_group_unique
+    on memory_entry (group_id, section, text) where scope = 'group';
+create unique index if not exists memory_entry_personal_normalized
+    on memory_entry (owner_id, section, lower(btrim(text))) where scope = 'personal';
+create unique index if not exists memory_entry_group_normalized
+    on memory_entry (group_id, section, lower(btrim(text))) where scope = 'group';
+
+create table if not exists memory_file (
+    id uuid primary key,
+    owner_id uuid not null references app_user(id) on delete cascade,
+    group_id uuid references app_group(id) on delete cascade,
+    scope text not null check (scope in ('personal', 'group')),
+    name text not null,
+    description text not null default '',
+    created_at timestamptz not null default now(),
+    updated_at timestamptz not null default now(),
+    check ((scope = 'personal' and group_id is null) or (scope = 'group' and group_id is not null))
+);
+
+create unique index if not exists memory_file_personal_name on memory_file (owner_id, name) where scope = 'personal';
+create unique index if not exists memory_file_group_name on memory_file (group_id, name) where scope = 'group';
+";
+
 /// Per-chat watermark for quiet background extraction: only messages after the last reviewed
 /// snapshot are shown to the cheap model again.
 const EXTRACTION_STATE: &str = "
@@ -216,6 +255,13 @@ enum Section {
 }
 
 impl Section {
+    pub(crate) fn is_shelf(section: &str) -> bool {
+        matches!(
+            section,
+            "identity" | "preferences" | "people" | "projects" | "general"
+        )
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             Self::Identity => "identity",
@@ -352,6 +398,36 @@ impl Found {
     }
 }
 
+struct MemoryFile {
+    owner_id: Uuid,
+    group_id: Option<Uuid>,
+    scope: String,
+    name: String,
+    description: String,
+    similarity: f64,
+}
+
+fn cosine(left: &[f32], right: &[f32]) -> f64 {
+    if left.len() != right.len() || left.is_empty() {
+        return 0.0;
+    }
+    let mut dot = 0.0_f64;
+    let mut left_norm = 0.0_f64;
+    let mut right_norm = 0.0_f64;
+    for (a, b) in left.iter().zip(right) {
+        let a = f64::from(*a);
+        let b = f64::from(*b);
+        dot += a * b;
+        left_norm += a * a;
+        right_norm += b * b;
+    }
+    if left_norm == 0.0 || right_norm == 0.0 {
+        0.0
+    } else {
+        dot / (left_norm.sqrt() * right_norm.sqrt())
+    }
+}
+
 pub(crate) fn target_sql(target: &Target, column: &str) -> String {
     match target {
         Target::Personal(_) => format!("{column}.scope = 'personal' and {column}.owner_id = $1"),
@@ -460,11 +536,17 @@ impl Memory {
         if let Some(row) = existing {
             let id: Uuid = row.try_get("", "id")?;
             let old_section: String = row.try_get("", "section")?;
+            // An imported file keeps its file name when a fact is refreshed.
+            let section = if Section::is_shelf(&old_section) {
+                args.section.as_str()
+            } else {
+                old_section.as_str()
+            };
             let vector = Self::vector(call, &text).await?;
             let dim = vector.as_slice().len() as i32;
             Self::record_version(call, &target, &old_section, "update").await?;
-            if old_section != args.section.as_str() {
-                Self::record_version(call, &target, args.section.as_str(), "update").await?;
+            if old_section != section {
+                Self::record_version(call, &target, section, "update").await?;
             }
             call.db
                 .conn()
@@ -477,7 +559,7 @@ impl Memory {
                     [
                         Value::Uuid(Some(id)),
                         text.clone().into(),
-                        args.section.as_str().to_owned().into(),
+                        section.to_owned().into(),
                         Value::Vector(Some(vector)),
                         Value::Int(Some(dim)),
                         embedding_model.clone().into(),
@@ -601,16 +683,80 @@ impl Memory {
             group_ids = vec![group.id];
             filter = ScopeFilter::Group;
         }
-        let embedding_model = call.model()?.embedding_model().await?;
-        let vector = Self::vector(call, query).await?;
-        let dim = vector.as_slice().len() as i32;
-        let candidates = CANDIDATES;
-        let section = args.section.map(Section::as_str).map(str::to_owned);
         let scope_filter = match filter {
             ScopeFilter::All => "all",
             ScopeFilter::Personal => "personal",
             ScopeFilter::Group => "group",
         };
+        let section = args.section.map(Section::as_str).map(str::to_owned);
+        let model = call.model()?;
+        let embedding_model = model.embedding_model().await?;
+        let file_rows = call
+            .db
+            .conn()
+            .query_all_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "select f.owner_id, f.group_id, f.scope, f.name, f.description
+                 from plugin_memory.memory_file f
+                 where (($3 = 'all' and ((f.scope = 'personal' and f.owner_id = $1)
+                                       or (f.scope = 'group' and f.group_id = any($2::uuid[]))))
+                     or ($3 = 'personal' and f.scope = 'personal' and f.owner_id = $1)
+                     or ($3 = 'group' and f.scope = 'group' and f.group_id = any($2::uuid[])))
+                   and ($4::text is null or f.name = $4 or f.name = $4 || '.md'
+                        or f.name like $4 || ':%')
+                 order by f.updated_at desc
+                 limit 500",
+                [
+                    Value::Uuid(Some(call.user_id()?)),
+                    group_array(&group_ids),
+                    scope_filter.to_owned().into(),
+                    section
+                        .clone()
+                        .map(Value::from)
+                        .unwrap_or(Value::String(None)),
+                ],
+            ))
+            .await?;
+        let mut files: Vec<MemoryFile> = file_rows
+            .into_iter()
+            .map(|row| {
+                Ok(MemoryFile {
+                    owner_id: row.try_get("", "owner_id")?,
+                    group_id: row.try_get("", "group_id")?,
+                    scope: row.try_get("", "scope")?,
+                    name: row.try_get("", "name")?,
+                    description: row.try_get("", "description")?,
+                    similarity: 0.0,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let vector = if files.is_empty() {
+            Self::vector(call, query).await?
+        } else {
+            let mut inputs = Vec::with_capacity(files.len() + 1);
+            inputs.push(query.to_owned());
+            for file in &files {
+                let description = file.description.trim();
+                inputs.push(if description.is_empty() {
+                    file.name.clone()
+                } else {
+                    format!("{} — {description}", file.name)
+                });
+            }
+            let mut vectors = model.embed(&inputs).await?;
+            if vectors.len() != inputs.len() {
+                return Ok(ToolOut::error(
+                    "the embedding model returned an unexpected number of vectors",
+                ));
+            }
+            let query_vector = vectors.remove(0);
+            for (file, vector) in files.iter_mut().zip(vectors) {
+                file.similarity = cosine(&query_vector, &vector);
+            }
+            PgVector::from(query_vector)
+        };
+        let dim = vector.as_slice().len() as i32;
+        let candidates = CANDIDATES;
         let rows = call
             .db
             .conn()
@@ -618,13 +764,13 @@ impl Memory {
                 DatabaseBackend::Postgres,
                 SEARCH_SQL,
                 [
-                    Value::Vector(Some(vector)),
+                    Value::Vector(Some(PgVector::from(vector.as_slice().to_vec()))),
                     Value::Int(Some(dim)),
                     Value::Uuid(Some(call.user_id()?)),
                     group_array(&group_ids),
                     scope_filter.to_owned().into(),
                     section.map(Value::from).unwrap_or(Value::String(None)),
-                    embedding_model.into(),
+                    embedding_model.clone().into(),
                     Value::BigInt(Some(candidates)),
                 ],
             ))
@@ -643,7 +789,81 @@ impl Memory {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        if found.is_empty() {
+
+        // Imported memory files are searchable by their file name and old description. When a
+        // file clearly matches the question, its facts come along even if a single fact's text
+        // alone would not rank for a file-level question like "dossier on Vita".
+        let mut file_found: Vec<Found> = Vec::new();
+        if !files.is_empty() {
+            files.sort_by(|left, right| {
+                right
+                    .similarity
+                    .partial_cmp(&left.similarity)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let best = files[0].similarity;
+            let mut sorted_scores: Vec<f64> = files.iter().map(|file| file.similarity).collect();
+            sorted_scores.sort_by(|left, right| {
+                left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let median = sorted_scores[sorted_scores.len() / 2];
+            let file_match = best >= 0.5 || (files.len() > 1 && best - median >= 0.03);
+            if file_match {
+                for file in files.iter().take(2) {
+                    if file.similarity < best - 0.05 {
+                        break;
+                    }
+                    let Some(target) = (if file.scope == "personal" {
+                        Some(file.owner_id)
+                    } else {
+                        file.group_id
+                    }) else {
+                        continue;
+                    };
+                    let entries = call
+                        .db
+                        .conn()
+                        .query_all_raw(Statement::from_sql_and_values(
+                            DatabaseBackend::Postgres,
+                            "select m.id, m.text, m.section, m.scope, g.name as group_name,
+                                    m.updated_at,
+                                    (m.embedding <=> $1)::float8 as distance
+                             from plugin_memory.memory_entry m
+                             left join public.app_group g on g.id = m.group_id
+                             where m.scope = $4 and m.section = $6
+                               and m.embedding is not null
+                               and m.embedding_dim = $2 and m.embedding_model = $3
+                               and ((m.scope = 'personal' and m.owner_id = $5)
+                                 or (m.scope = 'group' and m.group_id = $5))
+                             order by m.embedding <=> $1, m.updated_at desc
+                             limit 4",
+                            [
+                                Value::Vector(Some(PgVector::from(vector.as_slice().to_vec()))),
+                                Value::Int(Some(dim)),
+                                embedding_model.clone().into(),
+                                file.scope.clone().into(),
+                                Value::Uuid(Some(target)),
+                                file.name.clone().into(),
+                            ],
+                        ))
+                        .await?;
+                    for row in entries {
+                        file_found.push(Found {
+                            id: row.try_get("", "id")?,
+                            text: row.try_get("", "text")?,
+                            section: row.try_get("", "section")?,
+                            scope: row.try_get("", "scope")?,
+                            group: row.try_get("", "group_name")?,
+                            updated_at: row.try_get("", "updated_at")?,
+                            distance: row.try_get::<Option<f64>>("", "distance")?.unwrap_or(1.0),
+                        });
+                    }
+                }
+            }
+        }
+        let file_ids: HashSet<Uuid> = file_found.iter().map(|row| row.id).collect();
+        found.retain(|row| !file_ids.contains(&row.id));
+        if found.is_empty() && file_found.is_empty() {
             return Ok(ToolOut::text("No matching memory."));
         }
 
@@ -656,11 +876,12 @@ impl Memory {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| right.updated_at.cmp(&left.updated_at))
         });
-        let limit = RESULTS;
-        found.truncate(limit);
-        Self::touch(call, &found).await?;
+        found.truncate(RESULTS);
+        let mut shown = file_found;
+        shown.extend(found);
+        Self::touch(call, &shown).await?;
 
-        let lines = found
+        let lines = shown
             .iter()
             .map(|row| {
                 let scope = match (&row.group, row.scope.as_str()) {
@@ -678,7 +899,7 @@ impl Memory {
             .collect::<Vec<_>>();
         Ok(ToolOut::text(format!(
             "{} matching memories, most relevant first:\n{}",
-            found.len(),
+            shown.len(),
             lines.join("\n")
         )))
     }
@@ -746,10 +967,14 @@ impl Memory {
         };
         let id: Uuid = row.try_get("", "id")?;
         let old_section: String = row.try_get("", "section")?;
-        let section = args
-            .section
-            .map(Section::as_str)
-            .unwrap_or(old_section.as_str());
+        // An imported file keeps its file name when its fact is corrected.
+        let section = if Section::is_shelf(&old_section) {
+            args.section
+                .map(Section::as_str)
+                .unwrap_or(old_section.as_str())
+        } else {
+            old_section.as_str()
+        };
         let duplicate = call
             .db
             .conn()
@@ -1114,7 +1339,7 @@ where m.embedding is not null
                             or (m2.scope = 'group' and m2.group_id = any($4::uuid[]))))
         or ($5 = 'personal' and m2.scope = 'personal' and m2.owner_id = $3)
         or ($5 = 'group' and m2.scope = 'group' and m2.group_id = any($4::uuid[])))
-      and ($6::text is null or m2.section = $6)
+      and ($6::text is null or m2.section = $6 or m2.section = $6 || '.md' or m2.section like $6 || ':%')
     order by m2.updated_at desc
     limit 10000
   )
@@ -1122,7 +1347,7 @@ where m.embedding is not null
                         or (m.scope = 'group' and m.group_id = any($4::uuid[]))))
     or ($5 = 'personal' and m.scope = 'personal' and m.owner_id = $3)
     or ($5 = 'group' and m.scope = 'group' and m.group_id = any($4::uuid[])))
-  and ($6::text is null or m.section = $6)
+  and ($6::text is null or m.section = $6 or m.section = $6 || '.md' or m.section like $6 || ':%')
 order by m.embedding <=> $1
 limit $8
 ";
@@ -1174,6 +1399,7 @@ impl Plugin for Memory {
             Migration::new("0006_normalized_unique", NORMALIZED_UNIQUE),
             Migration::new("0007_consolidation_state", CONSOLIDATION_STATE),
             Migration::new("0008_memory_extraction_state", EXTRACTION_STATE),
+            Migration::new("0009_memory_files", FILES),
         ]
     }
 

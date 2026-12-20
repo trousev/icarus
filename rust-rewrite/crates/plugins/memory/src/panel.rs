@@ -139,7 +139,8 @@ async fn search(
              from plugin_memory.memory_entry
              where ((scope = 'personal' and owner_id = $1)
                  or (scope = 'group' and group_id = any($2::uuid[])))
-               and strpos(lower(text), lower($3)) > 0
+               and (strpos(lower(text), lower($3)) > 0
+                    or strpos(lower(section), lower($3)) > 0)
              order by created_at desc
              limit 200",
             [

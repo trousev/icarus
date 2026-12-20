@@ -40,7 +40,7 @@ fn build_bundle(dir: &Path) {
                 "messages": 4,
                 "chatAttachments": 1,
                 "incomingFiles": 1,
-                "memoryFiles": 2,
+                "memoryFiles": 3,
                 "sharedMemoryFiles": 1,
                 "skills": 2,
                 "artifacts": 1,
@@ -158,14 +158,36 @@ fn build_bundle(dir: &Path) {
         &dir.join("users/alice/memory/files/identity.md"),
         "---\ndescription: who Alice is\n---\n- [2026-03] Alice lives in Berlin.\n- Alice works as a librarian.\n",
     );
+    write(
+        &dir.join("users/alice/memory/files/people/vita.md"),
+        "---\ndescription: profile of Vita\n---\n- Vita loves dinosaurs.\n",
+    );
+    write(
+        &dir.join("users/alice/memory/files/people/maria.md"),
+        "---\ndescription: profile of Maria\n---\n- Vita loves dinosaurs.\n",
+    );
     write_json(
         &dir.join("users/alice/memory/index.json"),
-        json!({"files": [{
-            "path": "identity.md",
-            "description": "who Alice is",
-            "lineDates": {"3": "2026-03-04T10:00:00Z", "4": "2026-04-05T10:00:00Z"},
-            "gitLog": []
-        }]}),
+        json!({"files": [
+            {
+                "path": "identity.md",
+                "description": "who Alice is",
+                "lineDates": {"3": "2026-03-04T10:00:00Z", "4": "2026-04-05T10:00:00Z"},
+                "gitLog": []
+            },
+            {
+                "path": "people/vita.md",
+                "description": "profile of Vita",
+                "lineDates": {"3": "2026-03-06T10:00:00Z"},
+                "gitLog": []
+            },
+            {
+                "path": "people/maria.md",
+                "description": "profile of Maria",
+                "lineDates": {"3": "2026-03-07T10:00:00Z"},
+                "gitLog": []
+            }
+        ]}),
     );
     write(
         &dir.join("users/alice/skills.json"),
@@ -529,9 +551,15 @@ async fn import_maps_every_entity_and_is_idempotent(pool: sqlx::PgPool) {
             .contains("/sessions/uploads/")
     );
 
-    // Memory: personal + shared group, dates from git provenance.
-    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_entry where scope='personal' and section='identity'").await, 2);
-    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_entry where scope='group' and text='The family lives in Dublin.'").await, 1);
+    // Memory: one new file per legacy file, named by its path, with the old description kept
+    // for filename-aware search; personal + shared group, dates from git provenance.
+    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_entry where scope='personal' and section='identity.md'").await, 2);
+    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_entry where scope='personal' and section='people:vita.md' and text='Vita loves dinosaurs.'").await, 1);
+    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_entry where scope='personal' and section='people:maria.md' and text='Vita loves dinosaurs.'").await, 1);
+    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_entry where scope='group' and section='identity.md' and text='The family lives in Dublin.'").await, 1);
+    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_file where scope='personal' and name='people:vita.md' and description='profile of Vita'").await, 1);
+    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_file where scope='personal' and name='people:maria.md' and description='profile of Maria'").await, 1);
+    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_file where scope='group' and name='identity.md' and description='family identity'").await, 1);
     assert_eq!(
         count(
             &fixture.db,
@@ -551,7 +579,7 @@ async fn import_maps_every_entity_and_is_idempotent(pool: sqlx::PgPool) {
             "select count(*) as value from plugin_memory.memory_version"
         )
         .await,
-        2
+        4
     );
 
     // Skills: shared becomes a system skill, disabled stays off.
@@ -740,5 +768,91 @@ async fn import_maps_every_entity_and_is_idempotent(pool: sqlx::PgPool) {
         4
     );
 
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[sqlx::test(migrations = false)]
+async fn reimport_upgrades_old_shelf_memory_and_drops_stale_files(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let dir = temp_export("upgrade");
+    build_bundle(&dir);
+    let first = run(
+        &fixture.db,
+        &fixture.state.config,
+        &fixture.state.keys,
+        &fixture.state.plugins,
+        &dir,
+        RunOptions { backup: false },
+    )
+    .await
+    .unwrap();
+    assert!(first.errors.is_empty(), "{:?}", first.errors);
+
+    let alice = fixture
+        .db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select id::text as value from app_user where external_id='alice'".to_owned(),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<String>("", "value")
+        .unwrap();
+
+    // Simulate the previous shelf-based import plus a stale file row, then force a re-import.
+    for sql in [
+        "delete from plugin_memory.memory_entry where scope='personal'".to_owned(),
+        "delete from plugin_memory.memory_file where scope='personal'".to_owned(),
+        "delete from plugin_memory.memory_version where scope='personal'".to_owned(),
+        format!(
+            "insert into plugin_memory.memory_entry
+             (id, owner_id, group_id, scope, section, text)
+             values ('{}', '{alice}', null, 'personal', 'people', 'vita: Old fact.')",
+            uuid::Uuid::new_v4()
+        ),
+        format!(
+            "insert into plugin_memory.memory_version
+             (id, owner_id, group_id, scope, section, kind, items)
+             values ('{}', '{alice}', null, 'personal', 'people', 'import', jsonb_build_array('vita: Old fact.'))",
+            uuid::Uuid::new_v4()
+        ),
+        format!(
+            "insert into plugin_memory.memory_file
+             (id, owner_id, group_id, scope, name, description)
+             values ('{}', '{alice}', null, 'personal', 'people:gone.md', 'stale file')",
+            uuid::Uuid::new_v4()
+        ),
+        format!(
+            "insert into plugin_memory.memory_entry
+             (id, owner_id, group_id, scope, section, text)
+             values ('{}', '{alice}', null, 'personal', 'people:gone.md', 'Stale fact.')",
+            uuid::Uuid::new_v4()
+        ),
+        "delete from import_checkpoint where entity='memory'".to_owned(),
+    ] {
+        fixture
+            .db
+            .execute_raw(Statement::from_string(DatabaseBackend::Postgres, sql))
+            .await
+            .unwrap();
+    }
+
+    let second = run(
+        &fixture.db,
+        &fixture.state.config,
+        &fixture.state.keys,
+        &fixture.state.plugins,
+        &dir,
+        RunOptions { backup: false },
+    )
+    .await
+    .unwrap();
+    assert!(second.errors.is_empty(), "{:?}", second.errors);
+    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_entry where scope='personal' and section='people'").await, 0);
+    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_entry where scope='personal' and section='people:gone.md'").await, 0);
+    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_file where scope='personal' and name='people:gone.md'").await, 0);
+    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_version where scope='personal' and section='people' and kind='import'").await, 0);
+    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_entry where scope='personal' and section='people:vita.md' and text='Vita loves dinosaurs.'").await, 1);
     let _ = std::fs::remove_dir_all(dir);
 }
