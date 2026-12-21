@@ -31,7 +31,12 @@ struct Start {
 }
 
 #[component]
-pub fn McpAuthCard(chat: Signal<String>) -> impl IntoView {
+pub fn McpAuthCard(
+    chat: Signal<String>,
+    /// A turn is running: only then can the MCP tool be waiting for a browser sign-in.
+    #[prop(into)]
+    active: Signal<bool>,
+) -> impl IntoView {
     let pending = RwSignal::new(None::<Pending>);
     let dialog = RwSignal::new(false);
     let url = RwSignal::new(None::<String>);
@@ -40,7 +45,7 @@ pub fn McpAuthCard(chat: Signal<String>) -> impl IntoView {
     let handle = set_interval_with_handle(
         move || {
             let chat = chat.get_untracked();
-            if chat.is_empty() {
+            if chat.is_empty() || !active.get_untracked() {
                 pending.set(None);
                 return;
             }

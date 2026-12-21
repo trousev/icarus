@@ -1860,3 +1860,70 @@ async fn commands_are_rejected_in_read_only_chats(pool: sqlx::PgPool) {
     let (status, response) = run_command(fixture.state.clone(), Some(chat.id), "/clear").await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{response}");
 }
+
+#[sqlx::test(migrations = false)]
+async fn detail_does_not_load_image_blobs_from_history(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let id = create_id(fixture.state.clone(), "Images").await;
+    let blob = "A".repeat(2_000_000);
+    repo::save_history(
+        &fixture.db,
+        id,
+        &[
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "look at this"},
+                    {"type": "image", "data": blob},
+                ],
+                "timestamp": 1,
+            }),
+            json!({
+                "role": "assistant",
+                "content": [
+                    {"type": "toolCall", "id": "call-1", "name": "read", "arguments": {"path": "watch.png"}},
+                    {"type": "image", "data": blob},
+                ],
+                "timestamp": 2,
+            }),
+            json!({
+                "role": "toolResult",
+                "toolCallId": "call-1",
+                "toolName": "read",
+                "content": [
+                    {"type": "text", "text": "Read image file [image/png]"},
+                    {"type": "image", "data": blob},
+                ],
+                "isError": false,
+                "timestamp": 3,
+            }),
+            json!({
+                "role": "assistant",
+                "content": [{"type": "text", "text": "done"}],
+                "timestamp": 4,
+            }),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let rows = repo::chat_history_for_display(&fixture.db, id)
+        .await
+        .unwrap();
+    for row in &rows {
+        let text = row.payload.to_string();
+        assert!(
+            !text.contains("\"data\""),
+            "image blob survived: {text:.200}"
+        );
+    }
+
+    let chat = detail(fixture.state.clone(), id).await;
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(messages[0]["text"], "look at this");
+    assert_eq!(
+        messages[1]["tools"][0]["result"],
+        "Read image file [image/png]"
+    );
+    assert_eq!(messages[1]["text"], "done");
+}
