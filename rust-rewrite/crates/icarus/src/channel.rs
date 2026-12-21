@@ -401,7 +401,7 @@ async fn spawn_turn(
                 (LiveEvent::Error(format!("{error:#}")), false)
             }
         };
-        // Release the chat before slow delivery (Telegram edits and file uploads can take
+        // Release the chat before slow delivery (Telegram messages and file uploads can take
         // minutes): the panel must stop showing the chat busy as soon as pi has settled.
         state.pi.finish_live_turn(chat_id).await;
         state.pi.clear_stopping(chat_id, &cancel);

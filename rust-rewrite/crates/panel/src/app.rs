@@ -235,6 +235,9 @@ pub fn App() -> impl IntoView {
     });
     let is_chat = Memo::new(move |_| matches!(route.get(), Route::Chat { .. }));
     let is_object = Memo::new(move |_| matches!(route.get(), Route::Object { .. }));
+    // Chats and objects share the chats chrome in the sidebar; settings, admin and plugin pages
+    // are the only screens that need a way back to chats.
+    let in_chats = Memo::new(move |_| is_chat.get() || is_object.get());
     let chat_search = Memo::new(move |_| chat_query.get().trim().to_owned());
     let searching = Memo::new(move |_| !chat_search.get().is_empty());
     let is_admin = Memo::new(move |_| matches!(route.get(), Route::Admin));
@@ -505,10 +508,10 @@ pub fn App() -> impl IntoView {
         });
     });
 
-    // The pages the server allows decide what "AI capabilities" shows; reloaded on every
-    // navigation so a switch on the Plugins screen is visible in the sidebar at once.
+    // The pages the server allows decide what "AI capabilities" shows; reloaded when the
+    // identity changes or a plugin is switched on the Plugins screen.
     Effect::new(move |_| {
-        let _ = route.get();
+        let _ = identity_version.get();
         let _ = plugins_version.get();
         if !signed_in.get() {
             return;
@@ -1216,7 +1219,7 @@ pub fn App() -> impl IntoView {
                                         id="brandBtn"
                                         aria-label=move || tr("Icarus — new chat")
                                         on:click=move |_| {
-                                            if is_chat.get() { new_chat() } else { back_to_chats() }
+                                            if in_chats.get() { new_chat() } else { back_to_chats() }
                                         }
                                     >
                                         <IcarusMark />
@@ -1235,7 +1238,7 @@ pub fn App() -> impl IntoView {
                                     </button>
                                 </div>
 
-                                <div class="new-chat-wrap" hidden=move || !is_chat.get()>
+                                <div class="new-chat-wrap" hidden=move || !in_chats.get()>
                                     <button
                                         class="new-chat"
                                         type="button"
@@ -1286,7 +1289,7 @@ pub fn App() -> impl IntoView {
                                 <button
                                     class="new-chat admin-back"
                                     type="button"
-                                    hidden=move || is_chat.get()
+                                    hidden=move || in_chats.get()
                                     on:click=move |_| back_to_chats()
                                 >
                                     <ArrowLeftIcon />

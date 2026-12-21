@@ -695,6 +695,109 @@ pub async fn chat_history(
         .await
 }
 
+/// The history the panel renders, without the image blobs tool results and attachments carry.
+///
+/// The feed only shows text, tool names and the first 4000 characters of a tool result, so
+/// sending multi-megabyte base64 screenshots out of PostgreSQL and parsing them in Rust is pure
+/// waste. The projection keeps every field `history` reads and keeps the same truncation result.
+pub async fn chat_history_for_display(
+    db: &DatabaseConnection,
+    chat_id: Uuid,
+) -> Result<Vec<chat_message::Model>, DbErr> {
+    let rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            r#"
+            SELECT
+                id, chat_id, seq, role, session_id, created_at,
+                CASE role
+                    WHEN 'toolResult' THEN jsonb_build_object(
+                        'role', payload->'role',
+                        'timestamp', payload->'timestamp',
+                        'toolCallId', payload->'toolCallId',
+                        'isError', payload->'isError',
+                        'details', payload->'details',
+                        'content', CASE jsonb_typeof(payload->'content')
+                            WHEN 'string' THEN to_jsonb(left(payload->>'content', 8000))
+                            WHEN 'array' THEN COALESCE((
+                                SELECT jsonb_agg(jsonb_build_object(
+                                    'type', 'text',
+                                    'text', left(part->>'text', 8000)
+                                ) ORDER BY ord)
+                                FROM jsonb_array_elements(payload->'content')
+                                    WITH ORDINALITY AS t(part, ord)
+                                WHERE jsonb_typeof(part) = 'object'
+                                  AND jsonb_typeof(part->'text') = 'string'
+                            ), '[]'::jsonb)
+                            ELSE payload->'content'
+                        END
+                    )
+                    WHEN 'assistant' THEN jsonb_build_object(
+                        'role', payload->'role',
+                        'timestamp', payload->'timestamp',
+                        'stopReason', payload->'stopReason',
+                        'errorMessage', payload->'errorMessage',
+                        'content', CASE jsonb_typeof(payload->'content')
+                            WHEN 'array' THEN COALESCE((
+                                SELECT jsonb_agg(
+                                    CASE part->>'type'
+                                        WHEN 'text' THEN jsonb_build_object(
+                                            'type', 'text', 'text', part->'text')
+                                        WHEN 'thinking' THEN jsonb_build_object(
+                                            'type', 'thinking', 'thinking', part->'thinking')
+                                        WHEN 'toolCall' THEN jsonb_build_object(
+                                            'type', 'toolCall', 'id', part->'id',
+                                            'name', part->'name', 'arguments', part->'arguments')
+                                    END ORDER BY ord)
+                                FROM jsonb_array_elements(payload->'content')
+                                    WITH ORDINALITY AS t(part, ord)
+                                WHERE part->>'type' IN ('text', 'thinking', 'toolCall')
+                            ), '[]'::jsonb)
+                            ELSE payload->'content'
+                        END
+                    )
+                    WHEN 'user' THEN jsonb_build_object(
+                        'role', payload->'role',
+                        'timestamp', payload->'timestamp',
+                        'content', CASE jsonb_typeof(payload->'content')
+                            WHEN 'string' THEN payload->'content'
+                            WHEN 'array' THEN COALESCE((
+                                SELECT jsonb_agg(jsonb_build_object(
+                                    'type', 'text', 'text', part->'text'
+                                ) ORDER BY ord)
+                                FROM jsonb_array_elements(payload->'content')
+                                    WITH ORDINALITY AS t(part, ord)
+                                WHERE jsonb_typeof(part) = 'object'
+                                  AND jsonb_typeof(part->'text') = 'string'
+                            ), '[]'::jsonb)
+                            ELSE payload->'content'
+                        END
+                    )
+                    ELSE payload
+                END AS payload
+            FROM chat_message
+            WHERE chat_id = $1
+              AND role IN ('user', 'assistant', 'toolResult', 'clear')
+            ORDER BY seq
+            "#,
+            [chat_id.into()],
+        ))
+        .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(chat_message::Model {
+                id: row.try_get("", "id")?,
+                chat_id: row.try_get("", "chat_id")?,
+                seq: row.try_get("", "seq")?,
+                role: row.try_get("", "role")?,
+                payload: row.try_get("", "payload")?,
+                session_id: row.try_get("", "session_id")?,
+                created_at: row.try_get("", "created_at")?,
+            })
+        })
+        .collect()
+}
+
 /// Search normalization shared by titles and message text: trim, lowercase ASCII `A-Z` and
 /// Russian Cyrillic uppercase `U+0410..=U+042F` plus `U+0401`, mapping `U+0401` to `U+0451`
 /// and then `U+0451` to `U+0435`; all other Unicode characters stay unchanged. The SQL

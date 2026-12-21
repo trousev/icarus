@@ -2278,6 +2278,7 @@ struct ChatSignals {
     is_private: RwSignal<bool>,
     feed_generation: RwSignal<u64>,
     loaded_chat: RwSignal<Option<String>>,
+    loading: RwSignal<bool>,
 }
 
 /// Fetch the chat's state and follow its live turn until the chat is idle. A turn that ends
@@ -2297,6 +2298,7 @@ async fn follow_chat(
         is_private,
         feed_generation,
         loaded_chat,
+        loading,
     } = signals;
     loop {
         if !alive.is_alive() || active_ref.get_untracked().as_deref() != Some(id.as_str()) {
@@ -2311,6 +2313,7 @@ async fn follow_chat(
             loaded_chat.set(Some(id.clone()));
             feed_generation.update(|value| *value += 1);
         }
+        loading.set(false);
         messages.set(detail.messages);
         queue.set(detail.queue);
         stopping.set(detail.stopping);
@@ -2389,6 +2392,8 @@ pub fn Conversation(
     let messages = RwSignal::new(Vec::<ChatMessage>::new());
     let feed_generation = RwSignal::new(0u64);
     let loaded_chat = RwSignal::new(None::<String>);
+    let loading = RwSignal::new(false);
+    let load_failed = RwSignal::new(false);
     let draft = RwSignal::new(String::new());
     let drafts = RwSignal::new(Vec::<DraftAttachment>::new());
     let pending_chat_id = RwSignal::new(None::<String>);
@@ -2415,7 +2420,7 @@ pub fn Conversation(
         on_cleanup(move || alive.dispose());
     }
 
-    let welcome = Memo::new(move |_| messages.get().is_empty());
+    let welcome = Memo::new(move |_| messages.get().is_empty() && !load_failed.get());
     let blocked = Memo::new(move |_| uploading.get() || requesting.get());
     let typing = Memo::new(move |_| {
         pending_chat_id.get().is_some() && pending_chat_id.get() == chat_id.get()
@@ -2458,6 +2463,8 @@ pub fn Conversation(
         let Some(id) = chat_id.get() else {
             active_ref.set(None);
             loaded_chat.set(None);
+            loading.set(false);
+            load_failed.set(false);
             load_ref.update(|value| *value += 1);
             messages.set(Vec::new());
             draft.set(String::new());
@@ -2478,6 +2485,10 @@ pub fn Conversation(
         }
         active_ref.set(Some(id.clone()));
         is_private.set(false);
+        loading.set(true);
+        load_failed.set(false);
+        loaded_chat.set(None);
+        messages.set(Vec::new());
         let request = load_ref.get_untracked() + 1;
         load_ref.set(request);
         pending_chat_id.set(None);
@@ -2502,6 +2513,7 @@ pub fn Conversation(
                     is_private,
                     feed_generation,
                     loaded_chat,
+                    loading,
                 },
                 on_changed,
             )
@@ -2513,6 +2525,8 @@ pub fn Conversation(
                         && load_ref.get_untracked() == request
                         && active_ref.get_untracked().as_deref() == Some(id.as_str())
                     {
+                        loading.set(false);
+                        load_failed.set(true);
                         error.set(Some(cause));
                     }
                 }
@@ -2558,6 +2572,7 @@ pub fn Conversation(
                     is_private,
                     feed_generation,
                     loaded_chat,
+                    loading,
                 },
                 on_changed,
             )
@@ -2569,6 +2584,7 @@ pub fn Conversation(
                         && load_ref.get_untracked() == request
                         && active_ref.get_untracked().as_deref() == Some(id.as_str())
                     {
+                        loading.set(false);
                         error.set(Some(cause));
                     }
                 }
@@ -2885,6 +2901,7 @@ pub fn Conversation(
                         }
                         active_ref.set(Some(created.id.clone()));
                         loaded_chat.set(Some(created.id.clone()));
+                        loading.set(false);
                         feed_generation.update(|value| *value += 1);
                         chat = Some(created.id.clone());
                         messages.set(Vec::new());
@@ -3035,6 +3052,7 @@ pub fn Conversation(
                                     is_private,
                                     feed_generation,
                                     loaded_chat,
+                                    loading,
                                 },
                                 on_changed,
                             )
@@ -3057,6 +3075,7 @@ pub fn Conversation(
                             is_private,
                             feed_generation,
                             loaded_chat,
+                            loading,
                         },
                         on_changed,
                     )
@@ -3067,6 +3086,7 @@ pub fn Conversation(
                     match followed {
                         Err(cause) => {
                             if active_ref.get_untracked().as_deref() == Some(id.as_str()) {
+                                loading.set(false);
                                 error.set(Some(cause));
                             }
                             on_changed.run(());
@@ -3175,6 +3195,7 @@ pub fn Conversation(
                                     is_private,
                                     feed_generation,
                                     loaded_chat,
+                                    loading,
                                 },
                                 on_changed,
                             )
@@ -3263,6 +3284,7 @@ pub fn Conversation(
                                     is_private,
                                     feed_generation,
                                     loaded_chat,
+                                    loading,
                                 },
                                 on_changed,
                             )
@@ -3340,7 +3362,37 @@ pub fn Conversation(
             >
                 <div class="thread-inner">
                     {move || {
-                        if welcome.get() {
+                        if loading.get() {
+                            view! {
+                                <div class="chat-skeleton" role="status" aria-live="polite">
+                                    <span class="sr-only">{move || tr("Loading…")}</span>
+                                    <div class="chat-skeleton-row">
+                                        <span class="chat-skeleton-avatar" aria-hidden="true"></span>
+                                        <div class="chat-skeleton-lines">
+                                            <span class="chat-skeleton-line is-name"></span>
+                                            <span class="chat-skeleton-line"></span>
+                                            <span class="chat-skeleton-line is-short"></span>
+                                        </div>
+                                    </div>
+                                    <div class="chat-skeleton-row is-user">
+                                        <div class="chat-skeleton-lines is-user">
+                                            <span class="chat-skeleton-line"></span>
+                                            <span class="chat-skeleton-line is-short"></span>
+                                        </div>
+                                    </div>
+                                    <div class="chat-skeleton-row">
+                                        <span class="chat-skeleton-avatar" aria-hidden="true"></span>
+                                        <div class="chat-skeleton-lines">
+                                            <span class="chat-skeleton-line is-name"></span>
+                                            <span class="chat-skeleton-line"></span>
+                                            <span class="chat-skeleton-line"></span>
+                                            <span class="chat-skeleton-line is-short"></span>
+                                        </div>
+                                    </div>
+                                </div>
+                            }
+                                .into_any()
+                        } else if welcome.get() {
                             view! {
                                 <div class="welcome" id="welcome">
                                     <div class="welcome-mark">
@@ -3447,9 +3499,12 @@ pub fn Conversation(
                                 {(!side)
                                     .then(|| {
                                         view! {
-                                            <McpAuthCard chat=Signal::derive(move || {
-                                                chat_id.get().unwrap_or_default()
-                                            }) />
+                                            <McpAuthCard
+                                                chat=Signal::derive(move || {
+                                                    chat_id.get().unwrap_or_default()
+                                                })
+                                                active=Signal::derive(move || working.get())
+                                            />
                                         }
                                     })}
                                 {move || {
@@ -3487,7 +3542,7 @@ pub fn Conversation(
             </section>
 
             {move || {
-                (!welcome.get() && !read_only.get())
+                (!loading.get() && !load_failed.get() && !welcome.get() && !read_only.get())
                     .then(|| {
                         view! {
                             <Composer
