@@ -1265,7 +1265,8 @@ impl ReplySink for TelegramSink {
         match event {
             LiveEvent::Turn(crate::pi::TurnEvent::Text(delta)) => {
                 let mut reply = self.reply.lock().await;
-                reply.push(&delta).await;
+                reply.push(&delta);
+                reply.set_action("typing").await;
             }
             LiveEvent::Turn(crate::pi::TurnEvent::ToolStart { .. }) => {
                 let mut reply = self.reply.lock().await;
@@ -1276,9 +1277,6 @@ impl ReplySink for TelegramSink {
                 let mut reply = self.reply.lock().await;
                 let answer = reply.full_text().to_owned();
                 let files = format::answer_files(&answer);
-                if !files.is_empty() {
-                    reply.set_text(format::strip_local_refs(&answer));
-                }
                 reply
                     .finish(bot_text(lang, "fallback", FALLBACK).as_str())
                     .await;

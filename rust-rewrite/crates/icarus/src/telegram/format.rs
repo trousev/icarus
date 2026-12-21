@@ -1,6 +1,6 @@
 //! Markdown between Telegram and the model: incoming entities become Markdown, outgoing
 //! Markdown becomes the small HTML subset the Bot API understands. Parsing is total: an
-//! unfinished marker (the model is still streaming) is ordinary text, never an error.
+//! unfinished marker is ordinary text, never an error.
 
 use super::api::MessageEntity;
 

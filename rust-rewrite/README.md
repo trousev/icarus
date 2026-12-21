@@ -187,7 +187,9 @@ one person). The bot refuses unknown usernames and guests; `user` and `admin` wo
 
 Telegram lives in `crates/icarus/src/telegram/`:
 
-- long polling with `getUpdates` and `sendMessage`/`editMessageText` throttled at 1.2 s;
+- long polling with `getUpdates`; the whole answer is sent once via `sendMessage` (split at
+  the message limit), while the turn runs only the chat action changes and messages are never
+  edited;
 - Markdown entities become canonical Markdown on input; Markdown becomes Telegram HTML on
   output (bold, italic, strike, spoiler, code/pre, quotes, links, lists, tables rendered as
   aligned monospace), with a plain-text fallback when Telegram rejects markup;
