@@ -31,6 +31,7 @@ pub mod openai;
 pub mod panel_events;
 pub mod permissions;
 pub mod pi;
+mod pi_session;
 pub mod plugin_engine;
 pub mod plugins_api;
 pub mod profile_api;

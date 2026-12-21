@@ -133,6 +133,19 @@ deleted. `personas` ships switched on in a fresh installation so the product spe
 the first run; switching the plugin off removes its contribution and the soul stays empty (D7).
 The old `icarus.md` file from an export is kept as `persona/legacy-icarus.md` for reference.
 
+## pi session files are derived state
+
+PostgreSQL is the canonical conversation store; pi's session file under
+`<dataDir>/chats/<chatId>/sessions/` is harness state materialized before pi starts. The importer
+does not need to carry raw session files: when the chat is continued (or after a lost data
+directory, a database restore or a pi update), the service writes a current-format session file
+from the `chat_message` rows of the active session id. If a file for that id is empty or corrupt
+while the database has history, it is moved aside as `.quarantine-*` and rebuilt from the database.
+A pi turn whose snapshot no longer contains already stored messages is refused instead of
+overwriting the conversation. The format adapter is checked against the real pinned pi image by
+`icarus --test pi_bridge` (`ICARUS_DOCKER_TESTS=1`), so a pi upgrade that changes the on-disk
+schema fails the test instead of silently starting a fresh session.
+
 ## Idempotency, checkpoints and conflicts
 
 - Deterministic UUIDs are derived from natural keys (for example `user:<externalId>`,

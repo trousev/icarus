@@ -3,9 +3,11 @@
 mod common;
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, atomic::AtomicBool};
 
 use common::Fixture;
 use icarus::import::{RunOptions, dry_run, run};
+use icarus::repo;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use serde_json::{Value, json};
 
@@ -862,5 +864,100 @@ async fn reimport_upgrades_old_shelf_memory_and_drops_stale_files(pool: sqlx::Pg
     assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_file where scope='personal' and name='people:gone.md'").await, 0);
     assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_version where scope='personal' and section='people' and kind='import'").await, 0);
     assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_entry where scope='personal' and section='people:vita.md' and text='Vita loves dinosaurs.'").await, 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[sqlx::test(migrations = false)]
+async fn imported_chat_continues_after_restoring_the_missing_pi_session(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let dir = temp_export("continue");
+    build_bundle(&dir);
+    let report = run(
+        &fixture.db,
+        &fixture.state.config,
+        &fixture.state.keys,
+        &fixture.state.plugins,
+        &dir,
+        RunOptions { backup: false },
+    )
+    .await
+    .unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+    let chat_id: uuid::Uuid = fixture
+        .db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select id::text as value from chat where title='Berlin plans'".to_owned(),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<String>("", "value")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let chat = repo::find_chat(&fixture.db, chat_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !fixture
+            .chat_dir(chat_id)
+            .join("sessions")
+            .join(format!("{}.jsonl", chat.pi_session_id))
+            .exists(),
+        "the importer intentionally leaves pi files to be materialized from PostgreSQL"
+    );
+
+    let session = fixture
+        .state
+        .pi
+        .session(&fixture.db, &chat)
+        .await
+        .expect("starting pi restores the imported session");
+    session
+        .run_turn(
+            &fixture.db,
+            "continue imported chat",
+            &[],
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .await
+        .expect("the imported chat continues");
+
+    let feed = repo::chat_history(&fixture.db, chat_id).await.unwrap();
+    let texts: Vec<String> = feed
+        .iter()
+        .map(|row| row.payload["content"].to_string())
+        .collect();
+    assert!(
+        texts.iter().any(|text| text.contains("Nice photo.")),
+        "the imported answer survived: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text.contains("Look at this photo")),
+        "the imported question survived: {texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("echo: continue imported chat")),
+        "pi continued from the restored history: {texts:?}"
+    );
+    let session_files: Vec<_> = std::fs::read_dir(fixture.chat_dir(chat_id).join("sessions"))
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(&format!("_{}.jsonl", chat.pi_session_id)))
+        })
+        .collect();
+    assert_eq!(session_files.len(), 1, "{session_files:?}");
+    let raw = std::fs::read_to_string(&session_files[0]).unwrap();
+    assert!(raw.contains("Look at this photo"), "{raw}");
+    assert!(raw.contains("\"version\":3"), "{raw}");
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -49,13 +49,37 @@ def session_path():
 
 def load_session_unlocked():
     path = session_path()
-    if not path:
-        return []
-    try:
-        with open(path, encoding="utf-8") as file:
-            return json.load(file)
-    except FileNotFoundError:
-        return []
+    if path:
+        try:
+            with open(path, encoding="utf-8") as file:
+                return json.load(file)
+        except FileNotFoundError:
+            pass
+    # Restored sessions use pi's JSONL format: a session header and message entries.
+    if SESSION_DIR and os.path.isdir(SESSION_DIR):
+        names = sorted(os.listdir(SESSION_DIR))
+        for name in names:
+            stem = name[:-6] if name.endswith(".jsonl") else ""
+            if not stem or not (stem == SESSION_ID or stem.endswith("_" + SESSION_ID)):
+                continue
+            messages = []
+            try:
+                with open(os.path.join(SESSION_DIR, name), encoding="utf-8") as file:
+                    for line in file:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            entry = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if entry.get("type") == "message" and isinstance(entry.get("message"), dict):
+                            messages.append(entry["message"])
+            except OSError:
+                continue
+            if messages:
+                return messages
+    return []
 
 
 def save_session_unlocked(messages):
@@ -134,6 +158,34 @@ def run_tools(message, timestamp, abort):
     finish_turn(messages[-1], history_messages_unlocked(), False)
 
 
+def run_compaction_turn(message, timestamp, abort):
+    """Like pi's automatic compaction: the projection keeps a summary instead of old turns."""
+    summary = {
+        "role": "compactionSummary",
+        "summary": "compacted earlier turns",
+        "tokensBefore": 1000,
+        "timestamp": timestamp,
+    }
+    user_message = {"role": "user", "content": message, "timestamp": timestamp}
+    answer_message = {
+        "role": "assistant",
+        "content": [{"type": "text", "text": "compacted answer"}],
+        "timestamp": timestamp,
+    }
+    with STATE_LOCK:
+        save_session_unlocked([summary, user_message, answer_message])
+        history = [
+            {"role": "system", "content": "You are a fake pi."},
+            summary,
+            user_message,
+            answer_message,
+        ]
+    send({"type": "agent_start"})
+    send({"type": "message_update", "assistantMessageEvent":
+          {"type": "text_delta", "contentIndex": 0, "delta": "compacted answer"}})
+    finish_turn(answer_message, history, False)
+
+
 def run_error(message, timestamp):
     messages = load_session_unlocked() + [
         {"role": "user", "content": message, "timestamp": timestamp},
@@ -192,7 +244,8 @@ def run_answer(message, images, timestamp, abort):
     pieces = ("echo: ", message)
     answer = "echo: " + message + (f" [images:{len(images)}]" if images else "")
     with STATE_LOCK:
-        messages = load_session_unlocked() + [
+        previous = [] if "[[fresh]]" in message else load_session_unlocked()
+        messages = previous + [
             {"role": "user", "content": message, "timestamp": timestamp},
         ]
         save_session_unlocked(messages)
@@ -251,6 +304,8 @@ def handle_prompt(command):
                 run_crash(message, timestamp)
             elif "[[tools]]" in message:
                 run_tools(message, timestamp, abort)
+            elif "[[compact]]" in message:
+                run_compaction_turn(message, timestamp, abort)
             elif "[[error]]" in message:
                 run_error(message, timestamp)
             else:
