@@ -55,8 +55,7 @@ fn inspect(path: &Path, session_id: &str) -> FileState {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return FileState::Invalid;
     };
-    let messages: Vec<Value>;
-    if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
+    let messages: Vec<Value> = if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
         // The test fake and old files: a JSON array of messages.
         let Ok(value) = serde_json::from_str::<Value>(&raw) else {
             return FileState::Invalid;
@@ -64,8 +63,7 @@ fn inspect(path: &Path, session_id: &str) -> FileState {
         let Some(list) = value.as_array() else {
             return FileState::Invalid;
         };
-        messages = list
-            .iter()
+        list.iter()
             .filter(|message| message.is_object())
             .filter(|message| {
                 message["role"]
@@ -73,7 +71,7 @@ fn inspect(path: &Path, session_id: &str) -> FileState {
                     .is_some_and(|role| role != "system")
             })
             .cloned()
-            .collect();
+            .collect()
     } else {
         let mut header_ok = false;
         let mut collected = Vec::new();
@@ -99,8 +97,8 @@ fn inspect(path: &Path, session_id: &str) -> FileState {
         if !header_ok {
             return FileState::Invalid;
         }
-        messages = collected;
-    }
+        collected
+    };
     if messages.is_empty() {
         FileState::Empty
     } else {
