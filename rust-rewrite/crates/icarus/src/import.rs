@@ -578,6 +578,7 @@ struct Importer<'a> {
     task_artifact_items: HashMap<(String, String), Uuid>,
     artifact_chats: HashMap<(String, String), Uuid>,
     memory_expected: u64,
+    hidden_chats: u64,
 }
 
 impl<'a> Importer<'a> {
@@ -632,6 +633,83 @@ impl<'a> Importer<'a> {
 
     fn user_dir(&self, external_id: &str) -> PathBuf {
         self.dir.join("users").join(safe_segment(external_id))
+    }
+
+    /// A metadata-only legacy chat whose session file was missing in the export: there is no
+    /// history to show, so keeping it in the sidebar would only produce an empty ghost chat.
+    fn has_missing_history(&self, external_id: &str, chat: &ExportChat) -> bool {
+        let has_real_messages = chat.messages.iter().any(|message| {
+            let role = message.get("role").and_then(Json::as_str).unwrap_or("");
+            role != "divider" && message.get("divider").is_none()
+        });
+        if has_real_messages {
+            return false;
+        }
+        let prefix = format!("{external_id}/{}/", chat.legacy_id);
+        self.manifest
+            .unsupported
+            .iter()
+            .any(|item| item.kind == "session-file" && item.source.starts_with(&prefix))
+    }
+
+    /// Does the chat already have messages written in the new panel after an earlier import?
+    async fn has_retained_messages(
+        &self,
+        chat_id: Uuid,
+        chat: &ExportChat,
+    ) -> anyhow::Result<bool> {
+        let legacy_sessions: HashSet<String> = chat
+            .sessions
+            .iter()
+            .map(|session| session.session_id.clone())
+            .collect();
+        let clear_prefix = format!("import-clear:{chat_id}:");
+        let rows = self
+            .db
+            .query_all_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "select distinct session_id from chat_message where chat_id = $1",
+                [Value::Uuid(Some(chat_id))],
+            ))
+            .await?;
+        for row in rows {
+            let session_id: Option<String> = row.try_get("", "session_id")?;
+            let is_legacy = session_id
+                .as_deref()
+                .is_some_and(|id| legacy_sessions.contains(id) || id.starts_with(&clear_prefix));
+            if !is_legacy {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn panel_item_exists(&self, chat_id: Uuid) -> anyhow::Result<bool> {
+        Ok(scalar_opt_uuid(
+            self.db,
+            "select id from panel_item where id = $1 and kind = 'chat'",
+            [Value::Uuid(Some(chat_id))],
+        )
+        .await?
+        .is_some())
+    }
+
+    async fn hide_chat_from_panel(&self, chat_id: Uuid) -> anyhow::Result<()> {
+        // panel_item_state has ON DELETE CASCADE; a hidden chat also loses its Telegram place so
+        // the next message in that topic starts a visible conversation instead of reviving a ghost.
+        exec(
+            self.db,
+            "delete from panel_item where id = $1 and kind = 'chat'",
+            [Value::Uuid(Some(chat_id))],
+        )
+        .await?;
+        exec(
+            self.db,
+            "delete from channel_place where chat_id = $1",
+            [Value::Uuid(Some(chat_id))],
+        )
+        .await?;
+        Ok(())
     }
 
     async fn ensure_users(&mut self) -> anyhow::Result<()> {
@@ -1621,26 +1699,9 @@ impl<'a> Importer<'a> {
                         .contains_key(&(user.external_id.clone(), slug.clone()))
                 });
                 let source_id = format!("{}:{}", user.external_id, chat.legacy_id);
-                if self.checkpoint_matches("chat", &source_id, &checksum).await {
-                    // Still ensure the deterministic id is in the artifact/task maps.
-                    if let Some(slug) = &chat.artifact {
-                        let id = stable_id(
-                            "chat",
-                            &format!(
-                                "{}:{}",
-                                user.external_id,
-                                chat.conversation_id
-                                    .clone()
-                                    .unwrap_or_else(|| chat.legacy_id.clone())
-                            ),
-                        );
-                        self.artifact_chats
-                            .entry((user.external_id.clone(), slug.clone()))
-                            .or_insert(id);
-                    }
-                    self.bump_skipped("chats", 1);
-                    continue;
-                }
+                let missing_history = !is_task_chat
+                    && !is_artifact_chat
+                    && self.has_missing_history(&user.external_id, &chat);
                 let conversation = chat
                     .conversation_id
                     .clone()
@@ -1675,6 +1736,29 @@ impl<'a> Importer<'a> {
                 )
                 .await?;
                 let chat_id = existing_by_conversation.unwrap_or(chat_id);
+                let hide_from_list =
+                    missing_history && !self.has_retained_messages(chat_id, &chat).await?;
+                if self.checkpoint_matches("chat", &source_id, &checksum).await {
+                    // A hidden chat stays hidden on re-import, removing any stale sidebar item.
+                    // An unchanged visible chat with its panel item is skipped; a missing panel
+                    // item (for example a chat that is visible again after a fixed export) falls
+                    // through to rebuild it.
+                    if hide_from_list {
+                        self.hide_chat_from_panel(chat_id).await?;
+                        self.hidden_chats += 1;
+                        self.bump_skipped("chats", 1);
+                        continue;
+                    }
+                    if self.panel_item_exists(chat_id).await? || is_task_chat || is_artifact_chat {
+                        if let Some(slug) = &chat.artifact {
+                            self.artifact_chats
+                                .entry((user.external_id.clone(), slug.clone()))
+                                .or_insert(chat_id);
+                        }
+                        self.bump_skipped("chats", 1);
+                        continue;
+                    }
+                }
                 let last_session = chat
                     .sessions
                     .last()
@@ -1788,7 +1872,7 @@ impl<'a> Importer<'a> {
                             self.own_object("chat", chat_id, user_id).await?;
                         }
                     }
-                } else if !is_artifact_chat {
+                } else if !is_artifact_chat && !hide_from_list {
                     let folder_id = chat.folder.as_ref().and_then(|folder| {
                         self.folders
                             .get(&(user.external_id.clone(), folder.clone()))
@@ -1828,8 +1912,11 @@ impl<'a> Importer<'a> {
                         ],
                     )
                     .await?;
+                } else if hide_from_list {
+                    self.hide_chat_from_panel(chat_id).await?;
+                    self.hidden_chats += 1;
                 }
-                if let Some(place) = &chat.telegram {
+                if !hide_from_list && let Some(place) = &chat.telegram {
                     if place.chat_id > 0 {
                         let place_id = stable_id(
                             "telegram-place",
@@ -1869,6 +1956,12 @@ impl<'a> Importer<'a> {
                 self.bump_imported("messages", message_count);
                 self.mark_checkpoint("chat", &source_id, &checksum).await;
             }
+        }
+        if self.hidden_chats > 0 {
+            let hidden = self.hidden_chats;
+            self.note(format!(
+                "{hidden} legacy chat(s) with no history were imported hidden from the panel because their session files were missing in the export"
+            ));
         }
         Ok(())
     }
@@ -3377,6 +3470,7 @@ pub async fn run(
         task_artifact_items: HashMap::new(),
         artifact_chats: HashMap::new(),
         memory_expected: 0,
+        hidden_chats: 0,
     };
 
     macro_rules! step {

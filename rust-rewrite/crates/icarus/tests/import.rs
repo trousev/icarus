@@ -864,3 +864,201 @@ async fn reimport_upgrades_old_shelf_memory_and_drops_stale_files(pool: sqlx::Pg
     assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_entry where scope='personal' and section='people:vita.md' and text='Vita loves dinosaurs.'").await, 1);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[sqlx::test(migrations = false)]
+async fn missing_session_chat_stays_hidden_from_the_panel(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let dir = temp_export("ghost");
+    build_bundle(&dir);
+
+    // A legacy registry entry whose session file was missing in the export: it has no messages
+    // and the manifest records the missing file. Importing it as a visible chat gives only an
+    // empty ghost in the sidebar.
+    write_json(
+        &dir.join("users/bob/chats/telegram-ghost/chat.json"),
+        json!({
+            "legacyId": "telegram-ghost",
+            "conversationId": "telegram-ghost",
+            "title": "Ghost chat",
+            "createdAt": "2026-12-13T11:48:07Z",
+            "updatedAt": "2026-12-13T11:48:07Z",
+            "channel": "telegram",
+            "workspace": "talk",
+            "telegram": {"chatId": 424243, "threadId": 166802},
+            "sessions": [{"sessionId": "sess-missing", "startedAt": "2026-12-13T11:48:07Z"}],
+            "messages": [],
+            "attachments": []
+        }),
+    );
+    // A cleared chat whose session files are all missing exports only a /clear divider; it is
+    // still an empty ghost and must be hidden too.
+    write_json(
+        &dir.join("users/bob/chats/telegram-ghost-clear/chat.json"),
+        json!({
+            "legacyId": "telegram-ghost-clear",
+            "conversationId": "telegram-ghost-clear",
+            "title": "Ghost clear chat",
+            "createdAt": "2026-12-13T12:00:00Z",
+            "updatedAt": "2026-12-13T12:00:00Z",
+            "channel": "telegram",
+            "workspace": "talk",
+            "telegram": {"chatId": 424244, "threadId": 166803},
+            "sessions": [
+                {"sessionId": "sess-missing-a", "startedAt": "2026-12-13T12:00:00Z"},
+                {"sessionId": "sess-missing-b", "startedAt": "2026-12-13T12:01:00Z"}
+            ],
+            "messages": [{"role": "divider", "divider": "clear", "timestamp": 1765627260000i64}],
+            "attachments": []
+        }),
+    );
+    let manifest_path = dir.join("manifest.json");
+    let mut manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    manifest["counts"]["chats"] = json!(5);
+    let unsupported = manifest["unsupported"].as_array_mut().unwrap();
+    for source in [
+        "bob/telegram-ghost/sess-missing",
+        "bob/telegram-ghost-clear/sess-missing-a",
+    ] {
+        unsupported.push(json!({
+            "kind": "session-file",
+            "source": source,
+            "reason": "the session file is missing; the conversation keeps its metadata without these messages"
+        }));
+    }
+    write_json(&manifest_path, manifest);
+
+    let first = run(
+        &fixture.db,
+        &fixture.state.config,
+        &fixture.state.keys,
+        &fixture.state.plugins,
+        &dir,
+        RunOptions { backup: false },
+    )
+    .await
+    .unwrap();
+    assert!(first.errors.is_empty(), "{:?}", first.errors);
+    assert!(
+        first.verification.iter().all(|check| check.ok),
+        "{:?}",
+        first.verification
+    );
+    assert_eq!(
+        count(
+            &fixture.db,
+            "select count(*) as value from chat where title in ('Ghost chat', 'Ghost clear chat')"
+        )
+        .await,
+        2
+    );
+    // The normal Telegram placeholder and the web chat stay visible; neither ghost does.
+    assert_eq!(
+        count(
+            &fixture.db,
+            "select count(*) as value from panel_item where kind='chat'"
+        )
+        .await,
+        2
+    );
+    assert_eq!(
+        count(
+            &fixture.db,
+            "select count(*) as value from panel_item where id in (select id from chat where title in ('Ghost chat', 'Ghost clear chat'))"
+        )
+        .await,
+        0
+    );
+    // Hidden ghosts lose their Telegram bindings; the next message in that topic starts a
+    // visible chat instead of reviving an invisible one.
+    assert_eq!(
+        count(
+            &fixture.db,
+            "select count(*) as value from channel_place where external_chat in ('424243', '424244')"
+        )
+        .await,
+        0
+    );
+    assert!(
+        first
+            .notes
+            .iter()
+            .any(|note| note.contains("2 legacy chat(s) with no history")),
+        "{:?}",
+        first.notes
+    );
+
+    // A previous import already created panel items for the ghosts: a re-import removes stale
+    // ones. A ghost that gained a real message in the new panel keeps its panel item.
+    for sql in [
+        "insert into panel_item (id, owner_id, kind, plugin, chat_id, title, icon, created_at, updated_at)
+         select id, owner_id, 'chat', null, id, null, null, created_at, updated_at
+         from chat where title in ('Ghost chat', 'Ghost clear chat')".to_owned(),
+        "insert into chat_message (chat_id, seq, role, payload, session_id)
+         select id, 0, 'user', '{\"role\":\"user\",\"content\":\"new panel message\"}'::jsonb, 'panel-session'
+         from chat where title='Ghost chat'".to_owned(),
+    ] {
+        fixture
+            .db
+            .execute_raw(Statement::from_string(DatabaseBackend::Postgres, sql))
+            .await
+            .unwrap();
+    }
+    let second = run(
+        &fixture.db,
+        &fixture.state.config,
+        &fixture.state.keys,
+        &fixture.state.plugins,
+        &dir,
+        RunOptions { backup: false },
+    )
+    .await
+    .unwrap();
+    assert!(second.errors.is_empty(), "{:?}", second.errors);
+    assert_eq!(
+        count(
+            &fixture.db,
+            "select count(*) as value from panel_item where id=(select id from chat where title='Ghost chat')"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &fixture.db,
+            "select count(*) as value from panel_item where id=(select id from chat where title='Ghost clear chat')"
+        )
+        .await,
+        0
+    );
+
+    // The export is fixed and no longer marks the cleared chat's session file as missing:
+    // even though chat.json is unchanged, the re-import restores its panel item.
+    let mut manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    manifest["unsupported"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|item| item["source"].as_str() != Some("bob/telegram-ghost-clear/sess-missing-a"));
+    write_json(&manifest_path, manifest);
+    let third = run(
+        &fixture.db,
+        &fixture.state.config,
+        &fixture.state.keys,
+        &fixture.state.plugins,
+        &dir,
+        RunOptions { backup: false },
+    )
+    .await
+    .unwrap();
+    assert!(third.errors.is_empty(), "{:?}", third.errors);
+    assert_eq!(
+        count(
+            &fixture.db,
+            "select count(*) as value from panel_item where id=(select id from chat where title='Ghost clear chat')"
+        )
+        .await,
+        1
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
