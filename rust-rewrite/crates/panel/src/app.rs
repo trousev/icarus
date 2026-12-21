@@ -505,10 +505,10 @@ pub fn App() -> impl IntoView {
         });
     });
 
-    // The pages the server allows decide what "AI capabilities" shows; reloaded on every
-    // navigation so a switch on the Plugins screen is visible in the sidebar at once.
+    // The pages the server allows decide what "AI capabilities" shows; reloaded when the
+    // identity changes or a plugin is switched on the Plugins screen.
     Effect::new(move |_| {
-        let _ = route.get();
+        let _ = identity_version.get();
         let _ = plugins_version.get();
         if !signed_in.get() {
             return;

@@ -820,7 +820,7 @@ pub async fn detail(
     // Before the history: a turn that ends between the two calls has already saved its answer,
     // and a turn that runs gets joined through its live event log.
     let turn_state = state.pi.chat_state(chat.id);
-    let rows = repo::chat_history(&state.db, chat.id)
+    let rows = repo::chat_history_for_display(&state.db, chat.id)
         .await
         .map_err(ApiError::db)?;
     let attachments = repo::attachments_for_chat(&state.db, chat.id)
