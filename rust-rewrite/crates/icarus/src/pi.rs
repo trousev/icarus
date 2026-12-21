@@ -45,7 +45,7 @@ use crate::{
         BRIDGE_PATH, BRIDGE_SOCKET_PATH, CONTAINER_PREFIX, ContainerInfo, ContainerRuntime,
         ContainerSpec, EXTENSION_PATH, volume_mountpoint,
     },
-    entity::{ai_provider, ai_provider_model, chat, pi_instance},
+    entity::{ai_provider, ai_provider_model, chat, chat_message, pi_instance},
     keys::{Actor, Feature, Module, Owner, Vault},
     plugin_engine, providers, repo,
 };
@@ -290,6 +290,77 @@ fn message_text(message: &Value) -> String {
             .join(""),
         _ => String::new(),
     }
+}
+
+/// Whether two messages have the same role and content, regardless of their timestamps.
+fn same_history_content(left: &Value, right: &Value) -> bool {
+    left["role"] == right["role"] && left["content"] == right["content"]
+}
+
+/// Whether two message snapshots describe the same conversation turn. Timestamps are compared
+/// when both carry one; content and role are the stable identity across pi versions.
+fn same_history_message(left: &Value, right: &Value) -> bool {
+    if !same_history_content(left, right) {
+        return false;
+    }
+    let normalized = |value: &Value| {
+        value.as_i64().map(|timestamp| {
+            if timestamp < 1_000_000_000_000 {
+                timestamp * 1000
+            } else {
+                timestamp
+            }
+        })
+    };
+    match (
+        normalized(&left["timestamp"]),
+        normalized(&right["timestamp"]),
+    ) {
+        (Some(left), Some(right)) => left == right,
+        _ => true,
+    }
+}
+
+/// Fill the fields a stored payload may lack (legacy/imported rows) the same way everywhere.
+fn normalized_stored_message(row: chat_message::Model) -> Value {
+    let mut payload = row.payload;
+    if payload["role"].is_null() {
+        payload["role"] = json!(row.role);
+    }
+    if payload["timestamp"].is_null() {
+        payload["timestamp"] = json!(row.created_at.timestamp_millis());
+    }
+    payload
+}
+
+/// Merge the session file's messages into the stored history, keeping the stored order and
+/// multiplicity. The file may be a stale prefix of the database or extend the database with
+/// the current turn (or only hold the current turn after a resume).
+fn merge_salvaged_history(stored: &[Value], partial: Vec<Value>) -> Vec<Value> {
+    if partial.is_empty() {
+        return stored.to_vec();
+    }
+    if partial.len() <= stored.len()
+        && partial
+            .iter()
+            .enumerate()
+            .all(|(index, message)| same_history_content(&stored[index], message))
+    {
+        return stored.to_vec();
+    }
+    let max = stored.len().min(partial.len());
+    let overlap = (0..=max)
+        .rev()
+        .find(|&count| {
+            count == 0
+                || (0..count).all(|index| {
+                    same_history_content(&stored[stored.len() - count + index], &partial[index])
+                })
+        })
+        .unwrap_or(0);
+    let mut merged = stored.to_vec();
+    merged.extend(partial.into_iter().skip(overlap));
+    merged
 }
 
 /// The chat already has a running turn or compaction; commands report it honestly.
@@ -1063,10 +1134,17 @@ impl Pi {
                 _ => None,
             }
         };
-        if let Some(session) = dead
-            && let Err(error) = repo::stop_instance(db, session.instance_id, "exited").await
-        {
-            tracing::warn!(error = %error, "could not mark the pi instance as stopped");
+        if let Some(session) = dead {
+            if let Err(error) = self.runtime.remove(&session.container_name).await {
+                tracing::warn!(
+                    container = %session.container_name,
+                    error = %error,
+                    "could not remove a dead pi container"
+                );
+            }
+            if let Err(error) = repo::stop_instance(db, session.instance_id, "exited").await {
+                tracing::warn!(error = %error, "could not mark the pi instance as stopped");
+            }
         }
     }
 
@@ -1187,6 +1265,20 @@ impl Pi {
         // The old snapshot must not survive a failed turn.
         let history = sessions.join("history.json");
         let _ = tokio::fs::remove_file(&history).await;
+
+        // PostgreSQL is the source of truth. If pi has no usable session file for the active
+        // session (import, lost data directory, database restore, pi upgrade), write one from
+        // the stored history before pi starts — otherwise pi creates a fresh session with the
+        // same id and the next snapshot overwrites the conversation.
+        let mut stored = Vec::new();
+        for row in repo::chat_history(db, chat.id).await? {
+            if row.session_id.as_deref() != Some(chat.pi_session_id.as_str()) || row.role == "clear"
+            {
+                continue;
+            }
+            stored.push(normalized_stored_message(row));
+        }
+        crate::pi_session::ensure_session_file(&sessions, &chat.pi_session_id, &stored).await?;
 
         // pi's agent directory: models.json for a provider pi does not know, and the
         // rest of the container config.
@@ -1639,6 +1731,68 @@ impl PiSession {
         messages
     }
 
+    /// Refuse to replace the database history when pi returned a snapshot that lost messages
+    /// that were already stored for this session (for example pi started a fresh session).
+    async fn guard_history_loss(
+        &self,
+        db: &DatabaseConnection,
+        session_id: &str,
+        incoming: &[Value],
+        prompt: &str,
+    ) -> anyhow::Result<()> {
+        // pi's automatic compaction intentionally replaces older messages with a summary
+        // during the turn. That is not history loss: let the compacted snapshot replace it.
+        let compacted = incoming.iter().any(|message| {
+            matches!(
+                message["role"].as_str(),
+                Some("compactionSummary" | "branchSummary")
+            )
+        });
+        if compacted {
+            return Ok(());
+        }
+        let rows = repo::chat_history(db, self.chat_id).await?;
+        let mut existing: Vec<Value> = rows
+            .into_iter()
+            .filter(|row| row.session_id.as_deref() == Some(session_id) && row.role != "clear")
+            .map(normalized_stored_message)
+            .collect();
+        // The optimistic user row for the current turn is appended before pi receives it and
+        // is not expected to match pi's snapshot byte-for-byte.
+        if existing
+            .last()
+            .is_some_and(|message| message["role"] == "user" && message_text(message) == prompt)
+        {
+            existing.pop();
+        }
+        let lost: Vec<&Value> = existing
+            .iter()
+            .filter(|old| {
+                if old["role"] == "system"
+                    || old["icarusError"] == true
+                    || old["icarusSalvaged"] == true
+                {
+                    return false;
+                }
+                !incoming.iter().any(|new| same_history_message(old, new))
+            })
+            .collect();
+        if lost.is_empty() {
+            return Ok(());
+        }
+        let files = self.session_files().await;
+        if let Err(error) = crate::pi_session::quarantine_files(&files).await {
+            tracing::warn!(error = %error, "quarantining a pi session that lost history");
+        }
+        // Mark the live handle dead so the next turn starts a fresh container after restoring
+        // the session file from the database instead of talking to the broken session again.
+        self.shared.dead.store(true, Ordering::SeqCst);
+        bail!(
+            "pi returned a history that lost {} stored message(s); kept the database history and moved the session file aside so the next start restores it",
+            lost.len()
+        );
+    }
+
     /// Save what the turn produced before the container died and remember why it stopped.
     async fn salvage_partial_history(
         &self,
@@ -1648,14 +1802,39 @@ impl PiSession {
         failure: &str,
     ) {
         let sid = self.session_id();
-        let mut messages = self.partial_history().await;
+        // Seed from the database so a missing or partial session file can never shrink the
+        // stored conversation; the file, when it exists, is ahead of the last snapshot.
+        let stored = match repo::chat_history(db, self.chat_id).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(error = %error, "reading the stored history before salvage");
+                Vec::new()
+            }
+        };
+        let messages: Vec<Value> = stored
+            .into_iter()
+            .filter(|row| {
+                row.session_id.as_deref() == Some(sid.as_str())
+                    && row.role != "clear"
+                    && row.role != "system"
+            })
+            .map(normalized_stored_message)
+            .filter(|message| !matches!(message["role"].as_str(), Some("system" | "divider" | "")))
+            .collect();
+        let db_prompt_present = messages
+            .last()
+            .is_some_and(|message| message["role"] == "user" && message_text(message) == prompt);
+        let partial = self.partial_history().await;
+        let mut messages = merge_salvaged_history(&messages, partial);
         // A repeated prompt from an earlier completed turn is not this turn: require the
-        // matching user message to be written at or after this prompt was sent.
-        let prompt_present = messages.iter().rev().any(|message| {
-            message["role"] == "user"
-                && message_text(message) == prompt
-                && message_timestamp(message).is_some_and(|timestamp| timestamp >= turn_started)
-        });
+        // matching user message to be written at or after this prompt was sent (the optimistic
+        // database row was appended before the turn started and counts for this turn).
+        let prompt_present = db_prompt_present
+            || messages.iter().rev().any(|message| {
+                message["role"] == "user"
+                    && message_text(message) == prompt
+                    && message_timestamp(message).is_some_and(|timestamp| timestamp >= turn_started)
+            });
         if !prompt_present {
             messages.push(json!({
                 "role": "user",
@@ -1898,6 +2077,8 @@ impl PiSession {
             .session_id
             .clone()
             .unwrap_or_else(|| self.session_id());
+        self.guard_history_loss(db, &session_id, &history.messages, prompt)
+            .await?;
         repo::save_history_session(db, self.chat_id, &session_id, &history.messages, true, true)
             .await?;
         repo::touch_instance(db, self.instance_id).await?;
@@ -2263,5 +2444,29 @@ mod tests {
         );
         assert_eq!(merged.len(), 3);
         assert_eq!(merged[2]["content"], "two");
+    }
+
+    #[test]
+    fn salvage_merge_keeps_order_duplicates_and_current_turn_only_files() {
+        let stored = vec![
+            json!({"role": "user", "content": "same", "timestamp": 1}),
+            json!({"role": "assistant", "content": [], "timestamp": 2}),
+            json!({"role": "user", "content": "same", "timestamp": 3}),
+            json!({"role": "assistant", "content": [], "timestamp": 4}),
+            json!({"role": "user", "content": "next", "timestamp": 5}),
+        ];
+        // A stale file with one copy of an identical earlier turn does not shrink the DB.
+        let stale = stored[..2].to_vec();
+        assert_eq!(merge_salvaged_history(&stored, stale).len(), 5);
+        // A file holding only the resumed current turn is appended in the right order.
+        let partial = vec![
+            json!({"role": "user", "content": "next", "timestamp": 6}),
+            json!({"role": "assistant", "content": [{"type": "text", "text": "answer"}], "timestamp": 7}),
+        ];
+        let merged = merge_salvaged_history(&stored, partial);
+        assert_eq!(merged.len(), 6);
+        assert_eq!(merged[0]["timestamp"], 1);
+        assert_eq!(merged[3]["timestamp"], 4);
+        assert_eq!(merged[5]["timestamp"], 7);
     }
 }

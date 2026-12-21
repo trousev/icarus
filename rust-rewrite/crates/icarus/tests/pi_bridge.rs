@@ -382,5 +382,73 @@ async fn a_real_pi_container_gets_the_prompt_and_calls_a_plugin_tool(pool: sqlx:
         "{tool_message}"
     );
 
+    // 6. A chat restored from PostgreSQL (import, lost data directory, database restore or
+    // pi upgrade) starts with the materialized session file accepted by the current real pi.
+    // The mock model must see the old turns on the next request, and the database snapshot
+    // must keep them alongside the new answer.
+    let (status, restored_chat) = call(state.clone(), "POST", "/api/chats", Some(json!({}))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let restored_id: Uuid = restored_chat["id"].as_str().unwrap().parse().unwrap();
+    let chat = repo::find_chat(&db, restored_id).await.unwrap().unwrap();
+    let old_messages = vec![
+        json!({"role": "user", "content": "restored old question", "timestamp": 1762768800000i64}),
+        json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "restored old answer"}],
+            "timestamp": 1762768860000i64
+        }),
+    ];
+    repo::save_history_session(
+        &db,
+        restored_id,
+        &chat.pi_session_id,
+        &old_messages,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    let before_restore = model.seen().len();
+    let restored = tokio::time::timeout(
+        Duration::from_secs(180),
+        call(
+            state.clone(),
+            "POST",
+            &format!("/api/chats/{restored_id}/messages"),
+            Some(json!({"text": "continue after restore"})),
+        ),
+    )
+    .await
+    .expect("restored pi answered in time");
+    assert_eq!(restored.0, StatusCode::OK);
+    let after_restore = model.seen();
+    assert!(
+        after_restore.len() > before_restore,
+        "the restored turn did not reach the mock model"
+    );
+    for request in &after_restore[before_restore..] {
+        let messages = request["messages"].to_string();
+        assert!(
+            messages.contains("restored old question"),
+            "the old user turn reached pi: {messages}"
+        );
+        assert!(
+            messages.contains("restored old answer"),
+            "the old assistant turn reached pi: {messages}"
+        );
+    }
+    let stored = repo::chat_history(&db, restored_id).await.unwrap();
+    let stored_text = stored
+        .iter()
+        .map(|row| row.payload.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        stored_text.contains("restored old question"),
+        "{stored_text}"
+    );
+    assert!(stored_text.contains("restored old answer"), "{stored_text}");
+    assert!(stored_text.contains("Renamed it."), "{stored_text}");
+
     let _ = std::fs::remove_dir_all(&data_dir);
 }

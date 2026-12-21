@@ -314,19 +314,20 @@ async fn spawn_turn(
         state.pi.finish_live_turn(chat.id).await;
         return Err(TurnError::Database(error));
     }
+    // Start pi before appending the optimistic user row: restoring a missing session file
+    // from the database must not include the prompt that pi has not been sent yet.
+    let session = match state.pi.session(&state.db, &chat).await {
+        Ok(session) => session,
+        Err(error) => {
+            state.pi.finish_live_turn(chat.id).await;
+            return Err(TurnError::Pi(error));
+        }
+    };
     if let Err(error) = repo::append_user_message(&state.db, chat.id, &prompt).await {
         state.pi.finish_live_turn(chat.id).await;
         return Err(TurnError::Database(error));
     }
     emit_chat_change(state, chat.id, ItemChange::Working).await;
-    let session = match state.pi.session(&state.db, &chat).await {
-        Ok(session) => session,
-        Err(error) => {
-            state.pi.finish_live_turn(chat.id).await;
-            emit_chat_change(state, chat.id, ItemChange::Working).await;
-            return Err(TurnError::Pi(error));
-        }
-    };
 
     let (sink_tx, sink_task) = match sink {
         Some(sink) => {

@@ -114,17 +114,20 @@ async fn wait_for_prompt(fixture: &Fixture, text: &str) {
 }
 
 async fn wait_until_idle(fixture: &Fixture, id: Uuid) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let chat = detail(fixture.state.clone(), id).await;
-            if chat["working"] == false && chat["stopping"] == false {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let chat = detail(fixture.state.clone(), id).await;
+        if chat["working"] == false && chat["stopping"] == false {
+            return;
         }
-    })
-    .await
-    .expect("chat became idle");
+        if tokio::time::Instant::now() >= deadline {
+            panic!(
+                "chat became idle: chat={chat} prompts={:?}",
+                fixture.prompts()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// Join the turn that is still running in a chat, as a reloaded panel does.
@@ -304,6 +307,255 @@ async fn refused_turn_is_an_error_message_in_the_feed(pool: sqlx::PgPool) {
     assert_eq!(messages[1]["role"], "assistant");
     assert_eq!(messages[1]["text"], "");
     assert_eq!(messages[1]["error"], "401: the provider rejected the key");
+}
+
+#[sqlx::test(migrations = false)]
+async fn continuing_a_chat_restores_a_missing_or_damaged_pi_session_from_database(
+    pool: sqlx::PgPool,
+) {
+    let fixture = Fixture::new(pool).await;
+    let id = create_id(fixture.state.clone(), "Imported").await;
+    let chat = repo::find_chat(&fixture.db, id).await.unwrap().unwrap();
+    let session_id = chat.pi_session_id.clone();
+    let old_messages = vec![
+        json!({"role": "user", "content": "old question", "timestamp": 1762768800000i64}),
+        json!({"role": "assistant", "content": [{"type": "text", "text": "old answer"}], "timestamp": 1762768860000i64}),
+    ];
+    repo::save_history_session(&fixture.db, id, &session_id, &old_messages, false, false)
+        .await
+        .unwrap();
+
+    // Like a legacy import: PostgreSQL has the history, pi has no session file yet.
+    let response = send(fixture.state.clone(), id, "continue").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let stream = events(&text(response).await);
+    assert_eq!(stream.last().unwrap()["type"], "done", "{stream:?}");
+    let feed = detail(fixture.state.clone(), id).await;
+    let messages = feed["messages"].as_array().unwrap();
+    assert!(
+        messages
+            .iter()
+            .any(|message| message["text"] == "old question"),
+        "{messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| message["text"] == "old answer"),
+        "{messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| message["text"] == "echo: continue"),
+        "{messages:?}"
+    );
+
+    let sessions = fixture.chat_dir(id).join("sessions");
+    let restored = std::fs::read_dir(&sessions)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(&format!("_{session_id}.jsonl")))
+        })
+        .expect("the restored pi session file exists");
+    let raw = std::fs::read_to_string(&restored).unwrap();
+    assert!(raw.contains("old question"), "{raw}");
+    assert!(raw.contains("\"type\":\"session\""), "{raw}");
+
+    // An empty session file (a pi start that found nothing) and a corrupt one are moved aside
+    // and the database history is materialized again.
+    for damage in ["empty", "corrupt"] {
+        // A damaged file matters on the next pi start (service restart, idle kill, dead container).
+        fixture.state.pi.shutdown(&fixture.db).await.unwrap();
+        for entry in std::fs::read_dir(&sessions).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name == format!("{session_id}.json")
+                || name == format!("{session_id}.jsonl")
+                || name.ends_with(&format!("_{session_id}.json"))
+                || name.ends_with(&format!("_{session_id}.jsonl"))
+            {
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+        let path = sessions.join(format!("2026-01-01T00-00-00-000Z_{session_id}.jsonl"));
+        if damage == "empty" {
+            std::fs::write(
+                &path,
+                format!(
+                    "{}\n",
+                    json!({"type":"session","version":3,"id":session_id,"timestamp":"2026-01-01T00:00:00.000Z","cwd":"/workspace"})
+                ),
+            )
+            .unwrap();
+        } else {
+            std::fs::write(&path, "{broken").unwrap();
+        }
+        let response = send(fixture.state.clone(), id, &format!("after {damage}")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let stream = events(&text(response).await);
+        assert_eq!(
+            stream.last().unwrap()["type"],
+            "done",
+            "{damage}: {stream:?}"
+        );
+        let feed = detail(fixture.state.clone(), id).await;
+        let messages = feed["messages"].as_array().unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|message| message["text"] == "old question"),
+            "{damage}: {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| message["text"] == "old answer"),
+            "{damage}: {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| message["text"] == format!("echo: after {damage}")),
+            "{damage}: {messages:?}"
+        );
+        assert!(
+            std::fs::read_dir(&sessions).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".quarantine-")
+            }),
+            "{damage}: the bad file was quarantined"
+        );
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn pi_returning_a_fresh_history_cannot_overwrite_the_database(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let id = create_id(fixture.state.clone(), "Guard").await;
+    let chat = repo::find_chat(&fixture.db, id).await.unwrap().unwrap();
+    let session_id = chat.pi_session_id.clone();
+    repo::save_history_session(
+        &fixture.db,
+        id,
+        &session_id,
+        &[
+            json!({"role": "user", "content": "keep me", "timestamp": 1762768800000i64}),
+            json!({"role": "assistant", "content": [{"type": "text", "text": "kept"}], "timestamp": 1762768860000i64}),
+        ],
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+
+    let response = send(fixture.state.clone(), id, "[[fresh]] wipe").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let stream = events(&text(response).await);
+    let last = stream.last().unwrap();
+    assert_eq!(last["type"], "error", "{last}");
+    assert!(
+        last["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("kept the database history"),
+        "{last}"
+    );
+    let feed = detail(fixture.state.clone(), id).await;
+    let messages = feed["messages"].as_array().unwrap();
+    assert!(
+        messages.iter().any(|message| message["text"] == "keep me"),
+        "{messages:?}"
+    );
+    assert!(
+        messages.iter().any(|message| message["text"] == "kept"),
+        "{messages:?}"
+    );
+    assert!(
+        !messages.iter().any(|message| message["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("echo:"))),
+        "the fresh answer must not replace history: {messages:?}"
+    );
+
+    // The next start restores from the database and continues normally.
+    let response = send(fixture.state.clone(), id, "after guard").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let stream = events(&text(response).await);
+    assert_eq!(stream.last().unwrap()["type"], "done", "{stream:?}");
+    let feed = detail(fixture.state.clone(), id).await;
+    let messages = feed["messages"].as_array().unwrap();
+    assert!(
+        messages.iter().any(|message| message["text"] == "keep me"),
+        "{messages:?}"
+    );
+    assert!(
+        messages.iter().any(|message| message["text"] == "kept"),
+        "{messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| message["text"] == "echo: after guard"),
+        "{messages:?}"
+    );
+    assert!(
+        !fixture.runtime.removed().is_empty(),
+        "the dead session container was removed on restart"
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn automatic_compaction_during_a_turn_is_saved_not_refused(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let id = create_id(fixture.state.clone(), "Compaction").await;
+    let chat = repo::find_chat(&fixture.db, id).await.unwrap().unwrap();
+    repo::save_history_session(
+        &fixture.db,
+        id,
+        &chat.pi_session_id,
+        &[
+            json!({"role": "user", "content": "very old question", "timestamp": 1762768800000i64}),
+            json!({"role": "assistant", "content": [{"type": "text", "text": "very old answer"}], "timestamp": 1762768860000i64}),
+        ],
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+
+    let response = send(fixture.state.clone(), id, "[[compact]] continue").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let stream = events(&text(response).await);
+    assert_eq!(stream.last().unwrap()["type"], "done", "{stream:?}");
+    let rows = repo::chat_history(&fixture.db, id).await.unwrap();
+    assert!(
+        rows.iter().any(|row| row.role == "compactionSummary"),
+        "{:?}",
+        rows.iter()
+            .map(|row| row.payload.clone())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.payload["content"][0]["text"] == "compacted answer"),
+        "{:?}",
+        rows.iter()
+            .map(|row| row.payload.clone())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.payload["content"] == "very old question"),
+        "compaction intentionally replaces old turns"
+    );
 }
 
 #[sqlx::test(migrations = false)]
