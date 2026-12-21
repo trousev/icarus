@@ -1,7 +1,7 @@
-//! The skills page's API: the list, the editor, the delete and the switch.
+//! The skills page's API: the list, the editor, the delete and the personal switch.
 //!
-//! Everything is checked here, not in the page: a hidden control is not a permission. The page
-//! only shows what `canEdit` says, and the server refuses the same calls independently.
+//! Everything is checked here, not in the page: a hidden control is not a permission. Sharing
+//! goes through the engine's generic `/api/access/skill/{id}` endpoints.
 
 use axum::{
     Json, Router,
@@ -9,15 +9,15 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::{get, post, put},
 };
-use icarus_plugin_api::{Access, Call, GroupRef, RouteError, RouteHost};
+use icarus_plugin_api::{Access, Call, ObjectRole, RouteError, RouteHost};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    entity::{skill, skill_version},
-    skills::{self, AccessView, AccessWrite, SkillView, SkillWrite},
+    entity::skill_version,
+    skills::{self, SkillView, SkillWrite, Visible},
 };
 
 fn bad(error: impl std::fmt::Display) -> RouteError {
@@ -28,27 +28,11 @@ fn internal(error: impl std::fmt::Display) -> RouteError {
     RouteError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
 }
 
-async fn groups_of(call: &Call) -> Result<Vec<GroupRef>, RouteError> {
-    Ok(call.objects.groups().await?)
-}
-
-async fn row_for(call: &Call, id: Uuid) -> Result<(skill::Model, Vec<GroupRef>), RouteError> {
-    let (rows, groups) = skills::visible_skills(call).await.map_err(internal)?;
-    let row = rows
-        .into_iter()
-        .find(|row| row.id == id)
-        .ok_or_else(|| RouteError::not_found("there is no such skill"))?;
-    Ok((row, groups))
-}
-
-fn requests_system(access: &AccessWrite) -> bool {
-    if access.kind.trim() == skills::OFF {
-        return access
-            .resume
-            .as_ref()
-            .is_some_and(|resume| resume.kind.trim() == skills::SYSTEM);
-    }
-    access.kind.trim() == skills::SYSTEM
+async fn row_for(call: &Call, id: Uuid) -> Result<Visible, RouteError> {
+    let rows = skills::visible(call).await.map_err(internal)?;
+    rows.into_iter()
+        .find(|entry| entry.row.id == id)
+        .ok_or_else(|| RouteError::not_found("there is no such skill"))
 }
 
 async fn overview(
@@ -57,15 +41,9 @@ async fn overview(
 ) -> Result<Json<Value>, RouteError> {
     let call = host.call("skills", &headers).await?;
     call.require_page(Access::User)?;
-    let groups = groups_of(&call)
-        .await?
-        .into_iter()
-        .map(|group| json!({ "id": group.id, "name": group.name }))
-        .collect::<Vec<_>>();
-    let skills = skills::views(&call).await.map_err(bad)?;
+    let skills = skills::views(&call).await.map_err(internal)?;
     Ok(Json(json!({
         "skills": skills,
-        "groups": groups,
         "admin": call.access >= Access::Admin,
     })))
 }
@@ -77,17 +55,13 @@ async fn create(
 ) -> Result<Json<SkillView>, RouteError> {
     let call = host.call("skills", &headers).await?;
     call.require_page(Access::User)?;
-    if requests_system(&write.access) && call.access < Access::Admin {
-        return Err(RouteError::forbidden(
-            "only an administrator shares a skill with the whole service",
-        ));
-    }
-    let groups = groups_of(&call).await?;
-    let normalized = skills::normalize(&call, &write, &groups, None).map_err(bad)?;
+    let normalized = skills::normalize(&write).map_err(bad)?;
     let row = skills::insert(&call, normalized).await.map_err(bad)?;
-    let user = call.user_id().map_err(bad)?;
-    let ids: Vec<Uuid> = groups.iter().map(|group| group.id).collect();
-    Ok(Json(skills::view(&row, user, &ids, call.access)))
+    Ok(Json(skills::view(&Visible {
+        row,
+        role: ObjectRole::Owner,
+        enabled: true,
+    })))
 }
 
 async fn update(
@@ -98,20 +72,19 @@ async fn update(
 ) -> Result<Json<SkillView>, RouteError> {
     let call = host.call("skills", &headers).await?;
     call.require_page(Access::User)?;
-    let (row, groups) = row_for(&call, id).await?;
-    let user = call.user_id().map_err(bad)?;
-    let ids: Vec<Uuid> = groups.iter().map(|group| group.id).collect();
-    if !skills::may_edit(&row, user, &ids, call.access) {
+    let entry = row_for(&call, id).await?;
+    if !entry.role.can_write() {
         return Err(RouteError::forbidden("this skill is not yours to edit"));
     }
-    if requests_system(&write.access) && call.access < Access::Admin {
-        return Err(RouteError::forbidden(
-            "only an administrator shares a skill with the whole service",
-        ));
-    }
-    let normalized = skills::normalize(&call, &write, &groups, Some(&row)).map_err(bad)?;
-    let row = skills::update(&call, &row, normalized).await.map_err(bad)?;
-    Ok(Json(skills::view(&row, user, &ids, call.access)))
+    let normalized = skills::normalize(&write).map_err(bad)?;
+    let row = skills::update(&call, &entry.row, normalized)
+        .await
+        .map_err(bad)?;
+    Ok(Json(skills::view(&Visible {
+        row,
+        role: entry.role,
+        enabled: entry.enabled,
+    })))
 }
 
 async fn remove(
@@ -121,10 +94,8 @@ async fn remove(
 ) -> Result<Json<Value>, RouteError> {
     let call = host.call("skills", &headers).await?;
     call.require_page(Access::User)?;
-    let (row, groups) = row_for(&call, id).await?;
-    let user = call.user_id().map_err(bad)?;
-    let ids: Vec<Uuid> = groups.iter().map(|group| group.id).collect();
-    if !skills::may_edit(&row, user, &ids, call.access) {
+    let entry = row_for(&call, id).await?;
+    if !entry.role.can_write() {
         return Err(RouteError::forbidden("this skill is not yours to delete"));
     }
     skills::remove(&call, id).await.map_err(bad)?;
@@ -144,16 +115,15 @@ async fn toggle(
 ) -> Result<Json<SkillView>, RouteError> {
     let call = host.call("skills", &headers).await?;
     call.require_page(Access::User)?;
-    let (row, groups) = row_for(&call, id).await?;
-    let user = call.user_id().map_err(bad)?;
-    let ids: Vec<Uuid> = groups.iter().map(|group| group.id).collect();
-    if !skills::may_edit(&row, user, &ids, call.access) {
-        return Err(RouteError::forbidden("this skill is not yours to switch"));
-    }
-    let row = skills::set_enabled(&call, &row, write.enabled)
+    let entry = row_for(&call, id).await?;
+    let enabled = skills::set_enabled(&call, entry.row.id, write.enabled)
         .await
         .map_err(bad)?;
-    Ok(Json(skills::view(&row, user, &ids, call.access)))
+    Ok(Json(skills::view(&Visible {
+        row: entry.row,
+        role: entry.role,
+        enabled,
+    })))
 }
 
 #[derive(Serialize)]
@@ -165,8 +135,6 @@ struct VersionView {
     name: String,
     trigger: String,
     text: String,
-    access: AccessView,
-    enabled: bool,
     author: Option<String>,
     mine: bool,
     created_at: i64,
@@ -180,11 +148,11 @@ async fn history(
 ) -> Result<Json<Value>, RouteError> {
     let call = host.call("skills", &headers).await?;
     call.require_page(Access::User)?;
-    let (row, groups) = row_for(&call, id).await?;
+    let entry = row_for(&call, id).await?;
     let user = call.user.as_ref();
     let users = call.objects.users().await.unwrap_or_default();
     let rows = skill_version::Entity::find()
-        .filter(skill_version::Column::SkillId.eq(row.id))
+        .filter(skill_version::Column::SkillId.eq(entry.row.id))
         .order_by_desc(skill_version::Column::Version)
         .all(call.db.conn())
         .await
@@ -214,24 +182,15 @@ async fn history(
                 name: version.name,
                 trigger: version.description,
                 text: version.body,
-                access: skills::access_view(
-                    &version.target_kind,
-                    version.target_id,
-                    row.owner_id,
-                    version.enabled,
-                ),
-                enabled: version.enabled,
                 author,
                 mine,
                 created_at: version.created_at.timestamp_millis(),
             }
         })
         .collect::<Vec<_>>();
-    let user_id = call.user_id().map_err(bad)?;
-    let ids: Vec<Uuid> = groups.iter().map(|group| group.id).collect();
     Ok(Json(json!({
         "versions": versions,
-        "canEdit": skills::may_edit(&row, user_id, &ids, call.access),
+        "canEdit": entry.role.can_write(),
     })))
 }
 
@@ -249,26 +208,28 @@ async fn restore(
 ) -> Result<Json<SkillView>, RouteError> {
     let call = host.call("skills", &headers).await?;
     call.require_page(Access::User)?;
-    let (row, groups) = row_for(&call, id).await?;
-    let user = call.user_id().map_err(bad)?;
-    let ids: Vec<Uuid> = groups.iter().map(|group| group.id).collect();
-    if !skills::may_edit(&row, user, &ids, call.access) {
+    let entry = row_for(&call, id).await?;
+    if !entry.role.can_write() {
         return Err(RouteError::forbidden("this skill is not yours to restore"));
     }
     let version = skill_version::Entity::find_by_id(write.version_id)
-        .filter(skill_version::Column::SkillId.eq(row.id))
+        .filter(skill_version::Column::SkillId.eq(entry.row.id))
         .one(call.db.conn())
         .await
         .map_err(internal)?
         .ok_or_else(|| RouteError::not_found("there is no such version"))?;
-    let before = skills::Snapshot::of_row(&row);
+    let before = skills::Snapshot::of_row(&entry.row);
     if before == skills::Snapshot::of_version(&version) {
-        return Ok(Json(skills::view(&row, user, &ids, call.access)));
+        return Ok(Json(skills::view(&entry)));
     }
-    let row = skills::restore(&call, &row, &version, &groups)
+    let row = skills::restore(&call, &entry.row, &version)
         .await
         .map_err(bad)?;
-    Ok(Json(skills::view(&row, user, &ids, call.access)))
+    Ok(Json(skills::view(&Visible {
+        row,
+        role: entry.role,
+        enabled: entry.enabled,
+    })))
 }
 
 pub fn router() -> Router<RouteHost> {

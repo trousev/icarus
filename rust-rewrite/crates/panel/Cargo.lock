@@ -580,6 +580,7 @@ dependencies = [
 name = "icarus-panel-kit"
 version = "0.1.0"
 dependencies = [
+ "gloo-timers",
  "icarus-core",
  "js-sys",
  "leptos",

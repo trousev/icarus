@@ -1,13 +1,15 @@
-//! The Skills page: classic Agent Skills with a name, a trigger, instructions and an access level.
+//! The Skills page: classic Agent Skills with a name, a trigger, instructions, role-based sharing
+//! and a personal switch.
 //!
-//! Permissions are the server's: the page only offers what `canEdit` allows and never decides on
-//! its own.
+//! Permissions are the server's: the page only offers what `canEdit`/`canShare` allows and never
+//! decides on its own.
 
 use gloo_timers::future::TimeoutFuture;
 use icarus_panel_kit::{
     http::{get, post_json, request_json, send},
     i18n::{current as current_language, format_time, tr, trn, trp},
-    icons::{ChevronDownIcon, HistoryIcon, XIcon},
+    icons::{HistoryIcon, ShareIcon, XIcon},
+    ShareDialog,
 };
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -17,43 +19,22 @@ const DATA: &str = "/api/plugins/skills/data";
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-struct Access {
-    #[serde(rename = "type")]
-    kind: String,
-    id: Option<String>,
-    resume: Option<Resume>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-struct Resume {
-    #[serde(rename = "type")]
-    kind: String,
-    id: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
 struct Skill {
     id: String,
     name: String,
     trigger: String,
     text: String,
-    access: Access,
+    role: String,
     enabled: bool,
     can_edit: bool,
     can_delete: bool,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-struct Group {
-    id: String,
-    name: String,
+    #[serde(default)]
+    can_share: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 struct Overview {
     skills: Vec<Skill>,
-    groups: Vec<Group>,
     admin: bool,
 }
 
@@ -74,7 +55,6 @@ struct Version {
     name: String,
     trigger: String,
     text: String,
-    access: Access,
     author: Option<String>,
     created_at: i64,
     current: bool,
@@ -133,14 +113,28 @@ fn body_excerpt(text: &str) -> String {
     }
 }
 
+fn role_label(role: &str) -> String {
+    match role {
+        "owner" => tr("Owner"),
+        "editor" => tr("Editor"),
+        "viewer" => tr("Viewer"),
+        other => other.to_owned(),
+    }
+}
+
+fn role_tag_class(role: &str) -> &'static str {
+    match role {
+        "owner" => "skill-tag--owner",
+        "editor" => "skill-tag--editor",
+        _ => "skill-tag--viewer",
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Draft {
     name: String,
     trigger: String,
     text: String,
-    target_kind: String,
-    target_id: Option<String>,
-    enabled: bool,
 }
 
 impl Draft {
@@ -149,35 +143,14 @@ impl Draft {
             name: String::new(),
             trigger: String::new(),
             text: String::new(),
-            target_kind: "user".to_owned(),
-            target_id: None,
-            enabled: true,
         }
     }
 
     fn from_skill(skill: &Skill) -> Self {
-        if skill.access.kind == "off" {
-            let resume = skill.access.resume.clone();
-            Self {
-                name: skill.name.clone(),
-                trigger: skill.trigger.clone(),
-                text: skill.text.clone(),
-                target_kind: resume
-                    .as_ref()
-                    .map(|resume| resume.kind.clone())
-                    .unwrap_or_else(|| "user".to_owned()),
-                target_id: resume.and_then(|resume| resume.id),
-                enabled: false,
-            }
-        } else {
-            Self {
-                name: skill.name.clone(),
-                trigger: skill.trigger.clone(),
-                text: skill.text.clone(),
-                target_kind: skill.access.kind.clone(),
-                target_id: skill.access.id.clone(),
-                enabled: true,
-            }
+        Self {
+            name: skill.name.clone(),
+            trigger: skill.trigger.clone(),
+            text: skill.text.clone(),
         }
     }
 
@@ -198,32 +171,8 @@ impl Draft {
         if self.trigger.trim().is_empty() || self.trigger.chars().count() > 1024 {
             return false;
         }
-        if self.text.trim().is_empty() {
-            return false;
-        }
-        if self.enabled && self.target_kind == "group" && self.target_id.is_none() {
-            return false;
-        }
-        true
+        !self.text.trim().is_empty()
     }
-}
-
-#[derive(Serialize)]
-struct AccessWrite {
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    resume: Option<ResumeWrite>,
-}
-
-#[derive(Serialize)]
-struct ResumeWrite {
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -231,42 +180,6 @@ struct SkillWrite {
     name: String,
     trigger: String,
     text: String,
-    access: AccessWrite,
-}
-
-fn access_label(kind: &str, id: Option<&str>, groups: &[Group]) -> String {
-    match kind {
-        "off" => tr("Turned off"),
-        "system" => tr("Global"),
-        "group" => {
-            let name = id
-                .and_then(|id| groups.iter().find(|group| group.id == id))
-                .map(|group| group.name.clone());
-            match name {
-                Some(name) => trp("Group “{name}”", &[("name", &name)]),
-                None => tr("Group"),
-            }
-        }
-        _ => tr("Personal skill"),
-    }
-}
-
-fn access_tag_class(kind: &str) -> &'static str {
-    match kind {
-        "off" => "skill-tag--off",
-        "system" => "skill-tag--system",
-        "group" => "skill-tag--group",
-        _ => "skill-tag--user",
-    }
-}
-
-fn access_encode(kind: &str, id: Option<&str>) -> String {
-    match kind {
-        "group" => format!("group:{}", id.unwrap_or_default()),
-        "system" => "system".to_owned(),
-        "off" => "off:".to_owned(),
-        _ => "user:".to_owned(),
-    }
 }
 
 fn edit(draft: RwSignal<Option<Draft>>, change: impl FnOnce(&mut Draft)) {
@@ -463,7 +376,7 @@ pub fn page() -> impl IntoView {
                         <p class="cap-desc">
                             {move || {
                                 tr(
-                                    "Skills teach the agent how to handle recurring tasks. Each skill has one access level: personal, group, global or off.",
+                                    "Skills teach the agent how to handle recurring tasks. Share a skill with people or groups, and turn it on or off for yourself.",
                                 )
                             }}
                         </p>
@@ -475,10 +388,6 @@ pub fn page() -> impl IntoView {
                     }}
                     {move || {
                         if let Some(version) = viewing_version.get() {
-                            let groups = data
-                                .get_untracked()
-                                .map(|overview| overview.groups)
-                                .unwrap_or_default();
                             let can_edit = history_data
                                 .get_untracked()
                                 .map(|history| history.can_edit)
@@ -486,7 +395,6 @@ pub fn page() -> impl IntoView {
                             return view! {
                                 <VersionPreview
                                     version=version
-                                    groups=groups
                                     can_edit=can_edit
                                     restore_confirm=restore_confirm
                                     restore_pending=restore_pending
@@ -503,7 +411,6 @@ pub fn page() -> impl IntoView {
                             {move || {
                                 data.get()
                                     .map(|overview| {
-                                        let groups = overview.groups.clone();
                                         let admin = overview.admin;
                                         let total = overview.skills.len();
                                         let active = overview
@@ -522,7 +429,6 @@ pub fn page() -> impl IntoView {
                                                 view! {
                                                     <SkillRow
                                                         skill=skill
-                                                        groups=groups.clone()
                                                         admin=admin
                                                         editing=is_editing
                                                         draft=draft
@@ -543,8 +449,6 @@ pub fn page() -> impl IntoView {
                                                     <SkillEditor
                                                         draft=draft
                                                         skill_id=None
-                                                        groups=groups.clone()
-                                                        admin=admin
                                                         is_edit=false
                                                         can_edit=true
                                                         on_saved=saved
@@ -588,7 +492,7 @@ pub fn page() -> impl IntoView {
                                                 </div>
                                                 <div class="ext-hint">
                                                     {move || {
-                                                        tr("The access level is chosen for each skill separately")
+                                                        tr("The checkbox turns a skill on or off for you")
                                                     }}
                                                 </div>
                                             </div>
@@ -771,15 +675,12 @@ fn HistoryEntry(
 #[component]
 fn VersionPreview(
     version: Version,
-    groups: Vec<Group>,
     can_edit: bool,
     restore_confirm: RwSignal<Option<String>>,
     restore_pending: RwSignal<bool>,
     on_back: Callback<()>,
     on_restore: Callback<String>,
 ) -> impl IntoView {
-    let access_text = access_label(&version.access.kind, version.access.id.as_deref(), &groups);
-    let tag_class = access_tag_class(&version.access.kind);
     let version_number = format!("v{}", version.version);
     let title = format!("{} · {}", version_label(&version.kind), version.name);
     let entry_id = StoredValue::new(version.id.clone());
@@ -881,14 +782,6 @@ fn VersionPreview(
                         />
                     </label>
                 </div>
-                <div class="settings-row">
-                    <div class="settings-row-head">
-                        <div class="settings-row-title">{move || tr("Access level")}</div>
-                    </div>
-                    <div class="skills-version-access">
-                        <span class=format!("ext-tag {tag_class}")>{access_text}</span>
-                    </div>
-                </div>
             </div>
             <div class="settings-row">
                 <div class="settings-row-head">
@@ -919,7 +812,6 @@ fn VersionPreview(
 #[component]
 fn SkillRow(
     skill: Skill,
-    groups: Vec<Group>,
     admin: bool,
     editing: bool,
     draft: RwSignal<Option<Draft>>,
@@ -936,10 +828,15 @@ fn SkillRow(
     let toggle_label = trp("Turn the skill “{name}” on or off", &[("name", &name)]);
     let enabled = skill.enabled;
     let can_edit = skill.can_edit;
-    let kind = skill.access.kind.clone();
-    let access_id = skill.access.id.clone();
-    let tag_class = access_tag_class(&kind);
-    let access_text = access_label(&kind, access_id.as_deref(), &groups);
+    let can_share = skill.can_share;
+    let role = skill.role.clone();
+    let tag_class = role_tag_class(&role);
+    let access_text = role_label(&role);
+    let share_open = RwSignal::new(false);
+    let share_base = format!("/api/access/skill/{}", skill.id);
+    let share_title = tr("Share skill");
+    let share_subtitle = tr("Invite people or open access for everyone.");
+    let share_noun = tr("skill");
 
     let toggle = move |event| {
         let id = id_for_toggle.clone();
@@ -984,7 +881,6 @@ fn SkillRow(
                     class="memory-check ext-check"
                     type="checkbox"
                     prop:checked=enabled
-                    disabled=!can_edit
                     aria-label=toggle_label
                     on:change=toggle
                 />
@@ -996,6 +892,20 @@ fn SkillRow(
                 </div>
                 <div class="ext-desc-line">
                     <span class="ext-desc">{skill.trigger.clone()}</span>
+                    {can_share
+                        .then(|| {
+                            view! {
+                                <button
+                                    class="ext-more"
+                                    type="button"
+                                    aria-haspopup="dialog"
+                                    on:click=move |_| share_open.set(true)
+                                >
+                                    <ShareIcon />
+                                    <span>{move || tr("Share")}</span>
+                                </button>
+                            }
+                        })}
                     {can_edit
                         .then(|| {
                             view! {
@@ -1018,8 +928,6 @@ fn SkillRow(
                             <SkillEditor
                                 draft=draft
                                 skill_id=Some(skill.id.clone())
-                                groups=groups.clone()
-                                admin=admin
                                 is_edit=true
                                 can_edit=can_edit
                                 on_saved=on_saved
@@ -1030,6 +938,15 @@ fn SkillRow(
                         </div>
                     }
                 })}
+            <ShareDialog
+                base=share_base
+                open=share_open
+                title=share_title
+                subtitle=share_subtitle
+                noun=share_noun
+                link=None
+                allow_members=admin
+            />
         </div>
     }
 }
@@ -1038,8 +955,6 @@ fn SkillRow(
 fn SkillEditor(
     draft: RwSignal<Option<Draft>>,
     skill_id: Option<String>,
-    groups: Vec<Group>,
-    admin: bool,
     is_edit: bool,
     can_edit: bool,
     on_saved: Callback<()>,
@@ -1062,30 +977,6 @@ fn SkillEditor(
             name: current.name.trim().to_owned(),
             trigger: current.trigger.trim().to_owned(),
             text: current.text.trim().to_owned(),
-            access: if current.enabled {
-                AccessWrite {
-                    kind: current.target_kind.clone(),
-                    id: if current.target_kind == "group" {
-                        current.target_id.clone()
-                    } else {
-                        None
-                    },
-                    resume: None,
-                }
-            } else {
-                AccessWrite {
-                    kind: "off".to_owned(),
-                    id: None,
-                    resume: Some(ResumeWrite {
-                        kind: current.target_kind.clone(),
-                        id: if current.target_kind == "group" {
-                            current.target_id.clone()
-                        } else {
-                            None
-                        },
-                    }),
-                }
-            },
         };
         let id = skill_id.get_value();
         leptos::task::spawn_local(async move {
@@ -1155,110 +1046,6 @@ fn SkillEditor(
                                 "Lowercase Latin letters, digits and single hyphens, up to 64 characters",
                             )
                         }}
-                    </div>
-                </div>
-                <div class="settings-row">
-                    <div class="settings-row-head">
-                        <div class="settings-row-title">{move || tr("Access level")}</div>
-                    </div>
-                    <div class="select-wrap">
-                        <select
-                            aria-label=move || tr("Skill access level")
-                            disabled=!can_edit
-                            on:change=move |event| {
-                                let value = event_target_value(&event);
-                                if value == "off:" {
-                                    edit(draft, |draft| draft.enabled = false);
-                                    return;
-                                }
-                                let (kind, id) = if let Some(id) =
-                                    value.strip_prefix("group:")
-                                {
-                                    ("group".to_owned(), Some(id.to_owned()))
-                                } else if value == "system" {
-                                    ("system".to_owned(), None)
-                                } else {
-                                    ("user".to_owned(), None)
-                                };
-                                edit(draft, |draft| {
-                                    draft.target_kind = kind;
-                                    draft.target_id = id;
-                                    draft.enabled = true;
-                                });
-                            }
-                        >
-                            <option
-                                value="user:"
-                                selected=move || {
-                                    draft
-                                        .get()
-                                        .map(|draft| {
-                                            draft.enabled
-                                                && draft.target_kind == "user"
-                                        })
-                                        .unwrap_or(true)
-                                }
-                            >
-                                {move || tr("Just me")}
-                            </option>
-                            {groups
-                                .iter()
-                                .map(|group| {
-                                    let value = format!("group:{}", group.id);
-                                    let chosen = value.clone();
-                                    let label = trp("Group “{name}”", &[("name", &group.name)]);
-                                    view! {
-                                        <option
-                                            value=value
-                                            selected=move || {
-                                                draft
-                                                    .get()
-                                                    .map(|draft| {
-                                                        draft.enabled
-                                                            && access_encode(
-                                                                &draft.target_kind,
-                                                                draft.target_id.as_deref(),
-                                                            ) == chosen
-                                                    })
-                                                    .unwrap_or(false)
-                                            }
-                                        >
-                                            {label}
-                                        </option>
-                                    }
-                                })
-                                .collect_view()}
-                            {admin
-                                .then(|| {
-                                    view! {
-                                        <option
-                                            value="system"
-                                            selected=move || {
-                                                draft
-                                                    .get()
-                                                    .map(|draft| {
-                                                        draft.enabled
-                                                            && draft.target_kind == "system"
-                                                    })
-                                                    .unwrap_or(false)
-                                            }
-                                        >
-                                            {move || tr("Whole service")}
-                                        </option>
-                                    }
-                                })}
-                            <option
-                                value="off:"
-                                selected=move || {
-                                    draft.get().map(|draft| !draft.enabled).unwrap_or(false)
-                                }
-                            >
-                                {move || tr("Turned off")}
-                            </option>
-                        </select>
-                        <span class="select-chevron" aria-hidden="true">
-                            <ChevronDownIcon />
-                        </span>
                     </div>
                 </div>
             </div>
@@ -1379,16 +1166,13 @@ fn SkillEditor(
 
 #[cfg(test)]
 mod tests {
-    use super::{version_label, Draft};
+    use super::{role_label, version_label, Draft};
 
     fn draft() -> Draft {
         Draft {
             name: "standup-format".to_owned(),
             trigger: "Use when I ask for a daily standup summary.".to_owned(),
             text: "List yesterday, today and blockers.".to_owned(),
-            target_kind: "user".to_owned(),
-            target_id: None,
-            enabled: true,
         }
     }
 
@@ -1406,16 +1190,13 @@ mod tests {
         let mut missing_text = draft();
         missing_text.text = "".to_owned();
         assert!(!missing_text.valid());
-        let mut group_without_id = draft();
-        group_without_id.target_kind = "group".to_owned();
-        group_without_id.target_id = None;
-        assert!(!group_without_id.valid());
-        group_without_id.target_id = Some("team".to_owned());
-        assert!(group_without_id.valid());
     }
 
     #[test]
-    fn history_kinds_have_readable_labels() {
+    fn roles_and_history_kinds_have_readable_labels() {
+        assert_eq!(role_label("owner"), "Owner");
+        assert_eq!(role_label("editor"), "Editor");
+        assert_eq!(role_label("viewer"), "Viewer");
         assert_eq!(version_label("create"), "Skill created");
         assert_eq!(version_label("update"), "Skill updated");
         assert_eq!(version_label("enable"), "Skill switched on");

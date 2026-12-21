@@ -12,7 +12,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post, put},
 };
-use icarus_plugin_api::{Access, Call, GroupRef, RouteError, RouteHost};
+use icarus_plugin_api::{Access, Call, ObjectRole, RouteError, RouteHost};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -34,33 +34,20 @@ fn bad(error: impl std::fmt::Display) -> RouteError {
     RouteError::new(StatusCode::BAD_REQUEST, error.to_string())
 }
 
-async fn groups_of(call: &Call) -> Result<Vec<GroupRef>, RouteError> {
-    Ok(call.objects.groups().await?)
-}
-
-async fn row_for(call: &Call, id: Uuid) -> Result<(server::Model, Vec<GroupRef>), RouteError> {
-    let (rows, groups) = servers::visible_servers(call).await.map_err(|error| {
+async fn row_for(call: &Call, id: Uuid) -> Result<servers::Visible, RouteError> {
+    let rows = servers::visible(call).await.map_err(|error| {
         RouteError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
     })?;
-    let row = rows
-        .into_iter()
-        .find(|row| row.id == id)
-        .ok_or_else(|| RouteError::not_found("there is no such MCP server"))?;
-    Ok((row, groups))
+    rows.into_iter()
+        .find(|entry| entry.row.id == id)
+        .ok_or_else(|| RouteError::not_found("there is no such MCP server"))
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Overview {
     servers: Vec<ServerView>,
-    groups: Vec<GroupChoice>,
     admin: bool,
-}
-
-#[derive(Serialize)]
-struct GroupChoice {
-    id: Uuid,
-    name: String,
 }
 
 async fn overview(
@@ -69,18 +56,11 @@ async fn overview(
 ) -> Result<Json<Overview>, RouteError> {
     let call = host.call("mcp", &headers).await?;
     call.require_page(Access::User)?;
-    let servers = servers::views(&call).await.map_err(bad)?;
-    let groups = groups_of(&call)
-        .await?
-        .into_iter()
-        .map(|group| GroupChoice {
-            id: group.id,
-            name: group.name,
-        })
-        .collect();
+    let servers = servers::views(&call).await.map_err(|error| {
+        RouteError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
+    })?;
     Ok(Json(Overview {
         servers,
-        groups,
         admin: call.access >= Access::Admin,
     }))
 }
@@ -92,13 +72,7 @@ async fn create(
 ) -> Result<Json<ServerView>, RouteError> {
     let call = host.call("mcp", &headers).await?;
     call.require_page(Access::User)?;
-    if write.access.kind == servers::SYSTEM && call.access < Access::Admin {
-        return Err(RouteError::forbidden(
-            "only an administrator shares a server with the whole service",
-        ));
-    }
-    let groups = groups_of(&call).await?;
-    let normalized = servers::normalize(&call, &write, &groups).map_err(bad)?;
+    let normalized = servers::normalize(&write).map_err(bad)?;
     if normalized.auth == "bearer" && normalized.token.is_none() {
         return Err(bad("a bearer token is required"));
     }
@@ -109,8 +83,12 @@ async fn create(
             .await
             .map_err(bad)?;
     }
-    let group_ids: Vec<Uuid> = groups.iter().map(|group| group.id).collect();
-    let view = servers::view(&call, &row, &group_ids).await.map_err(bad)?;
+    let entry = servers::Visible {
+        row,
+        role: ObjectRole::Owner,
+        enabled: true,
+    };
+    let view = servers::view(&call, &entry).await.map_err(bad)?;
     Ok(Json(view))
 }
 
@@ -122,19 +100,14 @@ async fn update(
 ) -> Result<Json<ServerView>, RouteError> {
     let call = host.call("mcp", &headers).await?;
     call.require_page(Access::User)?;
-    let (row, groups) = row_for(&call, id).await?;
-    let group_ids: Vec<Uuid> = groups.iter().map(|group| group.id).collect();
-    if !servers::may_edit(&row, call.user_id().map_err(bad)?, &group_ids, call.access) {
+    let entry = row_for(&call, id).await?;
+    if !entry.role.can_write() {
         return Err(RouteError::forbidden(
             "this MCP server is not yours to edit",
         ));
     }
-    if write.access.kind == servers::SYSTEM && call.access < Access::Admin {
-        return Err(RouteError::forbidden(
-            "only an administrator shares a server with the whole service",
-        ));
-    }
-    let normalized = servers::normalize(&call, &write, &groups).map_err(bad)?;
+    let row = entry.row;
+    let normalized = servers::normalize(&write).map_err(bad)?;
     let token = normalized.token.clone();
     // A stored token is not something the editor can read, so it must not be moved to an address
     // they chose: whoever changes the address enters the token in the same request.
@@ -160,7 +133,12 @@ async fn update(
             .await
             .map_err(bad)?;
     }
-    let view = servers::view(&call, &row, &group_ids).await.map_err(bad)?;
+    let updated = servers::Visible {
+        row,
+        role: entry.role,
+        enabled: entry.enabled,
+    };
+    let view = servers::view(&call, &updated).await.map_err(bad)?;
     Ok(Json(view))
 }
 
@@ -171,9 +149,8 @@ async fn remove(
 ) -> Result<Json<Value>, RouteError> {
     let call = host.call("mcp", &headers).await?;
     call.require_page(Access::User)?;
-    let (row, groups) = row_for(&call, id).await?;
-    let group_ids: Vec<Uuid> = groups.iter().map(|group| group.id).collect();
-    if !servers::may_edit(&row, call.user_id().map_err(bad)?, &group_ids, call.access) {
+    let entry = row_for(&call, id).await?;
+    if !entry.role.can_write() {
         return Err(RouteError::forbidden(
             "this MCP server is not yours to delete",
         ));
@@ -195,17 +172,16 @@ async fn toggle(
 ) -> Result<Json<ServerView>, RouteError> {
     let call = host.call("mcp", &headers).await?;
     call.require_page(Access::User)?;
-    let (row, groups) = row_for(&call, id).await?;
-    let group_ids: Vec<Uuid> = groups.iter().map(|group| group.id).collect();
-    if !servers::may_edit(&row, call.user_id().map_err(bad)?, &group_ids, call.access) {
-        return Err(RouteError::forbidden(
-            "this MCP server is not yours to switch",
-        ));
-    }
-    let row = servers::set_enabled(&call, &row, write.enabled)
+    let entry = row_for(&call, id).await?;
+    let enabled = servers::set_enabled(&call, entry.row.id, write.enabled)
         .await
         .map_err(bad)?;
-    let view = servers::view(&call, &row, &group_ids).await.map_err(bad)?;
+    let updated = servers::Visible {
+        row: entry.row,
+        role: entry.role,
+        enabled,
+    };
+    let view = servers::view(&call, &updated).await.map_err(bad)?;
     Ok(Json(view))
 }
 
@@ -258,9 +234,6 @@ fn temporary_row(write: &CheckWrite) -> server::Model {
             write.header_name.trim().to_owned()
         },
         prefix: write.prefix.trim().to_owned(),
-        target_kind: servers::USER.to_owned(),
-        target_id: None,
-        enabled: true,
         tools: json!([]),
         created_at: now,
         updated_at: now,
@@ -304,9 +277,8 @@ async fn check(
     // as editing that row. Without it any signed-in person could point somebody else's server at
     // a host of their own and read the key there.
     if let Some(id) = write.id {
-        let (stored, groups) = row_for(&call, id).await?;
-        let group_ids: Vec<Uuid> = groups.iter().map(|group| group.id).collect();
-        if !servers::may_edit(&stored, user, &group_ids, call.access) {
+        let stored = row_for(&call, id).await?;
+        if !stored.role.can_write() {
             return Err(RouteError::forbidden(
                 "this MCP server is not yours to check",
             ));
@@ -422,7 +394,7 @@ async fn oauth_start(
 ) -> Result<Json<StartResult>, RouteError> {
     let call = host.call("mcp", &headers).await?;
     call.require_page(Access::User)?;
-    let (row, _) = row_for(&call, write.id).await?;
+    let row = row_for(&call, write.id).await?.row;
     if row.auth != "oauth" || row.transport != "http" {
         return Err(bad("this MCP server does not use OAuth"));
     }

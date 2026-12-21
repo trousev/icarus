@@ -8,8 +8,8 @@ use std::{collections::HashSet, time::Duration};
 use icarus_panel_kit::{
     http::{get, post_json, send},
     i18n::{tr, trn, trp},
-    icons::{CheckIcon, ChevronDownIcon, LockIcon},
-    js,
+    icons::{CheckIcon, LockIcon, ShareIcon},
+    js, ShareDialog,
 };
 use leptos::leptos_dom::helpers::set_interval_with_handle;
 use leptos::prelude::*;
@@ -18,13 +18,6 @@ use serde::{Deserialize, Serialize};
 const DATA: &str = "/api/plugins/mcp/data";
 
 // ---------------------------------------------------------------- the server's shapes
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-struct Access {
-    kind: String,
-    id: Option<String>,
-}
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 struct Tool {
@@ -46,25 +39,20 @@ struct Server {
     args: Vec<String>,
     header_name: String,
     prefix: String,
-    access: Access,
+    role: String,
     enabled: bool,
     authorized: bool,
     token_hint: Option<String>,
     tools: Vec<Tool>,
     can_edit: bool,
     can_delete: bool,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-struct Group {
-    id: String,
-    name: String,
+    #[serde(default)]
+    can_share: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 struct Overview {
     servers: Vec<Server>,
-    groups: Vec<Group>,
     admin: bool,
 }
 
@@ -82,8 +70,6 @@ struct Draft {
     header_name: String,
     prefix: String,
     token: String,
-    access_kind: String,
-    access_id: Option<String>,
     authorized: bool,
     token_hint: Option<String>,
 }
@@ -102,8 +88,6 @@ impl Draft {
             header_name: "Authorization".to_owned(),
             prefix: "Bearer".to_owned(),
             token: String::new(),
-            access_kind: "user".to_owned(),
-            access_id: None,
             authorized: false,
             token_hint: None,
         }
@@ -122,8 +106,6 @@ impl Draft {
             header_name: server.header_name.clone(),
             prefix: server.prefix.clone(),
             token: String::new(),
-            access_kind: server.access.kind.clone(),
-            access_id: server.access.id.clone(),
             authorized: server.authorized,
             token_hint: server.token_hint.clone(),
         }
@@ -156,13 +138,6 @@ impl Draft {
 }
 
 #[derive(Serialize)]
-struct AccessWrite {
-    kind: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    id: Option<String>,
-}
-
-#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ServerWrite {
     name: String,
@@ -175,7 +150,6 @@ struct ServerWrite {
     header_name: String,
     prefix: String,
     token: String,
-    access: AccessWrite,
 }
 
 #[derive(Serialize)]
@@ -224,19 +198,12 @@ fn auth_label(auth: &str) -> String {
     }
 }
 
-fn access_label(access_kind: &str, access_id: Option<&str>, groups: &[Group]) -> String {
-    match access_kind {
-        "system" => tr("Global"),
-        "group" => {
-            let name = access_id
-                .and_then(|id| groups.iter().find(|group| group.id == id))
-                .map(|group| group.name.clone());
-            match name {
-                Some(name) => trp("Group “{name}”", &[("name", &name)]),
-                None => tr("Group"),
-            }
-        }
-        _ => tr("Personal server"),
+fn role_label(role: &str) -> String {
+    match role {
+        "owner" => tr("Owner"),
+        "editor" => tr("Editor"),
+        "viewer" => tr("Viewer"),
+        other => other.to_owned(),
     }
 }
 
@@ -257,30 +224,12 @@ fn endpoint(server: &Server) -> String {
     }
 }
 
-fn access_encode(kind: &str, id: Option<&str>) -> String {
-    match kind {
-        "group" => format!("group:{}", id.unwrap_or_default()),
-        "system" => "system".to_owned(),
-        _ => "user".to_owned(),
-    }
-}
-
 fn edit(draft: RwSignal<Option<Draft>>, change: impl FnOnce(&mut Draft)) {
     draft.update(|slot| {
         if let Some(draft) = slot {
             change(draft);
         }
     });
-}
-
-fn access_decode(value: &str) -> (String, Option<String>) {
-    if let Some(id) = value.strip_prefix("group:") {
-        ("group".to_owned(), Some(id.to_owned()))
-    } else if value == "system" {
-        ("system".to_owned(), None)
-    } else {
-        ("user".to_owned(), None)
-    }
 }
 
 // ---------------------------------------------------------------- the page
@@ -352,7 +301,6 @@ pub fn page() -> impl IntoView {
         {move || {
             data.get()
                 .map(|overview| {
-                    let groups = overview.groups.clone();
                     let admin = overview.admin;
                     let total = overview.servers.len();
                     let enabled = overview.servers.iter().filter(|server| server.enabled).count();
@@ -366,7 +314,6 @@ pub fn page() -> impl IntoView {
                             view! {
                                 <ServerRow
                                     server=server
-                                    groups=groups.clone()
                                     admin=admin
                                     open=open
                                     editing=is_editing
@@ -388,8 +335,6 @@ pub fn page() -> impl IntoView {
                                     <McpEditor
                                         draft=draft
                                         server_id=None
-                                        groups=groups.clone()
-                                        admin=admin
                                         is_edit=false
                                         on_saved=saved
                                         on_cancel=cancelled
@@ -426,7 +371,7 @@ pub fn page() -> impl IntoView {
                                 {trp("Connected {on} of {total}", &[("on", &on), ("total", &all)])}
                             </div>
                             <div class="ext-hint">
-                                {move || tr("The checkbox turns a server on or off")}
+                                {move || tr("The checkbox turns a server on or off for you")}
                             </div>
                         </div>
                         {if total == 0 && !creating.get() && editing.get().is_none() {
@@ -450,7 +395,6 @@ pub fn page() -> impl IntoView {
 #[component]
 fn ServerRow(
     server: Server,
-    groups: Vec<Group>,
     admin: bool,
     open: RwSignal<HashSet<String>>,
     editing: bool,
@@ -469,7 +413,6 @@ fn ServerRow(
     let toggle_label = trp("Turn the MCP server “{name}” on or off", &[("name", &name)]);
     let enabled = server.enabled;
     let server_for_edit = server.clone();
-    let can_edit = server.can_edit;
 
     let toggle = move |event| {
         let id = id_for_toggle.clone();
@@ -506,7 +449,6 @@ fn ServerRow(
                     class="memory-check ext-check"
                     type="checkbox"
                     prop:checked=enabled
-                    disabled=move || !can_edit
                     aria-label=toggle_label
                     on:change=toggle
                 />
@@ -520,11 +462,7 @@ fn ServerRow(
                             {auth_label(&server.auth)}
                         </span>
                         <span class="ext-tag mcp-tag--access">
-                            {access_label(
-                                &server.access.kind,
-                                server.access.id.as_deref(),
-                                &groups,
-                            )}
+                            {role_label(&server.role)}
                         </span>
                     </div>
                 </div>
@@ -563,8 +501,6 @@ fn ServerRow(
                                 <McpEditor
                                     draft=draft
                                     server_id=Some(server_for_edit.id.clone())
-                                    groups=groups.clone()
-                                    admin=admin
                                     is_edit=true
                                     on_saved=on_saved
                                     on_cancel=on_cancel
@@ -576,7 +512,7 @@ fn ServerRow(
                         .into_any()
                 } else {
                     view! {
-                        <McpDetails server=server_for_edit.clone() on_edit=on_edit />
+                        <McpDetails server=server_for_edit.clone() admin=admin on_edit=on_edit />
                     }
                         .into_any()
                 }
@@ -586,9 +522,14 @@ fn ServerRow(
 }
 
 #[component]
-fn McpDetails(server: Server, on_edit: Callback<Server>) -> impl IntoView {
+fn McpDetails(server: Server, admin: bool, on_edit: Callback<Server>) -> impl IntoView {
     let server_for_edit = server.clone();
     let edit = move |_| on_edit.run(server_for_edit.clone());
+    let share_open = RwSignal::new(false);
+    let share_base = format!("/api/access/mcp_server/{}", server.id);
+    let share_title = tr("Share MCP server");
+    let share_subtitle = tr("Invite people or open access for everyone.");
+    let share_noun = tr("MCP server");
     let authorized = RwSignal::new(server.authorized);
     let signing = RwSignal::new(false);
     let server_id = StoredValue::new(server.id.clone());
@@ -681,14 +622,30 @@ fn McpDetails(server: Server, on_edit: Callback<Server>) -> impl IntoView {
             <div class="ext-section">
                 <div class="ext-section-head">
                     <div class="ext-section-label">{move || tr("Transport")}</div>
-                    {server.can_edit
-                        .then(|| {
-                            view! {
-                                <button class="btn-ghost mcp-edit-btn" type="button" on:click=edit>
-                                    {move || tr("Edit")}
-                                </button>
-                            }
-                        })}
+                    <div class="ext-section-actions">
+                        {server.can_share
+                            .then(|| {
+                                view! {
+                                    <button
+                                        class="btn-ghost mcp-share-btn"
+                                        type="button"
+                                        aria-haspopup="dialog"
+                                        on:click=move |_| share_open.set(true)
+                                    >
+                                        <ShareIcon />
+                                        <span>{move || tr("Share")}</span>
+                                    </button>
+                                }
+                            })}
+                        {server.can_edit
+                            .then(|| {
+                                view! {
+                                    <button class="btn-ghost mcp-edit-btn" type="button" on:click=edit>
+                                        {move || tr("Edit")}
+                                    </button>
+                                }
+                            })}
+                    </div>
                 </div>
                 <div class="mcp-detail">
                     <span class="ext-tag mcp-tag--type">{transport}</span>
@@ -733,6 +690,15 @@ fn McpDetails(server: Server, on_edit: Callback<Server>) -> impl IntoView {
                 <div class="ext-section-label">{move || tr("Tools")}</div>
                 <ToolChips tools=tools />
             </div>
+            <ShareDialog
+                base=share_base
+                open=share_open
+                title=share_title
+                subtitle=share_subtitle
+                noun=share_noun
+                link=None
+                allow_members=admin
+            />
         </div>
     }
 }
@@ -767,8 +733,6 @@ fn ToolChips(tools: Vec<Tool>) -> impl IntoView {
 fn McpEditor(
     draft: RwSignal<Option<Draft>>,
     server_id: Option<String>,
-    groups: Vec<Group>,
-    admin: bool,
     is_edit: bool,
     on_saved: Callback<()>,
     on_cancel: Callback<()>,
@@ -808,10 +772,6 @@ fn McpEditor(
             header_name: current.header_name.trim().to_owned(),
             prefix: current.prefix.trim().to_owned(),
             token: current.token.trim().to_owned(),
-            access: AccessWrite {
-                kind: current.access_kind.clone(),
-                id: current.access_id.clone(),
-            },
         };
         let id = server_id.get_value();
         leptos::task::spawn_local(async move {
@@ -956,77 +916,6 @@ fn McpEditor(
                         on:input=move |event| edit(draft, |draft| draft.name = event_target_value(&event))
                     />
                 </label>
-            </div>
-            <div class="settings-row">
-                <div class="settings-row-head">
-                    <div class="settings-row-title">{move || tr("Access level")}</div>
-                </div>
-                <div class="select-wrap">
-                    <select
-                        aria-label=move || tr("Access level")
-                        on:change=move |event| {
-                            let (kind, id) = access_decode(&event_target_value(&event));
-                            edit(draft, |draft| {
-                                draft.access_kind = kind;
-                                draft.access_id = id;
-                            });
-                        }
-                    >
-                        <option
-                            value="user"
-                            selected=move || {
-                                draft.get().map(|draft| draft.access_kind == "user").unwrap_or(true)
-                            }
-                        >
-                            {move || tr("Personal server")}
-                        </option>
-                        {groups
-                            .iter()
-                            .map(|group| {
-                                let value = format!("group:{}", group.id);
-                                let chosen = value.clone();
-                                let label = trp("Group “{name}”", &[("name", &group.name)]);
-                                view! {
-                                    <option
-                                        value=value
-                                        selected=move || {
-                                            draft
-                                                .get()
-                                                .map(|draft| {
-                                                    access_encode(
-                                                        &draft.access_kind,
-                                                        draft.access_id.as_deref(),
-                                                    ) == chosen
-                                                })
-                                                .unwrap_or(false)
-                                        }
-                                    >
-                                        {label}
-                                    </option>
-                                }
-                            })
-                            .collect_view()}
-                        {admin
-                            .then(|| {
-                                view! {
-                                    <option
-                                        value="system"
-                                        selected=move || {
-                                            draft
-                                                .get()
-                                                .map(|draft| draft.access_kind == "system")
-                                                .unwrap_or(false)
-                                        }
-                                    >
-                                        {move || tr("Global")}
-                                    </option>
-                                }
-                            })}
-                    </select>
-                    <span class="select-chevron" aria-hidden="true">
-                        <ChevronDownIcon />
-                    </span>
-                </div>
             </div>
         </div>
         <div class="settings-row">

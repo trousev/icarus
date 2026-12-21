@@ -1,3 +1,4 @@
-//! The plugin's own table: the MCP servers people and groups share.
+//! The plugin's own tables: the MCP servers people and groups share.
 
 pub mod server;
+pub mod server_preference;

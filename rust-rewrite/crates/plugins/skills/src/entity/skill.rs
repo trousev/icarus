@@ -1,4 +1,4 @@
-//! One skill: a name, the trigger the model sees, the body it reads, and who may use it.
+//! One skill: a name, the trigger the model sees and the body it reads.
 
 use sea_orm::entity::prelude::*;
 
@@ -14,11 +14,6 @@ pub struct Model {
     pub description: String,
     /// The markdown body of `SKILL.md`.
     pub body: String,
-    /// `user`, `group` or `system`: who may use it.
-    pub target_kind: String,
-    pub target_id: Option<Uuid>,
-    /// Global, exactly like an MCP server: off hides it from every recipient.
-    pub enabled: bool,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
 }

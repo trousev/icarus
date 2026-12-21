@@ -1,4 +1,4 @@
-//! MCP: the servers the agent may use, shared with a person, a group or everyone.
+//! MCP: the servers the agent may use, shared through the engine's object access model.
 //!
 //! The connection is the service's, not pi's: MCP tools run in Rust, so a call can wait for the
 //! person to sign in and then continue as if nothing happened. OAuth belongs to one person even
@@ -45,8 +45,8 @@ impl Mcp {
 static MANIFEST: Manifest = Manifest {
     id: "mcp",
     name: "MCP",
-    version: "0.1.0",
-    description: "Servers that give the agent their own tools and data, shared with a person, a group or everyone.",
+    version: "0.2.0",
+    description: "Servers that give the agent their own tools and data, shared through object access.",
     abi: ABI,
     requires: &[],
     capabilities: &[
@@ -80,6 +80,27 @@ const CREATE_SERVER: &str = "create table server (
 
 const INDEX_SERVER_NAME: &str = "create unique index server_name on server (lower(name))";
 const INDEX_SERVER_TARGET: &str = "create index server_target on server (target_kind, target_id)";
+
+const SERVER_PERSONAL_ACCESS: &str = "create table server_preference (
+    server_id uuid not null references server(id) on delete cascade,
+    user_id uuid not null references app_user(id) on delete cascade,
+    enabled boolean not null default true,
+    primary key (server_id, user_id)
+);
+insert into server_preference (server_id, user_id, enabled)
+select s.id, u.id, false
+from server s
+join app_user u on (
+    s.owner_id = u.id
+    or s.target_kind = 'system'
+    or (s.target_kind = 'user' and s.target_id = u.id)
+    or (s.target_kind = 'group' and exists (
+        select 1 from public.group_member gm
+        where gm.group_id = s.target_id and gm.user_id = u.id
+    ))
+)
+where s.enabled = false;
+alter table server drop column target_kind, drop column target_id, drop column enabled";
 
 const WAIT: Duration = Duration::from_secs(10 * 60);
 
@@ -250,6 +271,7 @@ impl Plugin for Mcp {
             Migration::new("0001_create_server", CREATE_SERVER),
             Migration::new("0002_server_name_index", INDEX_SERVER_NAME),
             Migration::new("0003_server_target_index", INDEX_SERVER_TARGET),
+            Migration::new("0004_server_personal_access", SERVER_PERSONAL_ACCESS),
         ]
     }
 
@@ -265,10 +287,14 @@ impl Plugin for Mcp {
         if call.private || call.access < Access::User || call.user.is_none() {
             return Vec::new();
         }
-        let Ok((rows, _)) = servers::visible_servers(call).await else {
+        let Ok(entries) = servers::visible(call).await else {
             return Vec::new();
         };
-        let rows: Vec<&server::Model> = rows.iter().filter(|row| row.enabled).collect();
+        let rows: Vec<&server::Model> = entries
+            .iter()
+            .filter(|entry| entry.enabled)
+            .map(|entry| &entry.row)
+            .collect();
         collections_for(&rows)
     }
 
@@ -280,8 +306,12 @@ impl Plugin for Mcp {
         if call.private || call.access < Access::User || call.user.is_none() {
             return Ok(None);
         }
-        let (rows, _) = servers::visible_servers(call).await?;
-        let rows: Vec<&server::Model> = rows.iter().filter(|row| row.enabled).collect();
+        let entries = servers::visible(call).await?;
+        let rows: Vec<&server::Model> = entries
+            .iter()
+            .filter(|entry| entry.enabled)
+            .map(|entry| &entry.row)
+            .collect();
         let wanted = collection_name.trim().to_lowercase();
         let Some(index) = rows
             .iter()
@@ -320,8 +350,12 @@ impl Plugin for Mcp {
                 "no MCP servers are available in this conversation",
             )));
         }
-        let (rows, _) = servers::visible_servers(call).await?;
-        let rows: Vec<&server::Model> = rows.iter().filter(|row| row.enabled).collect();
+        let entries = servers::visible(call).await?;
+        let rows: Vec<&server::Model> = entries
+            .iter()
+            .filter(|entry| entry.enabled)
+            .map(|entry| &entry.row)
+            .collect();
         let slugs = slugs_for(&rows);
         for (row, slug) in rows.iter().zip(slugs.iter()) {
             if row.transport != "http" {
@@ -343,10 +377,14 @@ impl Plugin for Mcp {
         if call.private {
             return Ok(Vec::new());
         }
-        let Ok((rows, _)) = servers::visible_servers(call).await else {
+        let Ok(entries) = servers::visible(call).await else {
             return Ok(Vec::new());
         };
-        let enabled: Vec<&server::Model> = rows.iter().filter(|row| row.enabled).collect();
+        let enabled: Vec<&server::Model> = entries
+            .iter()
+            .filter(|entry| entry.enabled)
+            .map(|entry| &entry.row)
+            .collect();
         let slugs = slugs_for(&enabled);
         let mut entries = serde_json::Map::new();
         for (row, name) in enabled

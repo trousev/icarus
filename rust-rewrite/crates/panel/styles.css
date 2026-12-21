@@ -4376,7 +4376,10 @@ body.lightbox-open { overflow: hidden; }
   border-color: var(--border);
 }
 .mcp-detail { display: grid; gap: 6px; justify-items: start; }
-.ext-section-head .mcp-edit-btn { transform: translateY(16px); }
+.ext-section-actions { display: flex; align-items: center; gap: 8px; }
+.ext-section-head .mcp-edit-btn,
+.ext-section-head .mcp-share-btn { transform: translateY(16px); }
+.ext-more svg { width: 14px; height: 14px; vertical-align: -2px; margin-right: 3px; }
 .mcp-endpoint {
   font-family: var(--font-mono);
   font-size: 12px;
@@ -5468,10 +5471,21 @@ body.mcp-auth-open { overflow: hidden; }
   min-height: 44px;
 }
 .skill-tag--user,
-.skill-tag--group {
+.skill-tag--group,
+.skill-tag--viewer {
   color: color-mix(in srgb, var(--ink) 58%, var(--muted));
   background: color-mix(in srgb, var(--ink) 5%, var(--bg));
   border-color: var(--border);
+}
+.skill-tag--owner {
+  color: color-mix(in srgb, var(--accent) 72%, var(--ink));
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg));
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--border));
+}
+.skill-tag--editor {
+  color: color-mix(in srgb, var(--info) 78%, var(--ink));
+  background: color-mix(in srgb, var(--info) 13%, var(--bg));
+  border-color: color-mix(in srgb, var(--info) 30%, var(--border));
 }
 .skill-tag--system {
   color: color-mix(in srgb, var(--accent) 72%, var(--ink));

@@ -68,6 +68,10 @@ impl Embedded {
             .await?;
         conn.execute_unprepared("drop table if exists public.app_user cascade")
             .await?;
+        conn.execute_unprepared("drop table if exists public.group_member cascade")
+            .await?;
+        conn.execute_unprepared("drop table if exists public.object_access cascade")
+            .await?;
         conn.execute_unprepared("drop table if exists public.app_group cascade")
             .await?;
         self.engine_stubs(spec).await?;
@@ -143,6 +147,29 @@ impl Embedded {
                 "create table public.app_group (id uuid primary key, name text not null)",
             )
             .await?;
+        self.conn
+            .execute_unprepared(
+                "create table public.group_member (
+                    group_id uuid not null,
+                    user_id uuid not null,
+                    primary key (group_id, user_id)
+                )",
+            )
+            .await?;
+        self.conn
+            .execute_unprepared(
+                "create table public.object_access (
+                    object_kind text not null,
+                    object_id uuid not null,
+                    subject_kind text not null,
+                    subject_id uuid not null,
+                    role text not null,
+                    created_at timestamptz not null default now(),
+                    updated_at timestamptz not null default now(),
+                    primary key (object_kind, object_id, subject_kind, subject_id)
+                )",
+            )
+            .await?;
         if let Some(user) = spec.user {
             self.conn
                 .execute_unprepared(&format!(
@@ -163,6 +190,14 @@ impl Embedded {
                     group.name.replace('\'', "''")
                 ))
                 .await?;
+            if let Some(user) = spec.user {
+                self.conn
+                    .execute_unprepared(&format!(
+                        "insert into public.group_member (group_id, user_id) values ('{}', '{user}')",
+                        group.id
+                    ))
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -668,40 +703,102 @@ impl Objects for WorldObjects {
     }
 
     async fn role(&self, kind: &str, id: Uuid) -> Result<Option<ObjectRole>> {
+        Ok(self.roles(kind).await?.get(&id).copied())
+    }
+
+    async fn roles(&self, kind: &str) -> Result<std::collections::HashMap<Uuid, ObjectRole>> {
+        let mut roles = std::collections::HashMap::new();
         let Some(user) = self.user.as_ref() else {
-            return Ok(None);
+            return Ok(roles);
         };
-        let owner = self
-            .created
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .owners
-            .get(&(kind.to_owned(), id))
-            .copied();
-        if owner == Some(user.id) {
-            return Ok(Some(ObjectRole::Owner));
-        }
-        // A case may seed a plugin object row directly in its SQL (`artifact` has `item_id`
-        // and `owner_id`); the engine would have an owner grant for it, so the world answers
-        // the same way instead of pretending the seeded object has no owner.
-        let schema = self.db.schema();
-        if !schema.is_empty() && kind.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            let table = format!("{schema}.{kind}");
-            if let Ok(Some(row)) = self
-                .db
-                .conn()
-                .query_one_raw(Statement::from_sql_and_values(
-                    DatabaseBackend::Postgres,
-                    format!("select owner_id from {table} where item_id = $1"),
-                    [id.into()],
-                ))
-                .await
-            {
-                let seeded = row.try_get::<Uuid>("", "owner_id").ok();
-                return Ok((seeded == Some(user.id)).then_some(ObjectRole::Owner));
+        {
+            let created = self
+                .created
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            for ((owned_kind, id), owner) in &created.owners {
+                if owned_kind == kind && *owner == user.id {
+                    roles.insert(*id, ObjectRole::Owner);
+                }
             }
         }
-        Ok(None)
+        let schema = self.db.schema();
+        if schema.is_empty() {
+            return Ok(roles);
+        }
+        let query = match kind {
+            "skill" => Some(format!(
+                "select id, owner_id from {schema}.skill where owner_id = $1"
+            )),
+            "mcp_server" => Some(format!(
+                "select id, owner_id from {schema}.server where owner_id = $1"
+            )),
+            "artifact" => Some(format!(
+                "select item_id as id, owner_id from {schema}.artifact where owner_id = $1"
+            )),
+            _ => None,
+        };
+        if let Some(query) = query {
+            let rows = self
+                .db
+                .conn()
+                .query_all_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    query,
+                    [user.id.into()],
+                ))
+                .await?;
+            for row in rows {
+                if let Ok(id) = row.try_get::<Uuid>("", "id") {
+                    roles.insert(id, ObjectRole::Owner);
+                }
+            }
+        }
+        let grants = self
+            .db
+            .conn()
+            .query_all_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "select object_id, subject_kind, subject_id, role from public.object_access
+                 where object_kind = $1",
+                [kind.to_owned().into()],
+            ))
+            .await?;
+        let group_ids: Vec<Uuid> = self.groups.iter().map(|group| group.id).collect();
+        for row in grants {
+            let Ok(id) = row.try_get::<Uuid>("", "object_id") else {
+                continue;
+            };
+            let subject_kind: String = row.try_get("", "subject_kind").unwrap_or_default();
+            let subject_id: Uuid = row
+                .try_get("", "subject_id")
+                .unwrap_or_else(|_| Uuid::nil());
+            let applies = match subject_kind.as_str() {
+                "user" => subject_id == user.id,
+                "group" => group_ids.contains(&subject_id),
+                "registered" => true,
+                _ => false,
+            };
+            if !applies {
+                continue;
+            }
+            let Some(role) = row
+                .try_get::<String>("", "role")
+                .ok()
+                .and_then(|role| ObjectRole::parse(&role))
+            else {
+                continue;
+            };
+            roles
+                .entry(id)
+                .and_modify(|current| {
+                    if role > *current {
+                        *current = role;
+                    }
+                })
+                .or_insert(role);
+        }
+        Ok(roles)
     }
 
     async fn access(&self, kind: &str, id: Uuid) -> Result<ObjectAccess> {
@@ -760,6 +857,24 @@ impl Objects for WorldObjects {
         if self.role(kind, id).await?.is_none() {
             anyhow::bail!("only the owner can manage access");
         }
+        Ok(())
+    }
+
+    async fn forget(&self, kind: &str, id: Uuid) -> Result<()> {
+        self.created
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .owners
+            .remove(&(kind.to_owned(), id));
+        let _ = self
+            .db
+            .conn()
+            .execute_unprepared(&format!(
+                "delete from public.object_access where object_kind = '{}' and object_id = '{}'",
+                kind.replace('\'', "''"),
+                id
+            ))
+            .await;
         Ok(())
     }
 }

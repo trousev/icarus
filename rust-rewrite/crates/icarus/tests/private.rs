@@ -216,12 +216,14 @@ async fn private_chat_hides_write_tools_and_refuses_them_server_side(pool: sqlx:
         .execute_unprepared(&format!(
             "insert into plugin_mcp.server
                 (id, owner_id, name, description, transport, auth, url, command, args,
-                 header_name, prefix, target_kind, target_id, enabled, tools, created_at, updated_at)
+                 header_name, prefix, tools, created_at, updated_at)
              values ('44444444-4444-4444-8444-444444444499', '{}', 'Echo',
                      'Answers pong.', 'http', 'none', 'http://127.0.0.1:9/mcp', '', '[]'::jsonb,
-                     'Authorization', 'Bearer', 'user', '{}', true,
+                     'Authorization', 'Bearer',
                      '[{{\"name\":\"ping\",\"description\":\"Answers pong\"}}]'::jsonb,
-                     now(), now())",
+                     now(), now());
+             insert into object_access (object_kind, object_id, subject_kind, subject_id, role)
+             values ('mcp_server', '44444444-4444-4444-8444-444444444499', 'user', '{}', 'owner')",
             user.id, user.id
         ))
         .await

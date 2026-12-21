@@ -21,7 +21,7 @@ use icarus_plugin_api::{
     ScopeKind, SettingDef, Tool, ToolOut, TranscriptionRequest, schema_of,
 };
 use icarus_plugin_host::Host;
-use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
 use sea_orm_migration::MigratorTrait;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -4063,8 +4063,8 @@ async fn create_mcp(
     url: &str,
     command: &str,
     token: &str,
-    kind: &str,
-    group: Option<Uuid>,
+    _kind: &str,
+    _group: Option<Uuid>,
 ) -> Response {
     call_as(
         fixture.state.clone(),
@@ -4082,7 +4082,29 @@ async fn create_mcp(
             "headerName": "Authorization",
             "prefix": "Bearer",
             "token": token,
-            "access": {"kind": kind, "id": group},
+        })),
+    )
+    .await
+}
+
+async fn grant_object(
+    fixture: &Fixture,
+    login: &str,
+    kind: &str,
+    id: &str,
+    subject_kind: &str,
+    subject_id: Option<&str>,
+    role: &str,
+) -> Response {
+    call_as(
+        fixture.state.clone(),
+        Some(login),
+        "POST",
+        &format!("/api/access/{kind}/{id}/grants"),
+        Some(json!({
+            "subjectKind": subject_kind,
+            "subjectId": subject_id,
+            "role": role,
         })),
     )
     .await
@@ -4257,14 +4279,14 @@ async fn mock_mcp(oauth: bool) -> String {
 async fn mcp_servers_share_with_groups_and_never_show_tokens(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     fixture.enable("mcp").await;
-    let alice = user_with_role(&fixture, "alice", "user").await;
-    let bob = user_with_role(&fixture, "bob", "user").await;
+    let _alice = user_with_role(&fixture, "alice", "user").await;
+    let _bob = user_with_role(&fixture, "bob", "user").await;
     user_with_role(&fixture, "carol", "user").await;
     let team = repo::create_group(&fixture.db, "Team").await.unwrap();
-    repo::add_group_member(&fixture.db, team.id, alice)
+    repo::add_group_member(&fixture.db, team.id, _alice)
         .await
         .unwrap();
-    repo::add_group_member(&fixture.db, team.id, bob)
+    repo::add_group_member(&fixture.db, team.id, _bob)
         .await
         .unwrap();
 
@@ -4304,8 +4326,8 @@ async fn mcp_servers_share_with_groups_and_never_show_tokens(pool: sqlx::PgPool)
         "https://team.example/mcp",
         "",
         "shared-secret-4321",
-        "group",
-        Some(team.id),
+        "user",
+        None,
     )
     .await;
     assert_eq!(
@@ -4316,15 +4338,34 @@ async fn mcp_servers_share_with_groups_and_never_show_tokens(pool: sqlx::PgPool)
     );
     let work = body(response).await;
     assert_eq!(work["tokenHint"], "4321");
-    assert_eq!(work["access"]["kind"], "group");
+    assert_eq!(work["role"], "owner");
     assert!(work.get("token").is_none(), "{work}");
+    let id = work["id"].as_str().unwrap().to_owned();
+
+    // The owner shares it with the group as an editor.
+    let response = grant_object(
+        &fixture,
+        "alice",
+        "mcp_server",
+        &id,
+        "group",
+        Some(&team.id.to_string()),
+        "editor",
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
 
     let bob_view = mcp_overview(&fixture, "bob").await;
     let team_view = mcp_server(&bob_view, "Team");
     assert_eq!(team_view["canEdit"], true);
+    assert_eq!(team_view["role"], "editor");
     assert_eq!(team_view["tokenHint"], "4321");
     assert_eq!(team_view["authorized"], false);
-    let id = team_view["id"].as_str().unwrap();
 
     // Bob may rewrite the server without knowing the token: an empty field keeps it.
     let response = call_as(
@@ -4343,7 +4384,6 @@ async fn mcp_servers_share_with_groups_and_never_show_tokens(pool: sqlx::PgPool)
             "headerName": "Authorization",
             "prefix": "Bearer",
             "token": "",
-            "access": {"kind": "group", "id": team.id},
         })),
     )
     .await;
@@ -4375,7 +4415,6 @@ async fn mcp_servers_share_with_groups_and_never_show_tokens(pool: sqlx::PgPool)
             "headerName": "Authorization",
             "prefix": "Bearer",
             "token": "bob-token-1234",
-            "access": {"kind": "group", "id": team.id},
         })),
     )
     .await;
@@ -4393,19 +4432,39 @@ async fn mcp_servers_share_with_groups_and_never_show_tokens(pool: sqlx::PgPool)
     // Carol is not in the group: neither server is hers.
     assert!(mcp_names(&mcp_overview(&fixture, "carol").await).is_empty());
 
-    // Only an administrator shares with the whole service, and only an administrator edits
-    // a global server.
+    // Only an administrator may open a server to everyone; the owner may still restrict it.
     let response = create_mcp(
         &fixture,
         "alice",
-        "Global",
+        "Global attempt",
         "http",
         "none",
-        "https://global.example/mcp",
+        "https://global-auth.example/mcp",
         "",
         "",
-        "system",
+        "user",
         None,
+    )
+    .await;
+    let attempt = body(response).await;
+    let attempt_id = attempt["id"].as_str().unwrap().to_owned();
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "PUT",
+        &format!("/api/access/mcp_server/{attempt_id}/general"),
+        Some(json!({"scope": "members", "role": "viewer"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = grant_object(
+        &fixture,
+        "alice",
+        "mcp_server",
+        &attempt_id,
+        "registered",
+        None,
+        "viewer",
     )
     .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
@@ -4418,7 +4477,7 @@ async fn mcp_servers_share_with_groups_and_never_show_tokens(pool: sqlx::PgPool)
         "https://global.example/mcp",
         "",
         "",
-        "system",
+        "user",
         None,
     )
     .await;
@@ -4429,8 +4488,23 @@ async fn mcp_servers_share_with_groups_and_never_show_tokens(pool: sqlx::PgPool)
         body(response).await
     );
     let global_id = body(response).await["id"].as_str().unwrap().to_owned();
+    let response = call_as(
+        fixture.state.clone(),
+        Some("local"),
+        "PUT",
+        &format!("/api/access/mcp_server/{global_id}/general"),
+        Some(json!({"scope": "members", "role": "viewer"})),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
     let bob_view = mcp_overview(&fixture, "bob").await;
     assert_eq!(mcp_server(&bob_view, "Global")["canEdit"], false);
+    assert_eq!(mcp_server(&bob_view, "Global")["role"], "viewer");
     let response = call_as(
         fixture.state.clone(),
         Some("bob"),
@@ -4447,7 +4521,6 @@ async fn mcp_servers_share_with_groups_and_never_show_tokens(pool: sqlx::PgPool)
             "headerName": "Authorization",
             "prefix": "Bearer",
             "token": "",
-            "access": {"kind": "system"},
         })),
     )
     .await;
@@ -4455,7 +4528,7 @@ async fn mcp_servers_share_with_groups_and_never_show_tokens(pool: sqlx::PgPool)
 }
 
 #[sqlx::test(migrations = false)]
-async fn mcp_switch_is_global_and_stdin_servers_go_to_pi(pool: sqlx::PgPool) {
+async fn mcp_switch_is_personal_and_stdin_servers_go_to_pi(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     fixture.enable("mcp").await;
     let alice = user_with_role(&fixture, "alice", "user").await;
@@ -4477,12 +4550,22 @@ async fn mcp_switch_is_global_and_stdin_servers_go_to_pi(pool: sqlx::PgPool) {
         "https://shared.example/mcp",
         "",
         "",
-        "group",
-        Some(team.id),
+        "user",
+        None,
     )
     .await;
     let shared = body(response).await;
-    let id = shared["id"].as_str().unwrap();
+    let id = shared["id"].as_str().unwrap().to_owned();
+    grant_object(
+        &fixture,
+        "alice",
+        "mcp_server",
+        &id,
+        "group",
+        Some(&team.id.to_string()),
+        "viewer",
+    )
+    .await;
     let response = call_as(
         fixture.state.clone(),
         Some("alice"),
@@ -4497,7 +4580,24 @@ async fn mcp_switch_is_global_and_stdin_servers_go_to_pi(pool: sqlx::PgPool) {
         "{}",
         body(response).await
     );
-    // The switch is the server's, not Alice's: Bob sees it off without touching it.
+    // The switch is personal: Alice turned it off, Bob still has it on, and a viewer may toggle.
+    assert_eq!(
+        mcp_server(&mcp_overview(&fixture, "alice").await, "Shared")["enabled"],
+        false
+    );
+    assert_eq!(
+        mcp_server(&mcp_overview(&fixture, "bob").await, "Shared")["enabled"],
+        true
+    );
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "POST",
+        &format!("/api/plugins/mcp/data/servers/{id}/toggle"),
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         mcp_server(&mcp_overview(&fixture, "bob").await, "Shared")["enabled"],
         false
@@ -4675,6 +4775,16 @@ async fn mcp_a_new_address_needs_the_token_again(pool: sqlx::PgPool) {
     let created = body(response).await;
     assert_eq!(status, StatusCode::OK, "{created}");
     let id = created["id"].as_str().unwrap().to_owned();
+    grant_object(
+        &fixture,
+        "alice",
+        "mcp_server",
+        &id,
+        "group",
+        Some(&team.id.to_string()),
+        "editor",
+    )
+    .await;
     let write = |url: &str, token: &str| {
         json!({
             "name": "Team",
@@ -4687,7 +4797,6 @@ async fn mcp_a_new_address_needs_the_token_again(pool: sqlx::PgPool) {
             "headerName": "Authorization",
             "prefix": "Bearer",
             "token": token,
-            "access": {"kind": "group", "id": team.id},
         })
     };
 
@@ -4913,6 +5022,16 @@ async fn mcp_check_needs_the_right_to_edit_the_server(pool: sqlx::PgPool) {
     let created = body(response).await;
     assert_eq!(status, StatusCode::OK, "{created}");
     let shared = created["id"].as_str().unwrap().to_owned();
+    grant_object(
+        &fixture,
+        "alice",
+        "mcp_server",
+        &shared,
+        "group",
+        Some(&team.id.to_string()),
+        "editor",
+    )
+    .await;
     let response = call_as(
         fixture.state.clone(),
         Some("bob"),
@@ -6239,7 +6358,7 @@ async fn create_skill(
     name: &str,
     trigger: &str,
     text: &str,
-    access: Value,
+    _access: Value,
 ) -> Response {
     call_as(
         fixture.state.clone(),
@@ -6250,7 +6369,6 @@ async fn create_skill(
             "name": name,
             "trigger": trigger,
             "text": text,
-            "access": access,
         })),
     )
     .await
@@ -6293,7 +6411,7 @@ async fn skills_follow_mcp_access_and_validate_agent_skill_rules(pool: sqlx::PgP
     fixture.enable("skills").await;
     let alice = user_with_role(&fixture, "alice", "user").await;
     let bob = user_with_role(&fixture, "bob", "user").await;
-    user_with_role(&fixture, "carol", "user").await;
+    let carol = user_with_role(&fixture, "carol", "user").await;
     let team = repo::create_group(&fixture.db, "Team").await.unwrap();
     repo::add_group_member(&fixture.db, team.id, alice)
         .await
@@ -6328,7 +6446,7 @@ async fn skills_follow_mcp_access_and_validate_agent_skill_rules(pool: sqlx::PgP
         "pirate-mode",
         "Use when the person asks to speak like a pirate.",
         "Say yo-ho-ho and keep it short.",
-        json!({"type": "user"}),
+        json!({}),
     )
     .await;
     assert_eq!(
@@ -6338,8 +6456,8 @@ async fn skills_follow_mcp_access_and_validate_agent_skill_rules(pool: sqlx::PgP
         body(response).await
     );
     let created = body(response).await;
-    assert_eq!(created["access"]["type"], "user");
-    assert_eq!(created["access"]["id"], json!(alice.to_string()));
+    assert_eq!(created["role"], "owner");
+    assert_eq!(created["canShare"], true);
     assert_eq!(
         skill_names(&skills_overview(&fixture, "alice").await),
         ["pirate-mode"]
@@ -6353,7 +6471,7 @@ async fn skills_follow_mcp_access_and_validate_agent_skill_rules(pool: sqlx::PgP
         "pirate-mode",
         "Someone else tries the same name.",
         "body",
-        json!({"type": "user"}),
+        json!({}),
     )
     .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -6364,14 +6482,26 @@ async fn skills_follow_mcp_access_and_validate_agent_skill_rules(pool: sqlx::PgP
             .contains("already exists")
     );
 
-    // A group skill is visible and editable for its members, invisible for outsiders.
+    // A shared skill is visible to the group; editors may edit, viewers may only use and toggle.
     let response = create_skill(
         &fixture,
         "alice",
         "team-notes",
         "Use when writing weekly team notes.",
         "Use three sections.",
-        json!({"type": "group", "id": team.id}),
+        json!({}),
+    )
+    .await;
+    let team_skill = body(response).await;
+    let team_id = team_skill["id"].as_str().unwrap().to_owned();
+    let response = grant_object(
+        &fixture,
+        "alice",
+        "skill",
+        &team_id,
+        "group",
+        Some(&team.id.to_string()),
+        "editor",
     )
     .await;
     assert_eq!(
@@ -6380,18 +6510,33 @@ async fn skills_follow_mcp_access_and_validate_agent_skill_rules(pool: sqlx::PgP
         "{}",
         body(response).await
     );
-    let team_skill = body(response).await;
-    let team_id = team_skill["id"].as_str().unwrap().to_owned();
+    let response = grant_object(
+        &fixture,
+        "alice",
+        "skill",
+        &team_id,
+        "user",
+        Some(&carol.to_string()),
+        "viewer",
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
     let bob_view = skills_overview(&fixture, "bob").await;
     let bob_skill = skill_by_name(&bob_view, "team-notes");
     assert_eq!(bob_skill["canEdit"], true);
-    assert_eq!(bob_skill["access"]["type"], "group");
-    assert_eq!(bob_skill["access"]["id"], json!(team.id.to_string()));
-    assert!(
-        !skill_names(&skills_overview(&fixture, "carol").await).contains(&"team-notes".to_owned())
-    );
+    assert_eq!(bob_skill["role"], "editor");
+    let carol_view = skills_overview(&fixture, "carol").await;
+    let carol_skill = skill_by_name(&carol_view, "team-notes");
+    assert_eq!(carol_skill["canEdit"], false);
+    assert_eq!(carol_skill["role"], "viewer");
+    assert_eq!(carol_skill["enabled"], true);
 
-    // Bob, as a group member, may rewrite the skill (same model as MCP).
+    // Bob, as an editor, may rewrite the skill.
     let response = call_as(
         fixture.state.clone(),
         Some("bob"),
@@ -6401,7 +6546,6 @@ async fn skills_follow_mcp_access_and_validate_agent_skill_rules(pool: sqlx::PgP
             "name": "team-notes",
             "trigger": "Use when writing weekly team notes.",
             "text": "Use four sections, as Bob prefers.",
-            "access": {"type": "group", "id": team.id},
         })),
     )
     .await;
@@ -6411,8 +6555,22 @@ async fn skills_follow_mcp_access_and_validate_agent_skill_rules(pool: sqlx::PgP
         "{}",
         body(response).await
     );
+    // A viewer may not edit it, but may switch it off for herself.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("carol"),
+        "PUT",
+        &format!("/api/plugins/skills/data/skills/{team_id}"),
+        Some(json!({
+            "name": "team-notes",
+            "trigger": "Use when writing weekly team notes.",
+            "text": "Carol's edit.",
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
-    // Switching a shared skill off is the row's switch, not one person's preference.
+    // Switching a shared skill off is personal: Alice's toggle leaves Bob and Carol on.
     let response = call_as(
         fixture.state.clone(),
         Some("alice"),
@@ -6427,48 +6585,20 @@ async fn skills_follow_mcp_access_and_validate_agent_skill_rules(pool: sqlx::PgP
         "{}",
         body(response).await
     );
-    let tokened = json!({"type": "off", "resume": {"type": "group", "id": team.id}});
-    let bob_view = skills_overview(&fixture, "bob").await;
-    let bob_skill = skill_by_name(&bob_view, "team-notes");
-    assert_eq!(bob_skill["enabled"], false);
-    assert_eq!(bob_skill["access"]["type"], "off");
     assert_eq!(
-        bob_skill["access"]["resume"],
-        json!({"type": "group", "id": team.id})
+        skill_by_name(&skills_overview(&fixture, "alice").await, "team-notes")["enabled"],
+        false
     );
-    // Saving the editor's "off" choice keeps the same state and audience.
-    let response = call_as(
-        fixture.state.clone(),
-        Some("bob"),
-        "PUT",
-        &format!("/api/plugins/skills/data/skills/{team_id}"),
-        Some(json!({
-            "name": "team-notes",
-            "trigger": "Use when writing weekly team notes.",
-            "text": "Use four sections.",
-            "access": tokened,
-        })),
-    )
-    .await;
     assert_eq!(
-        response.status(),
-        StatusCode::OK,
-        "{}",
-        body(response).await
-    );
-    let bob_view = skills_overview(&fixture, "bob").await;
-    let bob_skill = skill_by_name(&bob_view, "team-notes");
-    assert_eq!(bob_skill["enabled"], false);
-    assert_eq!(
-        bob_skill["access"]["resume"],
-        json!({"type": "group", "id": team.id})
+        skill_by_name(&skills_overview(&fixture, "bob").await, "team-notes")["enabled"],
+        true
     );
     let response = call_as(
         fixture.state.clone(),
-        Some("alice"),
+        Some("carol"),
         "POST",
         &format!("/api/plugins/skills/data/skills/{team_id}/toggle"),
-        Some(json!({"enabled": true})),
+        Some(json!({"enabled": false})),
     )
     .await;
     assert_eq!(
@@ -6477,25 +6607,60 @@ async fn skills_follow_mcp_access_and_validate_agent_skill_rules(pool: sqlx::PgP
         "{}",
         body(response).await
     );
+    assert_eq!(
+        skill_by_name(&skills_overview(&fixture, "carol").await, "team-notes")["enabled"],
+        false
+    );
+    assert_eq!(
+        skill_by_name(&skills_overview(&fixture, "bob").await, "team-notes")["enabled"],
+        true
+    );
 
-    // Only administrators assign or edit a global skill; it is visible to everyone read-only.
+    // Only administrators open a skill to everyone; an owner may not do it on their own.
     let response = create_skill(
         &fixture,
         "alice",
         "global-style",
         "Always apply.",
         "Be concise.",
-        json!({"type": "system"}),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let alice_global = body(response).await["id"].as_str().unwrap().to_owned();
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "PUT",
+        &format!("/api/access/skill/{alice_global}/general"),
+        Some(json!({"scope": "members", "role": "viewer"})),
     )
     .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = grant_object(
+        &fixture,
+        "alice",
+        "skill",
+        &alice_global,
+        "registered",
+        None,
+        "viewer",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
     let response = create_skill(
         &fixture,
         "local",
-        "global-style",
+        "global-admin",
         "Always apply.",
         "Be concise.",
-        json!({"type": "system"}),
+        json!({}),
     )
     .await;
     assert_eq!(
@@ -6506,23 +6671,38 @@ async fn skills_follow_mcp_access_and_validate_agent_skill_rules(pool: sqlx::PgP
     );
     let global = body(response).await;
     let global_id = global["id"].as_str().unwrap().to_owned();
+    let response = call_as(
+        fixture.state.clone(),
+        Some("local"),
+        "PUT",
+        &format!("/api/access/skill/{global_id}/general"),
+        Some(json!({"scope": "members", "role": "viewer"})),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
     let bob_view = skills_overview(&fixture, "bob").await;
-    let global_skill = skill_by_name(&bob_view, "global-style");
+    let global_skill = skill_by_name(&bob_view, "global-admin");
     assert_eq!(global_skill["canEdit"], false);
+    assert_eq!(global_skill["role"], "viewer");
     let response = call_as(
         fixture.state.clone(),
         Some("bob"),
         "PUT",
         &format!("/api/plugins/skills/data/skills/{global_id}"),
         Some(json!({
-            "name": "global-style",
+            "name": "global-admin",
             "trigger": "Always apply.",
             "text": "Bob's edit.",
-            "access": {"type": "system"},
         })),
     )
     .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let _ = (alice, bob, carol);
 }
 
 #[sqlx::test(migrations = false)]
@@ -6537,7 +6717,7 @@ async fn skills_reach_pi_as_skill_md_and_drop_no_skills(pool: sqlx::PgPool) {
         "pirate-mode",
         "Use when: the person asks for \"pirate\" talk — always.",
         "# How to rumble\n\nSay yo-ho-ho.",
-        json!({"type": "user"}),
+        json!({}),
     )
     .await;
     assert_eq!(
@@ -6552,7 +6732,7 @@ async fn skills_reach_pi_as_skill_md_and_drop_no_skills(pool: sqlx::PgPool) {
         "quiet-mode",
         "Use in a silent room.",
         "Whisper.",
-        json!({"type": "off", "resume": {"type": "user"}}),
+        json!({}),
     )
     .await;
     assert_eq!(
@@ -6561,6 +6741,16 @@ async fn skills_reach_pi_as_skill_md_and_drop_no_skills(pool: sqlx::PgPool) {
         "{}",
         body(response).await
     );
+    let quiet_id = body(response).await["id"].as_str().unwrap().to_owned();
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        &format!("/api/plugins/skills/data/skills/{quiet_id}/toggle"),
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
 
     let alice = caller(&fixture, "alice").await;
     let agent = fixture.data_dir.join("agent-alice");
@@ -6599,7 +6789,6 @@ async fn skills_reach_pi_as_skill_md_and_drop_no_skills(pool: sqlx::PgPool) {
             "name": "local-skill",
             "trigger": "Use for local checks.",
             "text": "Check it locally.",
-            "access": {"type": "user"},
         })),
     )
     .await;
@@ -6646,7 +6835,7 @@ async fn skills_history_records_changes_and_restores_versions(pool: sqlx::PgPool
         "standup-format",
         "Use when I ask for a daily standup summary.",
         "List yesterday, today and blockers.",
-        json!({"type": "user"}),
+        json!({}),
     )
     .await;
     let status = response.status();
@@ -6675,7 +6864,7 @@ async fn skills_history_records_changes_and_restores_versions(pool: sqlx::PgPool
     assert_eq!(versions[0]["author"], "alice");
     let first_id = versions[0]["id"].as_str().unwrap().to_owned();
 
-    // Saving an edit adds a version; switching off and on does too.
+    // Saving an edit adds a content version; the personal switch does not.
     let response = call_as(
         fixture.state.clone(),
         Some("alice"),
@@ -6685,7 +6874,6 @@ async fn skills_history_records_changes_and_restores_versions(pool: sqlx::PgPool
             "name": "standup-format",
             "trigger": "Use when I ask for a daily standup summary.",
             "text": "List yesterday, today, blockers and risks.",
-            "access": {"type": "user"},
         })),
     )
     .await;
@@ -6695,7 +6883,7 @@ async fn skills_history_records_changes_and_restores_versions(pool: sqlx::PgPool
         "{}",
         body(response).await
     );
-    for (enabled, kind) in [(false, "disable"), (true, "enable")] {
+    for enabled in [false, true] {
         let response = call_as(
             fixture.state.clone(),
             Some("alice"),
@@ -6710,17 +6898,6 @@ async fn skills_history_records_changes_and_restores_versions(pool: sqlx::PgPool
             "{}",
             body(response).await
         );
-        let history = call_as(
-            fixture.state.clone(),
-            Some("alice"),
-            "GET",
-            &format!("/api/plugins/skills/data/skills/{skill_id}/history"),
-            None,
-        )
-        .await;
-        let history = body(history).await;
-        assert_eq!(history["versions"][0]["kind"], kind, "{history}");
-        assert_eq!(history["versions"][0]["enabled"], enabled, "{history}");
     }
     let history = call_as(
         fixture.state.clone(),
@@ -6732,8 +6909,9 @@ async fn skills_history_records_changes_and_restores_versions(pool: sqlx::PgPool
     .await;
     let history = body(history).await;
     let versions = history["versions"].as_array().unwrap();
-    assert_eq!(versions.len(), 4, "{history}");
-    assert_eq!(versions[0]["version"], 4);
+    assert_eq!(versions.len(), 2, "{history}");
+    assert_eq!(versions[0]["version"], 2);
+    assert_eq!(versions[0]["kind"], "update");
     assert_eq!(versions[0]["current"], true);
 
     // Restoring the first version brings back its text and records the restore as a new version.
@@ -6759,8 +6937,8 @@ async fn skills_history_records_changes_and_restores_versions(pool: sqlx::PgPool
     .await;
     let history = body(history).await;
     let versions = history["versions"].as_array().unwrap();
-    assert_eq!(versions.len(), 5, "{history}");
-    assert_eq!(versions[0]["version"], 5);
+    assert_eq!(versions.len(), 3, "{history}");
+    assert_eq!(versions[0]["version"], 3);
     assert_eq!(versions[0]["kind"], "restore");
     assert_eq!(versions[0]["text"], "List yesterday, today and blockers.");
 
@@ -6782,11 +6960,21 @@ async fn skills_history_records_changes_and_restores_versions(pool: sqlx::PgPool
         "team-notes",
         "Use for weekly team notes.",
         "Version one.",
-        json!({"type": "group", "id": team.id}),
+        json!({}),
     )
     .await;
     let team_skill = body(response).await;
     let team_id = team_skill["id"].as_str().unwrap().to_owned();
+    grant_object(
+        &fixture,
+        "alice",
+        "skill",
+        &team_id,
+        "group",
+        Some(&team.id.to_string()),
+        "editor",
+    )
+    .await;
     let response = call_as(
         fixture.state.clone(),
         Some("bob"),
@@ -6796,7 +6984,6 @@ async fn skills_history_records_changes_and_restores_versions(pool: sqlx::PgPool
             "name": "team-notes",
             "trigger": "Use for weekly team notes.",
             "text": "Version two.",
-            "access": {"type": "group", "id": team.id},
         })),
     )
     .await;
@@ -6840,14 +7027,14 @@ async fn skills_history_records_changes_and_restores_versions(pool: sqlx::PgPool
     assert_eq!(status, StatusCode::OK, "{restored}");
     assert_eq!(restored["text"], "Version one.");
 
-    // A shared global skill is readable history for everyone, but only an admin may restore it.
+    // A global skill is readable history for everyone, but a viewer may not restore it.
     let response = create_skill(
         &fixture,
         "local",
         "global-style",
         "Always apply.",
         "Be concise.",
-        json!({"type": "system"}),
+        json!({}),
     )
     .await;
     let status = response.status();
@@ -6858,12 +7045,25 @@ async fn skills_history_records_changes_and_restores_versions(pool: sqlx::PgPool
         fixture.state.clone(),
         Some("local"),
         "PUT",
+        &format!("/api/access/skill/{global_id}/general"),
+        Some(json!({"scope": "members", "role": "viewer"})),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let response = call_as(
+        fixture.state.clone(),
+        Some("local"),
+        "PUT",
         &format!("/api/plugins/skills/data/skills/{global_id}"),
         Some(json!({
             "name": "global-style",
             "trigger": "Always apply.",
             "text": "Be short.",
-            "access": {"type": "system"},
         })),
     )
     .await;
@@ -6897,6 +7097,212 @@ async fn skills_history_records_changes_and_restores_versions(pool: sqlx::PgPool
 }
 
 #[sqlx::test(migrations = false)]
+async fn legacy_skill_and_mcp_access_migrate_to_object_access(pool: sqlx::PgPool) {
+    let db = sea_orm::DatabaseConnection::from(pool);
+    // Engine schema before the access unification migration.
+    icarus::migration::Migrator::up(&db, Some(26))
+        .await
+        .unwrap();
+    let alice = repo::find_or_create_user(&db, "alice", "Alice")
+        .await
+        .unwrap();
+    let bob = repo::find_or_create_user(&db, "bob", "Bob").await.unwrap();
+    let _carol = repo::find_or_create_user(&db, "carol", "Carol")
+        .await
+        .unwrap();
+    let team = repo::create_group(&db, "Team").await.unwrap();
+    repo::add_group_member(&db, team.id, alice.id)
+        .await
+        .unwrap();
+
+    // Old plugin tables, created by the old migrations only.
+    let plugins = icarus_pluginset::install();
+    for plugin in &plugins {
+        let id = plugin.manifest().id;
+        if id != "skills" && id != "mcp" {
+            continue;
+        }
+        let schema = plugin.manifest().schema();
+        db.execute_unprepared(&format!("create schema if not exists {schema}"))
+            .await
+            .unwrap();
+        for migration in plugin.migrations() {
+            let old = !matches!(
+                (id, migration.name),
+                ("skills", "0005_skill_personal_access") | ("mcp", "0004_server_personal_access")
+            );
+            if !old {
+                continue;
+            }
+            let txn = db.begin().await.unwrap();
+            txn.execute_unprepared(&format!("set local search_path to {schema}, public"))
+                .await
+                .unwrap();
+            txn.execute_unprepared(migration.sql).await.unwrap();
+            txn.commit().await.unwrap();
+        }
+    }
+
+    // Old rows: personal owner-disabled targeting Bob, group target, and global target.
+    db.execute_unprepared(&format!(
+        "insert into plugin_skills.skill
+           (id, owner_id, name, description, body, target_kind, target_id, enabled)
+         values
+           ('11111111-1111-4111-8111-111111111111', '{}', 'owner-off', 'd', 'b', 'user', '{}', false),
+           ('22222222-2222-4222-8222-222222222222', '{}', 'for-team', 'd', 'b', 'group', '{}', true),
+           ('33333333-3333-4333-8333-333333333333', '{}', 'global', 'd', 'b', 'system', null, true);
+         insert into plugin_mcp.server
+           (id, owner_id, name, description, transport, auth, url, command, args,
+            header_name, prefix, target_kind, target_id, enabled, tools)
+         values
+           ('44444444-4444-4444-8444-444444444444', '{}', 'owner-off', 'd', 'http', 'none',
+            'https://example.com/mcp', '', '[]'::jsonb, 'Authorization', 'Bearer',
+            'user', '{}', false, '[]'::jsonb),
+           ('55555555-5555-4555-8555-555555555555', '{}', 'global', 'd', 'http', 'none',
+            'https://example.com/mcp', '', '[]'::jsonb, 'Authorization', 'Bearer',
+            'system', null, true, '[]'::jsonb)",
+        alice.id,
+        bob.id,
+        alice.id,
+        team.id,
+        alice.id,
+        alice.id,
+        bob.id,
+        alice.id
+    ))
+    .await
+    .unwrap();
+
+    icarus::migration::Migrator::up(&db, None).await.unwrap();
+
+    for (kind, object_id) in [
+        ("skill", "11111111-1111-4111-8111-111111111111"),
+        ("mcp_server", "44444444-4444-4444-8444-444444444444"),
+    ] {
+        let rows = db
+            .query_all_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "select subject_kind, subject_id::text as subject_id, role from object_access
+                 where object_kind = $1 and object_id = $2::uuid
+                 order by subject_kind, role",
+                [kind.into(), object_id.into()],
+            ))
+            .await
+            .unwrap();
+        let found: Vec<(String, String, String)> = rows
+            .into_iter()
+            .map(|row| {
+                (
+                    row.try_get("", "subject_kind").unwrap(),
+                    row.try_get("", "subject_id").unwrap(),
+                    row.try_get("", "role").unwrap(),
+                )
+            })
+            .collect();
+        let expected_owner = ("user".to_owned(), alice.id.to_string(), "owner".to_owned());
+        let expected_viewer = ("user".to_owned(), bob.id.to_string(), "viewer".to_owned());
+        assert!(found.contains(&expected_owner), "{found:?}");
+        assert!(found.contains(&expected_viewer), "{found:?}");
+    }
+    // Group target is an editor grant; global target is registered viewer.
+    let group_grant = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!(
+                "select count(*)::bigint as n from object_access
+                 where object_kind='skill' and object_id='22222222-2222-4222-8222-222222222222'
+                   and subject_kind='group' and subject_id='{}' and role='editor'",
+                team.id
+            ),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<i64>("", "n")
+        .unwrap();
+    assert_eq!(group_grant, 1);
+    let global_grant = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select count(*)::bigint as n from object_access
+             where object_kind='mcp_server' and object_id='55555555-5555-4555-8555-555555555555'
+               and subject_kind='registered' and role='viewer'"
+                .to_owned(),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<i64>("", "n")
+        .unwrap();
+    assert_eq!(global_grant, 1);
+
+    // Apply the remaining plugin migrations: old columns disappear and old disabled rows are
+    // disabled personally for their owner and their old target.
+    for plugin in &plugins {
+        let id = plugin.manifest().id;
+        if id != "skills" && id != "mcp" {
+            continue;
+        }
+        let schema = plugin.manifest().schema();
+        for migration in plugin.migrations() {
+            let new = matches!(
+                (id, migration.name),
+                ("skills", "0005_skill_personal_access") | ("mcp", "0004_server_personal_access")
+            );
+            if !new {
+                continue;
+            }
+            let txn = db.begin().await.unwrap();
+            txn.execute_unprepared(&format!("set local search_path to {schema}, public"))
+                .await
+                .unwrap();
+            txn.execute_unprepared(migration.sql).await.unwrap();
+            txn.commit().await.unwrap();
+        }
+    }
+    let disabled_skill: Vec<(String, bool)> = db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select user_id::text as user_id, enabled from plugin_skills.skill_preference
+             where skill_id = '11111111-1111-4111-8111-111111111111'
+             order by user_id"
+                .to_owned(),
+        ))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            (
+                row.try_get("", "user_id").unwrap(),
+                row.try_get("", "enabled").unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(disabled_skill.len(), 2, "{disabled_skill:?}");
+    assert!(disabled_skill.iter().all(|(_, enabled)| !enabled));
+    let disabled_server: Vec<(String, bool)> = db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select user_id::text as user_id, enabled from plugin_mcp.server_preference
+             where server_id = '44444444-4444-4444-8444-444444444444'
+             order by user_id"
+                .to_owned(),
+        ))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            (
+                row.try_get("", "user_id").unwrap(),
+                row.try_get("", "enabled").unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(disabled_server.len(), 2, "{disabled_server:?}");
+    assert!(disabled_server.iter().all(|(_, enabled)| !enabled));
+}
+
+#[sqlx::test(migrations = false)]
 async fn skill_writer_creates_a_personal_skill_and_overwrites_only_its_own(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     fixture.enable("skills").await;
@@ -6926,7 +7332,7 @@ async fn skill_writer_creates_a_personal_skill_and_overwrites_only_its_own(pool:
         "Use when the person asks for structured meeting notes."
     );
     assert_eq!(skill["text"], "List decisions, owners and dates.");
-    assert_eq!(skill["access"]["type"], "user");
+    assert_eq!(skill["role"], "owner");
 
     // Without overwrite the writer refuses to wipe an existing skill.
     let out = fixture
