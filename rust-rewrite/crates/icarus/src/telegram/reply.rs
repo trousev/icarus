@@ -1,13 +1,13 @@
-//! A live reply in Telegram: one message edited as the answer streams, split at the limit,
-//! with a plain-text fallback when Telegram rejects our markup.
+//! A Telegram reply: the whole answer is sent once it is ready, split at the limit, with a
+//! plain-text fallback when Telegram rejects our markup. While the turn runs only the chat
+//! action changes; messages are never edited as the answer grows.
 
 use std::time::{Duration, Instant};
 
-use super::api::{CAPTION_LIMIT, SentMessage, TelegramApi, TelegramError};
+use super::api::{CAPTION_LIMIT, TelegramApi, TelegramError};
 use super::format::{html_to_plain, render_html, split_point, strip_local_refs};
 
 pub const SAFE_LIMIT: usize = 3800;
-const EDIT_INTERVAL: Duration = Duration::from_millis(1200);
 const TYPING_REFRESH: Duration = Duration::from_secs(4);
 
 pub struct TelegramReply {
@@ -15,11 +15,7 @@ pub struct TelegramReply {
     chat_id: i64,
     thread_id: Option<i64>,
     anchor: Option<i64>,
-    tail: String,
-    /// The complete raw answer before splitting or stripping local links.
-    full: String,
-    message_id: Option<i64>,
-    last_edit: Instant,
+    text: String,
     last_action: Instant,
     failed: Option<String>,
 }
@@ -36,10 +32,7 @@ impl TelegramReply {
             chat_id,
             thread_id,
             anchor,
-            tail: String::new(),
-            full: String::new(),
-            message_id: None,
-            last_edit: Instant::now() - EDIT_INTERVAL,
+            text: String::new(),
             last_action: Instant::now() - TYPING_REFRESH,
             failed: None,
         }
@@ -53,13 +46,8 @@ impl TelegramReply {
         self.last_action = Instant::now();
     }
 
-    pub async fn push(&mut self, delta: &str) {
-        self.tail.push_str(delta);
-        self.full.push_str(delta);
-        let over_limit = self.tail.chars().count() > SAFE_LIMIT;
-        if over_limit || self.last_edit.elapsed() >= EDIT_INTERVAL {
-            self.refresh().await;
-        }
+    pub fn push(&mut self, delta: &str) {
+        self.text.push_str(delta);
     }
 
     pub async fn set_action(&mut self, action: &str) {
@@ -74,10 +62,10 @@ impl TelegramReply {
     }
 
     pub async fn finish(&mut self, fallback: &str) {
-        if self.tail.trim().is_empty() {
-            self.tail = fallback.to_owned();
+        if self.text.trim().is_empty() {
+            self.text = fallback.to_owned();
         }
-        self.refresh().await;
+        self.send_all().await;
         if let Some(reason) = self.failed.take() {
             let text = format!("I could not answer: {reason}");
             let _ = self
@@ -88,7 +76,7 @@ impl TelegramReply {
     }
 
     pub async fn fail(&mut self, message: &str) {
-        if !self.tail.trim().is_empty() {
+        if !self.text.trim().is_empty() {
             self.finish("").await;
         }
         let text = warning_text(message);
@@ -98,69 +86,43 @@ impl TelegramReply {
             .await;
     }
 
-    pub fn failed(&self) -> Option<&str> {
-        self.failed.as_deref()
-    }
-
-    pub fn text(&self) -> &str {
-        &self.tail
-    }
-
     pub fn full_text(&self) -> &str {
-        &self.full
+        &self.text
     }
 
-    pub fn set_text(&mut self, text: String) {
-        self.tail = text.clone();
-        self.full = text;
-    }
-
-    async fn refresh(&mut self) {
+    async fn send_all(&mut self) {
+        // Local file links travel as attachments, never as paths in the message.
+        self.text = strip_local_refs(&self.text);
         loop {
-            if self.tail.chars().count() <= SAFE_LIMIT {
+            if self.text.chars().count() <= SAFE_LIMIT {
                 break;
             }
-            let cut = split_point(&self.tail, SAFE_LIMIT);
-            if cut == 0 || cut >= self.tail.len() {
+            let cut = split_point(&self.text, SAFE_LIMIT);
+            if cut == 0 || cut >= self.text.len() {
                 break;
             }
-            let head: String = self.tail[..cut].to_owned();
-            self.tail = self.tail[cut..].trim_start_matches('\n').to_owned();
-            self.write(head).await;
-            self.message_id = None;
+            let head: String = self.text[..cut].to_owned();
+            self.text = self.text[cut..].trim_start_matches('\n').to_owned();
+            self.write_new(head).await;
         }
-        let body = self.tail.clone();
+        let body = self.text.clone();
         if body.trim().is_empty() {
             return;
         }
-        self.write(body).await;
-        self.last_edit = Instant::now();
+        self.write_new(body).await;
     }
 
-    async fn write(&mut self, text: String) {
-        // Local file links travel as attachments, never as paths in the message.
-        let text = strip_local_refs(&text);
+    async fn write_new(&mut self, text: String) {
         if text.trim().is_empty() {
             return;
         }
         let html = render_html(&text);
-        match self.deliver(self.message_id, &html, Some("HTML")).await {
-            Ok(id) => {
-                if self.message_id.is_none() {
-                    self.message_id = Some(id);
-                }
-                self.failed = None;
-            }
+        match self.send_new(&html, Some("HTML")).await {
+            Ok(()) => {}
             Err(error) if is_markup_rejection(&error) => {
                 let plain = html_to_plain(&html);
-                match self.deliver(self.message_id, &plain, None).await {
-                    Ok(id) => {
-                        if self.message_id.is_none() {
-                            self.message_id = Some(id);
-                        }
-                        self.failed = None;
-                    }
-                    Err(error) => self.remember_failure(error),
+                if let Err(error) = self.send_new(&plain, None).await {
+                    self.remember_failure(error);
                 }
             }
             Err(error) => self.remember_failure(error),
@@ -168,61 +130,30 @@ impl TelegramReply {
     }
 
     fn remember_failure(&mut self, error: TelegramError) {
-        if !is_not_modified(&error) {
+        if self.failed.is_none() {
             self.failed = Some(error.to_string());
         }
     }
 
-    async fn deliver(
-        &mut self,
-        message_id: Option<i64>,
-        text: &str,
-        parse_mode: Option<&str>,
-    ) -> Result<i64, TelegramError> {
-        if let Some(message_id) = message_id {
-            match self
-                .api
-                .edit_message_text(self.chat_id, message_id, text, parse_mode)
-                .await
-            {
-                Ok(()) => return Ok(message_id),
-                Err(error) if is_not_modified(&error) => return Ok(message_id),
-                Err(error) => return Err(error),
-            }
-        }
-        let sent = self.send_new(text, parse_mode).await?;
-        Ok(sent.message_id)
-    }
-
-    async fn send_new(
-        &self,
-        text: &str,
-        parse_mode: Option<&str>,
-    ) -> Result<SentMessage, TelegramError> {
+    async fn send_new(&self, text: &str, parse_mode: Option<&str>) -> Result<(), TelegramError> {
         match self
             .api
             .send_message(self.chat_id, text, self.thread_id, None, parse_mode)
             .await
         {
-            Ok(sent) => Ok(sent),
+            Ok(_) => Ok(()),
             Err(error) if self.thread_id.is_some() && self.anchor.is_some() => {
                 // Older Telegram surfaces put a reply to a message from the topic into the topic
                 // even when `message_thread_id` is rejected.
                 self.api
                     .send_message(self.chat_id, text, None, self.anchor, parse_mode)
                     .await
+                    .map(|_| ())
                     .map_err(|_| error)
             }
             Err(error) => Err(error),
         }
     }
-}
-
-fn is_not_modified(error: &TelegramError) -> bool {
-    error
-        .description
-        .to_lowercase()
-        .contains("message is not modified")
 }
 
 fn is_markup_rejection(error: &TelegramError) -> bool {

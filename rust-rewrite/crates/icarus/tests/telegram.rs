@@ -44,6 +44,8 @@ struct FakeState {
     next_message_id: Arc<AtomicI64>,
     /// Method name -> Bot API error payload.
     failures: Arc<Mutex<HashMap<String, Value>>>,
+    /// One-shot failures removed by the first matching call.
+    fail_once: Arc<Mutex<HashMap<String, Value>>>,
 }
 
 struct FakeBot {
@@ -57,6 +59,7 @@ impl FakeBot {
             calls: Arc::new(Mutex::new(Vec::new())),
             next_message_id: Arc::new(AtomicI64::new(100)),
             failures: Arc::new(Mutex::new(HashMap::new())),
+            fail_once: Arc::new(Mutex::new(HashMap::new())),
         };
         let app = Router::new()
             .fallback(any(fake_handler))
@@ -94,6 +97,17 @@ impl FakeBot {
 
     fn fail(&self, method: &str) {
         self.state.failures.lock().unwrap().insert(
+            method.to_owned(),
+            json!({
+                "ok": false,
+                "error_code": 500,
+                "description": format!("{method} failed")
+            }),
+        );
+    }
+
+    fn fail_once(&self, method: &str) {
+        self.state.fail_once.lock().unwrap().insert(
             method.to_owned(),
             json!({
                 "ok": false,
@@ -147,6 +161,9 @@ async fn fake_handler(State(state): State<FakeState>, uri: Uri, bytes: Bytes) ->
         body: body.clone(),
     });
     if let Some(failure) = state.failures.lock().unwrap().get(&method).cloned() {
+        return Json(failure).into_response();
+    }
+    if let Some(failure) = state.fail_once.lock().unwrap().remove(&method) {
         return Json(failure).into_response();
     }
     match method.as_str() {
@@ -385,6 +402,65 @@ async fn telegram_turn_creates_a_visible_chat_and_continues_from_the_panel(pool:
 }
 
 #[sqlx::test(migrations = false)]
+async fn telegram_answer_waits_and_is_sent_once_without_edits(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    person(&fixture, "alice", "alice_tg").await;
+    let fake = FakeBot::start().await;
+    let api = TelegramApi::new(&fake.base, "test-token");
+    let bot = TelegramBot::new(fixture.state.clone(), api);
+
+    bot.handle_update(update_json(private_message(11, 700, "alice_tg", "short")))
+        .await;
+    assert_eq!(fake.call_count("sendMessage"), 1);
+    assert!(fake.has_text("echo: short"));
+
+    let prompt = format!("long answer {}", "word ".repeat(900));
+    bot.handle_update(update_json(private_message(12, 700, "alice_tg", &prompt)))
+        .await;
+
+    assert_eq!(
+        fake.call_count("editMessageText"),
+        0,
+        "the answer must not be edited while it grows"
+    );
+    assert!(
+        fake.calls().iter().any(|call| {
+            call.method == "sendChatAction" && call.body["action"] == json!("typing")
+        })
+    );
+    let sent: Vec<String> = fake
+        .calls()
+        .into_iter()
+        .filter(|call| call.method == "sendMessage")
+        .filter_map(|call| call.body["text"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(sent.len(), 3, "a long answer is split without edits");
+    assert_eq!(
+        sent[1..].concat().split_whitespace().collect::<Vec<_>>(),
+        format!("echo: {prompt}")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn telegram_failed_chunk_still_reports_the_error(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    person(&fixture, "alice", "alice_tg").await;
+    let fake = FakeBot::start().await;
+    fake.fail_once("sendMessage");
+    let api = TelegramApi::new(&fake.base, "test-token");
+    let bot = TelegramBot::new(fixture.state.clone(), api);
+
+    let prompt = format!("long answer {}", "word ".repeat(900));
+    bot.handle_update(update_json(private_message(13, 700, "alice_tg", &prompt)))
+        .await;
+
+    assert_eq!(fake.call_count("editMessageText"), 0);
+    assert!(fake.has_text("I could not answer"));
+}
+
+#[sqlx::test(migrations = false)]
 async fn photo_becomes_an_attachment_and_reaches_vision(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     person(&fixture, "alice", "alice_tg").await;
@@ -483,6 +559,14 @@ async fn local_file_link_in_the_answer_is_sent_as_a_document(pool: sqlx::PgPool)
             .as_str()
             .is_some_and(|text| text.contains("echo:"))
     }));
+    assert!(
+        !messages.iter().any(|body| {
+            body["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("/workspace/"))
+        }),
+        "the local path must not appear in the message"
+    );
     assert!(
         fake.calls()
             .iter()

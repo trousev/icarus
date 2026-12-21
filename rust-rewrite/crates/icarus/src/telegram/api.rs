@@ -319,20 +319,6 @@ impl TelegramApi {
         serde_json::from_value(value).map_err(parse_error)
     }
 
-    pub async fn edit_message_text(
-        &self,
-        chat_id: i64,
-        message_id: i64,
-        text: &str,
-        parse_mode: Option<&str>,
-    ) -> Result<(), TelegramError> {
-        let mut body = json!({"chat_id": chat_id, "message_id": message_id, "text": text});
-        if let Some(mode) = parse_mode {
-            body["parse_mode"] = json!(mode);
-        }
-        self.call("editMessageText", body).await.map(|_| ())
-    }
-
     pub async fn send_chat_action(
         &self,
         chat_id: i64,
