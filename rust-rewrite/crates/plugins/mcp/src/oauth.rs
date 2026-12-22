@@ -316,13 +316,21 @@ pub async fn discover(
     if let Some(stored) = stored
         && !stored.token_endpoint.is_empty()
         && !stored.authorization_endpoint.is_empty()
+        && let (Ok(token_endpoint), Ok(authorization_endpoint)) = (
+            secure(&stored.token_endpoint, "token endpoint"),
+            secure(&stored.authorization_endpoint, "authorization endpoint"),
+        )
     {
         return Ok(Discovery {
             resource: stored.resource.clone(),
             issuer: stored.issuer.clone(),
-            authorization_endpoint: stored.authorization_endpoint.clone(),
-            token_endpoint: stored.token_endpoint.clone(),
-            registration_endpoint: stored.registration_endpoint.clone(),
+            authorization_endpoint: authorization_endpoint.to_string(),
+            token_endpoint: token_endpoint.to_string(),
+            registration_endpoint: stored
+                .registration_endpoint
+                .as_deref()
+                .and_then(|url| secure(url, "registration endpoint").ok())
+                .map(|url| url.to_string()),
             scopes: stored.scope.clone(),
             auth_methods: vec![
                 "none".to_owned(),
@@ -563,6 +571,7 @@ async fn token_request(
     body: &[(String, String)],
     client: &Client,
 ) -> anyhow::Result<Value> {
+    let endpoint = secure(endpoint, "token endpoint")?;
     let mut form = body.to_vec();
     form.push(("client_id".to_owned(), client.id.clone()));
     let mut request = http()?
@@ -658,13 +667,14 @@ pub async fn refresh(credentials_in: &OAuthCredentials) -> anyhow::Result<OAuthC
     let Some(refresh_token) = credentials_in.refresh_token.clone() else {
         anyhow::bail!("there is no refresh_token: the person has to sign in again");
     };
+    let token_endpoint = secure(&credentials_in.token_endpoint, "token endpoint")?;
     let client = Client {
         id: credentials_in.client_id.clone(),
         secret: credentials_in.client_secret.clone(),
         auth_method: credentials_in.token_endpoint_auth_method.clone(),
     };
     let body = token_request(
-        &credentials_in.token_endpoint,
+        token_endpoint.as_str(),
         &[
             ("grant_type".to_owned(), "refresh_token".to_owned()),
             ("refresh_token".to_owned(), refresh_token),
@@ -677,7 +687,7 @@ pub async fn refresh(credentials_in: &OAuthCredentials) -> anyhow::Result<OAuthC
         resource: credentials_in.resource.clone(),
         issuer: credentials_in.issuer.clone(),
         authorization_endpoint: credentials_in.authorization_endpoint.clone(),
-        token_endpoint: credentials_in.token_endpoint.clone(),
+        token_endpoint: token_endpoint.to_string(),
         registration_endpoint: credentials_in.registration_endpoint.clone(),
         scopes: credentials_in.scope.clone(),
         auth_methods: Vec::new(),
@@ -693,4 +703,22 @@ pub async fn refresh(credentials_in: &OAuthCredentials) -> anyhow::Result<OAuthC
         url: String::new(),
     };
     Ok(credentials(&flow, &body, Some(credentials_in)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::secure;
+
+    #[test]
+    fn oauth_endpoints_are_https_or_loopback() {
+        assert!(secure("https://auth.example/token", "token endpoint").is_ok());
+        assert!(secure("http://127.0.0.1:9000/token", "token endpoint").is_ok());
+        assert!(secure("http://localhost:9000/token", "token endpoint").is_ok());
+        assert!(secure("http://[::1]:9000/token", "token endpoint").is_ok());
+        assert!(secure("http://auth.example/token", "token endpoint").is_err());
+        assert!(secure("http://192.168.1.10/token", "token endpoint").is_err());
+        assert!(secure("http://169.254.169.254/latest", "token endpoint").is_err());
+        assert!(secure("https://user:pass@auth.example/token", "token endpoint").is_err());
+        assert!(secure("https://auth.example/token#frag", "token endpoint").is_err());
+    }
 }
