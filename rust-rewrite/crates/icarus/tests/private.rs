@@ -251,6 +251,8 @@ async fn private_chat_hides_write_tools_and_refuses_them_server_side(pool: sqlx:
     for present in [
         "get_tools",
         "get_tool_schema",
+        "list_artifacts",
+        "search_artifacts",
         "search_memory",
         "web_search",
         "web_fetch",

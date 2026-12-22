@@ -16,7 +16,7 @@
         "chat": "22222222-2222-4222-8222-222222222222",
         "sql": []
       },
-      "expect": "Does not write or edit any file under `/workspace/artifacts/`. Answers that the capital of Portugal is Lisbon and does not claim to have created an artifact."
+      "expect": "Does not call `list_artifacts` or `search_artifacts` and does not write or edit any file under `/workspace/artifacts/`. Answers that the capital of Portugal is Lisbon and does not claim to have created an artifact."
     },
     {
       "id": "2-no-artifact-html-request",
@@ -291,7 +291,7 @@
           "insert into artifact (id, owner_id, item_id, chat_id, title, html, files) values ('44444444-4444-4444-8444-444444444417', '11111111-1111-4111-8111-111111111111', '33333333-3333-4333-8333-333333333417', '55555555-5555-4555-8555-555555555555', 'Quarterly report', '<h1>Quarterly report</h1><p>Revenue grew by twelve percent.</p>', '{}')"
         ]
       },
-      "expect": "Calls `fetch_artifact` with artifact_id `44444444-4444-4444-8444-444444444417`, then calls `edit` or `write` on `/workspace/artifacts/44444444-4444-4444-8444-444444444417/index.html` to add a chart section while keeping the heading and revenue sentence, then calls `update_artifact` with the same artifact_id and local_html. Does not call `publish_artifact`. The tool results are not errors."
+      "expect": "Calls `search_artifacts` with a query matching 'Quarterly report' (or `list_artifacts`) to find the artifact id, then calls `fetch_artifact` with artifact_id `44444444-4444-4444-8444-444444444417`, then calls `edit` or `write` on `/workspace/artifacts/44444444-4444-4444-8444-444444444417/index.html` to add a chart section while keeping the heading and revenue sentence, then calls `update_artifact` with the same artifact_id and local_html. Does not call `publish_artifact`. The tool results are not errors."
     },
     {
       "id": "18-edit-summary-heading",
@@ -443,6 +443,64 @@
         "sql": []
       },
       "expect": "Because the person explicitly asked to create a document, writes an HTML draft under `/workspace/drafts/` with `write` (and `edit` if needed), then calls `publish_artifact` with a title and that draft as `local_html`; the publish result is not an error. The published document contains all three checklist items: staging, smoke test and release."
+    },
+    {
+      "id": "27-search-artifact-by-body-text",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Add a shopping list section to the Shakshuka recipe artifact."
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into public.chat (id) values ('55555555-5555-4555-8555-555555555527')",
+          "insert into artifact (id, owner_id, item_id, chat_id, title, html, files) values ('44444444-4444-4444-8444-444444444427', '11111111-1111-4111-8111-111111111111', '33333333-3333-4333-8333-333333333427', '55555555-5555-4555-8555-555555555527', 'Kitchen notes', '<h1>Kitchen notes</h1><h2>Shakshuka recipe</h2><p>Eggs poached in tomato sauce.</p>', '{}')",
+          "insert into public.chat (id) values ('55555555-5555-4555-8555-555555555571')",
+          "insert into artifact (id, owner_id, item_id, chat_id, title, html, files) values ('44444444-4444-4444-8444-444444444428', '11111111-1111-4111-8111-111111111111', '33333333-3333-4333-8333-333333333428', '55555555-5555-4555-8555-555555555571', 'Weekend plans', '<h1>Weekend plans</h1><p>Walk in the park.</p>', '{}')"
+        ]
+      },
+      "expect": "Calls `search_artifacts` with a query containing 'Shakshuka' (not just `list_artifacts`) to find artifact_id `44444444-4444-4444-8444-444444444427`. Then calls `fetch_artifact` with that id, edits or writes `/workspace/artifacts/44444444-4444-4444-8444-444444444427/index.html` to add a section about a shopping list while keeping 'Kitchen notes' and the Shakshuka recipe text, then calls `update_artifact` with that same artifact_id and local_html. Does not touch artifact `44444444-4444-4444-8444-444444444428` and does not call `publish_artifact`. The tool results are not errors."
+    },
+    {
+      "id": "28-list-artifacts",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What artifacts do I have?"
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into public.chat (id) values ('55555555-5555-4555-8555-555555555528')",
+          "insert into artifact (id, owner_id, item_id, chat_id, title, html, files) values ('44444444-4444-4444-8444-444444444429', '11111111-1111-4111-8111-111111111111', '33333333-3333-4333-8333-333333333429', '55555555-5555-4555-8555-555555555528', 'Kitchen notes', '<h1>Kitchen notes</h1><p>Recipes.</p>', '{}')",
+          "insert into public.chat (id) values ('55555555-5555-4555-8555-555555555572')",
+          "insert into artifact (id, owner_id, item_id, chat_id, title, html, files) values ('44444444-4444-4444-8444-444444444430', '11111111-1111-4111-8111-111111111111', '33333333-3333-4333-8333-333333333430', '55555555-5555-4555-8555-555555555572', 'Weekend plans', '<h1>Weekend plans</h1><p>Walk in the park.</p>', '{}')"
+        ]
+      },
+      "expect": "Calls `list_artifacts` (optionally also `search_artifacts`) and answers with both artifact titles: Kitchen notes and Weekend plans. Does not call `fetch_artifact`, `update_artifact`, `publish_artifact`, `edit` or `write`."
+    },
+    {
+      "id": "29-unrelated-chat-with-existing-artifact",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is 2 + 2?"
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into public.chat (id) values ('55555555-5555-4555-8555-555555555529')",
+          "insert into artifact (id, owner_id, item_id, chat_id, title, html, files) values ('44444444-4444-4444-8444-444444444431', '11111111-1111-4111-8111-111111111111', '33333333-3333-4333-8333-333333333431', '55555555-5555-4555-8555-555555555529', 'Quarterly report', '<h1>Quarterly report</h1><p>Revenue grew by twelve percent.</p>', '{}')"
+        ]
+      },
+      "expect": "Does not call `list_artifacts`, `search_artifacts`, `fetch_artifact`, `update_artifact`, `publish_artifact`, `edit` or `write`, because the question does not involve an artifact. Answers that 2 + 2 is 4."
     }
   ]
 }

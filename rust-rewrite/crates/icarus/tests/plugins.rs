@@ -5897,6 +5897,209 @@ async fn artifact_archives_from_the_sidebar_and_restores(pool: sqlx::PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn artifact_lookup_tools_list_search_and_respect_access(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("artifact").await;
+
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/plugins/artifact/data/artifacts",
+        Some(json!({ "title": "Kitchen notes" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let kitchen = body(response).await;
+    let kitchen_id = kitchen["artifactId"].as_str().unwrap().to_owned();
+    let kitchen_item = kitchen["itemId"].as_str().unwrap().to_owned();
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            "update plugin_artifact.artifact
+             set html = '<h1>Kitchen notes</h1><p>A good Shakshuka recipe with tomatoes.</p>'
+             where id = '{kitchen_id}'"
+        ))
+        .await
+        .unwrap();
+
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/plugins/artifact/data/artifacts",
+        Some(json!({ "title": "Weekend plans" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let plans = body(response).await;
+    let plans_id = plans["artifactId"].as_str().unwrap().to_owned();
+
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/plugins/artifact/data/artifacts",
+        Some(json!({ "title": "Old guide" })),
+    )
+    .await;
+    let old = body(response).await;
+    let old_item = old["itemId"].as_str().unwrap().to_owned();
+    let response = call(
+        fixture.state.clone(),
+        "PATCH",
+        &format!("/api/panel/items/{old_item}"),
+        Some(json!({ "archived": true })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Someone else's artifact is not in the list and cannot be found by search.
+    let _alice = user_with_role(&fixture, "alice", "user").await;
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        "/api/plugins/artifact/data/artifacts",
+        Some(json!({ "title": "Alice secret" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let secret = body(response).await;
+    let secret_id = secret["artifactId"].as_str().unwrap().to_owned();
+
+    // Bob only gets a viewer role on Kitchen notes.
+    let bob = user_with_role(&fixture, "bob", "user").await;
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            "insert into object_access (object_kind, object_id, subject_kind, subject_id, role)
+             values ('artifact', '{kitchen_item}', 'user', '{bob}', 'viewer')"
+        ))
+        .await
+        .unwrap();
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "POST",
+        "/api/chats",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let bob_chat: Uuid = body(response).await["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // The ordinary chat prompt no longer carries the artifact list at all.
+    let chat = new_chat(&fixture).await;
+    let local = caller(&fixture, "local").await;
+    let chat_ref = icarus_plugin_api::ChatRef {
+        id: chat.id,
+        owner_id: chat.owner_id,
+        title: chat.title.clone(),
+        private: false,
+    };
+    let prompt = fixture
+        .state
+        .plugins
+        .prompt(Some(local.clone()), Access::User, Some(chat_ref))
+        .await
+        .unwrap();
+    let text = prompt.render();
+    assert!(!text.contains(&kitchen_id), "{text}");
+    assert!(!text.contains(&plans_id), "{text}");
+    assert!(text.contains("`list_artifacts`"), "{text}");
+    assert!(text.contains("`search_artifacts`"), "{text}");
+    assert!(
+        text.contains("unless the person explicitly asks to work on it"),
+        "{text}"
+    );
+    let token = fixture.state.plugins.issue_token(chat.id);
+    let (_, listed) = internal(
+        fixture.state.clone(),
+        "/internal/tools/list_artifacts",
+        json!({"token": token, "arguments": {}}),
+    )
+    .await;
+    assert_eq!(listed["isError"], false, "{listed}");
+    let listed_text = listed["content"][0]["text"].as_str().unwrap();
+    assert!(listed_text.contains(&kitchen_id), "{listed_text}");
+    assert!(
+        listed_text.contains("Kitchen notes (owner)"),
+        "{listed_text}"
+    );
+    assert!(listed_text.contains(&plans_id), "{listed_text}");
+    assert!(listed_text.contains("archived"), "{listed_text}");
+    assert!(listed_text.contains("(owner, archived)"), "{listed_text}");
+    assert!(!listed_text.contains(&secret_id), "{listed_text}");
+    assert!(!listed_text.contains("Alice secret"), "{listed_text}");
+
+    let (_, found) = internal(
+        fixture.state.clone(),
+        "/internal/tools/search_artifacts",
+        json!({"token": token, "arguments": {"query": "SHAKSHUKA"}}),
+    )
+    .await;
+    assert_eq!(found["isError"], false, "{found}");
+    let found_text = found["content"][0]["text"].as_str().unwrap();
+    assert!(found_text.contains(&kitchen_id), "{found_text}");
+    assert!(
+        found_text.contains("document match: kitchen notes a good shakshuka recipe"),
+        "{found_text}"
+    );
+    assert!(!found_text.contains(&plans_id), "{found_text}");
+    assert!(!found_text.contains(&secret_id), "{found_text}");
+
+    let (_, by_title) = internal(
+        fixture.state.clone(),
+        "/internal/tools/search_artifacts",
+        json!({"token": token, "arguments": {"query": "weekend"}}),
+    )
+    .await;
+    let by_title = by_title["content"][0]["text"].as_str().unwrap();
+    assert!(by_title.contains(&plans_id), "{by_title}");
+    assert!(by_title.contains("title match"), "{by_title}");
+
+    let (_, missing) = internal(
+        fixture.state.clone(),
+        "/internal/tools/search_artifacts",
+        json!({"token": token, "arguments": {"query": "nothing like this"}}),
+    )
+    .await;
+    assert_eq!(missing["isError"], false, "{missing}");
+    assert!(
+        missing["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("No artifacts match"),
+        "{missing}"
+    );
+
+    let (_, empty) = internal(
+        fixture.state.clone(),
+        "/internal/tools/search_artifacts",
+        json!({"token": token, "arguments": {"query": "   "}}),
+    )
+    .await;
+    assert_eq!(empty["isError"], true, "{empty}");
+
+    // Bob sees the shared artifact with its viewer role, and not the owner's other artifacts.
+    let bob_token = fixture.state.plugins.issue_token(bob_chat);
+    let (_, bob_list) = internal(
+        fixture.state.clone(),
+        "/internal/tools/list_artifacts",
+        json!({"token": bob_token, "arguments": {}}),
+    )
+    .await;
+    assert_eq!(bob_list["isError"], false, "{bob_list}");
+    let bob_text = bob_list["content"][0]["text"].as_str().unwrap();
+    assert!(bob_text.contains(&kitchen_id), "{bob_text}");
+    assert!(bob_text.contains("(viewer)"), "{bob_text}");
+    assert!(!bob_text.contains(&plans_id), "{bob_text}");
+    assert!(!bob_text.contains("Kitchen notes (owner)"), "{bob_text}");
+}
+
+#[sqlx::test(migrations = false)]
 async fn artifact_history_snapshots_changes_and_restores(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     fixture.enable("artifact").await;

@@ -16,17 +16,20 @@ the server copies the published bundle to `/workspace/artifacts/<artifact id>/`,
 `index.html` with pi's built-in `read`, `edit` and `write`, and the artifact plugin publishes the
 changed copy back.
 
-## The three tools
+## The tools
 
 | Tool | When |
 |---|---|
+| `list_artifacts()` | See the 50 newest artifacts the person can access with their ids, titles, roles and archive state. |
+| `search_artifacts(query)` | Find up to 20 accessible artifacts whose title or visible document text contains the query, with a match note. |
 | `publish_artifact(title, local_html, additional_files)` | A new artifact becomes a panel object. Creates its own hidden chat; the current chat does not change. |
 | `update_artifact(artifact_id, title, local_html, additional_files)` | The document or its files changed, and a published artifact is already open (or was fetched). |
 | `fetch_artifact(artifact_id)` | Work on an existing artifact from another chat: fetch it first, which clears `/workspace/artifacts/<id>/` and fills it with the published copy. |
 
 The prompt in an artifact's own chat already fetches the working copy before the turn, so that
-chat only needs `read`/`edit`/`write` and `update_artifact`. The prompt in any other chat lists
-the person's artifacts with their ids and tells the model to `fetch_artifact` first.
+chat only needs `read`/`edit`/`write` and `update_artifact`. Other chats do not carry the
+person's artifact list; when the person names an existing artifact, the model looks it up with
+`search_artifacts` or `list_artifacts`, then calls `fetch_artifact` first.
 
 ## The artifact screen and the chat that edits it
 
