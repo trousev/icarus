@@ -1,9 +1,9 @@
-//! The Memory page's data: scopes, files, entries, history and the two destructive actions.
+//! The Memory page's data: scopes, collections, records, history and the destructive actions.
 //!
-//! The page is a manager, not a settings form: it shows what is stored, lets a person delete
-//! selected entries, and keeps a snapshot of every file after each change so a wrong update can
-//! be rolled back. The embedding model is chosen on the Providers screen; the page only explains
-//! the choice.
+//! The page is a manager, not a settings form: it shows the stored collections with their
+//! descriptions and records, lets a person delete selected records, and keeps a snapshot of every
+//! collection after each change so a wrong update can be rolled back. Archived collections stay
+//! visible as archived so nothing disappears silently.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -15,20 +15,12 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use icarus_plugin_api::{Access, Call, RouteError, RouteHost};
-use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, sea_query::Value};
+use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait, sea_query::Value};
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
 use uuid::Uuid;
 
 use crate::{Memory, Target, group_array, target_sql, target_value};
-
-const SECTIONS: [(&str, &str); 5] = [
-    ("identity", "Identity"),
-    ("preferences", "Preferences"),
-    ("people", "People"),
-    ("projects", "Projects"),
-    ("general", "General"),
-];
 
 pub fn router() -> Router<RouteHost> {
     Router::new()
@@ -37,6 +29,10 @@ pub fn router() -> Router<RouteHost> {
         .route("/delete", post(delete))
         .route("/history", get(history))
         .route("/history/restore", post(restore))
+}
+
+fn collection_id_of(row: &sea_orm::QueryResult) -> Result<Uuid, sea_orm::error::DbErr> {
+    row.try_get("", "collection_id")
 }
 
 /// Everything the page shows: personal memory and every group the person belongs to.
@@ -49,26 +45,36 @@ async fn overview(
     let user = call.user_id().map_err(RouteError::from)?;
     let groups = call.objects.groups().await.map_err(RouteError::from)?;
     let ids = groups.iter().map(|group| group.id).collect::<Vec<_>>();
-    let rows = call
+    let collection_rows = call
         .db
         .conn()
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "select id, scope, group_id, section, text, created_at, last_used_at
-             from plugin_memory.memory_entry
+            "select id, owner_id, group_id, scope, name, description, archived_at, updated_at
+             from plugin_memory.memory_collection
              where (scope = 'personal' and owner_id = $1)
                 or (scope = 'group' and group_id = any($2::uuid[]))
-             order by created_at desc",
+             order by archived_at nulls first, updated_at desc, name",
             [Value::Uuid(Some(user)), group_array(&ids)],
         ))
         .await?;
-
-    let mut personal: BTreeMap<String, Vec<JsonValue>> = BTreeMap::new();
-    let mut by_group: BTreeMap<Uuid, BTreeMap<String, Vec<JsonValue>>> = BTreeMap::new();
-    for row in rows {
-        let scope: String = row.try_get("", "scope")?;
-        let group: Option<Uuid> = row.try_get("", "group_id")?;
-        let section: String = row.try_get("", "section")?;
+    let record_rows = call
+        .db
+        .conn()
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "select r.id, r.collection_id, r.text, r.created_at, r.last_used_at
+             from plugin_memory.memory_record r
+             join plugin_memory.memory_collection c on c.id = r.collection_id
+             where r.archived_at is null
+               and ((c.scope = 'personal' and c.owner_id = $1)
+                 or (c.scope = 'group' and c.group_id = any($2::uuid[])))
+             order by r.created_at desc",
+            [Value::Uuid(Some(user)), group_array(&ids)],
+        ))
+        .await?;
+    let mut records: BTreeMap<Uuid, Vec<JsonValue>> = BTreeMap::new();
+    for row in record_rows {
         let entry = json!({
             "id": row.try_get::<Uuid>("", "id")?.to_string(),
             "text": row.try_get::<String>("", "text")?,
@@ -77,15 +83,30 @@ async fn overview(
                 .try_get::<Option<DateTime<Utc>>>("", "last_used_at")?
                 .map(date),
         });
+        records
+            .entry(collection_id_of(&row)?)
+            .or_default()
+            .push(entry);
+    }
+
+    let mut personal: Vec<JsonValue> = Vec::new();
+    let mut by_group: BTreeMap<Uuid, Vec<JsonValue>> = BTreeMap::new();
+    for row in collection_rows {
+        let scope: String = row.try_get("", "scope")?;
+        let group: Option<Uuid> = row.try_get("", "group_id")?;
+        let id: Uuid = row.try_get("", "id")?;
+        let section = json!({
+            "key": id.to_string(),
+            "name": row.try_get::<String>("", "name")?,
+            "description": row.try_get::<String>("", "description")?,
+            "archived": row.try_get::<Option<DateTime<Utc>>>("", "archived_at")?.is_some(),
+            "updatedAt": date(row.try_get::<DateTime<Utc>>("", "updated_at")?),
+            "entries": records.remove(&id).unwrap_or_default(),
+        });
         if scope == "personal" {
-            personal.entry(section).or_default().push(entry);
+            personal.push(section);
         } else if let Some(group) = group {
-            by_group
-                .entry(group)
-                .or_default()
-                .entry(section)
-                .or_default()
-                .push(entry);
+            by_group.entry(group).or_default().push(section);
         }
     }
 
@@ -94,7 +115,7 @@ async fn overview(
         "kind": "personal",
         "name": "Personal",
         "groupId": JsonValue::Null,
-        "sections": sections(&personal),
+        "sections": personal,
     })];
     for group in groups {
         scopes.push(json!({
@@ -102,7 +123,7 @@ async fn overview(
             "kind": "group",
             "name": group.name,
             "groupId": group.id.to_string(),
-            "sections": sections(by_group.get(&group.id).unwrap_or(&BTreeMap::new())),
+            "sections": by_group.remove(&group.id).unwrap_or_default(),
         }));
     }
     Ok(Json(json!({ "scopes": scopes })))
@@ -114,8 +135,8 @@ struct SearchQuery {
     q: String,
 }
 
-/// Find entries containing the query text in every scope the person may read. The manager
-/// searches across files rather than inside one, so each result carries its scope and section.
+/// Find active records containing the query text, or records whose collection name/description
+/// matches, across every scope the person may read.
 async fn search(
     State(env): State<RouteHost>,
     headers: HeaderMap,
@@ -135,13 +156,17 @@ async fn search(
         .conn()
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "select id, scope, group_id, section, text, created_at, last_used_at
-             from plugin_memory.memory_entry
-             where ((scope = 'personal' and owner_id = $1)
-                 or (scope = 'group' and group_id = any($2::uuid[])))
-               and (strpos(lower(text), lower($3)) > 0
-                    or strpos(lower(section), lower($3)) > 0)
-             order by created_at desc
+            "select r.id, r.text, r.created_at, r.last_used_at,
+                    c.scope, c.group_id, c.name as collection, c.description
+             from plugin_memory.memory_record r
+             join plugin_memory.memory_collection c on c.id = r.collection_id
+             where r.archived_at is null and c.archived_at is null
+               and ((c.scope = 'personal' and c.owner_id = $1)
+                 or (c.scope = 'group' and c.group_id = any($2::uuid[])))
+               and (strpos(lower(r.text), lower($3)) > 0
+                    or strpos(lower(c.name), lower($3)) > 0
+                    or strpos(lower(c.description), lower($3)) > 0)
+             order by r.created_at desc
              limit 200",
             [
                 Value::Uuid(Some(user)),
@@ -179,7 +204,8 @@ async fn search(
                 "name": name,
                 "groupId": group.map(|id| id.to_string()),
             },
-            "section": row.try_get::<String>("", "section")?,
+            "collection": row.try_get::<String>("", "collection")?,
+            "description": row.try_get::<String>("", "description")?,
         }));
     }
     Ok(Json(json!({ "results": results })))
@@ -190,8 +216,8 @@ struct DeleteBody {
     ids: Vec<Uuid>,
 }
 
-/// Delete the selected entries. Any member of a group may clean its shared memory; a person's
-/// own entries are theirs. The files that lost a row get a history snapshot.
+/// Delete the selected records. Any member of a group may clean its shared memory; a person's
+/// own records are theirs. The collections that lost a row get a history snapshot.
 async fn delete(
     State(env): State<RouteHost>,
     headers: HeaderMap,
@@ -210,10 +236,13 @@ async fn delete(
         .conn()
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "select id, scope, group_id, section from plugin_memory.memory_entry
-             where id = any($1::uuid[])
-               and ((scope = 'personal' and owner_id = $2)
-                 or (scope = 'group' and group_id = any($3::uuid[])))",
+            "select r.id, c.id as collection_id, c.owner_id, c.group_id, c.scope, c.name,
+                    c.description, c.created_at, c.updated_at, c.archived_at
+             from plugin_memory.memory_record r
+             join plugin_memory.memory_collection c on c.id = r.collection_id
+             where r.id = any($1::uuid[])
+               and ((c.scope = 'personal' and c.owner_id = $2)
+                 or (c.scope = 'group' and c.group_id = any($3::uuid[])))",
             [
                 Value::Array(
                     sea_orm::sea_query::ArrayType::Uuid,
@@ -231,23 +260,20 @@ async fn delete(
         .await?;
 
     let mut drop = Vec::new();
-    let mut files: BTreeMap<(String, Option<Uuid>, String), Target> = BTreeMap::new();
+    let mut collections: BTreeMap<Uuid, Target> = BTreeMap::new();
     for row in rows {
         let id: Uuid = row.try_get("", "id")?;
         let scope: String = row.try_get("", "scope")?;
         let group: Option<Uuid> = row.try_get("", "group_id")?;
-        let section: String = row.try_get("", "section")?;
         drop.push(id);
+        let collection_id = collection_id_of(&row)?;
         if scope == "personal" {
-            files.insert(
-                ("personal".to_owned(), None, section),
-                Target::Personal(user),
-            );
+            collections.insert(collection_id, Target::Personal(user));
         } else if let Some(group) = group
             && let Some(known) = groups.iter().find(|known| known.id == group)
         {
-            files.insert(
-                ("group".to_owned(), Some(group), section),
+            collections.insert(
+                collection_id,
                 Target::Group {
                     id: group,
                     name: known.name.clone(),
@@ -258,16 +284,14 @@ async fn delete(
     if drop.is_empty() {
         return Ok(Json(json!({ "deleted": 0 })));
     }
-    for ((_, _, section), target) in &files {
-        Memory::record_version(&call, target, section, "remove")
-            .await
-            .map_err(RouteError::from)?;
+    for (collection_id, target) in &collections {
+        snapshot_collection(&call, target, *collection_id, "remove").await?;
     }
     call.db
         .conn()
         .execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "delete from plugin_memory.memory_entry where id = any($1::uuid[])",
+            "delete from plugin_memory.memory_record where id = any($1::uuid[])",
             [Value::Array(
                 sea_orm::sea_query::ArrayType::Uuid,
                 Some(Box::new(
@@ -282,9 +306,9 @@ async fn delete(
 }
 
 #[derive(Deserialize)]
-struct FileQuery {
+struct HistoryQuery {
     scope: String,
-    section: String,
+    collection: Uuid,
     #[serde(default)]
     group: Option<Uuid>,
 }
@@ -295,26 +319,25 @@ struct RestoreBody {
     version_id: Uuid,
 }
 
-/// The versions of one file, with the live file as the first entry.
+/// The versions of one collection, with the live active records as the first entry.
 async fn history(
     State(env): State<RouteHost>,
     headers: HeaderMap,
-    Query(query): Query<FileQuery>,
+    Query(query): Query<HistoryQuery>,
 ) -> std::result::Result<Json<JsonValue>, RouteError> {
     let call = env.call("memory", &headers).await?;
     call.require_page(Access::User)?;
     let target = target(&call, &query.scope, query.group).await?;
+    let collection = collection_in(&call, &target, query.collection).await?;
     let current = call
         .db
         .conn()
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            format!(
-                "select text, updated_at from plugin_memory.memory_entry
-                 where {} and section = $2 order by created_at desc",
-                target_sql(&target, "memory_entry")
-            ),
-            [target_value(&target), query.section.clone().into()],
+            "select text, updated_at from plugin_memory.memory_record
+             where collection_id = $1 and archived_at is null
+             order by created_at desc, id",
+            [Value::Uuid(Some(collection.id))],
         ))
         .await?;
     let mut items = Vec::new();
@@ -330,15 +353,12 @@ async fn history(
         .conn()
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            format!(
-                "select v.id, v.kind, v.items, v.created_at, u.display_name as author
-                 from plugin_memory.memory_version v
-                 left join public.app_user u on u.id = v.author_id
-                 where {} and v.section = $2
-                 order by v.created_at desc",
-                target_sql(&target, "v")
-            ),
-            [target_value(&target), query.section.clone().into()],
+            "select v.id, v.kind, v.items, v.created_at, u.display_name as author
+             from plugin_memory.memory_version v
+             left join public.app_user u on u.id = v.author_id
+             where v.collection_id = $1
+             order by v.created_at desc",
+            [Value::Uuid(Some(collection.id))],
         ))
         .await?;
     let mut versions = vec![json!({
@@ -362,11 +382,16 @@ async fn history(
             "items": items,
         }));
     }
-    Ok(Json(json!({ "versions": versions })))
+    Ok(Json(json!({
+        "collection": collection.name,
+        "description": collection.description,
+        "archived": collection.archived_at.is_some(),
+        "versions": versions,
+    })))
 }
 
-/// Replace one file with a stored version. The texts are embedded again, because a vector from
-/// the same model is what the search needs; the version's date is kept on the restored rows.
+/// Replace one collection with a stored version. The texts are embedded again, because a vector
+/// from the same model is what the search needs; the version's date is kept on the restored rows.
 async fn restore(
     State(env): State<RouteHost>,
     headers: HeaderMap,
@@ -381,7 +406,7 @@ async fn restore(
         .conn()
         .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "select owner_id, group_id, scope, section, items, created_at
+            "select owner_id, group_id, scope, collection_id, items, created_at, section
              from plugin_memory.memory_version where id = $1",
             [Value::Uuid(Some(body.version_id))],
         ))
@@ -390,6 +415,7 @@ async fn restore(
     let owner: Uuid = row.try_get("", "owner_id")?;
     let group: Option<Uuid> = row.try_get("", "group_id")?;
     let scope: String = row.try_get("", "scope")?;
+    let collection_id: Option<Uuid> = row.try_get("", "collection_id")?;
     let section: String = row.try_get("", "section")?;
     let target = if scope == "personal" {
         if owner != user {
@@ -407,6 +433,13 @@ async fn restore(
             name: known.name.clone(),
         }
     };
+    let collection_id = collection_id.ok_or_else(|| {
+        RouteError::new(
+            StatusCode::BAD_REQUEST,
+            "this old version is not attached to a collection",
+        )
+    })?;
+    let collection = collection_row_in(&call, &target, collection_id).await?;
     let created: DateTime<Utc> = row.try_get("", "created_at")?;
     let items: Vec<String> = row
         .try_get::<JsonValue>("", "items")
@@ -414,58 +447,165 @@ async fn restore(
         .and_then(|value| serde_json::from_value(value).ok())
         .unwrap_or_default();
 
-    Memory::record_version(&call, &target, &section, "restore")
-        .await
-        .map_err(RouteError::from)?;
-    call.db
-        .conn()
-        .execute_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            format!(
-                "delete from plugin_memory.memory_entry where {} and section = $2",
-                target_sql(&target, "memory_entry")
-            ),
-            [target_value(&target), section.clone().into()],
-        ))
-        .await?;
     let embedding_model = call
         .model()
         .map_err(RouteError::from)?
         .embedding_model()
         .await
         .map_err(RouteError::from)?;
+    // Embed everything before touching the database so a provider failure leaves the
+    // collection exactly as it was.
     let mut seen = HashSet::new();
+    let mut restored = Vec::new();
     for text in items {
         let text = text.trim().to_owned();
-        if text.is_empty() || !seen.insert(text.clone()) {
+        if text.is_empty() || !seen.insert(text.to_lowercase()) {
             continue;
         }
         let vector = Memory::vector(&call, &text).await?;
-        let dim = vector.as_slice().len() as i32;
-        call.db
-            .conn()
-            .execute_raw(Statement::from_sql_and_values(
+        restored.push((text, vector));
+    }
+    let txn = call.db.conn().begin().await.map_err(RouteError::from)?;
+    let result: std::result::Result<(), RouteError> = async {
+        Memory::snapshot_collection_on(&txn, &target, &collection, "restore", Some(user))
+            .await
+            .map_err(RouteError::from)?;
+        txn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "delete from plugin_memory.memory_record where collection_id = $1",
+            [Value::Uuid(Some(collection.id))],
+        ))
+        .await
+        .map_err(RouteError::from)?;
+        for (text, vector) in &restored {
+            let dim = vector.as_slice().len() as i32;
+            txn.execute_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "insert into plugin_memory.memory_entry
-                 (id, owner_id, group_id, scope, section, text, embedding, embedding_dim,
-                  embedding_model, created_at, updated_at)
-                 values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())",
+                "insert into plugin_memory.memory_record
+                 (id, collection_id, text, embedding, embedding_dim, embedding_model, created_at, updated_at)
+                 values ($1, $2, $3, $4, $5, $6, $7, now())",
                 [
                     Value::Uuid(Some(Uuid::new_v4())),
-                    Value::Uuid(Some(user)),
-                    Value::Uuid(target.group_id()),
-                    target.scope().to_owned().into(),
-                    section.clone().into(),
+                    Value::Uuid(Some(collection.id)),
                     text.clone().into(),
-                    Value::Vector(Some(vector)),
+                    Value::Vector(Some(vector.clone())),
                     Value::Int(Some(dim)),
                     embedding_model.clone().into(),
                     Value::ChronoDateTimeUtc(Some(created)),
                 ],
             ))
-            .await?;
+            .await
+            .map_err(RouteError::from)?;
+        }
+        txn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "update plugin_memory.memory_collection
+             set archived_at = null, updated_at = now() where id = $1",
+            [Value::Uuid(Some(collection.id))],
+        ))
+        .await
+        .map_err(RouteError::from)?;
+        Ok(())
     }
-    Ok(Json(json!({ "ok": true })))
+    .await;
+    match result {
+        Ok(()) => txn.commit().await.map_err(RouteError::from)?,
+        Err(error) => {
+            let _ = txn.rollback().await;
+            return Err(error);
+        }
+    }
+    let _ = section;
+    Ok(Json(json!({ "ok": true, "collection": collection.name })))
+}
+
+async fn snapshot_collection(
+    call: &Call,
+    target: &Target,
+    collection_id: Uuid,
+    kind: &str,
+) -> std::result::Result<(), RouteError> {
+    let collection = collection_row_in(call, target, collection_id).await?;
+    let rows = call
+        .db
+        .conn()
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "select text from plugin_memory.memory_record
+             where collection_id = $1 and archived_at is null
+             order by created_at asc, id",
+            [Value::Uuid(Some(collection_id))],
+        ))
+        .await?;
+    let texts: Vec<String> = rows
+        .into_iter()
+        .filter_map(|row| row.try_get::<String>("", "text").ok())
+        .collect();
+    if texts.is_empty() && matches!(kind, "add" | "update" | "consolidate" | "sweep") {
+        return Ok(());
+    }
+    let author = call.user_id()?;
+    let owner = match target {
+        Target::Personal(user) => *user,
+        Target::Group { .. } => author,
+    };
+    Memory::write_version(
+        call.db.conn(),
+        target,
+        Some(collection_id),
+        &collection.name,
+        kind,
+        texts,
+        owner,
+        Some(author),
+    )
+    .await
+    .map_err(RouteError::from)?;
+    Ok(())
+}
+
+async fn collection_row_in(
+    call: &Call,
+    target: &Target,
+    collection_id: Uuid,
+) -> std::result::Result<crate::Collection, RouteError> {
+    let row = call
+        .db
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            format!(
+                "select c.id, c.owner_id, c.group_id, c.scope, c.name, c.description,
+                        c.archived_at, c.created_at, c.updated_at, g.name as group_name
+                 from plugin_memory.memory_collection c
+                 left join public.app_group g on g.id = c.group_id
+                 where c.id = $2 and {}",
+                target_sql(target, "c")
+            ),
+            [target_value(target), Value::Uuid(Some(collection_id))],
+        ))
+        .await
+        .map_err(RouteError::from)?;
+    let row = row.ok_or_else(|| RouteError::not_found("no such collection"))?;
+    Ok(crate::Collection {
+        id: row.try_get("", "id").map_err(RouteError::from)?,
+        owner_id: row.try_get("", "owner_id").map_err(RouteError::from)?,
+        group_id: row.try_get("", "group_id").map_err(RouteError::from)?,
+        scope: row.try_get("", "scope").map_err(RouteError::from)?,
+        name: row.try_get("", "name").map_err(RouteError::from)?,
+        description: row.try_get("", "description").map_err(RouteError::from)?,
+        group_name: row.try_get("", "group_name").map_err(RouteError::from)?,
+        archived_at: row.try_get("", "archived_at").map_err(RouteError::from)?,
+        updated_at: row.try_get("", "updated_at").map_err(RouteError::from)?,
+    })
+}
+
+async fn collection_in(
+    call: &Call,
+    target: &Target,
+    collection_id: Uuid,
+) -> std::result::Result<crate::Collection, RouteError> {
+    collection_row_in(call, target, collection_id).await
 }
 
 async fn target(
@@ -499,19 +639,4 @@ async fn target(
 
 fn date(value: DateTime<Utc>) -> String {
     value.format("%Y-%m-%d").to_string()
-}
-
-fn sections(entries: &BTreeMap<String, Vec<JsonValue>>) -> Vec<JsonValue> {
-    let mut out = Vec::new();
-    for (key, name) in SECTIONS {
-        if let Some(entries) = entries.get(key) {
-            out.push(json!({"key": key, "name": name, "entries": entries}));
-        }
-    }
-    for (key, entries) in entries {
-        if !SECTIONS.iter().any(|(known, _)| *known == key.as_str()) {
-            out.push(json!({"key": key, "name": key, "entries": entries}));
-        }
-    }
-    out
 }

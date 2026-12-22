@@ -553,15 +553,15 @@ async fn import_maps_every_entity_and_is_idempotent(pool: sqlx::PgPool) {
             .contains("/sessions/uploads/")
     );
 
-    // Memory: one new file per legacy file, named by its path, with the old description kept
-    // for filename-aware search; personal + shared group, dates from git provenance.
-    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_entry where scope='personal' and section='identity.md'").await, 2);
-    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_entry where scope='personal' and section='people:vita.md' and text='Vita loves dinosaurs.'").await, 1);
-    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_entry where scope='personal' and section='people:maria.md' and text='Vita loves dinosaurs.'").await, 1);
-    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_entry where scope='group' and section='identity.md' and text='The family lives in Dublin.'").await, 1);
-    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_file where scope='personal' and name='people:vita.md' and description='profile of Vita'").await, 1);
-    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_file where scope='personal' and name='people:maria.md' and description='profile of Maria'").await, 1);
-    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_file where scope='group' and name='identity.md' and description='family identity'").await, 1);
+    // Memory: one collection per legacy file, named by its path and carrying the old
+    // description; its lines become records. Personal + shared group, dates from git provenance.
+    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_record r join plugin_memory.memory_collection c on c.id=r.collection_id where c.scope='personal' and c.name='identity.md'").await, 2);
+    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_record r join plugin_memory.memory_collection c on c.id=r.collection_id where c.scope='personal' and c.name='people:vita.md' and r.text='Vita loves dinosaurs.'").await, 1);
+    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_record r join plugin_memory.memory_collection c on c.id=r.collection_id where c.scope='personal' and c.name='people:maria.md' and r.text='Vita loves dinosaurs.'").await, 1);
+    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_record r join plugin_memory.memory_collection c on c.id=r.collection_id where c.scope='group' and c.name='identity.md' and r.text='The family lives in Dublin.'").await, 1);
+    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_collection where scope='personal' and name='people:vita.md' and description='profile of Vita'").await, 1);
+    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_collection where scope='personal' and name='people:maria.md' and description='profile of Maria'").await, 1);
+    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_collection where scope='group' and name='identity.md' and description='family identity'").await, 1);
     assert_eq!(
         count(
             &fixture.db,
@@ -574,7 +574,7 @@ async fn import_maps_every_entity_and_is_idempotent(pool: sqlx::PgPool) {
         count(&fixture.db, "select count(*) as value from group_member").await,
         2
     );
-    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_entry where text='Alice lives in Berlin.' and created_at = '2026-03-04T10:00:00Z'::timestamptz").await, 1);
+    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_record where text='Alice lives in Berlin.' and created_at = '2026-03-04T10:00:00Z'::timestamptz").await, 1);
     assert_eq!(
         count(
             &fixture.db,
@@ -669,7 +669,7 @@ async fn import_maps_every_entity_and_is_idempotent(pool: sqlx::PgPool) {
         count(&fixture.db, "select count(*) as value from chat_message").await,
         count(
             &fixture.db,
-            "select count(*) as value from plugin_memory.memory_entry",
+            "select count(*) as value from plugin_memory.memory_record",
         )
         .await,
         count(
@@ -707,7 +707,7 @@ async fn import_maps_every_entity_and_is_idempotent(pool: sqlx::PgPool) {
         count(&fixture.db, "select count(*) as value from chat_message").await,
         count(
             &fixture.db,
-            "select count(*) as value from plugin_memory.memory_entry",
+            "select count(*) as value from plugin_memory.memory_record",
         )
         .await,
         count(
@@ -818,33 +818,44 @@ async fn reimport_upgrades_old_shelf_memory_and_drops_stale_files(pool: sqlx::Pg
         .try_get::<String>("", "value")
         .unwrap();
 
-    // Simulate the previous shelf-based import plus a stale file row, then force a re-import.
+    // Simulate the old shelf-based import plus a stale imported collection, then force a
+    // re-import.
+    let shelf_collection = uuid::Uuid::new_v4();
+    let gone_collection = uuid::Uuid::new_v4();
     for sql in [
-        "delete from plugin_memory.memory_entry where scope='personal'".to_owned(),
-        "delete from plugin_memory.memory_file where scope='personal'".to_owned(),
+        "delete from plugin_memory.memory_record where collection_id in (select id from plugin_memory.memory_collection where scope='personal')".to_owned(),
+        "delete from plugin_memory.memory_collection where scope='personal'".to_owned(),
         "delete from plugin_memory.memory_version where scope='personal'".to_owned(),
         format!(
-            "insert into plugin_memory.memory_entry
-             (id, owner_id, group_id, scope, section, text)
-             values ('{}', '{alice}', null, 'personal', 'people', 'vita: Old fact.')",
+            "insert into plugin_memory.memory_collection
+             (id, owner_id, group_id, scope, name, description)
+             values ('{shelf_collection}', '{alice}', null, 'personal', 'people', 'old shelf')"
+        ),
+        format!(
+            "insert into plugin_memory.memory_record (id, collection_id, text)
+             values ('{}', '{shelf_collection}', 'vita: Old fact.')",
             uuid::Uuid::new_v4()
         ),
         format!(
             "insert into plugin_memory.memory_version
-             (id, owner_id, group_id, scope, section, kind, items)
-             values ('{}', '{alice}', null, 'personal', 'people', 'import', jsonb_build_array('vita: Old fact.'))",
+             (id, owner_id, group_id, scope, section, kind, items, collection_id)
+             values ('{}', '{alice}', null, 'personal', 'people', 'import', jsonb_build_array('vita: Old fact.'), '{shelf_collection}')",
             uuid::Uuid::new_v4()
         ),
         format!(
-            "insert into plugin_memory.memory_file
+            "insert into plugin_memory.memory_collection
              (id, owner_id, group_id, scope, name, description)
-             values ('{}', '{alice}', null, 'personal', 'people:gone.md', 'stale file')",
+             values ('{gone_collection}', '{alice}', null, 'personal', 'people:gone.md', 'stale file')"
+        ),
+        format!(
+            "insert into plugin_memory.memory_record (id, collection_id, text)
+             values ('{}', '{gone_collection}', 'Stale fact.')",
             uuid::Uuid::new_v4()
         ),
         format!(
-            "insert into plugin_memory.memory_entry
-             (id, owner_id, group_id, scope, section, text)
-             values ('{}', '{alice}', null, 'personal', 'people:gone.md', 'Stale fact.')",
+            "insert into plugin_memory.memory_version
+             (id, owner_id, group_id, scope, section, kind, items, collection_id)
+             values ('{}', '{alice}', null, 'personal', 'people:gone.md', 'import', jsonb_build_array('Stale fact.'), '{gone_collection}')",
             uuid::Uuid::new_v4()
         ),
         "delete from import_checkpoint where entity='memory'".to_owned(),
@@ -867,11 +878,11 @@ async fn reimport_upgrades_old_shelf_memory_and_drops_stale_files(pool: sqlx::Pg
     .await
     .unwrap();
     assert!(second.errors.is_empty(), "{:?}", second.errors);
-    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_entry where scope='personal' and section='people'").await, 0);
-    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_entry where scope='personal' and section='people:gone.md'").await, 0);
-    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_file where scope='personal' and name='people:gone.md'").await, 0);
+    assert_eq!(count(&fixture.db, &format!("select count(*) as value from plugin_memory.memory_record where collection_id='{shelf_collection}'")).await, 0);
+    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_collection where scope='personal' and name='people:gone.md'").await, 0);
+    assert_eq!(count(&fixture.db, &format!("select count(*) as value from plugin_memory.memory_record where collection_id='{gone_collection}'")).await, 0);
     assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_version where scope='personal' and section='people' and kind='import'").await, 0);
-    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_entry where scope='personal' and section='people:vita.md' and text='Vita loves dinosaurs.'").await, 1);
+    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_memory.memory_record r join plugin_memory.memory_collection c on c.id=r.collection_id where c.scope='personal' and c.name='people:vita.md' and r.text='Vita loves dinosaurs.'").await, 1);
     let _ = std::fs::remove_dir_all(dir);
 }
 

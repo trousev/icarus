@@ -17,7 +17,7 @@ use icarus_plugin_api::{
 use serde_json::{Map, Value, json};
 
 use crate::{
-    dataset::{Case, SeedFile, SeedMemory},
+    dataset::{Case, SeedCollection},
     extension::{ExtensionRunner, RegisteredTool},
     world::World,
 };
@@ -837,43 +837,16 @@ impl Surface {
         }
     }
 
-    /// Seed the case's memories through the plugin's own `add_memory`, so they get vectors.
-    pub async fn seed(
+    /// Seed the case's collections and records through the plugin's own tools, so they get
+    /// real vectors and follow the same validation as the live system.
+    pub async fn seed_collections(
         &self,
         world: &World,
-        memories: &[SeedMemory],
+        collections: &[SeedCollection],
         settings: &Settings,
     ) -> anyhow::Result<()> {
-        for seed in memories {
-            let args = json!({
-                "text": seed.text,
-                "section": seed.section,
-                "scope": seed.scope.clone().unwrap_or_else(|| "personal".to_owned()),
-                "group": seed.group,
-                // Seeds set up the case's world on purpose; a case that wants near-duplicates
-                // must be able to create them without the write-time guard stopping it.
-                "distinct": true,
-            });
-            let (text, is_error) = self
-                .call_tool_with("add_memory", &args.to_string(), settings, world, true)
-                .await?;
-            if is_error {
-                bail!("seeding {:?} failed: {text}", seed.text);
-            }
-        }
-        Ok(())
-    }
-
-    /// Seed imported-style memory files: every entry goes through `add_memory` first so its
-    /// vector is real, then is attached to the file name and its `memory_file` row.
-    pub async fn seed_files(
-        &self,
-        world: &World,
-        files: &[SeedFile],
-        settings: &Settings,
-    ) -> anyhow::Result<()> {
-        for file in files {
-            let scope = if file
+        for collection in collections {
+            let scope = if collection
                 .group
                 .as_deref()
                 .map(str::trim)
@@ -881,14 +854,40 @@ impl Surface {
             {
                 "group".to_owned()
             } else {
-                file.scope.clone().unwrap_or_else(|| "personal".to_owned())
+                collection
+                    .scope
+                    .clone()
+                    .unwrap_or_else(|| "personal".to_owned())
             };
-            for entry in &file.entries {
+            let description = if collection.description.trim().is_empty() {
+                format!("Facts about {}", collection.name)
+            } else {
+                collection.description.clone()
+            };
+            let args = json!({
+                "name": collection.name,
+                "description": description,
+                "scope": scope,
+                "group": collection.group,
+            });
+            let (text, is_error) = self
+                .call_tool_with(
+                    "create_collection",
+                    &args.to_string(),
+                    settings,
+                    world,
+                    true,
+                )
+                .await?;
+            if is_error {
+                bail!("seeding collection `{}` failed: {text}", collection.name);
+            }
+            for record in &collection.records {
                 let args = json!({
-                    "text": entry.text,
-                    "section": "general",
+                    "collection": collection.name,
+                    "text": record.text,
                     "scope": scope,
-                    "group": file.group,
+                    "group": collection.group,
                     "distinct": true,
                 });
                 let (text, is_error) = self
@@ -896,16 +895,12 @@ impl Surface {
                     .await?;
                 if is_error {
                     bail!(
-                        "seeding file `{}` entry {:?} failed: {text}",
-                        file.name,
-                        entry.text
+                        "seeding collection `{}` record {:?} failed: {text}",
+                        collection.name,
+                        record.text
                     );
                 }
-                world
-                    .attach_file_entry(file, &entry.text, entry.updated_days_ago)
-                    .await?;
             }
-            world.insert_memory_file(file).await?;
         }
         Ok(())
     }

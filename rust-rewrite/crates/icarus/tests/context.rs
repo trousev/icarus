@@ -410,11 +410,14 @@ async fn context_report_matches_session_and_never_mutates(pool: sqlx::PgPool) {
     };
 
     let memory = Uuid::new_v4();
+    let collection = Uuid::new_v4();
     exec(
         &fixture,
         &format!(
-            "insert into plugin_memory.memory_entry (id, owner_id, scope, section, text)
-             values ('{memory}', '{owner}', 'personal', 'preferences', 'The report fact.')"
+            "insert into plugin_memory.memory_collection (id, owner_id, scope, name, description)
+             values ('{collection}', '{owner}', 'personal', 'preferences', 'Facts about preferences.');
+             insert into plugin_memory.memory_record (id, collection_id, text)
+             values ('{memory}', '{collection}', 'The report fact.')"
         ),
     )
     .await;
@@ -459,7 +462,7 @@ async fn context_report_matches_session_and_never_mutates(pool: sqlx::PgPool) {
     // snapshots; the report must leave both untouched.
     exec(
         &fixture,
-        "update plugin_memory.memory_entry set last_used_at = null",
+        "update plugin_memory.memory_record set last_used_at = null",
     )
     .await;
     let db_before = db_snapshot(&fixture).await;
@@ -680,7 +683,7 @@ async fn context_report_matches_session_and_never_mutates(pool: sqlx::PgPool) {
     std::fs::remove_dir_all(&artifact_dir).unwrap();
     exec(
         &fixture,
-        "update plugin_memory.memory_entry set last_used_at = null",
+        "update plugin_memory.memory_record set last_used_at = null",
     )
     .await;
     let db_before = db_snapshot(&fixture).await;
@@ -767,7 +770,13 @@ async fn db_snapshot(fixture: &Fixture) -> Vec<String> {
         json_snapshot(
             fixture,
             "select coalesce(json_agg(t order by t.id), '[]'::json)::text as data
-             from (select * from plugin_memory.memory_entry) t",
+             from (select * from plugin_memory.memory_record) t",
+        )
+        .await,
+        json_snapshot(
+            fixture,
+            "select coalesce(json_agg(t order by t.id), '[]'::json)::text as data
+             from (select * from plugin_memory.memory_collection) t",
         )
         .await,
         json_snapshot(

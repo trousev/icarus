@@ -170,9 +170,10 @@ async fn run() -> anyhow::Result<ExitCode> {
             .unwrap_or(DEFAULT_SYSTEM);
         let (system, settings) = surface.system_prompt(&world, case, base).await?;
         if let Some(spec) = &case.world {
-            surface.seed(&world, &spec.memories, &settings).await?;
-            world.backdate_memories(&spec.memories).await?;
-            surface.seed_files(&world, &spec.files, &settings).await?;
+            surface
+                .seed_collections(&world, &spec.collections, &settings)
+                .await?;
+            world.backdate_collections(&spec.collections).await?;
         }
         let transcript = runner::run(
             &surface,

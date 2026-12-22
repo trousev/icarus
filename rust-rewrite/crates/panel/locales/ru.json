@@ -176,13 +176,11 @@
   "Fact added": "Факт добавлен",
   "Fact removed": "Факт удалён",
   "Fact updated": "Факт обновлён",
-  "Facts consolidated": "Факты объединены",
   "Failed": "Ошибка",
   "Feb": "фев",
   "File actions: {name}": "Действия с файлом: {name}",
   "Files and memory are read-only": "Файлы и память только для чтения",
   "Files and memory stay read-only": "Файлы и память остаются только для чтения",
-  "Find a file…": "Найти файл…",
   "Find a scope…": "Найти область…",
   "Find a user…": "Найдите пользователя…",
   "Finds links and snippets for a query.": "Находит ссылки и сниппеты по запросу.",
@@ -260,7 +258,6 @@
   "Members": "Участники",
   "Memory": "Память",
   "Memory embeds with the `embedding` role. Pick one in AI capabilities → Providers → Roles → Embedding; any OpenAI-compatible model works.": "Память делает эмбеддинги через роль `embedding`. Выберите модель в «Возможности ИИ → Провайдеры → Роли → Эмбеддинги»; подойдёт любая OpenAI-совместимая.",
-  "Memory file": "Файл памяти",
   "Memory per pi": "Память на одну pi",
   "Memory scope": "Область памяти",
   "Message": "Сообщение",
@@ -296,8 +293,6 @@
   "No chats found": "Чаты не найдены",
   "No dependencies.": "Нет зависимостей.",
   "No discrepancies.": "Расхождений нет.",
-  "No entries in this file yet.": "В этом файле пока нет записей.",
-  "No files": "Файлов нет",
   "No files yet": "Файлов пока нет",
   "No groups found": "Группы не найдены",
   "No groups yet": "Групп пока нет",
@@ -306,7 +301,6 @@
   "No matches for “{query}”.": "Ничего не найдено по запросу «{query}».",
   "No matching commands": "Подходящих команд нет",
   "No members in the group yet.": "В группе пока нет участников.",
-  "No memory files yet.": "Файлов памяти пока нет.",
   "No models available": "Нет доступных моделей",
   "No models chosen": "Модели не выбраны",
   "No other plugin depends on it.": "Другие плагины от него не зависят.",
@@ -634,23 +628,11 @@
     "one": "В общий список вернётся {count} чат.",
     "other": "В общий список вернётся {count} чата."
   },
-  "{count} entry": {
-    "few": "{count} записи",
-    "many": "{count} записей",
-    "one": "{count} запись",
-    "other": "{count} записи"
-  },
   "{count} failure": {
     "few": "{count} отказа",
     "many": "{count} отказов",
     "one": "{count} отказ",
     "other": "{count} отказа"
-  },
-  "{count} file": {
-    "few": "{count} файла",
-    "many": "{count} файлов",
-    "one": "{count} файл",
-    "other": "{count} файла"
   },
   "{count} hour": {
     "few": "{count} часа",
@@ -736,5 +718,24 @@
   "{role}: model": "{role}: модель",
   "{role}: thinking effort": "{role}: уровень размышлений",
   "{seconds} s": "{seconds} с",
-  "{total} total, {perUser} per user": "{total} всего, {perUser} на пользователя"
+  "{total} total, {perUser} per user": "{total} всего, {perUser} на пользователя",
+  "Memory collection": "Коллекция памяти",
+  "Find a collection…": "Найти коллекцию…",
+  "No collections": "Коллекций нет",
+  "Archived": "В архиве",
+  "No memory collections yet.": "Коллекций памяти пока нет.",
+  "No records in this collection yet.": "В этой коллекции пока нет записей.",
+  "Memory swept": "Память прибрана",
+  "{count} collection": {
+    "few": "{count} коллекции",
+    "many": "{count} коллекций",
+    "one": "{count} коллекция",
+    "other": "{count} коллекции"
+  },
+  "{count} record": {
+    "few": "{count} записи",
+    "many": "{count} записей",
+    "one": "{count} запись",
+    "other": "{count} записи"
+  }
 }

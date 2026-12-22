@@ -47,9 +47,13 @@ struct Scope {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 struct File {
     key: String,
     name: String,
+    description: String,
+    #[serde(default)]
+    archived: bool,
     entries: Vec<Entry>,
 }
 
@@ -75,7 +79,7 @@ struct SearchResult {
     created_at: String,
     used_at: Option<String>,
     scope: SearchScope,
-    section: String,
+    collection: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -141,17 +145,6 @@ const RECOMMENDATIONS: &[Recommendation] = &[
     },
 ];
 
-fn section_label(key: &str) -> String {
-    match key {
-        "identity" => "Identity".to_owned(),
-        "preferences" => "Preferences".to_owned(),
-        "people" => "People".to_owned(),
-        "projects" => "Projects".to_owned(),
-        "general" => "General".to_owned(),
-        _ => key.to_owned(),
-    }
-}
-
 fn scope_label(scope: &Scope) -> String {
     if scope.kind == "personal" {
         tr("Personal")
@@ -166,7 +159,7 @@ fn version_label(kind: &str) -> String {
         "add" => tr("Fact added"),
         "update" => tr("Fact updated"),
         "remove" => tr("Fact removed"),
-        "consolidate" => tr("Facts consolidated"),
+        "consolidate" | "sweep" => tr("Memory swept"),
         "restore" => tr("Version restored"),
         _ => kind.to_owned(),
     }
@@ -593,7 +586,7 @@ pub fn page() -> impl IntoView {
             .map(|group| format!("&group={group}"))
             .unwrap_or_default();
         let url = format!(
-            "{HISTORY}?scope={}&section={}{group}",
+            "{HISTORY}?scope={}&collection={}{group}",
             scope.kind,
             encode_component(&section)
         );
@@ -664,7 +657,11 @@ pub fn page() -> impl IntoView {
             .map(|item| ComboOption {
                 id: item.key.clone(),
                 label: scope_label(&item),
-                sub: trn("{count} file", "{count} files", item.sections.len()),
+                sub: trn(
+                    "{count} collection",
+                    "{count} collections",
+                    item.sections.len(),
+                ),
             })
             .collect::<Vec<_>>()
     });
@@ -677,8 +674,12 @@ pub fn page() -> impl IntoView {
                     .into_iter()
                     .map(|file| ComboOption {
                         id: file.key.clone(),
-                        label: section_label(&file.key),
-                        sub: trn("{count} entry", "{count} entries", file.entries.len()),
+                        label: if file.archived {
+                            format!("{} ({})", file.name, tr("Archived"))
+                        } else {
+                            file.name.clone()
+                        },
+                        sub: trn("{count} record", "{count} records", file.entries.len()),
                     })
                     .collect::<Vec<_>>()
             })
@@ -766,9 +767,9 @@ pub fn page() -> impl IntoView {
                         <HeadCombo
                             options=Signal::derive(move || file_options.get())
                             selected=Signal::derive(move || section.get())
-                            aria_label=Signal::derive(move || tr("Memory file"))
-                            placeholder=Signal::derive(move || tr("Find a file…"))
-                            empty_text=Signal::derive(move || tr("No files"))
+                            aria_label=Signal::derive(move || tr("Memory collection"))
+                            placeholder=Signal::derive(move || tr("Find a collection…"))
+                            empty_text=Signal::derive(move || tr("No collections"))
                             on_select=on_section
                         />
                     </div>
@@ -1055,13 +1056,13 @@ fn SearchTable(
             let check_id = id.clone();
             let checked_id = id.clone();
             let scope_key = result.scope.key.clone();
-            let section_key = result.section.clone();
+            let section_key = result.collection.clone();
             let scope_label = if result.scope.kind == "personal" {
                 tr("Personal")
             } else {
                 result.scope.name.clone().unwrap_or_default()
             };
-            let path = format!("{} / {}", scope_label, section_label(&result.section));
+            let path = format!("{} / {}", scope_label, result.collection);
             let text_parts = highlight(&result.text, &query)
                 .into_iter()
                 .map(|part| {
@@ -1159,12 +1160,18 @@ fn SearchTable(
 #[component]
 fn LiveTable(file: Option<File>, selected: RwSignal<Vec<String>>) -> impl IntoView {
     let Some(file) = file else {
-        return view! { <div class="memory-empty">{move || tr("No memory files yet.")}</div> }
+        return view! { <div class="memory-empty">{move || tr("No memory collections yet.")}</div> }
             .into_any();
+    };
+    let description = if file.archived {
+        format!("{} · {}", tr("Archived"), file.description)
+    } else {
+        file.description.clone()
     };
     if file.entries.is_empty() {
         return view! {
-            <div class="memory-empty">{move || tr("No entries in this file yet.")}</div>
+            <div class="memory-empty">{description}</div>
+            <div class="memory-empty">{move || tr("No records in this collection yet.")}</div>
         }
         .into_any();
     }
@@ -1221,6 +1228,7 @@ fn LiveTable(file: Option<File>, selected: RwSignal<Vec<String>>) -> impl IntoVi
         .collect_view();
 
     view! {
+        <div class="memory-file-desc">{description}</div>
         <div class="memory-table-wrap">
             <table class="memory-table">
                 <thead>
