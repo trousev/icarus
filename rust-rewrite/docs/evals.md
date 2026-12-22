@@ -103,7 +103,10 @@ belongs where a reviewer can read it.
 - `cases[].world` — optional engine state for this case (see below). Without it the plugin gets
   an empty world and no database. A memory case adds `memories` (`text`, `section`, `scope`,
   `group`, `updated_days_ago`); they are written through the plugin's own `add_memory`, so they
-  carry real vectors, and then backdated to the case's dates.
+  carry real vectors, and then backdated to the case's dates. Imported-style dossiers use `files`
+  (`name`, `description`, `scope`, `group`, `entries` with `text` and `updated_days_ago`): each
+  entry is seeded through `add_memory`, then attached to the file name with its `memory_file` row,
+  matching what the legacy importer writes.
 
 ### What a good dataset looks like
 
@@ -171,6 +174,13 @@ there.
   ],
   "memories": [
     { "text": "The person lives in Berlin.", "section": "identity", "updated_days_ago": 400 }
+  ],
+  "files": [
+    {
+      "name": "people:vita.md",
+      "description": "Profile of Vita",
+      "entries": [{ "text": "Vita lives in Lisbon.", "updated_days_ago": 12 }]
+    }
   ]
 }
 ```
@@ -186,6 +196,8 @@ there.
 - `memories` — memories to seed through the plugin's own `add_memory`, so their vectors are real;
   the harness then backdates `created_at` and `updated_at` by `updated_days_ago`. They are not a
   generic SQL fixture: a memory row without a vector is not a memory the search can find.
+- `files` — imported-style memory files: entries are seeded through `add_memory` (real vectors),
+  moved to the file name as their section, and given a `memory_file` row with the description.
 
 The harness starts the same embedded PostgreSQL as `--embedded` (pglite, a temporary data
 directory), creates `public.app_user`, `public.chat` and `public.app_group` with just an id for

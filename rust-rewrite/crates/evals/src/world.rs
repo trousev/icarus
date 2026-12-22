@@ -24,7 +24,7 @@ use sea_orm::{
 use uuid::Uuid;
 
 use crate::{
-    dataset::{SeedMemory, WorldSpec},
+    dataset::{SeedFile, SeedMemory, WorldSpec},
     runner::Step,
 };
 
@@ -367,6 +367,121 @@ impl World {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Attach one seeded fact to a named memory file, preserving the row's real vector and
+    /// backdating its edit date like an imported legacy line.
+    pub async fn attach_file_entry(
+        &self,
+        file: &SeedFile,
+        text: &str,
+        days_ago: i64,
+    ) -> anyhow::Result<()> {
+        let (scope, key) = self.file_target(file)?;
+        let table = format!("{}.memory_entry", self.db.schema());
+        let column = if scope == "group" {
+            "group_id"
+        } else {
+            "owner_id"
+        };
+        let days = days_ago.max(0) as i32;
+        let result = self
+            .db
+            .conn()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                format!(
+                    "update {table}
+                     set section = $3,
+                         created_at = now() - make_interval(days => $4),
+                         updated_at = now() - make_interval(days => $4)
+                     where text = $1 and section = 'general' and scope = $2 and {column} = $5"
+                ),
+                [
+                    text.trim().to_owned().into(),
+                    scope.to_owned().into(),
+                    file.name.clone().into(),
+                    Value::Int(Some(days)),
+                    key.clone(),
+                ],
+            ))
+            .await
+            .with_context(|| format!("attaching {:?} to memory_file {}", text, file.name))?;
+        if result.rows_affected() != 1 {
+            anyhow::bail!(
+                "seeding memory_file {} expected one fresh row for {:?}, updated {}",
+                file.name,
+                text,
+                result.rows_affected()
+            );
+        }
+        Ok(())
+    }
+
+    /// Write the `memory_file` metadata row for a seeded file (also for an empty file).
+    pub async fn insert_memory_file(&self, file: &SeedFile) -> anyhow::Result<()> {
+        let (scope, key) = self.file_target(file)?;
+        let table = format!("{}.memory_file", self.db.schema());
+        self.db
+            .conn()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                format!(
+                    "insert into {table} (id, owner_id, group_id, scope, name, description)
+                     values ($1, $2, $3, $4, $5, $6)"
+                ),
+                [
+                    Value::Uuid(Some(Uuid::new_v4())),
+                    Value::Uuid(Some(
+                        self.user
+                            .as_ref()
+                            .context("a memory file seed needs a person in the world")?
+                            .id,
+                    )),
+                    if scope == "group" {
+                        key
+                    } else {
+                        Value::Uuid(None)
+                    },
+                    scope.to_owned().into(),
+                    file.name.clone().into(),
+                    file.description.clone().into(),
+                ],
+            ))
+            .await
+            .with_context(|| format!("inserting memory_file {}", file.name))?;
+        Ok(())
+    }
+
+    fn file_target(&self, file: &SeedFile) -> anyhow::Result<(String, Value)> {
+        let named_group = file
+            .group
+            .as_deref()
+            .map(str::trim)
+            .filter(|group| !group.is_empty());
+        // A group name wins over scope, matching add_memory's write-target resolution.
+        let scope = if named_group.is_some() {
+            "group".to_owned()
+        } else {
+            file.scope.clone().unwrap_or_else(|| "personal".to_owned())
+        };
+        let user = self
+            .user
+            .as_ref()
+            .context("a memory file seed needs a person in the world")?;
+        match scope.as_str() {
+            "personal" => Ok((scope, Value::Uuid(Some(user.id)))),
+            "group" => {
+                let name = named_group.context("a group memory file seed needs a group name")?;
+                let group = self
+                    .groups
+                    .iter()
+                    .find(|group| group.name.eq_ignore_ascii_case(name))
+                    .with_context(|| format!("the case's group `{name}` is not in its world"))?;
+                Ok((scope, Value::Uuid(Some(group.id))))
+            }
+            other => anyhow::bail!("a memory file seed has unknown scope `{other}`"),
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {

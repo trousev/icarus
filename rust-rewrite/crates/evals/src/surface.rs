@@ -17,7 +17,7 @@ use icarus_plugin_api::{
 use serde_json::{Map, Value, json};
 
 use crate::{
-    dataset::{Case, SeedMemory},
+    dataset::{Case, SeedFile, SeedMemory},
     extension::{ExtensionRunner, RegisteredTool},
     world::World,
 };
@@ -860,6 +860,52 @@ impl Surface {
             if is_error {
                 bail!("seeding {:?} failed: {text}", seed.text);
             }
+        }
+        Ok(())
+    }
+
+    /// Seed imported-style memory files: every entry goes through `add_memory` first so its
+    /// vector is real, then is attached to the file name and its `memory_file` row.
+    pub async fn seed_files(
+        &self,
+        world: &World,
+        files: &[SeedFile],
+        settings: &Settings,
+    ) -> anyhow::Result<()> {
+        for file in files {
+            let scope = if file
+                .group
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|group| !group.is_empty())
+            {
+                "group".to_owned()
+            } else {
+                file.scope.clone().unwrap_or_else(|| "personal".to_owned())
+            };
+            for entry in &file.entries {
+                let args = json!({
+                    "text": entry.text,
+                    "section": "general",
+                    "scope": scope,
+                    "group": file.group,
+                    "distinct": true,
+                });
+                let (text, is_error) = self
+                    .call_tool_with("add_memory", &args.to_string(), settings, world, true)
+                    .await?;
+                if is_error {
+                    bail!(
+                        "seeding file `{}` entry {:?} failed: {text}",
+                        file.name,
+                        entry.text
+                    );
+                }
+                world
+                    .attach_file_entry(file, &entry.text, entry.updated_days_ago)
+                    .await?;
+            }
+            world.insert_memory_file(file).await?;
         }
         Ok(())
     }

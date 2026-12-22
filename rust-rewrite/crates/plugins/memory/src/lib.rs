@@ -5,15 +5,17 @@
 //! thirty minutes, a cheap model also reviews the new messages and adds missed durable facts
 //! (personal only, validated against the person's own words). Reading is RAG: `search_memory`
 //! embeds the question, takes the nearest rows among the newest 10,000, reranks by meaning and
-//! freshness, and puts the top N into the conversation. `last_used_at` records when a memory last
-//! reached a prompt; it is the quiet replacement for a sweep.
+//! freshness, and puts the top N into the conversation. Imported files are dossiers: search
+//! reports each file's name, total fact count and shown count, and `read_memory_file` reads the
+//! whole file (bounded for huge dossiers) when search left facts out. `last_used_at` records when
+//! a memory last reached a prompt; it is the quiet replacement for a sweep.
 //!
 //! Sections mirror the old Icarus shelves: identity, preferences, people, projects, general.
 //! Scopes are personal (only the author) and group (every member of one group). Group memory is
 //! never written by accident: the tool needs `scope = "group"` and a group name.
 
 use chrono::{DateTime, Utc};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -86,6 +88,10 @@ const RECENCY_WEIGHT: f64 = 0.1;
 const NEAR_DUPLICATE_DISTANCE: f64 = 0.22;
 /// The longest a memory may be, in characters.
 const TEXT_LIMIT: usize = 2_000;
+/// A file read is deliberately whole-file, but still bounded so one huge dossier cannot fill the
+/// context: the result reports how many facts were omitted.
+const READ_FILE_MAX_FACTS: usize = 200;
+const READ_FILE_MAX_CHARS: usize = 60_000;
 
 const CREATE: &str = "
 create extension if not exists vector with schema public;
@@ -320,6 +326,18 @@ struct SearchArgs {
 }
 
 #[derive(JsonSchema, Deserialize)]
+struct ReadFileArgs {
+    /// The exact file name reported by search_memory, for example "people:vita.md".
+    file: String,
+    /// `all` (default), `personal` or `group`.
+    #[serde(default)]
+    scope: ScopeFilter,
+    /// For `scope = "group"`: one group name; empty means every group the person belongs to.
+    #[serde(default)]
+    group: Option<String>,
+}
+
+#[derive(JsonSchema, Deserialize)]
 struct UpdateArgs {
     /// The exact text of the stored memory, copied from `search_memory`.
     old_text: String,
@@ -379,6 +397,8 @@ impl Target {
 /// One row the search may show.
 struct Found {
     id: Uuid,
+    owner_id: Uuid,
+    group_id: Option<Uuid>,
     text: String,
     section: String,
     scope: String,
@@ -396,6 +416,29 @@ impl Found {
     fn similarity(&self) -> f64 {
         (1.0 - self.distance).clamp(-1.0, 1.0)
     }
+
+    fn target_id(&self) -> Uuid {
+        if self.scope == "group" {
+            self.group_id.unwrap_or(self.owner_id)
+        } else {
+            self.owner_id
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct FileKey {
+    scope: String,
+    target_id: Uuid,
+    name: String,
+}
+
+struct FileSummary {
+    key: FileKey,
+    group_name: Option<String>,
+    description: String,
+    total: usize,
+    shown: usize,
 }
 
 struct MemoryFile {
@@ -657,32 +700,41 @@ impl Memory {
         call.objects.groups().await.unwrap_or_default()
     }
 
+    /// Resolve the read/search scope: a group name implies group scope, like the write tools.
+    async fn scope_query(
+        call: &Call,
+        scope: ScopeFilter,
+        group: Option<&str>,
+    ) -> std::result::Result<(Vec<Uuid>, ScopeFilter), String> {
+        let groups = Self::groups(call).await;
+        let mut group_ids: Vec<Uuid> = groups.iter().map(|group| group.id).collect();
+        let mut filter = scope;
+        if let Some(name) = group.map(str::trim).filter(|name| !name.is_empty()) {
+            let Some(found) = groups
+                .iter()
+                .find(|group| group.name.eq_ignore_ascii_case(name))
+            else {
+                return Err(format!(
+                    "there is no group “{name}”. {}",
+                    group_list(&groups)
+                ));
+            };
+            group_ids = vec![found.id];
+            filter = ScopeFilter::Group;
+        }
+        Ok((group_ids, filter))
+    }
+
     async fn search(call: &Call, args: SearchArgs) -> Result<ToolOut> {
         let query = args.query.trim();
         if query.is_empty() {
             return Ok(ToolOut::error("the query is empty"));
         }
-        let groups = Self::groups(call).await;
-        let mut group_ids: Vec<Uuid> = groups.iter().map(|group| group.id).collect();
-        let mut filter = args.scope;
-        if let Some(name) = args
-            .group
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-        {
-            let Some(group) = groups
-                .iter()
-                .find(|group| group.name.eq_ignore_ascii_case(name))
-            else {
-                return Ok(ToolOut::error(format!(
-                    "there is no group “{name}”. {}",
-                    group_list(&groups)
-                )));
+        let (group_ids, filter) =
+            match Self::scope_query(call, args.scope, args.group.as_deref()).await {
+                Ok(resolved) => resolved,
+                Err(error) => return Ok(ToolOut::error(error)),
             };
-            group_ids = vec![group.id];
-            filter = ScopeFilter::Group;
-        }
         let scope_filter = match filter {
             ScopeFilter::All => "all",
             ScopeFilter::Personal => "personal",
@@ -780,6 +832,8 @@ impl Memory {
             .map(|row| {
                 Ok(Found {
                     id: row.try_get("", "id")?,
+                    owner_id: row.try_get("", "owner_id")?,
+                    group_id: row.try_get("", "group_id")?,
                     text: row.try_get("", "text")?,
                     section: row.try_get("", "section")?,
                     scope: row.try_get("", "scope")?,
@@ -825,8 +879,8 @@ impl Memory {
                         .conn()
                         .query_all_raw(Statement::from_sql_and_values(
                             DatabaseBackend::Postgres,
-                            "select m.id, m.text, m.section, m.scope, g.name as group_name,
-                                    m.updated_at,
+                            "select m.id, m.owner_id, m.group_id, m.text, m.section, m.scope,
+                                    g.name as group_name, m.updated_at,
                                     (m.embedding <=> $1)::float8 as distance
                              from plugin_memory.memory_entry m
                              left join public.app_group g on g.id = m.group_id
@@ -850,6 +904,8 @@ impl Memory {
                     for row in entries {
                         file_found.push(Found {
                             id: row.try_get("", "id")?,
+                            owner_id: row.try_get("", "owner_id")?,
+                            group_id: row.try_get("", "group_id")?,
                             text: row.try_get("", "text")?,
                             section: row.try_get("", "section")?,
                             scope: row.try_get("", "scope")?,
@@ -881,27 +937,329 @@ impl Memory {
         shown.extend(found);
         Self::touch(call, &shown).await?;
 
+        let file_lines = Self::file_summaries(call, &shown).await?;
         let lines = shown
             .iter()
             .map(|row| {
-                let scope = match (&row.group, row.scope.as_str()) {
-                    (Some(group), "group") => format!("group “{group}”"),
-                    _ => row.scope.clone(),
-                };
                 format!(
                     "- [{} · {} · updated {}] {}",
                     row.section,
-                    scope,
+                    location_label(&row.scope, row.group.as_deref()),
                     row.updated_at.format("%Y-%m-%d"),
                     row.text
                 )
             })
             .collect::<Vec<_>>();
-        Ok(ToolOut::text(format!(
-            "{} matching memories, most relevant first:\n{}",
-            shown.len(),
-            lines.join("\n")
-        )))
+        let mut out = format!("{} matching memories, most relevant first:", shown.len());
+        if !file_lines.is_empty() {
+            out.push_str("\nfiles:\n");
+            out.push_str(&file_lines.join("\n"));
+            out.push_str("\nmemories:");
+        }
+        out.push('\n');
+        out.push_str(&lines.join("\n"));
+        Ok(ToolOut::text(out))
+    }
+
+    /// Summarise every imported file represented in the shown results: its total fact count,
+    /// how many are shown, and a read-hint only when some facts were left out.
+    async fn file_summaries(call: &Call, shown: &[Found]) -> Result<Vec<String>> {
+        let mut counts: HashMap<FileKey, usize> = HashMap::new();
+        let mut order: Vec<FileKey> = Vec::new();
+        for row in shown {
+            if Section::is_shelf(&row.section) {
+                continue;
+            }
+            let key = FileKey {
+                scope: row.scope.clone(),
+                target_id: row.target_id(),
+                name: row.section.clone(),
+            };
+            if !counts.contains_key(&key) {
+                order.push(key.clone());
+            }
+            *counts.entry(key).or_default() += 1;
+        }
+        if order.is_empty() {
+            return Ok(Vec::new());
+        }
+        let names: Vec<Value> = order
+            .iter()
+            .map(|key| Value::String(Some(key.name.clone())))
+            .collect();
+        let groups = Self::groups(call).await;
+        let group_ids: Vec<Uuid> = groups.iter().map(|group| group.id).collect();
+        let rows = call
+            .db
+            .conn()
+            .query_all_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "select m.scope,
+                        (case when m.scope = 'group' then m.group_id else m.owner_id end) as target_id,
+                        m.section,
+                        g.name as group_name,
+                        count(*)::bigint as total,
+                        max(f.description) as description
+                 from plugin_memory.memory_entry m
+                 left join public.app_group g on g.id = m.group_id
+                 left join plugin_memory.memory_file f
+                   on f.name = m.section and f.scope = m.scope
+                  and (case when f.scope = 'group' then f.group_id else f.owner_id end)
+                    = (case when m.scope = 'group' then m.group_id else m.owner_id end)
+                 where m.section = any($1::text[])
+                   and m.section not in ('identity', 'preferences', 'people', 'projects', 'general')
+                   and ((m.scope = 'personal' and m.owner_id = $2)
+                     or (m.scope = 'group' and m.group_id = any($3::uuid[])))
+                 group by m.scope,
+                          (case when m.scope = 'group' then m.group_id else m.owner_id end),
+                          m.section, g.name",
+                [
+                    Value::Array(ArrayType::String, Some(Box::new(names))),
+                    Value::Uuid(Some(call.user_id()?)),
+                    group_array(&group_ids),
+                ],
+            ))
+            .await?;
+        let mut found: HashMap<FileKey, (Option<String>, String, usize)> = HashMap::new();
+        for row in rows {
+            let key = FileKey {
+                scope: row.try_get("", "scope")?,
+                target_id: row.try_get("", "target_id")?,
+                name: row.try_get("", "section")?,
+            };
+            let total = row.try_get::<i64>("", "total")? as usize;
+            let group_name: Option<String> = row.try_get("", "group_name")?;
+            let description: Option<String> = row.try_get("", "description")?;
+            found.insert(key, (group_name, description.unwrap_or_default(), total));
+        }
+        let mut lines = Vec::new();
+        for key in order {
+            let shown_count = counts.get(&key).copied().unwrap_or(0);
+            let Some((group_name, description, total)) = found.get(&key) else {
+                continue;
+            };
+            let summary = FileSummary {
+                key: key.clone(),
+                group_name: group_name.clone(),
+                description: description.clone(),
+                total: *total,
+                shown: shown_count,
+            };
+            let location = location_label(&summary.key.scope, summary.group_name.as_deref());
+            let mut line = format!(
+                "- \"{}\" · {} · {} facts ({} shown)",
+                summary.key.name, location, summary.total, summary.shown
+            );
+            let description = summary.description.trim();
+            if !description.is_empty() {
+                line.push_str(&format!(" — {description}"));
+            }
+            if summary.shown < summary.total {
+                let mut args = serde_json::Map::new();
+                args.insert("file".to_owned(), serde_json::json!(summary.key.name));
+                args.insert("scope".to_owned(), serde_json::json!(summary.key.scope));
+                if summary.key.scope == "group"
+                    && let Some(group) = &summary.group_name
+                {
+                    args.insert("group".to_owned(), serde_json::json!(group));
+                }
+                line.push_str(&format!(
+                    ". Call read_memory_file with {} to read all {} facts.",
+                    serde_json::Value::Object(args),
+                    summary.total
+                ));
+            } else {
+                line.push('.');
+            }
+            lines.push(line);
+        }
+        Ok(lines)
+    }
+
+    /// Read every fact in one stored memory file by exact name, respecting the same scope and
+    /// membership visibility as search. Read-only: private calls work and never touch dates.
+    async fn read_file(call: &Call, args: ReadFileArgs) -> Result<ToolOut> {
+        let file = args.file.trim();
+        if file.is_empty() {
+            return Ok(ToolOut::error("the file name is empty"));
+        }
+        if Section::is_shelf(file) {
+            return Ok(ToolOut::error(
+                "that is a memory shelf, not a memory file; use search_memory instead",
+            ));
+        }
+        let (group_ids, filter) =
+            match Self::scope_query(call, args.scope, args.group.as_deref()).await {
+                Ok(resolved) => resolved,
+                Err(error) => return Ok(ToolOut::error(error)),
+            };
+        let scope_filter = match filter {
+            ScopeFilter::All => "all",
+            ScopeFilter::Personal => "personal",
+            ScopeFilter::Group => "group",
+        };
+        let metadata_rows = call
+            .db
+            .conn()
+            .query_all_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "select f.owner_id, f.group_id, f.scope, f.name, f.description,
+                        g.name as group_name
+                 from plugin_memory.memory_file f
+                 left join public.app_group g on g.id = f.group_id
+                 where f.name = $1
+                   and (($4 = 'all' and ((f.scope = 'personal' and f.owner_id = $2)
+                                       or (f.scope = 'group' and f.group_id = any($3::uuid[]))))
+                     or ($4 = 'personal' and f.scope = 'personal' and f.owner_id = $2)
+                     or ($4 = 'group' and f.scope = 'group' and f.group_id = any($3::uuid[])))
+                 order by f.updated_at desc",
+                [
+                    file.to_owned().into(),
+                    Value::Uuid(Some(call.user_id()?)),
+                    group_array(&group_ids),
+                    scope_filter.to_owned().into(),
+                ],
+            ))
+            .await?;
+        let rows = call
+            .db
+            .conn()
+            .query_all_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "select m.id, m.owner_id, m.group_id, m.text, m.section, m.scope,
+                        g.name as group_name, m.updated_at
+                 from plugin_memory.memory_entry m
+                 left join public.app_group g on g.id = m.group_id
+                 where m.section = $1
+                   and m.section not in ('identity', 'preferences', 'people', 'projects', 'general')
+                   and (($4 = 'all' and ((m.scope = 'personal' and m.owner_id = $2)
+                                       or (m.scope = 'group' and m.group_id = any($3::uuid[]))))
+                     or ($4 = 'personal' and m.scope = 'personal' and m.owner_id = $2)
+                     or ($4 = 'group' and m.scope = 'group' and m.group_id = any($3::uuid[])))
+                 order by m.updated_at desc, m.id",
+                [
+                    file.to_owned().into(),
+                    Value::Uuid(Some(call.user_id()?)),
+                    group_array(&group_ids),
+                    scope_filter.to_owned().into(),
+                ],
+            ))
+            .await?;
+        if metadata_rows.is_empty() && rows.is_empty() {
+            return Ok(ToolOut::error(format!(
+                "No memory file named \"{file}\" is available. Call search_memory first and use an exact file name from its results."
+            )));
+        }
+        #[derive(Default)]
+        struct Block {
+            scope: String,
+            group_name: Option<String>,
+            description: String,
+            rows: Vec<Found>,
+        }
+        let mut blocks: HashMap<FileKey, Block> = HashMap::new();
+        let mut order: Vec<FileKey> = Vec::new();
+        for row in metadata_rows {
+            let scope: String = row.try_get("", "scope")?;
+            let owner_id: Uuid = row.try_get("", "owner_id")?;
+            let group_id: Option<Uuid> = row.try_get("", "group_id")?;
+            let target_id = if scope == "group" {
+                group_id.unwrap_or(owner_id)
+            } else {
+                owner_id
+            };
+            let key = FileKey {
+                scope: scope.clone(),
+                target_id,
+                name: file.to_owned(),
+            };
+            if !blocks.contains_key(&key) {
+                order.push(key.clone());
+            }
+            let block = blocks.entry(key).or_default();
+            block.scope = scope;
+            block.group_name = row.try_get("", "group_name")?;
+            block.description = row.try_get("", "description")?;
+        }
+        for row in rows {
+            let scope: String = row.try_get("", "scope")?;
+            let owner_id: Uuid = row.try_get("", "owner_id")?;
+            let group_id: Option<Uuid> = row.try_get("", "group_id")?;
+            let target_id = if scope == "group" {
+                group_id.unwrap_or(owner_id)
+            } else {
+                owner_id
+            };
+            let key = FileKey {
+                scope: scope.clone(),
+                target_id,
+                name: file.to_owned(),
+            };
+            if !blocks.contains_key(&key) {
+                order.push(key.clone());
+            }
+            let block = blocks.entry(key).or_default();
+            block.scope = scope;
+            block.group_name = row.try_get("", "group_name")?;
+            block.rows.push(Found {
+                id: row.try_get("", "id")?,
+                owner_id,
+                group_id,
+                text: row.try_get("", "text")?,
+                section: row.try_get("", "section")?,
+                scope: row.try_get("", "scope")?,
+                group: row.try_get("", "group_name")?,
+                updated_at: row.try_get("", "updated_at")?,
+                distance: 0.0,
+            });
+        }
+        let mut shown_ids = Vec::new();
+        let mut out = Vec::new();
+        let mut shown_total = 0usize;
+        let mut chars = 0usize;
+        for key in order {
+            let Some(block) = blocks.get(&key) else {
+                continue;
+            };
+            let total = block.rows.len();
+            let location = location_label(&block.scope, block.group_name.as_deref());
+            let description = block.description.trim();
+            let mut header = format!("File \"{}\" · {} · {} facts", key.name, location, total);
+            if !description.is_empty() {
+                header.push_str(&format!(" — {description}"));
+            }
+            header.push(':');
+            out.push(header);
+            if total == 0 {
+                out.push("(empty)".to_owned());
+                continue;
+            }
+            let mut shown = 0usize;
+            for row in &block.rows {
+                let length = row.text.chars().count() + 80;
+                if shown_total >= READ_FILE_MAX_FACTS
+                    || (shown_total > 0 && chars + length > READ_FILE_MAX_CHARS)
+                {
+                    break;
+                }
+                chars += length;
+                shown += 1;
+                shown_total += 1;
+                shown_ids.push(row.id);
+                out.push(format!(
+                    "- [updated {}] {}",
+                    row.updated_at.format("%Y-%m-%d"),
+                    row.text
+                ));
+            }
+            if shown < total {
+                out.push(format!(
+                    "(Showing {shown} of {total} facts in this file; the rest was omitted for size. Use search_memory to narrow which facts you need.)"
+                ));
+            }
+        }
+        Self::touch_ids(call, &shown_ids).await?;
+        Ok(ToolOut::text(out.join("\n")))
     }
 
     /// "In the prompt" is what `last_used_at` means: the rows the model just received.
@@ -1264,7 +1622,8 @@ impl Memory {
              memory is read-only.\n\
              - Call search_memory before answering any question about the person's preferences, \
              people, projects or history, even when it sounds like ordinary advice; stored memory \
-             can decide the answer, so do not answer from general knowledge alone.\n\
+             can decide the answer, so do not answer from general knowledge alone. search_memory \
+             and read_memory_file stay available read-only.\n\
              - You cannot add, update or remove memories in this conversation, and the write tools \
              are unavailable. Do not promise to remember, save, correct or forget anything. If the \
              person asks you to, say plainly that this private conversation cannot change memory \
@@ -1289,6 +1648,11 @@ impl Memory {
              people, call search_memory first, even when the question sounds like ordinary advice. \
              Search before saving something that may already be stored. Memory answers the \
              question; it is not a topic to bring up on its own.\n\
+             - search_memory may report a memory file with its total fact count and how many \
+             facts were shown. If a file has more facts than were shown, call read_memory_file \
+             with the exact file name and scope from the search result to read all of it before \
+             answering. If all facts were already shown, do not call read_memory_file. Do not say \
+             there is little stored when the file still has more facts.\n\
              - When two memories disagree, the one with the later “updated” date wins. Do not \
              repeat the stale one as fact. If a search result contains a stale or contradicted \
              entry, you MUST call remove_memory or update_memory before your final answer: never \
@@ -1324,8 +1688,8 @@ impl Memory {
 }
 
 const SEARCH_SQL: &str = "
-select m.id, m.text, m.section, m.scope, g.name as group_name, m.updated_at,
-       (m.embedding <=> $1)::float8 as distance
+select m.id, m.owner_id, m.group_id, m.text, m.section, m.scope, g.name as group_name,
+       m.updated_at, (m.embedding <=> $1)::float8 as distance
 from plugin_memory.memory_entry m
 left join public.app_group g on g.id = m.group_id
 where m.embedding is not null
@@ -1360,6 +1724,13 @@ pub(crate) fn group_array(ids: &[Uuid]) -> Value {
             ids.iter().map(|id| Value::Uuid(Some(*id))).collect(),
         )),
     )
+}
+
+fn location_label(scope: &str, group: Option<&str>) -> String {
+    match (group, scope) {
+        (Some(group), "group") => format!("group “{group}”"),
+        _ => scope.to_owned(),
+    }
 }
 
 fn group_list(groups: &[GroupRef]) -> String {
@@ -1488,15 +1859,27 @@ impl Plugin for Memory {
             Tool::read(
                 "search_memory",
                 "Find stored memories relevant to a question, ranked by meaning and freshness. \
-                 Returns each memory's shelf, scope and the date it was last updated. Search \
-                 before answering anything about the person, their history, preferences, people \
-                 or projects, and before updating or removing a memory. If the results contain \
-                 two entries that contradict each other, clean up the stale one with remove_memory \
-                 or update_memory before answering.",
+                 Returns each memory's shelf, scope and the date it was last updated. When the \
+                 results include an imported memory file, it also reports the file's name, total \
+                 fact count and how many facts were shown. Search before answering anything about \
+                 the person, their history, preferences, people or projects, and before updating \
+                 or removing a memory. If the results contain two entries that contradict each \
+                 other, clean up the stale one with remove_memory or update_memory before \
+                 answering.",
             )
             .min_access(Access::User)
             .schema(schema_of::<SearchArgs>())
             .handle(|args: SearchArgs, call: Call| async move { Memory::search(&call, args).await }),
+            Tool::read(
+                "read_memory_file",
+                "Read every fact in one stored memory file (a dossier such as people:vita.md). \
+                 Use the exact file name reported by search_memory. Call it only when \
+                 search_memory shows fewer facts than the file contains, so some facts were left \
+                 out. Read-only; it also works in private conversations.",
+            )
+            .min_access(Access::User)
+            .schema(schema_of::<ReadFileArgs>())
+            .handle(|args: ReadFileArgs, call: Call| async move { Memory::read_file(&call, args).await }),
             Tool::write(
                 "update_memory",
                 "Replace a stored memory with corrected text. Needs the exact current text, copied \
@@ -1564,6 +1947,8 @@ mod tests {
     fn recency_fades_over_half_a_year() {
         let now = Found {
             id: Uuid::new_v4(),
+            owner_id: Uuid::new_v4(),
+            group_id: None,
             text: String::new(),
             section: String::new(),
             scope: String::new(),
