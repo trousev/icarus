@@ -584,9 +584,17 @@ async fn import_maps_every_entity_and_is_idempotent(pool: sqlx::PgPool) {
         4
     );
 
-    // Skills: shared becomes a system skill, disabled stays off.
-    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_skills.skill where name='pirate-mode' and target_kind='system' and enabled").await, 1);
-    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_skills.skill where name='quiet-mode' and target_kind='user' and not enabled").await, 1);
+    // Skills: shared becomes global viewer access, disabled stays off personally.
+    assert_eq!(
+        count(
+            &fixture.db,
+            "select count(*) as value from plugin_skills.skill where name='pirate-mode'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(count(&fixture.db, "select count(*) as value from plugin_skills.skill_preference sp join plugin_skills.skill s on s.id = sp.skill_id where s.name='quiet-mode' and not sp.enabled").await, 1);
+    assert_eq!(count(&fixture.db, "select count(*) as value from object_access oa join plugin_skills.skill s on s.id = oa.object_id where oa.object_kind='skill' and oa.object_id=s.id and s.name='pirate-mode' and oa.subject_kind='registered' and oa.role='viewer'").await, 1);
     assert_eq!(
         count(
             &fixture.db,

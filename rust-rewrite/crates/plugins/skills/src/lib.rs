@@ -1,10 +1,8 @@
-//! Skills: classic Agent Skills (`SKILL.md` directories), personal, shared with a group or with
-//! everyone, with the same access model as MCP.
+//! Skills: classic Agent Skills (`SKILL.md` directories), shared through the engine's object
+//! access model and switched on or off personally by each person who can use them.
 //!
 //! pi loads the catalog from the agent directory and reads the body on demand, so the plugin
-//! writes each switched-on skill as `skills/<name>/SKILL.md` for the session. The switch and the
-//! audience live in the plugin's table, like an MCP server's; the model creates one from the chat
-//! through `skill_writer`.
+//! writes each personally enabled skill as `skills/<name>/SKILL.md` for the session.
 
 pub mod entity;
 pub mod routes;
@@ -25,8 +23,8 @@ pub struct Skills;
 static MANIFEST: Manifest = Manifest {
     id: "skills",
     name: "Skills",
-    version: "0.2.0",
-    description: "Agent skills: reusable SKILL.md instructions for one person, a group or everyone.",
+    version: "0.3.0",
+    description: "Agent skills: reusable SKILL.md instructions shared with people and groups.",
     abi: ABI,
     requires: &[],
     capabilities: &[
@@ -78,6 +76,28 @@ select gen_random_uuid(), id, 1, 'create', name, description, body, target_kind,
        enabled, owner_id, updated_at
 from skill";
 
+const SKILL_PERSONAL_ACCESS: &str = "create table skill_preference (
+    skill_id uuid not null references skill(id) on delete cascade,
+    user_id uuid not null references app_user(id) on delete cascade,
+    enabled boolean not null default true,
+    primary key (skill_id, user_id)
+);
+insert into skill_preference (skill_id, user_id, enabled)
+select s.id, u.id, false
+from skill s
+join app_user u on (
+    s.owner_id = u.id
+    or s.target_kind = 'system'
+    or (s.target_kind = 'user' and s.target_id = u.id)
+    or (s.target_kind = 'group' and exists (
+        select 1 from public.group_member gm
+        where gm.group_id = s.target_id and gm.user_id = u.id
+    ))
+)
+where s.enabled = false;
+alter table skill drop column target_kind, drop column target_id, drop column enabled;
+alter table skill_version drop column target_kind, drop column target_id, drop column enabled";
+
 #[derive(Debug, Deserialize, JsonSchema)]
 struct WriteArgs {
     /// The Agent Skills name: lowercase Latin letters, digits and single hyphens (for example `pirate-mode`).
@@ -126,9 +146,6 @@ async fn write_skill(args: WriteArgs, call: Call) -> Result<ToolOut> {
                     name: name.clone(),
                     description,
                     body,
-                    target_kind: row.target_kind.clone(),
-                    target_id: row.target_id,
-                    enabled: true,
                 },
             )
             .await?
@@ -150,9 +167,6 @@ async fn write_skill(args: WriteArgs, call: Call) -> Result<ToolOut> {
                     name: name.clone(),
                     description,
                     body,
-                    target_kind: skills::USER.to_owned(),
-                    target_id: Some(user),
-                    enabled: true,
                 },
             )
             .await?
@@ -176,6 +190,7 @@ impl Plugin for Skills {
             Migration::new("0002_skill_name_index", INDEX_SKILL_NAME),
             Migration::new("0003_skill_target_index", INDEX_SKILL_TARGET),
             Migration::new("0004_skill_history", SKILL_HISTORY),
+            Migration::new("0005_skill_personal_access", SKILL_PERSONAL_ACCESS),
         ]
     }
 
@@ -207,20 +222,20 @@ impl Plugin for Skills {
         if call.access < Access::User || call.user.is_none() {
             return Vec::new();
         }
-        let Ok((rows, _)) = skills::visible_skills(call).await else {
+        let Ok(rows) = skills::visible(call).await else {
             return Vec::new();
         };
-        let enabled: Vec<_> = rows.into_iter().filter(|row| row.enabled).collect();
+        let enabled: Vec<_> = rows.into_iter().filter(|entry| entry.enabled).collect();
         if enabled.is_empty() {
             return Vec::new();
         }
         let mut text = String::from(
             "Available skills — reusable instructions for recurring tasks. When the person's request matches a skill's trigger, open its file with the read tool before answering, then follow the instructions in it:\n",
         );
-        for row in enabled {
+        for entry in enabled {
             text.push_str(&format!(
                 "- `{}` — {} (read `/agent/skills/{}/SKILL.md`)\n",
-                row.name, row.description, row.name
+                entry.row.name, entry.row.description, entry.row.name
             ));
         }
         vec![Section::context("Skills", text).order(40)]

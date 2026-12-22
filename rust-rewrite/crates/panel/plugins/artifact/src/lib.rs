@@ -1,7 +1,6 @@
 //! Artifacts: the screen that renders an artifact with its chat.
 
 mod schedule;
-mod share;
 
 use gloo_timers::future::TimeoutFuture;
 use icarus_core::{ObjectRole, PanelItem};
@@ -211,7 +210,8 @@ pub fn object(item: PanelItem) -> AnyView {
     let id = item.id.clone();
     let panel_item_id = StoredValue::new(item.id.clone());
     let save_id = item.id.clone();
-    let share_id = item.id.clone();
+    let share_base = format!("{DATA}/artifacts/{}/access", item.id);
+    let share_link = Some(format!("/objects/{}", item.id));
     let history_id = item.id.clone();
     let restore_id = item.id.clone();
     let view_id = item.id.clone();
@@ -981,7 +981,15 @@ pub fn object(item: PanelItem) -> AnyView {
                         }
                     })
             }}
-            <share::ShareDialog item_id=share_id open=share_open />
+            <icarus_panel_kit::ShareDialog
+                base=share_base
+                open=share_open
+                title=tr("Share artifact").to_string()
+                subtitle=tr("Invite people or open access by link.").to_string()
+                noun=tr("artifact").to_string()
+                link=share_link
+                allow_members=true
+            />
         </div>
         <div
             class="od-toast"

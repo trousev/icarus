@@ -1,8 +1,8 @@
-//! One MCP server: its transport, its access and whether it is switched on.
+//! One MCP server: its transport and configuration.
 //!
 //! The bearer token is not here: it lives in the plugin's vault door, named by the row's id.
-//! The row is the shared description, and a token in it would travel with every copy of the
-//! database backup.
+//! Sharing uses the engine's object access model; whether a server is switched on is a personal
+//! preference of each person who can use it.
 
 use sea_orm::entity::prelude::*;
 
@@ -11,7 +11,7 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: Uuid,
-    /// The author, who always may edit the row.
+    /// The creator, who owns the row and manages sharing.
     pub owner_id: Uuid,
     pub name: String,
     pub description: String,
@@ -27,11 +27,6 @@ pub struct Model {
     /// The header carrying a bearer token, and its prefix (`Bearer`).
     pub header_name: String,
     pub prefix: String,
-    /// `user`, `group` or `system`: who may use it.
-    pub target_kind: String,
-    pub target_id: Option<Uuid>,
-    /// Global: switching a shared server on switches it on for everyone it is shared with.
-    pub enabled: bool,
     /// The tools a probe or a call saw: name and description, for the page and the prompt.
     pub tools: Json,
     pub created_at: DateTimeUtc,

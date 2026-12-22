@@ -1,19 +1,19 @@
-//! The artifact sharing dialog: per-person and per-group grants, general access and the link.
+//! The shared object sharing dialog: per-person and per-group grants, general access and the
+//! optional link. Artifacts, skills and MCP servers all open the same dialog against their
+//! access base URL.
 
-use icarus_core::{
-    AccessGrantInput, GeneralAccessInput, GeneralScope, GroupSummary, ObjectAccess, ObjectRole,
-    SubjectKind, UserSummary,
-};
-use icarus_panel_kit::{
+use crate::{
     http::{get, post_json, request_json},
     i18n::{tr, trn, trp},
     icons::{ChevronDownIcon, CopyIcon, GlobeIcon, TrashIcon, UsersIcon, XIcon},
     js,
 };
+use icarus_core::{
+    AccessGrantInput, GeneralAccessInput, GeneralScope, GroupSummary, ObjectAccess, ObjectRole,
+    SubjectKind, UserSummary,
+};
 use leptos::prelude::*;
 use wasm_bindgen_futures::JsFuture;
-
-const DATA: &str = "/api/plugins/artifact/data";
 
 #[derive(Clone, PartialEq)]
 struct Candidate {
@@ -105,11 +105,20 @@ fn matching(candidates: Vec<Candidate>, query: &str) -> Vec<Candidate> {
         .collect()
 }
 
-fn scope_description(scope: GeneralScope) -> String {
+fn scope_description(scope: GeneralScope, noun: &str) -> String {
     match scope {
-        GeneralScope::Restricted => tr("Only invited people can open the artifact."),
-        GeneralScope::Members => tr("All members of the service can open the artifact."),
-        GeneralScope::Public => tr("Anyone with the link can open the artifact."),
+        GeneralScope::Restricted => trp(
+            "Only invited people can open the {noun}.",
+            &[("noun", noun)],
+        ),
+        GeneralScope::Members => trp(
+            "All members of the service can open the {noun}.",
+            &[("noun", noun)],
+        ),
+        GeneralScope::Public => trp(
+            "Anyone with the link can open the {noun}.",
+            &[("noun", noun)],
+        ),
     }
 }
 
@@ -124,13 +133,13 @@ fn link_note(scope: GeneralScope) -> String {
 }
 
 async fn set_grant(
-    item_id: &str,
+    base: &str,
     kind: SubjectKind,
     subject_id: Option<String>,
     role: ObjectRole,
 ) -> Result<ObjectAccess, String> {
     post_json(
-        &format!("{DATA}/artifacts/{item_id}/access/grants"),
+        &format!("{base}/grants"),
         &AccessGrantInput {
             subject_kind: kind,
             subject_id,
@@ -141,37 +150,47 @@ async fn set_grant(
 }
 
 async fn remove_grant(
-    item_id: &str,
+    base: &str,
     kind: SubjectKind,
     subject_id: &str,
 ) -> Result<ObjectAccess, String> {
     request_json(
         "DELETE",
-        &format!(
-            "{DATA}/artifacts/{item_id}/access/grants/{}/{subject_id}",
-            kind.slug()
-        ),
+        &format!("{base}/grants/{}/{subject_id}", kind.slug()),
         &serde_json::json!({}),
     )
     .await
 }
 
 async fn set_general(
-    item_id: &str,
+    base: &str,
     scope: GeneralScope,
     role: ObjectRole,
 ) -> Result<ObjectAccess, String> {
     request_json(
         "PUT",
-        &format!("{DATA}/artifacts/{item_id}/access/general"),
+        &format!("{base}/general"),
         &GeneralAccessInput { scope, role },
     )
     .await
 }
 
 #[component]
-pub fn ShareDialog(item_id: String, open: RwSignal<bool>) -> impl IntoView {
-    let item_id = StoredValue::new(item_id);
+pub fn ShareDialog(
+    base: String,
+    open: RwSignal<bool>,
+    title: String,
+    subtitle: String,
+    noun: String,
+    link: Option<String>,
+    allow_members: bool,
+) -> impl IntoView {
+    let base = StoredValue::new(base);
+    let title = StoredValue::new(title);
+    let subtitle = StoredValue::new(subtitle);
+    let noun = StoredValue::new(noun);
+    let link_path = StoredValue::new(link);
+    let show_link = link_path.get_value().is_some();
     let access = RwSignal::new(None::<ObjectAccess>);
     let users = RwSignal::new(Vec::<UserSummary>::new());
     let groups = RwSignal::new(Vec::<GroupSummary>::new());
@@ -198,9 +217,9 @@ pub fn ShareDialog(item_id: String, open: RwSignal<bool>) -> impl IntoView {
             error.set(None);
             return;
         }
-        let id = item_id.get_value();
+        let access_base = base.get_value();
         leptos::task::spawn_local(async move {
-            let loaded = get::<ObjectAccess>(&format!("{DATA}/artifacts/{id}/access")).await;
+            let loaded = get::<ObjectAccess>(&access_base).await;
             let loaded_users = get::<Vec<UserSummary>>("/api/users").await;
             let loaded_groups = get::<Vec<GroupSummary>>("/api/groups").await;
             match loaded {
@@ -225,12 +244,12 @@ pub fn ShareDialog(item_id: String, open: RwSignal<bool>) -> impl IntoView {
     });
 
     let add_candidate = move |candidate: Candidate| {
-        let id = item_id.get_value();
+        let access_base = base.get_value();
         let kind = candidate.kind;
         let subject_id = candidate.id;
         let name = candidate.name;
         leptos::task::spawn_local(async move {
-            match set_grant(&id, kind, Some(subject_id), ObjectRole::Viewer).await {
+            match set_grant(&access_base, kind, Some(subject_id), ObjectRole::Viewer).await {
                 Ok(view) => {
                     access.set(Some(view));
                     query.set(String::new());
@@ -267,10 +286,12 @@ pub fn ShareDialog(item_id: String, open: RwSignal<bool>) -> impl IntoView {
         }
     };
 
-    let link = move || {
-        let id = item_id.get_value();
-        let origin = js::window().location().origin().unwrap_or_default();
-        format!("{origin}/objects/{id}")
+    let link = move || match link_path.get_value() {
+        Some(path) => {
+            let origin = js::window().location().origin().unwrap_or_default();
+            format!("{origin}{path}")
+        }
+        None => String::new(),
     };
 
     let copy_link = move |_| {
@@ -326,10 +347,10 @@ pub fn ShareDialog(item_id: String, open: RwSignal<bool>) -> impl IntoView {
                                     <header class="share-head">
                                         <div class="share-head-text">
                                             <h2 class="share-title" id="shareTitle">
-                                                {move || tr("Share artifact")}
+                                                {move || title.get_value()}
                                             </h2>
                                             <p class="share-sub" id="shareSubtitle">
-                                                {move || tr("Invite people or open access by link.")}
+                                                {move || subtitle.get_value()}
                                             </p>
                                         </div>
                                         <button
@@ -535,7 +556,6 @@ pub fn ShareDialog(item_id: String, open: RwSignal<bool>) -> impl IntoView {
                                                                 let kind_remove = kind;
                                                                 let id_remove = subject_id.clone();
                                                                 let name_remove = name.clone();
-                                                                let id_value = item_id;
                                                                 view! {
                                                                     <li class="share-row">
                                                                         <span class=avatar_class aria-hidden="true">
@@ -567,12 +587,12 @@ pub fn ShareDialog(item_id: String, open: RwSignal<bool>) -> impl IntoView {
                                                                                     ) else {
                                                                                         return;
                                                                                     };
-                                                                                    let id = id_value.get_value();
+                                                                                    let access_base = base.get_value();
                                                                                     let name = name_change.clone();
                                                                                     let subject_id = id_change.clone();
                                                                                     leptos::task::spawn_local(async move {
                                                                                         match set_grant(
-                                                                                            &id,
+                                                                                            &access_base,
                                                                                             kind_change,
                                                                                             Some(subject_id),
                                                                                             role,
@@ -612,11 +632,11 @@ pub fn ShareDialog(item_id: String, open: RwSignal<bool>) -> impl IntoView {
                                                                             )
                                                                             title=move || tr("Remove access")
                                                                             on:click=move |_| {
-                                                                                let id = id_value.get_value();
+                                                                                let access_base = base.get_value();
                                                                                 let name = name_remove.clone();
                                                                                 let subject_id = id_remove.clone();
                                                                                 leptos::task::spawn_local(async move {
-                                                                                    match remove_grant(&id, kind_remove, &subject_id).await {
+                                                                                    match remove_grant(&access_base, kind_remove, &subject_id).await {
                                                                                         Ok(view) => {
                                                                                             access.set(Some(view));
                                                                                             error.set(None);
@@ -657,7 +677,7 @@ pub fn ShareDialog(item_id: String, open: RwSignal<bool>) -> impl IntoView {
                                                 {move || {
                                                     access
                                                         .get()
-                                                        .map(|view| scope_description(view.scope))
+                                                        .map(|view| scope_description(view.scope, &noun.get_value()))
                                                         .unwrap_or_default()
                                                 }}
                                             </p>
@@ -666,7 +686,7 @@ pub fn ShareDialog(item_id: String, open: RwSignal<bool>) -> impl IntoView {
                                             <span class="share-role-wrap">
                                                 <select
                                                     class="share-select is-wide"
-                                                    aria-label=move || tr("Who can open the artifact")
+                                                    aria-label=move || trp("Who can open the {noun}", &[("noun", &noun.get_value())])
                                                     prop:value=move || {
                                                         access
                                                             .get()
@@ -679,13 +699,13 @@ pub fn ShareDialog(item_id: String, open: RwSignal<bool>) -> impl IntoView {
                                                         ) else {
                                                             return;
                                                         };
-                                                        let id = item_id.get_value();
+                                                        let access_base = base.get_value();
                                                         let role = access
                                                             .get_untracked()
                                                             .map(|view| view.general_role)
                                                             .unwrap_or(ObjectRole::Viewer);
                                                         leptos::task::spawn_local(async move {
-                                                            match set_general(&id, scope, role).await {
+                                                            match set_general(&access_base, scope, role).await {
                                                                 Ok(view) => {
                                                                     access.set(Some(view));
                                                                     error.set(None);
@@ -698,7 +718,7 @@ pub fn ShareDialog(item_id: String, open: RwSignal<bool>) -> impl IntoView {
                                                     <option value="restricted">
                                                         {move || tr("Only invited")}
                                                     </option>
-                                                    <option value="members">
+                                                    <option value="members" disabled=!allow_members>
                                                         {move || tr("All members")}
                                                     </option>
                                                 </select>
@@ -715,10 +735,11 @@ pub fn ShareDialog(item_id: String, open: RwSignal<bool>) -> impl IntoView {
                                                             .unwrap_or("viewer")
                                                     }
                                                     disabled=move || {
-                                                        access
-                                                            .get()
-                                                            .map(|view| view.scope == GeneralScope::Restricted)
-                                                            .unwrap_or(true)
+                                                        !allow_members
+                                                            || access
+                                                                .get()
+                                                                .map(|view| view.scope == GeneralScope::Restricted)
+                                                                .unwrap_or(true)
                                                     }
                                                     on:change=move |event| {
                                                         let Some(role) = ObjectRole::parse(
@@ -726,13 +747,13 @@ pub fn ShareDialog(item_id: String, open: RwSignal<bool>) -> impl IntoView {
                                                         ) else {
                                                             return;
                                                         };
-                                                        let id = item_id.get_value();
+                                                        let access_base = base.get_value();
                                                         let scope = access
                                                             .get_untracked()
                                                             .map(|view| view.scope)
                                                             .unwrap_or(GeneralScope::Restricted);
                                                         leptos::task::spawn_local(async move {
-                                                            match set_general(&id, scope, role).await {
+                                                            match set_general(&access_base, scope, role).await {
                                                                 Ok(view) => {
                                                                     access.set(Some(view));
                                                                     error.set(None);
@@ -753,52 +774,54 @@ pub fn ShareDialog(item_id: String, open: RwSignal<bool>) -> impl IntoView {
                                             </span>
                                         </div>
                                     </section>
-                                    <section
-                                        class="share-link-section"
-                                        aria-labelledby="shareLinkLabel"
-                                    >
-                                        <label
-                                            class="share-link-label"
-                                            id="shareLinkLabel"
-                                            for="shareLinkInput"
+                                    {show_link.then(|| view! {
+                                        <section
+                                            class="share-link-section"
+                                            aria-labelledby="shareLinkLabel"
                                         >
-                                            {move || tr("Link")}
-                                        </label>
-                                        <div class="share-link-row">
-                                            <input
-                                                class="share-link-input"
-                                                id="shareLinkInput"
-                                                node_ref=link_input
-                                                type="text"
-                                                readonly=""
-                                                prop:value=link
-                                            />
-                                            <button
-                                                class="share-copy"
-                                                type="button"
-                                                on:click=copy_link
+                                            <label
+                                                class="share-link-label"
+                                                id="shareLinkLabel"
+                                                for="shareLinkInput"
                                             >
-                                                <CopyIcon />
-                                                <span>
-                                                    {move || {
-                                                        if copied.get() {
-                                                            tr("Copied")
-                                                        } else {
-                                                            tr("Copy link")
-                                                        }
-                                                    }}
-                                                </span>
-                                            </button>
-                                        </div>
-                                        <p class="share-note">
-                                            {move || {
-                                                access
-                                                    .get()
-                                                    .map(|view| link_note(view.scope))
-                                                    .unwrap_or_default()
-                                            }}
-                                        </p>
-                                    </section>
+                                                {move || tr("Link")}
+                                            </label>
+                                            <div class="share-link-row">
+                                                <input
+                                                    class="share-link-input"
+                                                    id="shareLinkInput"
+                                                    node_ref=link_input
+                                                    type="text"
+                                                    readonly=""
+                                                    prop:value=link
+                                                />
+                                                <button
+                                                    class="share-copy"
+                                                    type="button"
+                                                    on:click=copy_link
+                                                >
+                                                    <CopyIcon />
+                                                    <span>
+                                                        {move || {
+                                                            if copied.get() {
+                                                                tr("Copied")
+                                                            } else {
+                                                                tr("Copy link")
+                                                            }
+                                                        }}
+                                                    </span>
+                                                </button>
+                                            </div>
+                                            <p class="share-note">
+                                                {move || {
+                                                    access
+                                                        .get()
+                                                        .map(|view| link_note(view.scope))
+                                                        .unwrap_or_default()
+                                                }}
+                                            </p>
+                                        </section>
+                                    })}
                                 </div>
                             </div>
                             {move || {

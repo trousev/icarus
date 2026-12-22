@@ -1405,6 +1405,14 @@ impl<'a> Importer<'a> {
     async fn own_object(&self, kind: &str, id: Uuid, owner: Uuid) -> anyhow::Result<()> {
         exec(
             self.db,
+            "delete from object_access
+             where object_kind = $1 and object_id = $2 and role = 'owner'
+               and not (subject_kind = 'user' and subject_id = $3)",
+            [val(kind), Value::Uuid(Some(id)), Value::Uuid(Some(owner))],
+        )
+        .await?;
+        exec(
+            self.db,
             "insert into object_access (object_kind, object_id, subject_kind, subject_id, role, created_at, updated_at)
              values ($1, $2, 'user', $3, 'owner', now(), now())
              on conflict (object_kind, object_id, subject_kind, subject_id)
@@ -2753,28 +2761,22 @@ impl<'a> Importer<'a> {
                     "skill",
                     &format!("{}:{}", user.external_id, skill.legacy_id),
                 );
-                let target_kind = if skill.shared { "system" } else { "user" };
-                let target_id = if skill.shared { None } else { Some(user_id) };
                 let body: String = skill.body.trim().chars().take(200_000).collect();
                 let description: String = skill.description.trim().chars().take(1024).collect();
                 let inserted = exec(
                     self.db,
                     "insert into plugin_skills.skill
-                     (id, owner_id, name, description, body, target_kind, target_id, enabled, created_at, updated_at)
-                     values ($1, $2, $3, $4, $5, $6, $7, $8, now(), now())
+                     (id, owner_id, name, description, body, created_at, updated_at)
+                     values ($1, $2, $3, $4, $5, now(), now())
                      on conflict (id) do update
                      set owner_id = excluded.owner_id, name = excluded.name, description = excluded.description,
-                         body = excluded.body, target_kind = excluded.target_kind, target_id = excluded.target_id,
-                         enabled = excluded.enabled, updated_at = now()",
+                         body = excluded.body, updated_at = now()",
                     [
                         Value::Uuid(Some(id)),
                         Value::Uuid(Some(user_id)),
                         val(&name),
                         val(&description),
                         val(&body),
-                        val(target_kind),
-                        target_id.map(|id| Value::Uuid(Some(id))).unwrap_or(Value::Uuid(None)),
-                        Value::Bool(Some(skill.enabled)),
                     ],
                 )
                 .await;
@@ -2788,6 +2790,57 @@ impl<'a> Importer<'a> {
                     }
                     return Err(error);
                 }
+                self.own_object("skill", id, user_id).await?;
+                if skill.shared {
+                    exec(
+                        self.db,
+                        "insert into object_access
+                           (object_kind, object_id, subject_kind, subject_id, role)
+                         values ('skill', $1, 'registered',
+                                 '00000000-0000-0000-0000-000000000000'::uuid, 'viewer')
+                         on conflict (object_kind, object_id, subject_kind, subject_id)
+                         do update set role = 'viewer', updated_at = now()",
+                        [Value::Uuid(Some(id))],
+                    )
+                    .await?;
+                } else {
+                    exec(
+                        self.db,
+                        "delete from object_access
+                         where object_kind = 'skill' and object_id = $1
+                           and subject_kind in ('registered', 'anonymous')",
+                        [Value::Uuid(Some(id))],
+                    )
+                    .await?;
+                }
+                if !skill.enabled {
+                    if skill.shared {
+                        exec(
+                            self.db,
+                            "insert into plugin_skills.skill_preference (skill_id, user_id, enabled)
+                             select $1, id, false from app_user
+                             on conflict (skill_id, user_id) do update set enabled = false",
+                            [Value::Uuid(Some(id))],
+                        )
+                        .await?;
+                    } else {
+                        exec(
+                            self.db,
+                            "insert into plugin_skills.skill_preference (skill_id, user_id, enabled)
+                             values ($1, $2, false)
+                             on conflict (skill_id, user_id) do update set enabled = false",
+                            [Value::Uuid(Some(id)), Value::Uuid(Some(user_id))],
+                        )
+                        .await?;
+                    }
+                } else {
+                    exec(
+                        self.db,
+                        "delete from plugin_skills.skill_preference where skill_id = $1",
+                        [Value::Uuid(Some(id))],
+                    )
+                    .await?;
+                }
                 let version_id = stable_id(
                     "skill-version",
                     &format!("{}:{}:1", user.external_id, skill.legacy_id),
@@ -2795,20 +2848,16 @@ impl<'a> Importer<'a> {
                 exec(
                     self.db,
                     "insert into plugin_skills.skill_version
-                     (id, skill_id, version, kind, name, description, body, target_kind, target_id, enabled, author_id)
-                     values ($1, $2, 1, 'create', $3, $4, $5, $6, $7, $8, $9)
+                     (id, skill_id, version, kind, name, description, body, author_id)
+                     values ($1, $2, 1, 'create', $3, $4, $5, $6)
                      on conflict (skill_id, version) do update
-                     set name = excluded.name, description = excluded.description, body = excluded.body,
-                         target_kind = excluded.target_kind, target_id = excluded.target_id, enabled = excluded.enabled",
+                     set name = excluded.name, description = excluded.description, body = excluded.body",
                     [
                         Value::Uuid(Some(version_id)),
                         Value::Uuid(Some(id)),
                         val(&name),
                         val(&description),
                         val(&body),
-                        val(target_kind),
-                        target_id.map(|id| Value::Uuid(Some(id))).unwrap_or(Value::Uuid(None)),
-                        Value::Bool(Some(skill.enabled)),
                         Value::Uuid(Some(user_id)),
                     ],
                 )
@@ -2845,16 +2894,7 @@ impl<'a> Importer<'a> {
                     .unwrap_or(self.admin_id),
                 _ => self.admin_id,
             };
-            let target_kind = if server.target_kind == "user" {
-                "user"
-            } else {
-                "system"
-            };
-            let target_id = if target_kind == "user" {
-                Some(owner_id)
-            } else {
-                None
-            };
+            let shared = server.target_kind != "user";
             let transport = if server.transport == "stdin" {
                 "stdin"
             } else {
@@ -2884,14 +2924,13 @@ impl<'a> Importer<'a> {
                 self.db,
                 "insert into plugin_mcp.server
                  (id, owner_id, name, description, transport, auth, url, command, args, header_name, prefix,
-                  target_kind, target_id, enabled, tools, created_at, updated_at)
-                 values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, '[]'::jsonb, now(), now())
+                  tools, created_at, updated_at)
+                 values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, '[]'::jsonb, now(), now())
                  on conflict (id) do update
                  set owner_id = excluded.owner_id, name = excluded.name, description = excluded.description,
                      transport = excluded.transport, auth = excluded.auth, url = excluded.url,
                      command = excluded.command, args = excluded.args, header_name = excluded.header_name,
-                     prefix = excluded.prefix, target_kind = excluded.target_kind, target_id = excluded.target_id,
-                     enabled = excluded.enabled, updated_at = now()",
+                     prefix = excluded.prefix, updated_at = now()",
                 [
                     Value::Uuid(Some(id)),
                     Value::Uuid(Some(owner_id)),
@@ -2904,9 +2943,6 @@ impl<'a> Importer<'a> {
                     json_val(args),
                     val(&header_name),
                     val(&prefix),
-                    val(target_kind),
-                    target_id.map(|id| Value::Uuid(Some(id))).unwrap_or(Value::Uuid(None)),
-                    Value::Bool(Some(server.enabled)),
                 ],
             )
             .await;
@@ -2918,6 +2954,57 @@ impl<'a> Importer<'a> {
                     continue;
                 }
                 return Err(error);
+            }
+            self.own_object("mcp_server", id, owner_id).await?;
+            if shared {
+                exec(
+                    self.db,
+                    "insert into object_access
+                       (object_kind, object_id, subject_kind, subject_id, role)
+                     values ('mcp_server', $1, 'registered',
+                             '00000000-0000-0000-0000-000000000000'::uuid, 'viewer')
+                     on conflict (object_kind, object_id, subject_kind, subject_id)
+                     do update set role = 'viewer', updated_at = now()",
+                    [Value::Uuid(Some(id))],
+                )
+                .await?;
+            } else {
+                exec(
+                    self.db,
+                    "delete from object_access
+                     where object_kind = 'mcp_server' and object_id = $1
+                       and subject_kind in ('registered', 'anonymous')",
+                    [Value::Uuid(Some(id))],
+                )
+                .await?;
+            }
+            if !server.enabled {
+                if shared {
+                    exec(
+                        self.db,
+                        "insert into plugin_mcp.server_preference (server_id, user_id, enabled)
+                         select $1, id, false from app_user
+                         on conflict (server_id, user_id) do update set enabled = false",
+                        [Value::Uuid(Some(id))],
+                    )
+                    .await?;
+                } else {
+                    exec(
+                        self.db,
+                        "insert into plugin_mcp.server_preference (server_id, user_id, enabled)
+                         values ($1, $2, false)
+                         on conflict (server_id, user_id) do update set enabled = false",
+                        [Value::Uuid(Some(id)), Value::Uuid(Some(owner_id))],
+                    )
+                    .await?;
+                }
+            } else {
+                exec(
+                    self.db,
+                    "delete from plugin_mcp.server_preference where server_id = $1",
+                    [Value::Uuid(Some(id))],
+                )
+                .await?;
             }
             if auth == "bearer" {
                 if let Some(token) = self

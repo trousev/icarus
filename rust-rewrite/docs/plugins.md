@@ -207,9 +207,10 @@ Plugins are trusted code, as migrations are today.
 
 `Objects` is a typed layer over what `repo.rs` already does, in plugin terms rather than SeaORM
 models: `create_chat`, `chat`, `chats(filter)`, `history`, `rename_chat`, `set_folder`,
-`set_pinned`, `folders`, `create_item`, `item`, `rename_item`, `touch_item`, `users`, `groups`, `members`. The
-implementation reuses the caller's `Access`: a person's plugin renames their own chat and gets
-`None` for someone else's, exactly like `chat_api` today. Acting as the service is only possible
+`set_pinned`, `folders`, `create_item`, `item`, `rename_item`, `touch_item`, `users`, `groups`, `members`,
+`own`, `role`, `roles`, `access`, `grant`, `revoke`, `set_general`. The implementation reuses the
+caller's `Access`: a person's plugin renames their own chat and gets `None` for someone else's,
+exactly like `chat_api` today. Acting as the service is only possible
 for install-scoped jobs, and that path is explicit (`user: None`).
 
 `create_chat(title, visible)` is how a plugin owns a conversation. `visible: false` creates a

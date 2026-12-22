@@ -324,6 +324,27 @@ async fn validate_subject(
     Ok(())
 }
 
+async fn require_general_admin(
+    db: &DatabaseConnection,
+    kind: &str,
+    actor: Uuid,
+) -> Result<(), PermissionError> {
+    if !matches!(kind, "skill" | "mcp_server") {
+        return Ok(());
+    }
+    let is_admin = app_user::Entity::find_by_id(actor)
+        .one(db)
+        .await?
+        .is_some_and(|user| user.role == "admin");
+    if is_admin {
+        Ok(())
+    } else {
+        Err(PermissionError::Forbidden(
+            "only an administrator shares a skill or MCP server with everyone",
+        ))
+    }
+}
+
 /// Grant `role` to one subject. Ownership itself is not transferable through this call.
 pub async fn grant(
     db: &DatabaseConnection,
@@ -344,6 +365,9 @@ pub async fn grant(
         return Err(PermissionError::BadRequest(
             "public links are disabled; share with people, groups or all registered people".into(),
         ));
+    }
+    if subject_kind == SubjectKind::Registered {
+        require_general_admin(db, kind, actor).await?;
     }
     let subject_id = concrete_subject_id(subject_kind, subject_id)?;
     validate_subject(db, subject_kind, subject_id).await?;
@@ -435,6 +459,9 @@ pub async fn set_general(
         return Err(PermissionError::BadRequest(
             "the general access cannot be owner".into(),
         ));
+    }
+    if matches!(kind, "skill" | "mcp_server") && scope != GeneralScope::Restricted {
+        require_general_admin(db, kind, actor).await?;
     }
     if scope == GeneralScope::Public {
         return Err(PermissionError::BadRequest(
@@ -551,6 +578,16 @@ pub async fn access_view(
         scope,
         general_role,
     })
+}
+
+/// Remove every grant of a deleted object.
+pub async fn forget_object(db: &DatabaseConnection, kind: &str, id: Uuid) -> Result<(), DbErr> {
+    object_access::Entity::delete_many()
+        .filter(object_access::Column::ObjectKind.eq(kind))
+        .filter(object_access::Column::ObjectId.eq(id))
+        .exec(db)
+        .await?;
+    Ok(())
 }
 
 /// Remove a deleted group's grants.

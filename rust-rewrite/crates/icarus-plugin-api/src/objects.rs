@@ -107,6 +107,8 @@ pub trait Objects: Send + Sync {
     async fn own(&self, kind: &str, id: Uuid) -> Result<()>;
     /// The caller's role on an object, `None` when they may not read it at all.
     async fn role(&self, kind: &str, id: Uuid) -> Result<Option<ObjectRole>>;
+    /// Every object of one kind the caller may read, with their role.
+    async fn roles(&self, kind: &str) -> Result<std::collections::HashMap<Uuid, ObjectRole>>;
     /// The object's sharing view; only the owner may read it.
     async fn access(&self, kind: &str, id: Uuid) -> Result<ObjectAccess>;
     /// Grant a role to a user or group (or to a general subject); only the owner may.
@@ -134,6 +136,8 @@ pub trait Objects: Send + Sync {
         scope: GeneralScope,
         role: ObjectRole,
     ) -> Result<()>;
+    /// Remove every access grant of a deleted object.
+    async fn forget(&self, kind: &str, id: Uuid) -> Result<()>;
 }
 
 /// The vault: one named door per plugin (`Feature` = the plugin id), read with a reason and

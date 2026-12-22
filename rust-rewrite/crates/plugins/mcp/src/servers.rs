@@ -1,22 +1,26 @@
 //! The rows, their access rules and the panel's view of them.
 //!
-//! One server has one audience (`user`, `group` or `system`) and one switch. The switch is
-//! global on purpose: turning a shared server on turns it on for everyone it is shared with.
-//! What stays personal is OAuth: a token belongs to one person even when the server belongs to
-//! a group, because the authorization server grants it to that person.
+//! Sharing uses the engine's object access model: the creator is the owner, and the owner may
+//! grant other people and groups read (`viewer`) or write (`editor`) access. Whether a server is
+//! switched on is a personal preference of each person who can use it. OAuth stays personal even
+//! when the server is shared; a bearer token belongs to the server and travels with it.
+
+use std::collections::HashMap;
 
 use chrono::Utc;
-use icarus_plugin_api::{Access, Call, GroupRef, Result};
-use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
+use icarus_plugin_api::{Access, Call, ObjectRole, Result};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::entity::server::{self, Entity};
+use crate::entity::{
+    server::{self, Entity},
+    server_preference,
+};
 
-pub const USER: &str = "user";
-pub const GROUP: &str = "group";
-pub const SYSTEM: &str = "system";
+/// The object kind MCP servers use in the engine's shared access table.
+pub const OBJECT_KIND: &str = "mcp_server";
 
 /// The vault's object column is a slug: `[a-z0-9][a-z0-9_.-]{0,63}`. A UUID's hex prefix is
 /// unique enough for one installation's keys.
@@ -66,72 +70,61 @@ impl OAuthCredentials {
     }
 }
 
-/// Whether the row is shown to this person at all.
-pub fn visible(row: &server::Model, user: Uuid, groups: &[Uuid]) -> bool {
-    if row.owner_id == user {
-        return true;
-    }
-    match row.target_kind.as_str() {
-        USER => row.target_id == Some(user),
-        GROUP => row.target_id.is_some_and(|id| groups.contains(&id)),
-        SYSTEM => true,
-        _ => false,
-    }
+/// One server the caller may see, with their role and personal switch.
+pub struct Visible {
+    pub row: server::Model,
+    pub role: ObjectRole,
+    pub enabled: bool,
 }
 
-/// Who may rewrite the row: its author, the group's members, and administrators for a global
-/// server. A member of the group may change the token or keep it as it is; nobody may read it.
-pub fn may_edit(row: &server::Model, user: Uuid, groups: &[Uuid], access: Access) -> bool {
-    if row.owner_id == user {
-        return true;
-    }
-    match row.target_kind.as_str() {
-        GROUP => row.target_id.is_some_and(|id| groups.contains(&id)),
-        SYSTEM => access >= Access::Admin,
-        _ => false,
-    }
+fn personal_enabled(preferences: &HashMap<Uuid, bool>, id: Uuid) -> bool {
+    preferences.get(&id).copied().unwrap_or(true)
 }
 
-/// Which audiences this person may choose at all.
-fn may_target(kind: &str, id: Option<Uuid>, user: Uuid, groups: &[Uuid], access: Access) -> bool {
-    match kind {
-        USER => id == Some(user) || id.is_none(),
-        GROUP => id.is_some_and(|id| groups.contains(&id)),
-        SYSTEM => access >= Access::Admin,
-        _ => false,
-    }
-}
-
-fn group_ids(groups: &[GroupRef]) -> Vec<Uuid> {
-    groups.iter().map(|group| group.id).collect()
-}
-
-/// Every server this person may see, and the groups used for the decision.
-pub async fn visible_servers(call: &Call) -> Result<(Vec<server::Model>, Vec<GroupRef>)> {
+/// Every server this person may see, with roles and personal switches.
+pub async fn visible(call: &Call) -> Result<Vec<Visible>> {
     let user = call.user_id()?;
-    let groups = call.objects.groups().await?;
-    let ids = group_ids(&groups);
+    let roles = call.objects.roles(OBJECT_KIND).await?;
+    let preferences = server_preference::Entity::find()
+        .filter(server_preference::Column::UserId.eq(user))
+        .all(call.db.conn())
+        .await?
+        .into_iter()
+        .map(|row| (row.server_id, row.enabled))
+        .collect::<HashMap<_, _>>();
     let rows = Entity::find()
         .order_by_asc(server::Column::Name)
         .all(call.db.conn())
         .await?;
-    Ok((
-        rows.into_iter()
-            .filter(|row| visible(row, user, &ids))
-            .collect(),
-        groups,
-    ))
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let role = roles.get(&row.id).copied()?;
+            let enabled = personal_enabled(&preferences, row.id);
+            Some(Visible { row, role, enabled })
+        })
+        .collect())
 }
 
-/// The server a tool call names, if this person may use it and it is switched on.
+pub async fn row_for(call: &Call, id: Uuid) -> Result<Visible> {
+    visible(call)
+        .await?
+        .into_iter()
+        .find(|entry| entry.row.id == id)
+        .ok_or_else(|| anyhow::anyhow!("there is no such MCP server"))
+}
+
+/// The server a tool call names, if this person may use it and has it switched on.
 pub async fn find_enabled(call: &Call, name: &str) -> Result<server::Model> {
     if call.user.is_none() || call.access < Access::User {
         anyhow::bail!("no MCP servers are available in this conversation");
     }
-    let (rows, _) = visible_servers(call).await?;
     let wanted = name.trim().to_lowercase();
-    rows.into_iter()
-        .find(|row| row.name.to_lowercase() == wanted && row.enabled)
+    visible(call)
+        .await?
+        .into_iter()
+        .find(|entry| entry.row.name.to_lowercase() == wanted && entry.enabled)
+        .map(|entry| entry.row)
         .ok_or_else(|| anyhow::anyhow!("there is no enabled MCP server `{name}` for this person"))
 }
 
@@ -196,13 +189,6 @@ pub fn tools_of(row: &server::Model) -> Vec<ToolView> {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AccessView {
-    pub kind: String,
-    pub id: Option<Uuid>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ServerView {
     pub id: Uuid,
     pub name: String,
@@ -214,7 +200,7 @@ pub struct ServerView {
     pub args: Vec<String>,
     pub header_name: String,
     pub prefix: String,
-    pub access: AccessView,
+    pub role: ObjectRole,
     pub enabled: bool,
     /// OAuth: this person's grant exists and can still be used (or refreshed).
     pub authorized: bool,
@@ -223,6 +209,7 @@ pub struct ServerView {
     pub tools: Vec<ToolView>,
     pub can_edit: bool,
     pub can_delete: bool,
+    pub can_share: bool,
 }
 
 pub fn args_of(row: &server::Model) -> Vec<String> {
@@ -237,9 +224,10 @@ pub fn args_of(row: &server::Model) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub async fn view(call: &Call, row: &server::Model, groups: &[Uuid]) -> Result<ServerView> {
+pub async fn view(call: &Call, entry: &Visible) -> Result<ServerView> {
+    let row = &entry.row;
     let user = call.user_id()?;
-    let editable = may_edit(row, user, groups, call.access);
+    let editable = entry.role.can_write();
     let authorized = if row.auth == "oauth" {
         read_oauth(call, row.id, user)
             .await?
@@ -267,25 +255,22 @@ pub async fn view(call: &Call, row: &server::Model, groups: &[Uuid]) -> Result<S
         args: args_of(row),
         header_name: row.header_name.clone(),
         prefix: row.prefix.clone(),
-        access: AccessView {
-            kind: row.target_kind.clone(),
-            id: row.target_id,
-        },
-        enabled: row.enabled,
+        role: entry.role,
+        enabled: entry.enabled,
         authorized,
         token_hint,
         tools: tools_of(row),
         can_edit: editable,
         can_delete: editable,
+        can_share: entry.role.can_share(),
     })
 }
 
 pub async fn views(call: &Call) -> Result<Vec<ServerView>> {
-    let (rows, groups) = visible_servers(call).await?;
-    let ids = group_ids(&groups);
-    let mut out = Vec::with_capacity(rows.len());
-    for row in &rows {
-        out.push(view(call, row, &ids).await?);
+    let entries = visible(call).await?;
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        out.push(view(call, entry).await?);
     }
     Ok(out)
 }
@@ -320,13 +305,6 @@ pub async fn write_oauth(
 // ---------------------------------------------------------------- the form
 
 #[derive(Clone, Debug, Deserialize)]
-pub struct AccessWrite {
-    pub kind: String,
-    #[serde(default)]
-    pub id: Option<Uuid>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerWrite {
     #[serde(default)]
@@ -351,7 +329,6 @@ pub struct ServerWrite {
     /// A new bearer token; empty keeps the stored one.
     #[serde(default)]
     pub token: String,
-    pub access: AccessWrite,
 }
 
 /// The normalized row values, before validation against the stored one.
@@ -366,12 +343,9 @@ pub struct Normalized {
     pub header_name: String,
     pub prefix: String,
     pub token: Option<String>,
-    pub target_kind: String,
-    pub target_id: Option<Uuid>,
 }
 
-pub fn normalize(call: &Call, write: &ServerWrite, groups: &[GroupRef]) -> Result<Normalized> {
-    let user = call.user_id()?;
+pub fn normalize(write: &ServerWrite) -> Result<Normalized> {
     let name = write.name.trim().to_owned();
     if name.is_empty() {
         anyhow::bail!("the name is required");
@@ -400,26 +374,6 @@ pub fn normalize(call: &Call, write: &ServerWrite, groups: &[GroupRef]) -> Resul
     let command = write.command.trim().to_owned();
     if transport == "stdin" && command.is_empty() {
         anyhow::bail!("a stdin server needs a command");
-    }
-    let kind = match write.access.kind.trim() {
-        "" | "user" => USER,
-        "group" => GROUP,
-        "system" => SYSTEM,
-        other => anyhow::bail!("unknown access level `{other}`"),
-    };
-    let target_id = match kind {
-        USER => Some(user),
-        GROUP => Some(
-            write
-                .access
-                .id
-                .ok_or_else(|| anyhow::anyhow!("choose a group"))?,
-        ),
-        _ => None,
-    };
-    let group_ids: Vec<Uuid> = groups.iter().map(|group| group.id).collect();
-    if !may_target(kind, target_id, user, &group_ids, call.access) {
-        anyhow::bail!("this person cannot share a server with that audience");
     }
     let token = {
         let token = write.token.trim();
@@ -452,8 +406,6 @@ pub fn normalize(call: &Call, write: &ServerWrite, groups: &[GroupRef]) -> Resul
         },
         prefix: write.prefix.trim().to_owned(),
         token,
-        target_kind: kind.to_owned(),
-        target_id,
     })
 }
 
@@ -478,20 +430,21 @@ pub async fn insert(call: &Call, normalized: Normalized) -> Result<server::Model
         args: Set(json!(normalized.args)),
         header_name: Set(normalized.header_name),
         prefix: Set(normalized.prefix),
-        target_kind: Set(normalized.target_kind),
-        target_id: Set(normalized.target_id),
-        enabled: Set(true),
         tools: Set(json!([])),
         created_at: Set(now),
         updated_at: Set(now),
     };
-    match row.insert(call.db.conn()).await {
-        Ok(model) => Ok(model),
-        Err(error) => Err(anyhow::anyhow!(
-            "{}",
-            unique_error(&error).unwrap_or_else(|| error.to_string())
-        )),
-    }
+    let row = match row.insert(call.db.conn()).await {
+        Ok(model) => model,
+        Err(error) => {
+            return Err(anyhow::anyhow!(
+                "{}",
+                unique_error(&error).unwrap_or_else(|| error.to_string())
+            ));
+        }
+    };
+    call.objects.own(OBJECT_KIND, row.id).await?;
+    Ok(row)
 }
 
 pub async fn update(
@@ -509,8 +462,6 @@ pub async fn update(
     active.args = Set(json!(normalized.args));
     active.header_name = Set(normalized.header_name);
     active.prefix = Set(normalized.prefix);
-    active.target_kind = Set(normalized.target_kind);
-    active.target_id = Set(normalized.target_id);
     active.updated_at = Set(Utc::now());
     match active.update(call.db.conn()).await {
         Ok(model) => Ok(model),
@@ -521,11 +472,31 @@ pub async fn update(
     }
 }
 
-pub async fn set_enabled(call: &Call, row: &server::Model, enabled: bool) -> Result<server::Model> {
-    let mut active: server::ActiveModel = row.clone().into();
-    active.enabled = Set(enabled);
-    active.updated_at = Set(Utc::now());
-    Ok(active.update(call.db.conn()).await?)
+/// Store this person's personal switch. It never touches the sharing grants.
+pub async fn set_enabled(call: &Call, server_id: Uuid, enabled: bool) -> Result<bool> {
+    let user = call.user_id()?;
+    let existing = server_preference::Entity::find()
+        .filter(server_preference::Column::ServerId.eq(server_id))
+        .filter(server_preference::Column::UserId.eq(user))
+        .one(call.db.conn())
+        .await?;
+    match existing {
+        Some(row) => {
+            let mut active: server_preference::ActiveModel = row.into();
+            active.enabled = Set(enabled);
+            active.update(call.db.conn()).await?;
+        }
+        None => {
+            server_preference::ActiveModel {
+                server_id: Set(server_id),
+                user_id: Set(user),
+                enabled: Set(enabled),
+            }
+            .insert(call.db.conn())
+            .await?;
+        }
+    }
+    Ok(enabled)
 }
 
 pub async fn set_tools(call: &Call, id: Uuid, tools: &[ToolView]) -> Result<()> {
@@ -540,5 +511,6 @@ pub async fn set_tools(call: &Call, id: Uuid, tools: &[ToolView]) -> Result<()> 
 
 pub async fn remove(call: &Call, id: Uuid) -> Result<()> {
     Entity::delete_by_id(id).exec(call.db.conn()).await?;
+    call.objects.forget(OBJECT_KIND, id).await?;
     Ok(())
 }

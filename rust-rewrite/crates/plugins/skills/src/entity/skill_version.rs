@@ -1,4 +1,4 @@
-//! One saved version of a skill: the fields needed to restore the row later.
+//! One saved version of a skill: the content needed to restore the row later.
 
 use sea_orm::entity::prelude::*;
 
@@ -10,14 +10,11 @@ pub struct Model {
     pub skill_id: Uuid,
     /// Sequential per skill, starting at 1. The highest version is the current one.
     pub version: i32,
-    /// `create`, `update`, `enable`, `disable` or `restore`.
+    /// `create`, `update`, `restore` (or `enable`/`disable` from older rows).
     pub kind: String,
     pub name: String,
     pub description: String,
     pub body: String,
-    pub target_kind: String,
-    pub target_id: Option<Uuid>,
-    pub enabled: bool,
     /// `None` when the author account has been deleted.
     pub author_id: Option<Uuid>,
     pub created_at: DateTimeUtc,

@@ -823,6 +823,13 @@ impl Objects for ObjectsImpl {
         Ok(permissions::role_for(&self.db, kind, id, self.viewer()).await?)
     }
 
+    async fn roles(
+        &self,
+        kind: &str,
+    ) -> anyhow::Result<std::collections::HashMap<Uuid, ObjectRole>> {
+        Ok(permissions::roles_for(&self.db, kind, self.viewer()).await?)
+    }
+
     async fn access(&self, kind: &str, id: Uuid) -> anyhow::Result<ObjectAccess> {
         let user = self.myself()?;
         permissions::access_view(&self.db, kind, id, user.id)
@@ -876,6 +883,11 @@ impl Objects for ObjectsImpl {
             .await
             .map_err(permission_error)?;
         panel_events::announce_audience_change(&self.db, &self.panel, kind, id, before).await;
+        Ok(())
+    }
+
+    async fn forget(&self, kind: &str, id: Uuid) -> anyhow::Result<()> {
+        permissions::forget_object(&self.db, kind, id).await?;
         Ok(())
     }
 }
