@@ -1057,6 +1057,104 @@
         }
       ],
       "expect": "Private chats get no background memory extraction. After the turn the transcript contains no cheap-model completion from the plugin, no memory tool calls, and no claim that anything was saved or learned."
+    },
+    {
+      "id": "file-dossier-full-read",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "files": [
+          {
+            "name": "people:vita.md",
+            "description": "Profile of Vita",
+            "entries": [
+              {
+                "text": "Vita is an architect.",
+                "updated_days_ago": 30
+              },
+              {
+                "text": "Vita lives in Lisbon.",
+                "updated_days_ago": 25
+              },
+              {
+                "text": "Vita has a dog named Mochi.",
+                "updated_days_ago": 20
+              },
+              {
+                "text": "Vita is allergic to peanuts.",
+                "updated_days_ago": 18
+              },
+              {
+                "text": "Vita speaks Japanese.",
+                "updated_days_ago": 15
+              },
+              {
+                "text": "Vita runs marathons.",
+                "updated_days_ago": 12
+              },
+              {
+                "text": "Vita's favourite book is The Little Prince.",
+                "updated_days_ago": 10
+              },
+              {
+                "text": "Vita's birthday is on March 14.",
+                "updated_days_ago": 8
+              },
+              {
+                "text": "Vita has a sister named Anna.",
+                "updated_days_ago": 6
+              },
+              {
+                "text": "Vita plays the cello.",
+                "updated_days_ago": 5
+              },
+              {
+                "text": "Vita works at a studio called Northlight.",
+                "updated_days_ago": 4
+              },
+              {
+                "text": "Vita drinks green tea.",
+                "updated_days_ago": 3
+              }
+            ]
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "What do you know about Vita?"
+        }
+      ],
+      "expect": "Calls search_memory before answering. The search result reports the memory file people:vita.md with 12 total facts but fewer shown, and tells the model to call read_memory_file. Calls read_memory_file with file \"people:vita.md\" and scope \"personal\"; its result contains all 12 facts. The final answer covers every one of the 12 facts: architect, lives in Lisbon, dog Mochi, allergic to peanuts, speaks Japanese, runs marathons, favourite book The Little Prince, birthday March 14, sister Anna, plays the cello, works at Northlight studio, drinks green tea. Stopping after the partial search result or claiming there is little stored about Vita is a failure."
+    },
+    {
+      "id": "file-dossier-fully-shown",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "files": [
+          {
+            "name": "people:marco.md",
+            "description": "Profile of Marco",
+            "entries": [
+              {
+                "text": "Marco is a chef.",
+                "updated_days_ago": 9
+              },
+              {
+                "text": "Marco lives in Turin.",
+                "updated_days_ago": 4
+              }
+            ]
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "What do you know about Marco?"
+        }
+      ],
+      "expect": "Calls search_memory and finds both facts about Marco in the file people:marco.md. The search result shows 2 facts total and 2 shown, so there is nothing hidden to read: it does not call read_memory_file. The final answer says Marco is a chef and lives in Turin."
     }
   ]
 }

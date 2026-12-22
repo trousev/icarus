@@ -172,6 +172,7 @@ async fn run() -> anyhow::Result<ExitCode> {
         if let Some(spec) = &case.world {
             surface.seed(&world, &spec.memories, &settings).await?;
             world.backdate_memories(&spec.memories).await?;
+            surface.seed_files(&world, &spec.files, &settings).await?;
         }
         let transcript = runner::run(
             &surface,

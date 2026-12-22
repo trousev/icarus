@@ -1790,6 +1790,565 @@ async fn memory_search_matches_imported_file_names_and_keeps_their_facts(pool: s
 }
 
 #[sqlx::test(migrations = false)]
+async fn memory_search_reports_file_counts_and_read_memory_file_reads_all(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("unused").await;
+    mock_provider(&fixture, &mock).await;
+    fixture.enable("memory").await;
+    let admin = caller(&fixture, "local").await;
+    let facts = [
+        "Vita is an architect.",
+        "Vita lives in Lisbon.",
+        "Vita has a dog named Mochi.",
+        "Vita is allergic to peanuts.",
+        "Vita speaks Japanese.",
+        "Vita runs marathons.",
+        "Vita's favourite book is The Little Prince.",
+        "Vita's birthday is on March 14.",
+        "Vita has a sister named Anna.",
+        "Vita plays the cello.",
+        "Vita works at Northlight studio.",
+        "Vita drinks green tea.",
+    ];
+    for fact in facts {
+        let out = fixture
+            .state
+            .plugins
+            .call_tool(
+                "add_memory",
+                json!({"text": fact, "section": "general"}),
+                Some(admin.clone()),
+                Access::User,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{out:?}");
+    }
+    fixture
+        .db
+        .execute_unprepared("update plugin_memory.memory_entry set section = 'people:vita.md'")
+        .await
+        .unwrap();
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            "insert into plugin_memory.memory_file
+             (id, owner_id, group_id, scope, name, description)
+             values ('{}', '{}', null, 'personal', 'people:vita.md', 'Profile of Vita')",
+            Uuid::new_v4(),
+            admin.id
+        ))
+        .await
+        .unwrap();
+
+    let found = fixture
+        .state
+        .plugins
+        .call_tool(
+            "search_memory",
+            json!({"query": "Vita"}),
+            Some(admin.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!found.is_error, "{found:?}");
+    assert!(found.text.contains("people:vita.md"), "{found:?}");
+    assert!(
+        found
+            .text
+            .contains("\"people:vita.md\" · personal · 12 facts ("),
+        "{found:?}"
+    );
+    assert!(found.text.contains("shown)"), "{found:?}");
+    assert!(
+        found
+            .text
+            .contains("Call read_memory_file with {\"file\":\"people:vita.md\",\"scope\":\"personal\"} to read all 12 facts."),
+        "{found:?}"
+    );
+
+    let read = fixture
+        .state
+        .plugins
+        .call_tool(
+            "read_memory_file",
+            json!({"file": "people:vita.md", "scope": "personal"}),
+            Some(admin.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!read.is_error, "{read:?}");
+    assert!(
+        read.text
+            .contains("File \"people:vita.md\" · personal · 12 facts"),
+        "{read:?}"
+    );
+    for fact in facts {
+        assert!(read.text.contains(fact), "missing {fact}: {read:?}");
+    }
+
+    // Unknown files get one stable error that points back to search.
+    let missing = fixture
+        .state
+        .plugins
+        .call_tool(
+            "read_memory_file",
+            json!({"file": "people:nobody.md"}),
+            Some(admin.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(missing.is_error, "{missing:?}");
+    assert!(missing.text.contains("No memory file named"), "{missing:?}");
+    assert!(missing.text.contains("search_memory"), "{missing:?}");
+
+    // A normal read counts as reaching the prompt and touches every shown fact.
+    fixture
+        .db
+        .execute_unprepared("update plugin_memory.memory_entry set last_used_at = null")
+        .await
+        .unwrap();
+    let normal_read = fixture
+        .state
+        .plugins
+        .call_tool(
+            "read_memory_file",
+            json!({"file": "people:vita.md", "scope": "personal"}),
+            Some(admin.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!normal_read.is_error, "{normal_read:?}");
+    let touched = fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select last_used_at from plugin_memory.memory_entry".to_owned(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        touched
+            .iter()
+            .filter(|row| row
+                .try_get::<Option<chrono::DateTime<chrono::Utc>>>("", "last_used_at")
+                .unwrap()
+                .is_some())
+            .count(),
+        12,
+        "a normal file read must touch everything it showed"
+    );
+
+    // Reading in a private chat is allowed and keeps last_used_at untouched.
+    fixture
+        .db
+        .execute_unprepared("update plugin_memory.memory_entry set last_used_at = null")
+        .await
+        .unwrap();
+    let user = repo::find_user(&fixture.db, admin.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let private = repo::create_private_chat(
+        &fixture.db,
+        user.id,
+        "private-file-read",
+        "private-file-session",
+        Some("Private"),
+    )
+    .await
+    .unwrap();
+    let private_ref = ChatRef {
+        id: private.id,
+        owner_id: private.owner_id,
+        title: private.title.clone(),
+        private: true,
+    };
+    let private_read = fixture
+        .state
+        .plugins
+        .call_tool(
+            "read_memory_file",
+            json!({"file": "people:vita.md", "scope": "personal"}),
+            Some(admin),
+            Access::User,
+            Some(private_ref),
+        )
+        .await
+        .unwrap();
+    assert!(!private_read.is_error, "{private_read:?}");
+    assert!(
+        private_read.text.contains("Vita drinks green tea."),
+        "{private_read:?}"
+    );
+    let used = fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select last_used_at from plugin_memory.memory_entry".to_owned(),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        used.iter().all(|row| row
+            .try_get::<Option<chrono::DateTime<chrono::Utc>>>("", "last_used_at")
+            .unwrap()
+            .is_none()),
+        "private file read must not touch memory"
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn memory_read_file_separates_scopes_and_hides_invisible_files(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("unused").await;
+    mock_provider(&fixture, &mock).await;
+    fixture.enable("memory").await;
+    let alice = caller(&fixture, "alice").await;
+    let bob = caller(&fixture, "bob").await;
+    let admin = caller(&fixture, "local").await;
+    let team = repo::create_group(&fixture.db, "Team").await.unwrap();
+    repo::add_group_member(&fixture.db, team.id, alice.id)
+        .await
+        .unwrap();
+    for (text, scope) in [
+        ("Alice's personal fact one.", "personal"),
+        ("Alice's personal fact two.", "personal"),
+        ("The Team fact one.", "group"),
+        ("The Team fact two.", "group"),
+    ] {
+        let args = if scope == "group" {
+            json!({"text": text, "section": "general", "scope": "group", "group": "Team", "distinct": true})
+        } else {
+            json!({"text": text, "section": "general", "distinct": true})
+        };
+        let out = fixture
+            .state
+            .plugins
+            .call_tool("add_memory", args, Some(alice.clone()), Access::User, None)
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{out:?}");
+    }
+    let wildcard = fixture
+        .state
+        .plugins
+        .call_tool(
+            "add_memory",
+            json!({"text": "A fact in a percent-named file.", "section": "general", "distinct": true}),
+            Some(alice.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!wildcard.is_error, "{wildcard:?}");
+    for statement in [
+        format!(
+            "update plugin_memory.memory_entry set section = 'people:vita.md'
+             where scope = 'personal' and owner_id = '{}'",
+            alice.id
+        ),
+        format!(
+            "update plugin_memory.memory_entry set section = 'people:vita.md'
+             where scope = 'group' and group_id = '{}'",
+            team.id
+        ),
+    ] {
+        fixture.db.execute_unprepared(&statement).await.unwrap();
+    }
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            "insert into plugin_memory.memory_file
+             (id, owner_id, group_id, scope, name, description)
+             values
+               ('{}', '{}', null, 'personal', 'people:vita.md', 'Personal Vita'),
+               ('{}', '{}', '{}', 'group', 'people:vita.md', 'Team Vita'),
+               ('{}', '{}', null, 'personal', 'people:empty.md', 'Empty file'),
+               ('{}', '{}', null, 'personal', 'people:v1_a%.md', 'Percent file');",
+            Uuid::new_v4(),
+            alice.id,
+            Uuid::new_v4(),
+            alice.id,
+            team.id,
+            Uuid::new_v4(),
+            alice.id,
+            Uuid::new_v4(),
+            alice.id,
+        ))
+        .await
+        .unwrap();
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            "update plugin_memory.memory_entry
+             set section = 'people:v1_a%.md'
+             where text = 'A fact in a percent-named file.' and owner_id = '{}'",
+            alice.id
+        ))
+        .await
+        .unwrap();
+
+    let all = fixture
+        .state
+        .plugins
+        .call_tool(
+            "read_memory_file",
+            json!({"file": "people:vita.md"}),
+            Some(alice.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!all.is_error, "{all:?}");
+    assert!(all.text.contains("· personal · 2 facts"), "{all:?}");
+    assert!(all.text.contains("· group “Team” · 2 facts"), "{all:?}");
+    for fact in [
+        "Alice's personal fact one.",
+        "Alice's personal fact two.",
+        "The Team fact one.",
+        "The Team fact two.",
+    ] {
+        assert!(all.text.contains(fact), "missing {fact}: {all:?}");
+    }
+
+    let personal = fixture
+        .state
+        .plugins
+        .call_tool(
+            "read_memory_file",
+            json!({"file": "people:vita.md", "scope": "personal"}),
+            Some(alice.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        personal.text.contains("Alice's personal fact one."),
+        "{personal:?}"
+    );
+    assert!(
+        !personal.text.contains("The Team fact one."),
+        "{personal:?}"
+    );
+
+    let group = fixture
+        .state
+        .plugins
+        .call_tool(
+            "read_memory_file",
+            json!({"file": "people:vita.md", "scope": "group", "group": "Team"}),
+            Some(alice.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(group.text.contains("The Team fact one."), "{group:?}");
+    assert!(
+        !group.text.contains("Alice's personal fact one."),
+        "{group:?}"
+    );
+
+    // Bob cannot read Alice's personal file, and the admin role is not a bypass. The error is
+    // the same shape as for a file that never existed and carries no description or count.
+    for caller in [bob.clone(), admin.clone()] {
+        let hidden = fixture
+            .state
+            .plugins
+            .call_tool(
+                "read_memory_file",
+                json!({"file": "people:vita.md", "scope": "personal"}),
+                Some(caller),
+                Access::User,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(hidden.is_error, "{hidden:?}");
+        assert!(hidden.text.contains("No memory file named"), "{hidden:?}");
+        assert!(!hidden.text.contains("Personal Vita"), "{hidden:?}");
+        assert!(!hidden.text.contains("fact one"), "{hidden:?}");
+    }
+    let non_member = fixture
+        .state
+        .plugins
+        .call_tool(
+            "read_memory_file",
+            json!({"file": "people:vita.md", "scope": "group", "group": "Team"}),
+            Some(bob),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(non_member.is_error, "{non_member:?}");
+    assert!(
+        non_member.text.contains("there is no group"),
+        "{non_member:?}"
+    );
+    assert!(!non_member.text.contains("Team fact"), "{non_member:?}");
+
+    let empty = fixture
+        .state
+        .plugins
+        .call_tool(
+            "read_memory_file",
+            json!({"file": "people:empty.md"}),
+            Some(alice.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!empty.is_error, "{empty:?}");
+    assert!(empty.text.contains("0 facts"), "{empty:?}");
+    assert!(empty.text.contains("(empty)"), "{empty:?}");
+
+    // Exact matching: LIKE wildcards in a stored name do not widen the lookup, and a prefix is
+    // not a match.
+    let wildcard = fixture
+        .state
+        .plugins
+        .call_tool(
+            "read_memory_file",
+            json!({"file": "people:v1_a%.md"}),
+            Some(alice.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!wildcard.is_error, "{wildcard:?}");
+    assert!(
+        wildcard.text.contains("A fact in a percent-named file."),
+        "{wildcard:?}"
+    );
+    let prefix = fixture
+        .state
+        .plugins
+        .call_tool(
+            "read_memory_file",
+            json!({"file": "people:v1"}),
+            Some(alice),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(prefix.is_error, "{prefix:?}");
+}
+
+#[sqlx::test(migrations = false)]
+async fn memory_read_file_budget_is_global_across_scopes(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("unused").await;
+    mock_provider(&fixture, &mock).await;
+    fixture.enable("memory").await;
+    let admin = caller(&fixture, "local").await;
+    let team = repo::create_group(&fixture.db, "Team").await.unwrap();
+    repo::add_group_member(&fixture.db, team.id, admin.id)
+        .await
+        .unwrap();
+    let personal: Vec<String> = (0..201)
+        .map(|index| {
+            format!(
+                "('{}', '{}', null, 'personal', 'people:big.md', 'Personal fact {index}.')",
+                Uuid::new_v4(),
+                admin.id
+            )
+        })
+        .collect();
+    let group: Vec<String> = (0..5)
+        .map(|index| {
+            format!(
+                "('{}', '{}', '{}', 'group', 'people:big.md', 'Team fact {index}.')",
+                Uuid::new_v4(),
+                admin.id,
+                team.id
+            )
+        })
+        .collect();
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            "insert into plugin_memory.memory_entry
+             (id, owner_id, group_id, scope, section, text) values {};",
+            personal
+                .into_iter()
+                .chain(group)
+                .collect::<Vec<_>>()
+                .join(",")
+        ))
+        .await
+        .unwrap();
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            "insert into plugin_memory.memory_file
+             (id, owner_id, group_id, scope, name, description)
+             values
+               ('{}', '{}', null, 'personal', 'people:big.md', 'Personal big file'),
+               ('{}', '{}', '{}', 'group', 'people:big.md', 'Team big file');",
+            Uuid::new_v4(),
+            admin.id,
+            Uuid::new_v4(),
+            admin.id,
+            team.id
+        ))
+        .await
+        .unwrap();
+
+    let read = fixture
+        .state
+        .plugins
+        .call_tool(
+            "read_memory_file",
+            json!({"file": "people:big.md"}),
+            Some(admin),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!read.is_error, "{read:?}");
+    assert!(read.text.contains("· personal · 201 facts"), "{read:?}");
+    assert!(read.text.contains("· group “Team” · 5 facts"), "{read:?}");
+    assert!(read.text.contains("Showing 200 of 201 facts"), "{read:?}");
+    assert!(read.text.contains("Showing 0 of 5 facts"), "{read:?}");
+    assert_eq!(read.text.matches("- [updated ").count(), 200, "{read:?}");
+    let touched = fixture
+        .db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select last_used_at from plugin_memory.memory_entry".to_owned(),
+        ))
+        .await
+        .unwrap();
+    let touched_count = touched
+        .iter()
+        .filter(|row| {
+            row.try_get::<Option<chrono::DateTime<chrono::Utc>>>("", "last_used_at")
+                .unwrap()
+                .is_some()
+        })
+        .count();
+    assert_eq!(touched_count, 200, "only shown facts are touched");
+}
+
+#[sqlx::test(migrations = false)]
 async fn memory_blocks_near_duplicates_and_normalizes_exact_ones(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     let mock = mock_model("unused").await;

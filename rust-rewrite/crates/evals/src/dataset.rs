@@ -76,6 +76,10 @@ pub struct WorldSpec {
     /// Memories to seed through the plugin's own `add_memory`, before the conversation.
     #[serde(default)]
     pub memories: Vec<SeedMemory>,
+    /// Imported-style memory files: entries are seeded through `add_memory` (real vectors) and
+    /// then attached to a file row, like the legacy importer keeps one file per legacy file.
+    #[serde(default)]
+    pub files: Vec<SeedFile>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -97,6 +101,31 @@ pub struct SeedMemory {
     #[serde(default)]
     pub group: Option<String>,
     /// How many days ago the entry was last edited.
+    #[serde(default)]
+    pub updated_days_ago: i64,
+}
+
+/// One imported-style memory file: a named dossier with a description and its own facts.
+#[derive(Debug, Deserialize)]
+pub struct SeedFile {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// `personal` (default) or `group`.
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// The group name for `scope = "group"`.
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub entries: Vec<SeedFileEntry>,
+}
+
+/// One fact inside a seeded memory file.
+#[derive(Debug, Deserialize)]
+pub struct SeedFileEntry {
+    pub text: String,
+    /// How many days ago the fact was last edited.
     #[serde(default)]
     pub updated_days_ago: i64,
 }
