@@ -2355,17 +2355,21 @@ impl<'a> Importer<'a> {
             Some(group_id) => format!("scope = 'group' and group_id = '{group_id}'"),
             None => format!("scope = 'personal' and owner_id = '{target_owner}'"),
         };
-        // The previous importer stored facts in the five shelves and kept a baseline import
-        // snapshot per shelf. Remove those imported rows once so the file-per-file layout can
-        // replace them without leaving stale prefixed facts behind.
+        let version_target = match group_id {
+            Some(group_id) => format!("v.scope = 'group' and v.group_id = '{group_id}'"),
+            None => format!("v.scope = 'personal' and v.owner_id = '{target_owner}'"),
+        };
+        // The previous importer stored facts in the five shelves. Drop its baseline snapshots
+        // and the records they mention so the collection-per-file layout replaces them.
         let old_versions = self
             .db
             .query_all_raw(Statement::from_string(
                 DatabaseBackend::Postgres,
                 format!(
-                    "select section, items from plugin_memory.memory_version
-                     where {target_condition} and kind = 'import'
-                       and section in ('identity', 'preferences', 'people', 'projects', 'general')"
+                    "select v.section, v.items, v.collection_id
+                     from plugin_memory.memory_version v
+                     where {version_target} and v.kind = 'import'
+                       and v.section in ('identity', 'preferences', 'people', 'projects', 'general')"
                 ),
             ))
             .await?;
@@ -2376,15 +2380,31 @@ impl<'a> Importer<'a> {
                 .ok()
                 .and_then(|value| serde_json::from_value(value).ok())
                 .unwrap_or_default();
-            if !items.is_empty() {
+            if items.is_empty() {
+                continue;
+            }
+            let collection = match row.try_get::<Option<Uuid>>("", "collection_id")? {
+                Some(id) => Some(id),
+                None => self
+                    .db
+                    .query_one_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Postgres,
+                        format!(
+                            "select id from plugin_memory.memory_collection
+                             where {target_condition} and lower(btrim(name)) = lower(btrim($1)) limit 1"
+                        ),
+                        [val(&section)],
+                    ))
+                    .await?
+                    .and_then(|row| row.try_get::<Uuid>("", "id").ok()),
+            };
+            if let Some(collection) = collection {
                 exec(
                     self.db,
-                    &format!(
-                        "delete from plugin_memory.memory_entry
-                         where {target_condition} and section = $1 and text = any($2::text[])"
-                    ),
+                    "delete from plugin_memory.memory_record
+                     where collection_id = $1 and text = any($2::text[])",
                     [
-                        val(&section),
+                        Value::Uuid(Some(collection)),
                         Value::Array(
                             ArrayType::String,
                             Some(Box::new(items.iter().map(val).collect())),
@@ -2397,19 +2417,42 @@ impl<'a> Importer<'a> {
         exec(
             self.db,
             &format!(
-                "delete from plugin_memory.memory_version
-                 where {target_condition} and kind = 'import'
-                   and section in ('identity', 'preferences', 'people', 'projects', 'general')"
+                "delete from plugin_memory.memory_version v
+                 where {version_target} and v.kind = 'import'
+                   and v.section in ('identity', 'preferences', 'people', 'projects', 'general')"
             ),
             [],
         )
         .await?;
 
+        // Collections previously written by the importer are the ones with an import snapshot.
+        let managed_rows = self
+            .db
+            .query_all_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                format!(
+                    "select distinct c.id, c.name
+                     from plugin_memory.memory_version v
+                     join plugin_memory.memory_collection c on c.id = v.collection_id
+                     where {version_target} and v.kind = 'import'"
+                ),
+            ))
+            .await?;
+        let managed: HashMap<Uuid, String> = managed_rows
+            .into_iter()
+            .map(|row| {
+                Ok((
+                    row.try_get::<Uuid>("", "id")?,
+                    row.try_get::<String>("", "name")?,
+                ))
+            })
+            .collect::<anyhow::Result<_>>()?;
+
         let mut inserted = 0u64;
         let mut section_texts: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut seen: HashSet<(String, String)> = HashSet::new();
-        // Each legacy file becomes one new memory file; its facts are stored under that file
-        // name as the section, so the panel and search see one file per legacy file.
+        // Each legacy file becomes one collection with a mandatory description; its lines become
+        // records inside that collection, with dates taken from git provenance.
         for file in index.files {
             let relative = file.path.trim_start_matches('/');
             if relative.is_empty() || relative.split('/').any(|part| part == "..") {
@@ -2424,8 +2467,14 @@ impl<'a> Importer<'a> {
                 continue;
             };
             let file_name = memory_file_name(relative);
-            let description = memory_file_description(&file.description, &memory_heading(&text));
-            let mut file_row_written = false;
+            let raw_description =
+                memory_file_description(&file.description, &memory_heading(&text));
+            let description = if raw_description.trim().is_empty() {
+                format!("Imported memory file: {file_name}")
+            } else {
+                raw_description
+            };
+            let mut collection_id: Option<Uuid> = None;
             let mut in_frontmatter = text.starts_with("---");
             for (line_index, raw_line) in text.lines().enumerate() {
                 let raw_trim = raw_line.trim();
@@ -2474,49 +2523,75 @@ impl<'a> Importer<'a> {
                         old_text
                     ),
                 );
-                let dedup = (file_name.clone(), entry_text.trim().to_lowercase());
+                let dedup = (file_name.to_lowercase(), entry_text.trim().to_lowercase());
                 if !seen.insert(dedup) {
-                    // A duplicate line from another file is not stored again; still remove the
-                    // row the previous importer created for this source line.
                     exec(
                         self.db,
-                        "delete from plugin_memory.memory_entry where id = $1",
+                        "delete from plugin_memory.memory_record where id = $1",
                         [Value::Uuid(Some(old_id))],
                     )
                     .await?;
                     continue;
                 }
-                if !file_row_written {
-                    let file_id = stable_id(
-                        "memory-file",
-                        &format!(
-                            "{scope}:{}:{}",
-                            group_id
-                                .map(|id| id.to_string())
-                                .unwrap_or_else(|| target_owner.to_string()),
-                            relative
-                        ),
-                    );
-                    exec(
-                        self.db,
-                        "insert into plugin_memory.memory_file
-                         (id, owner_id, group_id, scope, name, description, updated_at)
-                         values ($1, $2, $3, $4, $5, $6, now())
-                         on conflict (id) do update
-                         set name = excluded.name, description = excluded.description,
-                             updated_at = now()",
-                        [
-                            Value::Uuid(Some(file_id)),
-                            Value::Uuid(owner_id),
-                            Value::Uuid(group_id),
-                            val(scope),
-                            val(&file_name),
-                            val(&description),
-                        ],
-                    )
-                    .await?;
-                    file_row_written = true;
+                if collection_id.is_none() {
+                    let existing = self
+                        .db
+                        .query_one_raw(Statement::from_sql_and_values(
+                            DatabaseBackend::Postgres,
+                            format!(
+                                "select id from plugin_memory.memory_collection
+                                 where {target_condition} and lower(btrim(name)) = lower(btrim($1))
+                                 limit 1"
+                            ),
+                            [val(&file_name)],
+                        ))
+                        .await?;
+                    let id = match existing {
+                        Some(row) => {
+                            let id: Uuid = row.try_get("", "id")?;
+                            exec(
+                                self.db,
+                                "update plugin_memory.memory_collection
+                                 set name = $2, description = $3, archived_at = null,
+                                     updated_at = now()
+                                 where id = $1",
+                                [Value::Uuid(Some(id)), val(&file_name), val(&description)],
+                            )
+                            .await?;
+                            id
+                        }
+                        None => {
+                            let id = stable_id(
+                                "memory-collection",
+                                &format!(
+                                    "{scope}:{}:{}",
+                                    group_id
+                                        .map(|id| id.to_string())
+                                        .unwrap_or_else(|| target_owner.to_string()),
+                                    relative
+                                ),
+                            );
+                            exec(
+                                self.db,
+                                "insert into plugin_memory.memory_collection
+                                 (id, owner_id, group_id, scope, name, description, updated_at)
+                                 values ($1, $2, $3, $4, $5, $6, now())",
+                                [
+                                    Value::Uuid(Some(id)),
+                                    Value::Uuid(owner_id),
+                                    Value::Uuid(group_id),
+                                    val(scope),
+                                    val(&file_name),
+                                    val(&description),
+                                ],
+                            )
+                            .await?;
+                            id
+                        }
+                    };
+                    collection_id = Some(id);
                 }
+                let collection_id = collection_id.unwrap();
                 let date = file
                     .line_dates
                     .get(&line_index.to_string())
@@ -2535,42 +2610,65 @@ impl<'a> Importer<'a> {
                         entry_text
                     ),
                 );
-                // An earlier import stored people/projects facts with a stem prefix. Remove that
-                // row before writing the file-named one so re-running the import upgrades cleanly.
                 if old_id != id {
                     exec(
                         self.db,
-                        "delete from plugin_memory.memory_entry where id = $1",
+                        "delete from plugin_memory.memory_record where id = $1",
                         [Value::Uuid(Some(old_id))],
                     )
                     .await?;
                 }
-                match exec_rows(
-                    self.db,
-                    "insert into plugin_memory.memory_entry
-                     (id, owner_id, group_id, scope, section, text, created_at, updated_at)
-                     values ($1, $2, $3, $4, $5, $6, $7::timestamptz, $7::timestamptz)
-                     on conflict (id) do update
-                     set text = excluded.text, section = excluded.section, updated_at = excluded.updated_at",
-                    [
-                        Value::Uuid(Some(id)),
-                        Value::Uuid(owner_id),
-                        Value::Uuid(group_id),
-                        val(scope),
-                        val(&file_name),
-                        val(&entry_text),
-                        val(date),
-                    ],
-                )
-                .await
-                {
+                // A migrated legacy row may already carry this text under another random id.
+                let existing_record = self
+                    .db
+                    .query_one_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Postgres,
+                        "select id from plugin_memory.memory_record
+                         where collection_id = $1 and lower(btrim(text)) = lower(btrim($2))
+                         limit 1",
+                        [Value::Uuid(Some(collection_id)), val(&entry_text)],
+                    ))
+                    .await?;
+                let result = match existing_record {
+                    Some(row) => {
+                        let existing_id: Uuid = row.try_get("", "id")?;
+                        exec_rows(
+                            self.db,
+                            "update plugin_memory.memory_record
+                             set text = $2, created_at = $3::timestamptz,
+                                 updated_at = $3::timestamptz, archived_at = null
+                             where id = $1",
+                            [Value::Uuid(Some(existing_id)), val(&entry_text), val(&date)],
+                        )
+                        .await
+                    }
+                    None => {
+                        exec_rows(
+                            self.db,
+                            "insert into plugin_memory.memory_record
+                             (id, collection_id, text, created_at, updated_at)
+                             values ($1, $2, $3, $4::timestamptz, $4::timestamptz)
+                             on conflict (id) do update
+                             set collection_id = excluded.collection_id, text = excluded.text,
+                                 created_at = excluded.created_at, updated_at = excluded.updated_at,
+                                 archived_at = null",
+                            [
+                                Value::Uuid(Some(id)),
+                                Value::Uuid(Some(collection_id)),
+                                val(&entry_text),
+                                val(&date),
+                            ],
+                        )
+                        .await
+                    }
+                };
+                match result {
                     Ok(rows) => inserted += rows.min(1),
                     Err(error)
                         if error.to_string().contains("unique")
                             || error.to_string().contains("duplicate") =>
                     {
-                        // The same normalized fact already exists (for example two legacy files
-                        // repeat one line): the unique index keeps one row.
+                        // The same normalized fact already exists in this collection.
                     }
                     Err(error) => return Err(error),
                 }
@@ -2580,36 +2678,32 @@ impl<'a> Importer<'a> {
                     .push(entry_text);
             }
         }
-        // Remove files that disappeared from the legacy index, then drop stale lines from the
-        // files that remain. Only rows owned by this imported directory are touched.
-        let existing_files = self
-            .db
-            .query_all_raw(Statement::from_string(
-                DatabaseBackend::Postgres,
-                format!("select name from plugin_memory.memory_file where {target_condition}"),
-            ))
-            .await?;
-        for row in existing_files {
-            let name: String = row.try_get("", "name")?;
-            if section_texts.contains_key(&name) {
+        // Remove collections that disappeared from the legacy index, then drop stale records
+        // from the collections that remain. Only import-managed collections are touched.
+        let keep_lower: HashSet<String> = section_texts
+            .keys()
+            .map(|name| name.trim().to_lowercase())
+            .collect();
+        for (id, name) in &managed {
+            if keep_lower.contains(&name.trim().to_lowercase()) {
                 continue;
             }
             exec(
                 self.db,
-                &format!(
-                    "delete from plugin_memory.memory_entry
-                     where {target_condition} and section = $1"
-                ),
-                [val(&name)],
+                "delete from plugin_memory.memory_record where collection_id = $1",
+                [Value::Uuid(Some(*id))],
             )
             .await?;
             exec(
                 self.db,
-                &format!(
-                    "delete from plugin_memory.memory_file
-                     where {target_condition} and name = $1"
-                ),
-                [val(&name)],
+                "delete from plugin_memory.memory_collection where id = $1",
+                [Value::Uuid(Some(*id))],
+            )
+            .await?;
+            exec(
+                self.db,
+                "delete from plugin_memory.memory_version where collection_id = $1 and kind = 'import'",
+                [Value::Uuid(Some(*id))],
             )
             .await?;
         }
@@ -2617,18 +2711,32 @@ impl<'a> Importer<'a> {
             if texts.is_empty() {
                 continue;
             }
+            let collection = self
+                .db
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    format!(
+                        "select id from plugin_memory.memory_collection
+                         where {target_condition} and lower(btrim(name)) = lower(btrim($1))
+                         limit 1"
+                    ),
+                    [val(&section)],
+                ))
+                .await?;
+            let Some(collection) = collection else {
+                continue;
+            };
+            let collection_id: Uuid = collection.try_get("", "id")?;
             let current_texts = Value::Array(
                 ArrayType::String,
                 Some(Box::new(texts.iter().map(val).collect())),
             );
             exec(
                 self.db,
-                &format!(
-                    "delete from plugin_memory.memory_entry
-                     where {target_condition} and section = $1
-                       and not (text = any($2::text[]))"
-                ),
-                [val(&section), current_texts],
+                "delete from plugin_memory.memory_record
+                 where collection_id = $1
+                   and not (text = any($2::text[]))",
+                [Value::Uuid(Some(collection_id)), current_texts],
             )
             .await?;
             let version_id = stable_id(
@@ -2644,9 +2752,12 @@ impl<'a> Importer<'a> {
             let items = json!(texts);
             exec(
                 self.db,
-                "insert into plugin_memory.memory_version (id, owner_id, group_id, scope, section, kind, items, author_id)
-                 values ($1, $2, $3, $4, $5, 'import', $6, $7)
-                 on conflict (id) do update set items = excluded.items, kind = 'import'",
+                "insert into plugin_memory.memory_version
+                 (id, owner_id, group_id, scope, section, kind, items, author_id, collection_id)
+                 values ($1, $2, $3, $4, $5, 'import', $6, $7, $8)
+                 on conflict (id) do update
+                 set items = excluded.items, kind = 'import', collection_id = excluded.collection_id,
+                     section = excluded.section",
                 [
                     Value::Uuid(Some(version_id)),
                     Value::Uuid(owner_id),
@@ -2655,6 +2766,7 @@ impl<'a> Importer<'a> {
                     val(&section),
                     json_val(items),
                     Value::Uuid(owner_id),
+                    Value::Uuid(Some(collection_id)),
                 ],
             )
             .await?;
@@ -2677,7 +2789,7 @@ impl<'a> Importer<'a> {
                 .db
                 .query_all_raw(Statement::from_string(
                     DatabaseBackend::Postgres,
-                    "select id, text from plugin_memory.memory_entry where embedding is null order by created_at limit 16"
+                    "select id, text from plugin_memory.memory_record where embedding is null order by created_at limit 16"
                         .to_owned(),
                 ))
                 .await?;
@@ -2697,7 +2809,7 @@ impl<'a> Importer<'a> {
                 let dim = vector.len() as i32;
                 exec(
                     self.db,
-                    "update plugin_memory.memory_entry
+                    "update plugin_memory.memory_record
                      set embedding = $2, embedding_dim = $3, embedding_model = $4 where id = $1",
                     [
                         Value::Uuid(Some(id)),
@@ -2708,6 +2820,50 @@ impl<'a> Importer<'a> {
                 )
                 .await?;
                 total += 1;
+            }
+        }
+        loop {
+            let rows = self
+                .db
+                .query_all_raw(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    "select id, name, description from plugin_memory.memory_collection
+                     where embedding is null and archived_at is null order by created_at limit 16"
+                        .to_owned(),
+                ))
+                .await?;
+            if rows.is_empty() {
+                break;
+            }
+            let ids: Vec<Uuid> = rows
+                .iter()
+                .map(|row| row.try_get::<Uuid>("", "id"))
+                .collect::<Result<_, _>>()?;
+            let texts: Vec<String> = rows
+                .iter()
+                .map(|row| {
+                    Ok(format!(
+                        "{} — {}",
+                        row.try_get::<String>("", "name")?,
+                        row.try_get::<String>("", "description")?
+                    ))
+                })
+                .collect::<Result<_, anyhow::Error>>()?;
+            let vectors = client.embed("memory", &texts).await?;
+            for (id, vector) in ids.into_iter().zip(vectors) {
+                let dim = vector.len() as i32;
+                exec(
+                    self.db,
+                    "update plugin_memory.memory_collection
+                     set embedding = $2, embedding_dim = $3, embedding_model = $4 where id = $1",
+                    [
+                        Value::Uuid(Some(id)),
+                        Value::Vector(Some(PgVector::from(vector))),
+                        Value::Int(Some(dim)),
+                        val(&model),
+                    ],
+                )
+                .await?;
             }
         }
         Ok(total)
@@ -3103,7 +3259,7 @@ impl<'a> Importer<'a> {
             ),
             (
                 "memory",
-                "select count(*) from plugin_memory.memory_entry",
+                "select count(*) from plugin_memory.memory_record",
                 self.memory_expected,
             ),
             (

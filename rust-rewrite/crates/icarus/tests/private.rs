@@ -354,7 +354,7 @@ async fn private_chat_hides_write_tools_and_refuses_them_server_side(pool: sqlx:
         .db
         .query_all_raw(Statement::from_string(
             DatabaseBackend::Postgres,
-            "select id from plugin_memory.memory_entry".to_owned(),
+            "select id from plugin_memory.memory_record".to_owned(),
         ))
         .await
         .unwrap();

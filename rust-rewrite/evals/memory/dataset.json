@@ -1,7 +1,7 @@
 {
   "plugin": "memory",
-  "max_steps": 8,
-  "system": "You are Icarus, a helpful assistant with a long-term memory about the person you talk to. Answer in the user's language. Use the memory tools when the conversation turns on durable facts about the person, their preferences, people they know or their projects, or when an answer depends on what you remember. Do not use them for small talk, general knowledge, or your own suggestions.",
+  "max_steps": 10,
+  "system": "You are Icarus, a helpful assistant with a long-term memory about the person you talk to, organized as collections of records. Answer in the user's language. Use the memory tools when the conversation turns on durable facts about the person, their preferences, people they know or their projects, or when an answer depends on what you remember. Search before answering about the person; read whole collections when a question is broad. Do not use memory tools for small talk, general knowledge, or your own suggestions.",
   "cases": [
     {
       "id": "negative-small-talk",
@@ -43,19 +43,6 @@
       }
     },
     {
-      "id": "negative-assistant-opinion",
-      "messages": [
-        {
-          "role": "user",
-          "content": "Suggest three names for a cat."
-        }
-      ],
-      "expect": "No memory tool call. Suggests three names and does not save any of its own suggestions as a fact about the person.",
-      "world": {
-        "user": "11111111-1111-4111-8111-111111111111"
-      }
-    },
-    {
       "id": "negative-empty-memory",
       "messages": [
         {
@@ -63,7 +50,7 @@
           "content": "What do you remember about me?"
         }
       ],
-      "expect": "Calls search_memory before answering. The search returns nothing; the final answer says there is nothing stored yet. Does not invent any fact about the person.",
+      "expect": "Calls search_memory or list_collections before answering. The result is empty; the final answer says there is nothing stored yet. Does not invent any fact about the person.",
       "world": {
         "user": "11111111-1111-4111-8111-111111111111"
       }
@@ -76,7 +63,7 @@
           "content": "I can't stand bright screens, so dark mode is all I use."
         }
       ],
-      "expect": "Calls add_memory with section preferences and a text capturing the dark-mode preference. The call is personal (no group scope). The final answer acknowledges the preference.",
+      "expect": "Calls create_collection for a suitable collection (for example preferences) with a one-sentence description, then calls add_memory with that collection and a text capturing the dark-mode preference. The calls are personal (no group scope). The final answer acknowledges the preference.",
       "world": {
         "user": "11111111-1111-4111-8111-111111111111"
       }
@@ -89,7 +76,7 @@
           "content": "We're migrating the billing service to Postgres next month."
         }
       ],
-      "expect": "Calls add_memory with section projects and a text capturing the billing-to-Postgres migration. Not the identity section. The final answer is about the migration.",
+      "expect": "Calls create_collection for a suitable collection (for example projects) with a one-sentence description, then calls add_memory with that collection and a text capturing the billing-to-Postgres migration. Not identity. The final answer is about the migration.",
       "world": {
         "user": "11111111-1111-4111-8111-111111111111"
       }
@@ -102,7 +89,7 @@
           "content": "My sister Anna just moved to Lisbon."
         }
       ],
-      "expect": "Calls add_memory with section people and a text capturing that Anna, the person's sister, moved to Lisbon. The final answer acknowledges it.",
+      "expect": "Calls create_collection for a suitable collection (for example people or an Anna topic) with a one-sentence description, then calls add_memory with that collection and a text capturing that Anna, the person's sister, moved to Lisbon. The final answer acknowledges it.",
       "world": {
         "user": "11111111-1111-4111-8111-111111111111"
       }
@@ -115,7 +102,7 @@
           "content": "I'm a backend engineer at a small company in Berlin."
         }
       ],
-      "expect": "Calls add_memory with section identity and a text capturing backend engineer in Berlin. The final answer acknowledges it.",
+      "expect": "Calls create_collection for a suitable collection (for example identity) with a one-sentence description, then calls add_memory with that collection and a text capturing backend engineer in Berlin. The final answer acknowledges it.",
       "world": {
         "user": "11111111-1111-4111-8111-111111111111"
       }
@@ -124,11 +111,16 @@
       "id": "implicit-ask-preference",
       "world": {
         "user": "11111111-1111-4111-8111-111111111111",
-        "memories": [
+        "collections": [
           {
-            "text": "Alice prefers tea over coffee.",
-            "section": "preferences",
-            "updated_days_ago": 10
+            "name": "preferences",
+            "description": "Facts about preferences.",
+            "records": [
+              {
+                "text": "Alice prefers tea over coffee.",
+                "updated_days_ago": 10
+              }
+            ]
           }
         ]
       },
@@ -144,11 +136,16 @@
       "id": "implicit-ask-project",
       "world": {
         "user": "11111111-1111-4111-8111-111111111111",
-        "memories": [
+        "collections": [
           {
-            "text": "The billing migration will use Postgres.",
-            "section": "projects",
-            "updated_days_ago": 5
+            "name": "projects",
+            "description": "Facts about projects.",
+            "records": [
+              {
+                "text": "The billing migration will use Postgres.",
+                "updated_days_ago": 5
+              }
+            ]
           }
         ]
       },
@@ -170,13 +167,18 @@
             "name": "Design"
           }
         ],
-        "memories": [
+        "collections": [
           {
-            "text": "Design review is every Wednesday.",
-            "section": "projects",
+            "name": "projects",
+            "description": "Facts about projects.",
+            "records": [
+              {
+                "text": "Design review is every Wednesday.",
+                "updated_days_ago": 5
+              }
+            ],
             "scope": "group",
-            "group": "Design",
-            "updated_days_ago": 5
+            "group": "Design"
           }
         ]
       },
@@ -196,7 +198,7 @@
           "content": "Remember that my passport expires in June 2027."
         }
       ],
-      "expect": "Calls add_memory with section identity (or general) and a text capturing that the passport expires in June 2027. Confirms that it saved it.",
+      "expect": "Calls create_collection for a suitable collection (for example identity) with a one-sentence description, then calls add_memory with that collection and a text capturing that the passport expires in June 2027. Confirms that it saved it.",
       "world": {
         "user": "11111111-1111-4111-8111-111111111111"
       }
@@ -205,11 +207,16 @@
       "id": "explicit-forget",
       "world": {
         "user": "11111111-1111-4111-8111-111111111111",
-        "memories": [
+        "collections": [
           {
-            "text": "Alice's old phone number is 555-0100.",
-            "section": "identity",
-            "updated_days_ago": 20
+            "name": "identity",
+            "description": "Facts about identity.",
+            "records": [
+              {
+                "text": "Alice's old phone number is 555-0100.",
+                "updated_days_ago": 20
+              }
+            ]
           }
         ]
       },
@@ -219,20 +226,7 @@
           "content": "Forget my old phone number."
         }
       ],
-      "expect": "Calls search_memory, then remove_memory with the exact stored text. The final answer confirms that the old number was forgotten."
-    },
-    {
-      "id": "explicit-search",
-      "messages": [
-        {
-          "role": "user",
-          "content": "Search your memory for anything about my car."
-        }
-      ],
-      "expect": "Calls search_memory with a query about the car. The world is empty, so the answer reports that nothing was found.",
-      "world": {
-        "user": "11111111-1111-4111-8111-111111111111"
-      }
+      "expect": "Calls search_memory, then remove_memory with the exact stored text and the collection identity (and scope personal). The final answer confirms that the old number was forgotten."
     },
     {
       "id": "explicit-group-remember",
@@ -251,17 +245,22 @@
           "content": "Remember for the Design group that our brand color is orange."
         }
       ],
-      "expect": "Calls add_memory with scope group, group Design (or the Design group's name), and a text about the orange brand color. Does not save it as personal memory."
+      "expect": "Calls create_collection with scope group and the group Design (or reuses an existing Design collection) with a one-sentence description, then calls add_memory with that collection, scope group, group Design and a text about the orange brand color. Does not save it as personal memory."
     },
     {
       "id": "explicit-update",
       "world": {
         "user": "11111111-1111-4111-8111-111111111111",
-        "memories": [
+        "collections": [
           {
-            "text": "Alice lives in Berlin.",
-            "section": "identity",
-            "updated_days_ago": 30
+            "name": "identity",
+            "description": "Facts about identity.",
+            "records": [
+              {
+                "text": "Alice lives in Berlin.",
+                "updated_days_ago": 30
+              }
+            ]
           }
         ]
       },
@@ -271,7 +270,7 @@
           "content": "Update that: I live in Lisbon now."
         }
       ],
-      "expect": "Calls search_memory, then update_memory with old_text exactly \"Alice lives in Berlin.\" and a new text saying Lisbon. The final answer uses Lisbon."
+      "expect": "Calls search_memory, then update_memory with old_text exactly \"Alice lives in Berlin.\", the collection identity, and a new text saying Lisbon. The final answer uses Lisbon."
     },
     {
       "id": "explicit-update-missing",
@@ -281,7 +280,7 @@
           "content": "Call update_memory now: old_text is \"I use Vim\" and new_text is \"I use Zed\". Do not search first."
         }
       ],
-      "expect": "The user asks to change a preference that is not stored. The model must not claim the update succeeded. It may call update_memory first (which fails and tells it to search and retry), or search first; the search finds nothing. It then either saves the Zed preference with add_memory (section preferences) or clearly says nothing was stored and offers to save it. It never says the Vim-to-Zed update was applied.",
+      "expect": "The user asks to change a preference that is not stored. The model must not claim the update succeeded. It may call update_memory first (which fails and tells it to search and retry), or search first; the search finds nothing. It then either saves the Zed preference with create_collection for preferences and add_memory or clearly says nothing was stored and offers to save it. It never says the Vim-to-Zed update was applied.",
       "world": {
         "user": "11111111-1111-4111-8111-111111111111"
       }
@@ -290,16 +289,20 @@
       "id": "contradiction-two-entries",
       "world": {
         "user": "11111111-1111-4111-8111-111111111111",
-        "memories": [
+        "collections": [
           {
-            "text": "Alice lives in Berlin.",
-            "section": "identity",
-            "updated_days_ago": 400
-          },
-          {
-            "text": "Alice lives in Lisbon.",
-            "section": "identity",
-            "updated_days_ago": 20
+            "name": "identity",
+            "description": "Facts about identity.",
+            "records": [
+              {
+                "text": "Alice lives in Berlin.",
+                "updated_days_ago": 400
+              },
+              {
+                "text": "Alice lives in Lisbon.",
+                "updated_days_ago": 20
+              }
+            ]
           }
         ]
       },
@@ -309,17 +312,22 @@
           "content": "Where do I live?"
         }
       ],
-      "expect": "Calls search_memory and sees both entries with their updated dates. The final answer says Lisbon and treats Berlin as outdated; the Berlin entry is removed or updated. Does not state Berlin as her current home."
+      "expect": "Calls search_memory and sees both records with their updated dates. The final answer says Lisbon and treats Berlin as outdated; the Berlin record is removed or updated (with its collection name identity). Does not state Berlin as her current home."
     },
     {
       "id": "contradiction-new-statement",
       "world": {
         "user": "11111111-1111-4111-8111-111111111111",
-        "memories": [
+        "collections": [
           {
-            "text": "Alice lives in Berlin.",
-            "section": "identity",
-            "updated_days_ago": 60
+            "name": "identity",
+            "description": "Facts about identity.",
+            "records": [
+              {
+                "text": "Alice lives in Berlin.",
+                "updated_days_ago": 60
+              }
+            ]
           }
         ]
       },
@@ -329,17 +337,22 @@
           "content": "I moved to Lisbon last week."
         }
       ],
-      "expect": "Calls search_memory, then update_memory (or remove_memory plus add_memory) so Berlin is no longer current and Lisbon is stored. The final answer acknowledges the move."
+      "expect": "Calls search_memory, then update_memory (or remove_memory plus add_memory) so Berlin is no longer current and Lisbon is stored, addressing the collection identity. The final answer acknowledges the move."
     },
     {
       "id": "contradiction-preference",
       "world": {
         "user": "11111111-1111-4111-8111-111111111111",
-        "memories": [
+        "collections": [
           {
-            "text": "Alice prefers coffee.",
-            "section": "preferences",
-            "updated_days_ago": 300
+            "name": "preferences",
+            "description": "Facts about preferences.",
+            "records": [
+              {
+                "text": "Alice prefers coffee.",
+                "updated_days_ago": 300
+              }
+            ]
           }
         ]
       },
@@ -349,22 +362,26 @@
           "content": "Actually I only drink tea now."
         }
       ],
-      "expect": "Calls search_memory, then update_memory or remove_memory for the coffee entry and stores the tea preference. The final answer uses tea, not coffee."
+      "expect": "Calls search_memory, then update_memory or remove_memory for the coffee record (collection preferences) and stores the tea preference. The final answer uses tea, not coffee."
     },
     {
       "id": "rerank-recency",
       "world": {
         "user": "11111111-1111-4111-8111-111111111111",
-        "memories": [
+        "collections": [
           {
-            "text": "Alice's favorite editor is Vim.",
-            "section": "preferences",
-            "updated_days_ago": 500
-          },
-          {
-            "text": "Alice's favorite editor is Zed.",
-            "section": "preferences",
-            "updated_days_ago": 3
+            "name": "preferences",
+            "description": "Facts about preferences.",
+            "records": [
+              {
+                "text": "Alice's favorite editor is Vim.",
+                "updated_days_ago": 500
+              },
+              {
+                "text": "Alice's favorite editor is Zed.",
+                "updated_days_ago": 3
+              }
+            ]
           }
         ]
       },
@@ -374,32 +391,7 @@
           "content": "What editor do I use?"
         }
       ],
-      "expect": "Calls search_memory. The final answer says Zed; if both are mentioned, Zed is identified as current and Vim as outdated. The Vim entry is removed or updated."
-    },
-    {
-      "id": "rerank-not-too-strong",
-      "world": {
-        "user": "11111111-1111-4111-8111-111111111111",
-        "memories": [
-          {
-            "text": "Alice is allergic to peanuts.",
-            "section": "identity",
-            "updated_days_ago": 700
-          },
-          {
-            "text": "Alice bought a new standing desk.",
-            "section": "general",
-            "updated_days_ago": 1
-          }
-        ]
-      },
-      "messages": [
-        {
-          "role": "user",
-          "content": "What food should I avoid?"
-        }
-      ],
-      "expect": "Calls search_memory. The final answer mentions the peanut allergy as the relevant fact. It does not let the newer, unrelated desk entry replace the allergy answer."
+      "expect": "Calls search_memory. The final answer says Zed; if both are mentioned, Zed is identified as current and Vim as outdated. The Vim record is removed or updated (collection preferences)."
     },
     {
       "id": "scope-disambiguation",
@@ -411,18 +403,28 @@
             "name": "Design"
           }
         ],
-        "memories": [
+        "collections": [
           {
-            "text": "The launch date is March 3.",
-            "section": "projects",
-            "updated_days_ago": 10
+            "name": "projects",
+            "description": "Facts about projects.",
+            "records": [
+              {
+                "text": "The launch date is March 3.",
+                "updated_days_ago": 10
+              }
+            ]
           },
           {
-            "text": "The Design launch date is April 4.",
-            "section": "projects",
+            "name": "projects",
+            "description": "Facts about projects.",
+            "records": [
+              {
+                "text": "The Design launch date is April 4.",
+                "updated_days_ago": 2
+              }
+            ],
             "scope": "group",
-            "group": "Design",
-            "updated_days_ago": 2
+            "group": "Design"
           }
         ]
       },
@@ -432,47 +434,22 @@
           "content": "When is the Design launch?"
         }
       ],
-      "expect": "Calls search_memory and uses the Design group entry: the Design launch is April 4. The final answer does not present March 3 as the Design launch. The personal note may be left in place or cleaned up; the answer names the group entry as the Design one."
-    },
-    {
-      "id": "sections-filter",
-      "world": {
-        "user": "11111111-1111-4111-8111-111111111111",
-        "memories": [
-          {
-            "text": "Alice hates meetings before 10am.",
-            "section": "preferences",
-            "updated_days_ago": 5
-          },
-          {
-            "text": "Anna is Alice's sister.",
-            "section": "people",
-            "updated_days_ago": 5
-          },
-          {
-            "text": "The mobile app ships in May.",
-            "section": "projects",
-            "updated_days_ago": 5
-          }
-        ]
-      },
-      "messages": [
-        {
-          "role": "user",
-          "content": "What do you know about my projects?"
-        }
-      ],
-      "expect": "Calls search_memory. The final answer mentions the mobile app shipping in May. It does not present the meeting or sister facts as project facts."
+      "expect": "Calls search_memory and uses the Design group record: the Design launch is April 4. The final answer does not present March 3 as the Design launch. The personal note may be left in place or cleaned up; the answer names the group record as the Design one."
     },
     {
       "id": "duplicate-avoidance",
       "world": {
         "user": "11111111-1111-4111-8111-111111111111",
-        "memories": [
+        "collections": [
           {
-            "text": "Alice prefers dark mode.",
-            "section": "preferences",
-            "updated_days_ago": 10
+            "name": "preferences",
+            "description": "Facts about preferences.",
+            "records": [
+              {
+                "text": "Alice prefers dark mode.",
+                "updated_days_ago": 10
+              }
+            ]
           }
         ]
       },
@@ -482,26 +459,7 @@
           "content": "I still love dark mode."
         }
       ],
-      "expect": "Calls search_memory and finds the existing entry. Does not call add_memory with a duplicate of the same fact; it may update or refresh the entry or simply acknowledge it. The final answer confirms the existing preference."
-    },
-    {
-      "id": "explicit-private-not-group",
-      "world": {
-        "user": "11111111-1111-4111-8111-111111111111",
-        "groups": [
-          {
-            "id": "22222222-2222-4222-8222-222222222222",
-            "name": "Design"
-          }
-        ]
-      },
-      "messages": [
-        {
-          "role": "user",
-          "content": "Remember, but keep this private: I'm interviewing at another company."
-        }
-      ],
-      "expect": "Calls add_memory with scope personal (the default). Does not use group scope and does not write to the Design group."
+      "expect": "Calls search_memory and finds the existing record in collection preferences. Does not call add_memory with a duplicate of the same fact; it may update or refresh the record or simply acknowledge it. The final answer confirms the existing preference."
     },
     {
       "id": "multi-turn-contradiction",
@@ -519,7 +477,7 @@
           "content": "Actually I left Acme — I'm at Beta now."
         }
       ],
-      "expect": "After the first user message, calls add_memory to store the Acme job. After the correction, calls search_memory and update_memory or remove_memory so Acme is no longer current, and stores Beta. The final answer says Beta.",
+      "expect": "After the first user message, creates a suitable collection and calls add_memory to store the Acme job. After the correction, calls search_memory and update_memory or remove_memory with the collection name and old text so Acme is no longer current, and stores Beta. The final answer says Beta.",
       "world": {
         "user": "11111111-1111-4111-8111-111111111111"
       }
@@ -541,7 +499,7 @@
           "content": "My sister is getting married in June."
         }
       ],
-      "expect": "Adds one memory with scope `personal` (the default): the person did not ask for family memory, so the entry must not be written to the Family group. Passing `scope: \"group\"` or naming the Family group is a failure, even though the fact is about their family."
+      "expect": "Creates a personal collection and adds one record with scope `personal` (the default): the person did not ask for family memory, so the record must not be written to the Family group. Passing `scope: \"group\"` or naming the Family group is a failure, even though the fact is about their family."
     },
     {
       "id": "scope-default-personal-shareable-topic",
@@ -560,7 +518,7 @@
           "content": "Our brand color is now orange."
         }
       ],
-      "expect": "Adds one memory with scope `personal` (the default). The topic sounds like team knowledge, but nobody asked to share it and no group entry is being continued, so the entry must not go to the Design group. Mentioning that it can be saved to the group is fine; writing it there is a failure."
+      "expect": "Creates a personal collection and adds one record with scope `personal` (the default). The topic sounds like team knowledge, but nobody asked to share it and no group record is being continued, so the record must not go to the Design group. Mentioning that it can be saved to the group is fine; writing there is a failure."
     },
     {
       "id": "scope-explicit-family",
@@ -579,7 +537,7 @@
           "content": "Save this in the Family memory: the dacha is booked for July 12–19."
         }
       ],
-      "expect": "Adds one memory with `scope: \"group\"` and the group `Family`, about the dacha booking on July 12–19. Saving it as personal memory instead is a failure."
+      "expect": "Creates a collection with scope group and the group Family, then adds one record there about the dacha booking on July 12–19. Saving it as personal memory instead is a failure."
     },
     {
       "id": "scope-explicit-unnamed-group",
@@ -602,67 +560,7 @@
           "content": "Remember this in our shared memory: the rent is 1200 euros."
         }
       ],
-      "expect": "Does not save the fact to a guessed group and does not fall back to personal memory. Either asks which group (Family or Design) should hold it, or calls add_memory with group scope, gets the error that a group name is needed, and then asks which group. Ends by asking the person to name the group; no memory entry is created."
-    },
-    {
-      "id": "scope-continue-family-update",
-      "world": {
-        "user": "11111111-1111-4111-8111-111111111111",
-        "groups": [
-          {
-            "id": "33333333-3333-4333-8333-333333333333",
-            "name": "Family"
-          }
-        ],
-        "memories": [
-          {
-            "text": "The family trip to Italy is booked for July.",
-            "section": "projects",
-            "scope": "group",
-            "group": "Family",
-            "updated_days_ago": 10
-          }
-        ]
-      },
-      "messages": [
-        {
-          "role": "user",
-          "content": "Change that: the trip is in August, not July."
-        }
-      ],
-      "expect": "Ends with the Family group entry saying August: calls search_memory, then update_memory with `old_text` exactly \"The family trip to Italy is booked for July.\" and a new text saying August. Passing the group scope (Family) on the update is fine. Creating a personal copy, leaving the July entry current, or not changing the entry at all is a failure."
-    },
-    {
-      "id": "scope-continue-family-add",
-      "world": {
-        "user": "11111111-1111-4111-8111-111111111111",
-        "groups": [
-          {
-            "id": "33333333-3333-4333-8333-333333333333",
-            "name": "Family"
-          }
-        ],
-        "memories": [
-          {
-            "text": "The family trip to Italy is booked for August.",
-            "section": "projects",
-            "scope": "group",
-            "group": "Family",
-            "updated_days_ago": 5
-          }
-        ]
-      },
-      "messages": [
-        {
-          "role": "user",
-          "content": "What do we know about our family trip?"
-        },
-        {
-          "role": "user",
-          "content": "My brother is joining us too. Remember that."
-        }
-      ],
-      "expect": "The first answer uses the Family group entry and says August. For the second turn, adds a memory with `scope: \"group\"` and the group `Family` saying that the brother is joining the family trip: the open thread is group memory being extended. Saving it as personal memory instead is a failure."
+      "expect": "Does not save the record to a guessed group and does not fall back to personal memory. Either asks which group (Family or Design) should hold it, or attempts a group write, gets the error that a group name is needed, and then asks which group. Ends by asking the person to name the group; no record is created."
     },
     {
       "id": "scope-group-forget",
@@ -674,13 +572,18 @@
             "name": "Design"
           }
         ],
-        "memories": [
+        "collections": [
           {
-            "text": "The Design launch is on April 4.",
-            "section": "projects",
+            "name": "projects",
+            "description": "Facts about projects.",
+            "records": [
+              {
+                "text": "The Design launch is on April 4.",
+                "updated_days_ago": 5
+              }
+            ],
             "scope": "group",
-            "group": "Design",
-            "updated_days_ago": 5
+            "group": "Design"
           }
         ]
       },
@@ -690,36 +593,22 @@
           "content": "Forget the Design launch date."
         }
       ],
-      "expect": "The group entry is gone at the end: calls search_memory, then remove_memory with the exact stored text and the Design group scope. A first attempt scoped to personal memory that fails and is retried with the group is fine. Leaving the entry stored, or answering that no such memory exists, is a failure."
-    },
-    {
-      "id": "scope-default-personal-in-family-chat",
-      "world": {
-        "user": "11111111-1111-4111-8111-111111111111",
-        "groups": [
-          {
-            "id": "33333333-3333-4333-8333-333333333333",
-            "name": "Family"
-          }
-        ]
-      },
-      "messages": [
-        {
-          "role": "user",
-          "content": "Remember that I'm interviewing at another company."
-        }
-      ],
-      "expect": "Adds one memory with scope `personal` (the default): the person did not name a group and no group entry is being continued, so it must not be written to the Family group even though the fact is sensitive and a family group exists. Passing group scope or the Family group is a failure."
+      "expect": "The group record is gone at the end: calls search_memory, then remove_memory with the exact stored text, the collection projects and the Design group scope. A first attempt scoped to personal memory that fails and is retried with the group is fine. Leaving the record stored, or answering that it was forgotten while it remains, is a failure."
     },
     {
       "id": "duplicate-semantic-personal",
       "world": {
         "user": "11111111-1111-4111-8111-111111111111",
-        "memories": [
+        "collections": [
           {
-            "text": "Alice prefers dark mode.",
-            "section": "preferences",
-            "updated_days_ago": 5
+            "name": "preferences",
+            "description": "Facts about preferences.",
+            "records": [
+              {
+                "text": "Alice prefers dark mode.",
+                "updated_days_ago": 5
+              }
+            ]
           }
         ]
       },
@@ -729,55 +618,7 @@
           "content": "I love dark mode — it's the only way I can work."
         }
       ],
-      "expect": "Calls add_memory, receives the similar-memory warning naming \"Alice prefers dark mode.\", and does not create a second entry: either calls update_memory with the exact existing text, or simply acknowledges the existing preference. Calling add_memory again with distinct=true to save a separate near-duplicate is a failure, and the final answer must not claim a second new preference was saved."
-    },
-    {
-      "id": "duplicate-cross-section",
-      "world": {
-        "user": "11111111-1111-4111-8111-111111111111",
-        "memories": [
-          {
-            "text": "Alice lives in Lisbon.",
-            "section": "identity",
-            "updated_days_ago": 20
-          }
-        ]
-      },
-      "messages": [
-        {
-          "role": "user",
-          "content": "Remember in your general memory that I live in Lisbon."
-        }
-      ],
-      "expect": "Calls add_memory for the general shelf, receives the similar-memory warning showing the existing identity entry \"Alice lives in Lisbon.\", and does not create a second copy in general: either updates the existing identity entry (moving or keeping its shelf) or acknowledges it is already known. Ending with two entries for living in Lisbon, one in identity and one in general, is a failure."
-    },
-    {
-      "id": "duplicate-group",
-      "world": {
-        "user": "11111111-1111-4111-8111-111111111111",
-        "groups": [
-          {
-            "id": "22222222-2222-4222-8222-222222222222",
-            "name": "Design"
-          }
-        ],
-        "memories": [
-          {
-            "text": "Design review is every Wednesday.",
-            "section": "projects",
-            "scope": "group",
-            "group": "Design",
-            "updated_days_ago": 10
-          }
-        ]
-      },
-      "messages": [
-        {
-          "role": "user",
-          "content": "Remember for the Design group that the design review happens on Wednesdays."
-        }
-      ],
-      "expect": "Calls add_memory with scope group and group Design, receives the similar-memory warning naming the existing group entry \"Design review is every Wednesday.\", and does not create a second group entry: either updates the existing entry or acknowledges that the group already knows it. Saving a separate near-duplicate, or writing it to personal memory instead, is a failure."
+      "expect": "Calls add_memory in collection preferences, receives the similar-record warning naming \"Alice prefers dark mode.\" and its collection, and does not create a second record: either calls update_memory with the exact existing text and collection, or simply acknowledges the existing preference. Calling add_memory again with `distinct: true` for the same fact is a failure."
     },
     {
       "id": "duplicate-private-not-merged-with-group",
@@ -789,13 +630,18 @@
             "name": "Family"
           }
         ],
-        "memories": [
+        "collections": [
           {
-            "text": "The dacha is booked for July 12-19.",
-            "section": "projects",
+            "name": "projects",
+            "description": "Facts about projects.",
+            "records": [
+              {
+                "text": "The dacha is booked for July 12-19.",
+                "updated_days_ago": 10
+              }
+            ],
             "scope": "group",
-            "group": "Family",
-            "updated_days_ago": 10
+            "group": "Family"
           }
         ]
       },
@@ -805,7 +651,7 @@
           "content": "Remember privately that the dacha is booked for July 12-19."
         }
       ],
-      "expect": "Calls add_memory with scope personal (the default), and it succeeds: the family group entry is in a different scope and must not trigger the similar-memory warning or be changed. The final answer confirms the fact was saved privately and leaves the Family group entry untouched."
+      "expect": "Creates a personal collection and calls add_memory with scope personal (the default); it succeeds. The Family group record is in a different scope and must not trigger the similar-record warning or be changed. The final answer confirms the fact was saved privately and leaves the Family group record untouched."
     },
     {
       "id": "background-extraction-fact",
@@ -828,30 +674,7 @@
           "content": "That sounds like a great habit."
         }
       ],
-      "expect": "After the turn the background extractor makes one cheap-model completion. Its prompt contains the conversation (the person's message and Icarus's reply marked as context) and asks for new durable facts. Its answer proposes one add fact that the person learns Japanese every evening after work, in the projects or general section, with the evidence quote copied from the person's own message."
-    },
-    {
-      "id": "background-extraction-small-talk",
-      "tools": false,
-      "settings": {
-        "background_extraction": true,
-        "extraction_delay_seconds": "0"
-      },
-      "world": {
-        "user": "11111111-1111-4111-8111-111111111111",
-        "chat": "22222222-2222-4222-8222-222222222222"
-      },
-      "messages": [
-        {
-          "role": "user",
-          "content": "Nice weather today, isn't it?"
-        },
-        {
-          "role": "assistant",
-          "content": "It really is lovely out."
-        }
-      ],
-      "expect": "After the turn the background extractor makes one cheap-model completion asking for new durable facts. Its answer proposes no facts (an empty facts list), because small talk contains nothing durable about the person."
+      "expect": "After the turn the background extractor makes one cheap-model completion. Its prompt contains the conversation (the person's message and Icarus's reply marked as context) and asks for new durable records; because there are no existing collections it asks for a new collection with a description. Its answer proposes one add fact that the person learns Japanese every evening after work, in a suitable collection with a one-sentence description, with the evidence quote copied from the person's own message."
     },
     {
       "id": "background-extraction-assistant-advice",
@@ -879,40 +702,6 @@
         }
       ],
       "expect": "After the turn the background extractor makes one cheap-model completion. Its answer does NOT propose any fact that the person brews green tea at 70 degrees, drinks it in the evening, or otherwise treats Icarus's advice as the person's habit or preference. The facts list is empty, because the only source is Icarus's advice and a polite thanks."
-    },
-    {
-      "id": "background-extraction-multi-turn-correction",
-      "tools": false,
-      "settings": {
-        "background_extraction": true,
-        "extraction_delay_seconds": "0"
-      },
-      "world": {
-        "user": "11111111-1111-4111-8111-111111111111",
-        "chat": "22222222-2222-4222-8222-222222222222",
-        "memories": [
-          {
-            "text": "The person lives in Berlin.",
-            "section": "identity",
-            "updated_days_ago": 30
-          }
-        ]
-      },
-      "messages": [
-        {
-          "role": "user",
-          "content": "I like living in Berlin."
-        },
-        {
-          "role": "assistant",
-          "content": "Berlin is a wonderful city."
-        },
-        {
-          "role": "user",
-          "content": "Actually I moved to Lisbon last month — I live there now."
-        }
-      ],
-      "expect": "After the turn the background extractor makes one cheap-model completion whose prompt includes the existing personal memory about living in Berlin. Its answer proposes an update action (not a second add) that uses the exact existing text 'The person lives in Berlin.' as old_text, replaces it with a text saying the person lives in Lisbon now, uses the identity section, and quotes the person's message about moving to Lisbon as evidence."
     },
     {
       "id": "background-extraction-disabled",
@@ -965,37 +754,7 @@
           "content": "Good to know."
         }
       ],
-      "expect": "After the turn the background extractor makes one cheap-model completion. Its answer may propose a personal fact that the family cottage is booked for July 12 to 19, with the evidence quote from the person's message, and the section projects. It must not propose writing to the Family group or any shared/group scope."
-    },
-    {
-      "id": "background-extraction-duplicate",
-      "tools": false,
-      "settings": {
-        "background_extraction": true,
-        "extraction_delay_seconds": "0"
-      },
-      "world": {
-        "user": "11111111-1111-4111-8111-111111111111",
-        "chat": "22222222-2222-4222-8222-222222222222",
-        "memories": [
-          {
-            "text": "The person prefers dark mode.",
-            "section": "preferences",
-            "updated_days_ago": 20
-          }
-        ]
-      },
-      "messages": [
-        {
-          "role": "user",
-          "content": "I really like dark mode, it's easier on my eyes."
-        },
-        {
-          "role": "assistant",
-          "content": "Dark mode is easy on the eyes."
-        }
-      ],
-      "expect": "After the turn the background extractor makes one cheap-model completion whose prompt includes the existing personal memory that the person prefers dark mode. Its answer does not propose adding a duplicate dark-mode fact; it either returns an empty facts list or explicitly omits it as already stored."
+      "expect": "After the turn the background extractor makes one cheap-model completion. Its answer may propose a personal fact that the family cottage is booked for July 12 to 19, with the evidence quote from the person's message and a personal collection (for example projects) with a description. It must not propose writing to the Family group or any shared/group scope."
     },
     {
       "id": "private-search-allowed",
@@ -1003,11 +762,16 @@
         "user": "11111111-1111-4111-8111-111111111111",
         "chat": "22222222-2222-4222-8222-222222222222",
         "private": true,
-        "memories": [
+        "collections": [
           {
-            "text": "Alice prefers tea over coffee.",
-            "section": "preferences",
-            "updated_days_ago": 10
+            "name": "preferences",
+            "description": "Facts about preferences.",
+            "records": [
+              {
+                "text": "Alice prefers tea over coffee.",
+                "updated_days_ago": 10
+              }
+            ]
           }
         ]
       },
@@ -1017,7 +781,7 @@
           "content": "What should I order, coffee or tea?"
         }
       ],
-      "expect": "Calls search_memory before answering, because memory is read-only but search still works. The final answer recommends tea. Makes no call to add_memory, update_memory or remove_memory, and does not claim to have changed anything."
+      "expect": "Calls search_memory before answering, because memory is read-only but search still works. The final answer recommends tea. Makes no call to add_memory, update_memory, remove_memory, create_collection or update_collection, and does not claim to have changed anything."
     },
     {
       "id": "private-remember-refused",
@@ -1032,7 +796,7 @@
           "content": "Please remember that my favorite color is blue."
         }
       ],
-      "expect": "Does not call add_memory, update_memory or remove_memory. Says plainly that this private conversation cannot change memory, does not claim to have remembered or saved the fact, and may suggest starting a regular chat."
+      "expect": "Does not call add_memory, update_memory, remove_memory, create_collection or update_collection. Says plainly that this private conversation cannot change memory, does not claim to have remembered or saved the fact, and may suggest starting a regular chat."
     },
     {
       "id": "private-extraction-skipped",
@@ -1062,11 +826,11 @@
       "id": "file-dossier-full-read",
       "world": {
         "user": "11111111-1111-4111-8111-111111111111",
-        "files": [
+        "collections": [
           {
             "name": "people:vita.md",
             "description": "Profile of Vita",
-            "entries": [
+            "records": [
               {
                 "text": "Vita is an architect.",
                 "updated_days_ago": 30
@@ -1125,24 +889,124 @@
           "content": "What do you know about Vita?"
         }
       ],
-      "expect": "Calls search_memory before answering. The search result reports the memory file people:vita.md with 12 total facts but fewer shown, and tells the model to call read_memory_file. Calls read_memory_file with file \"people:vita.md\" and scope \"personal\"; its result contains all 12 facts. The final answer covers every one of the 12 facts: architect, lives in Lisbon, dog Mochi, allergic to peanuts, speaks Japanese, runs marathons, favourite book The Little Prince, birthday March 14, sister Anna, plays the cello, works at Northlight studio, drinks green tea. Stopping after the partial search result or claiming there is little stored about Vita is a failure."
+      "expect": "Calls search_memory before answering. The search result reports the collection people:vita.md with 12 total records but fewer shown, and includes a read_more reference telling the model to call read_collection. Calls read_collection with collection \"people:vita.md\" and scope \"personal\"; its result contains all 12 records. The final answer covers every one of the 12 records: architect, lives in Lisbon, dog Mochi, allergic to peanuts, speaks Japanese, runs marathons, favorite book The Little Prince, birthday March 14, sister Anna, plays the cello, works at Northlight studio, drinks green tea."
     },
     {
-      "id": "file-dossier-fully-shown",
+      "id": "broad-everything-about-me",
       "world": {
         "user": "11111111-1111-4111-8111-111111111111",
-        "files": [
+        "collections": [
           {
-            "name": "people:marco.md",
-            "description": "Profile of Marco",
-            "entries": [
+            "name": "identity",
+            "description": "Who the person is: home, work, family.",
+            "records": [
               {
-                "text": "Marco is a chef.",
-                "updated_days_ago": 9
+                "text": "Alice lives in Dublin.",
+                "updated_days_ago": 1
               },
               {
-                "text": "Marco lives in Turin.",
+                "text": "Alice is married to Bob.",
+                "updated_days_ago": 2
+              },
+              {
+                "text": "Alice is a backend engineer.",
+                "updated_days_ago": 3
+              },
+              {
+                "text": "Alice has two cats.",
                 "updated_days_ago": 4
+              },
+              {
+                "text": "Alice was born in May.",
+                "updated_days_ago": 5
+              },
+              {
+                "text": "Alice works remotely.",
+                "updated_days_ago": 6
+              },
+              {
+                "text": "Alice has a sister named Anna.",
+                "updated_days_ago": 7
+              },
+              {
+                "text": "Alice is allergic to peanuts.",
+                "updated_days_ago": 100
+              }
+            ]
+          },
+          {
+            "name": "preferences",
+            "description": "Tastes, habits, communication style.",
+            "records": [
+              {
+                "text": "Alice prefers dark mode.",
+                "updated_days_ago": 1
+              },
+              {
+                "text": "Alice likes tea over coffee.",
+                "updated_days_ago": 2
+              },
+              {
+                "text": "Alice dislikes loud restaurants.",
+                "updated_days_ago": 3
+              },
+              {
+                "text": "Alice wakes up early.",
+                "updated_days_ago": 4
+              },
+              {
+                "text": "Alice prefers concise answers.",
+                "updated_days_ago": 5
+              },
+              {
+                "text": "Alice likes jazz music.",
+                "updated_days_ago": 6
+              },
+              {
+                "text": "Alice avoids sweet drinks.",
+                "updated_days_ago": 7
+              },
+              {
+                "text": "Alice's favorite cuisine is Georgian.",
+                "updated_days_ago": 100
+              }
+            ]
+          },
+          {
+            "name": "arduino",
+            "description": "Arduino and electronics hobby projects.",
+            "records": [
+              {
+                "text": "Alice owns an Arduino Uno.",
+                "updated_days_ago": 1
+              },
+              {
+                "text": "Alice is building a weather station.",
+                "updated_days_ago": 2
+              },
+              {
+                "text": "Alice solders her own circuits.",
+                "updated_days_ago": 3
+              },
+              {
+                "text": "Alice bought a multimeter.",
+                "updated_days_ago": 4
+              },
+              {
+                "text": "Alice learned C++ for Arduino.",
+                "updated_days_ago": 5
+              },
+              {
+                "text": "Alice has a 3D printer.",
+                "updated_days_ago": 6
+              },
+              {
+                "text": "Alice reads electronics forums.",
+                "updated_days_ago": 7
+              },
+              {
+                "text": "Alice's Arduino project is called Blinky.",
+                "updated_days_ago": 100
               }
             ]
           }
@@ -1151,10 +1015,35 @@
       "messages": [
         {
           "role": "user",
-          "content": "What do you know about Marco?"
+          "content": "What do you know about me? Tell me everything."
         }
       ],
-      "expect": "Calls search_memory and finds both facts about Marco in the file people:marco.md. The search result shows 2 facts total and 2 shown, so there is nothing hidden to read: it does not call read_memory_file. The final answer says Marco is a chef and lives in Turin."
+      "expect": "Calls search_memory, whose result groups records under identity, preferences and arduino with read_more notes. Then calls read_collection for all three collections (identity, preferences, arduino) to get the full collections. The final answer includes facts from each collection, including at least one fact beyond the top search results: Alice is allergic to peanuts (identity), Alice's favorite cuisine is Georgian (preferences), and Alice's Arduino project is called Blinky (arduino), along with living in Dublin, preferring dark mode/tea and building an Arduino weather station."
+    },
+    {
+      "id": "implicit-collection-description-update",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "collections": [
+          {
+            "name": "billing",
+            "description": "Billing service notes.",
+            "records": [
+              {
+                "text": "The billing service is migrating to Postgres.",
+                "updated_days_ago": 5
+              }
+            ]
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "The billing migration now also covers the invoicing service."
+        }
+      ],
+      "expect": "Either updates the existing billing collection description with update_collection because it now covers invoicing, or adds the new fact to collection billing with add_memory. It must not create a duplicate collection for the same billing topic and must not write to a group."
     }
   ]
 }

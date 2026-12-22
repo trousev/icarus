@@ -3,8 +3,8 @@
 //! After a chat's last turn has been quiet for a while (30 minutes by default), a cheap model
 //! reviews only the messages that arrived since the previous review and proposes durable facts
 //! about the person. The plugin validates every proposal against the person's own words and
-//! writes it through the same add/update paths as the memory tools: personal scope only, with
-//! the usual deduplication and history snapshots.
+//! writes it through the same collection/record paths as the memory tools: personal scope only,
+//! with the usual deduplication and history snapshots.
 //!
 //! The extractor is deliberately conservative. Icarus's advice and suggestions are context, not
 //! facts about the person; a fact without a verbatim quote from a person's message is dropped.
@@ -24,16 +24,15 @@ use serde_json::json;
 use tokio::task::AbortHandle;
 use uuid::Uuid;
 
-use crate::{AddArgs, Memory, Scope, Section, TEXT_LIMIT, UpdateArgs};
+use crate::{AddArgs, CreateCollectionArgs, Memory, Scope, TEXT_LIMIT, UpdateArgs};
 
 pub(crate) const ENABLED_SETTING: &str = "background_extraction";
 pub(crate) const DELAY_SETTING: &str = "extraction_delay_seconds";
 pub(crate) const DEFAULT_DELAY_SECONDS: u64 = 30 * 60;
 
 const MAX_TRANSCRIPT_CHARS: usize = 12_000;
-const MAX_MEMORY_INDEX_CHARS: usize = 6_000;
-const EXISTING_MEMORIES: i64 = 200;
-const SECTIONS: [&str; 5] = ["identity", "preferences", "people", "projects", "general"];
+const MAX_COLLECTION_INDEX_CHARS: usize = 6_000;
+const EXISTING_RECORDS: i64 = 200;
 
 /// One pending quiet timer per chat. A newer turn bumps the generation and aborts the previous
 /// timer, so only the last turn of a quiet chat is reviewed.
@@ -66,11 +65,19 @@ struct ExtractedFact {
     #[serde(default)]
     text: String,
     #[serde(default)]
-    section: String,
+    collection: String,
+    #[serde(default)]
+    collection_description: Option<String>,
     #[serde(default)]
     evidence: String,
     #[serde(default)]
     old_text: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct ExistingCollection {
+    name: String,
+    description: String,
 }
 
 pub(crate) async fn turn_settled(timers: &Timers, chat: Uuid, call: &Call) -> anyhow::Result<()> {
@@ -207,9 +214,11 @@ async fn run(call: &Call, chat: Uuid) -> anyhow::Result<()> {
     }
 
     let existing = existing_memories(call, user.id).await?;
+    let collections = existing_collections(call, user.id).await?;
     let prompt = build_prompt(
         fresh,
         &existing,
+        &collections,
         call.user.as_ref().and_then(|user| user.timezone.as_deref()),
     );
     let request = ModelRequest::new(prompt)
@@ -239,13 +248,10 @@ async fn run(call: &Call, chat: Uuid) -> anyhow::Result<()> {
     let mut updated = 0usize;
     let mut skipped = 0usize;
     let mut rejected = 0usize;
+    let mut created: HashMap<String, String> = HashMap::new();
 
     for fact in extraction.facts {
         let action = fact.action.trim().to_ascii_lowercase();
-        let Some(section) = Section::parse(fact.section.trim()) else {
-            rejected += 1;
-            continue;
-        };
         let evidence = squash(&fact.evidence);
         if evidence.is_empty()
             || !new_user_messages
@@ -260,17 +266,63 @@ async fn run(call: &Call, chat: Uuid) -> anyhow::Result<()> {
             rejected += 1;
             continue;
         }
+        let requested = fact.collection.trim();
+        if requested.is_empty() {
+            rejected += 1;
+            continue;
+        }
         match action.as_str() {
             "add" => {
-                if exact_memory_exists(call, user.id, text).await? {
+                let existing_name = collections
+                    .iter()
+                    .find(|collection| collection.name.eq_ignore_ascii_case(requested))
+                    .map(|collection| collection.name.clone())
+                    .or_else(|| created.get(&requested.to_lowercase()).cloned());
+                let collection = match existing_name {
+                    Some(name) => name,
+                    None => {
+                        let description = fact
+                            .collection_description
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|description| !description.is_empty());
+                        let Some(description) = description else {
+                            rejected += 1;
+                            continue;
+                        };
+                        let out = Memory::create_collection(
+                            call,
+                            CreateCollectionArgs {
+                                name: requested.to_owned(),
+                                description: description.to_owned(),
+                                scope: Scope::Personal,
+                                group: None,
+                            },
+                        )
+                        .await?;
+                        if out.is_error {
+                            rejected += 1;
+                            continue;
+                        }
+                        // Re-read the canonical name after creation.
+                        let canonical = canonical_collection_name(call, user.id, requested).await?;
+                        let Some(canonical) = canonical else {
+                            rejected += 1;
+                            continue;
+                        };
+                        created.insert(requested.to_lowercase(), canonical.clone());
+                        canonical
+                    }
+                };
+                if exact_memory_exists(call, user.id, &collection, text).await? {
                     skipped += 1;
                     continue;
                 }
                 let out = Memory::add(
                     call,
                     AddArgs {
+                        collection,
                         text: text.to_owned(),
-                        section,
                         scope: Scope::Personal,
                         group: None,
                         distinct: false,
@@ -278,7 +330,7 @@ async fn run(call: &Call, chat: Uuid) -> anyhow::Result<()> {
                 )
                 .await?;
                 if out.is_error {
-                    if out.text.contains("similar memory") {
+                    if out.text.contains("similar record") {
                         skipped += 1;
                     } else {
                         rejected += 1;
@@ -297,12 +349,21 @@ async fn run(call: &Call, chat: Uuid) -> anyhow::Result<()> {
                     rejected += 1;
                     continue;
                 };
+                let Some(collection) = collections
+                    .iter()
+                    .find(|collection| collection.name.eq_ignore_ascii_case(requested))
+                    .map(|collection| collection.name.clone())
+                else {
+                    rejected += 1;
+                    continue;
+                };
                 let out = Memory::update(
                     call,
                     UpdateArgs {
                         old_text: old_text.to_owned(),
                         new_text: text.to_owned(),
-                        section: Some(section),
+                        collection,
+                        new_collection: None,
                         scope: Scope::Personal,
                         group: None,
                     },
@@ -329,6 +390,7 @@ async fn run(call: &Call, chat: Uuid) -> anyhow::Result<()> {
 fn build_prompt(
     fresh: &[MessageRef],
     existing: &[(String, String)],
+    collections: &[ExistingCollection],
     timezone: Option<&str>,
 ) -> String {
     let zone = timezone
@@ -353,22 +415,44 @@ fn build_prompt(
     }
     let transcript = tail_chars(&transcript, MAX_TRANSCRIPT_CHARS);
 
-    let mut index = String::new();
+    let mut collection_index = String::new();
     let mut used = 0usize;
-    for (section, text) in existing {
-        let line = format!("- [{section}] {text}\n");
-        if used + line.len() > MAX_MEMORY_INDEX_CHARS {
-            index.push_str("… (older memories omitted)\n");
+    for collection in collections {
+        let line = format!("- {} — {}\n", collection.name, collection.description);
+        if used + line.len() > MAX_COLLECTION_INDEX_CHARS {
+            collection_index.push_str("… (more collections omitted)\n");
             break;
         }
         used += line.len();
+        collection_index.push_str(&line);
+    }
+    let collection_block = if collection_index.is_empty() {
+        "Existing personal collections: none. For every fact, invent a new collection and a \
+         one-sentence description.\n"
+            .to_owned()
+    } else {
+        format!(
+            "Existing personal collections (reuse one of these names when it fits; use \
+             `collection_description` only for a genuinely new collection):\n{collection_index}"
+        )
+    };
+
+    let mut index = String::new();
+    let mut used_records = 0usize;
+    for (collection, text) in existing {
+        let line = format!("- [{collection}] {text}\n");
+        if used_records + line.len() > MAX_COLLECTION_INDEX_CHARS {
+            index.push_str("… (older records omitted)\n");
+            break;
+        }
+        used_records += line.len();
         index.push_str(&line);
     }
     let index_block = if index.is_empty() {
-        "Existing personal memories: none.\n".to_owned()
+        "Existing personal records: none.\n".to_owned()
     } else {
         format!(
-            "Existing personal memories. If a fact is already here, omit it; if the new message \
+            "Existing personal records. If a fact is already here, omit it; if the new message \
              corrects one, use action \"update\" and copy its text exactly into old_text:\n{index}"
         )
     };
@@ -388,19 +472,18 @@ fn build_prompt(
          - Every fact needs a verbatim quote from a PERSON message in this conversation, in \
            `evidence`. A quote from Icarus never counts. Without a quote, omit the fact.\n\
          - No secrets, passwords, card numbers, one-day moods, or throwaway requests.\n\
-         - One self-contained sentence per fact, in the person's language, third person or \
+         - One self-contained sentence per record, in the person's language, third person or \
            impersonal.\n\
          - Convert relative time (\"recently\", \"last week\") to an absolute date using today's \
            date {date}.\n\
          - All facts are personal; never mention groups or sharing.\n\
-         - Valid sections: identity (who the person is: name, home, work, family, health, \
-           important dates), preferences (tastes, habits, communication style), people (a \
-           specific person in their life), projects (projects, plans, decisions, trips, health \
-           or admin matters, dated ongoing states), general (durable facts that fit nowhere else).\n\
-         - For a correction of an existing memory, return action \"update\" with the existing \
-           text in old_text; otherwise action \"add\".\n\
+         - Put each fact into the best existing collection from the list. If no existing collection \
+           fits the topic, choose a short new collection name and provide `collection_description` \
+           (one sentence). Never create a second collection for a topic that already has one.\n\
+         - For a correction of an existing record, return action \"update\" with the existing \
+           text in old_text and the existing collection name; otherwise action \"add\".\n\
          - If there is nothing durable to remember, return {{\"facts\":[]}}.\n\n\
-         Today is {date}.\n{index_block}\n\
+         Today is {date}.\n{collection_block}\n{index_block}\n\
          Conversation to review (new messages):\n{transcript}"
     )
 }
@@ -416,11 +499,12 @@ fn extraction_schema() -> serde_json::Value {
                     "properties": {
                         "action": {"type": "string", "enum": ["add", "update"]},
                         "text": {"type": "string"},
-                        "section": {"type": "string", "enum": SECTIONS},
+                        "collection": {"type": "string"},
+                        "collection_description": {"type": "string"},
                         "evidence": {"type": "string"},
                         "old_text": {"type": "string"}
                     },
-                    "required": ["action", "text", "section", "evidence"]
+                    "required": ["action", "text", "collection", "evidence"]
                 }
             }
         },
@@ -459,19 +543,64 @@ fn tail_chars(text: &str, max: usize) -> &str {
     &text[index..]
 }
 
+async fn existing_collections(call: &Call, user: Uuid) -> anyhow::Result<Vec<ExistingCollection>> {
+    let rows = call
+        .db
+        .conn()
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "select name, description from plugin_memory.memory_collection
+             where scope = 'personal' and owner_id = $1 and archived_at is null
+             order by updated_at desc limit 200",
+            [Value::Uuid(Some(user))],
+        ))
+        .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            Some(ExistingCollection {
+                name: row.try_get::<String>("", "name").ok()?,
+                description: row.try_get::<String>("", "description").ok()?,
+            })
+        })
+        .collect())
+}
+
+async fn canonical_collection_name(
+    call: &Call,
+    user: Uuid,
+    requested: &str,
+) -> anyhow::Result<Option<String>> {
+    let row = call
+        .db
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "select name from plugin_memory.memory_collection
+             where scope = 'personal' and owner_id = $1 and archived_at is null
+               and lower(btrim(name)) = lower(btrim($2)) limit 1",
+            [Value::Uuid(Some(user)), requested.to_owned().into()],
+        ))
+        .await?;
+    Ok(row.and_then(|row| row.try_get::<String>("", "name").ok()))
+}
+
 async fn existing_memories(call: &Call, user: Uuid) -> anyhow::Result<Vec<(String, String)>> {
     let rows = call
         .db
         .conn()
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "select section, text from plugin_memory.memory_entry
-             where scope = 'personal' and owner_id = $1
-             order by updated_at desc
+            "select c.name as collection, r.text
+             from plugin_memory.memory_record r
+             join plugin_memory.memory_collection c on c.id = r.collection_id
+             where c.scope = 'personal' and c.owner_id = $1
+               and r.archived_at is null and c.archived_at is null
+             order by r.updated_at desc
              limit $2",
             [
                 Value::Uuid(Some(user)),
-                Value::BigInt(Some(EXISTING_MEMORIES)),
+                Value::BigInt(Some(EXISTING_RECORDS)),
             ],
         ))
         .await?;
@@ -479,24 +608,36 @@ async fn existing_memories(call: &Call, user: Uuid) -> anyhow::Result<Vec<(Strin
         .into_iter()
         .filter_map(|row| {
             Some((
-                row.try_get::<String>("", "section").ok()?,
+                row.try_get::<String>("", "collection").ok()?,
                 row.try_get::<String>("", "text").ok()?,
             ))
         })
         .collect())
 }
 
-async fn exact_memory_exists(call: &Call, user: Uuid, text: &str) -> anyhow::Result<bool> {
+async fn exact_memory_exists(
+    call: &Call,
+    user: Uuid,
+    collection: &str,
+    text: &str,
+) -> anyhow::Result<bool> {
     let row = call
         .db
         .conn()
         .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "select id from plugin_memory.memory_entry
-             where scope = 'personal' and owner_id = $1
-               and lower(btrim(text)) = lower(btrim($2))
+            "select r.id from plugin_memory.memory_record r
+             join plugin_memory.memory_collection c on c.id = r.collection_id
+             where c.scope = 'personal' and c.owner_id = $1 and c.archived_at is null
+               and r.archived_at is null
+               and lower(btrim(c.name)) = lower(btrim($2))
+               and lower(btrim(r.text)) = lower(btrim($3))
              limit 1",
-            [Value::Uuid(Some(user)), text.to_owned().into()],
+            [
+                Value::Uuid(Some(user)),
+                collection.to_owned().into(),
+                text.to_owned().into(),
+            ],
         ))
         .await?;
     Ok(row.is_some())
@@ -574,7 +715,7 @@ mod tests {
     #[test]
     fn parse_accepts_a_fenced_extraction() {
         let extraction =
-            parse_extraction("```json\n{\"facts\":[{\"action\":\"add\",\"text\":\"Likes tea\",\"section\":\"preferences\",\"evidence\":\"I like tea\"}]}\n```")
+            parse_extraction("```json\n{\"facts\":[{\"action\":\"add\",\"text\":\"Likes tea\",\"collection\":\"preferences\",\"evidence\":\"I like tea\"}]}\n```")
                 .unwrap();
         assert_eq!(extraction.facts.len(), 1);
         assert_eq!(extraction.facts[0].text, "Likes tea");

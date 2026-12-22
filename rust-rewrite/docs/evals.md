@@ -101,12 +101,11 @@ belongs where a reviewer can read it.
   settled behaviour (such as background memory extraction) from the assistant's own tool calls.
   Defaults to `true`.
 - `cases[].world` — optional engine state for this case (see below). Without it the plugin gets
-  an empty world and no database. A memory case adds `memories` (`text`, `section`, `scope`,
-  `group`, `updated_days_ago`); they are written through the plugin's own `add_memory`, so they
-  carry real vectors, and then backdated to the case's dates. Imported-style dossiers use `files`
-  (`name`, `description`, `scope`, `group`, `entries` with `text` and `updated_days_ago`): each
-  entry is seeded through `add_memory`, then attached to the file name with its `memory_file` row,
-  matching what the legacy importer writes.
+  an empty world and no database. A memory case adds `collections` (`name`, `description`,
+  `scope`, `group`, `records` with `text` and `updated_days_ago`): each collection is seeded
+  through `create_collection` and each record through `add_memory`, so they carry real vectors
+  and follow the live validation, and then backdated to the case's dates. An imported-style
+  dossier is simply a collection whose name and description match the old file.
 
 ### What a good dataset looks like
 
@@ -172,14 +171,18 @@ there.
   "sql": [
     "insert into persona (id, owner_id, name, instruction, target_kind, target_id) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'Ada', 'You are Ada, a punctilious librarian.', 'user', '11111111-1111-4111-8111-111111111111')"
   ],
-  "memories": [
-    { "text": "The person lives in Berlin.", "section": "identity", "updated_days_ago": 400 }
-  ],
-  "files": [
+  "collections": [
+    {
+      "name": "identity",
+      "description": "Who the person is: home, work, family.",
+      "records": [
+        { "text": "The person lives in Berlin.", "updated_days_ago": 400 }
+      ]
+    },
     {
       "name": "people:vita.md",
       "description": "Profile of Vita",
-      "entries": [{ "text": "Vita lives in Lisbon.", "updated_days_ago": 12 }]
+      "records": [{ "text": "Vita lives in Lisbon.", "updated_days_ago": 12 }]
     }
   ]
 }
@@ -193,11 +196,10 @@ there.
 - `sql` — statements run in the plugin's own schema, in order, after its migrations. This is how
   a case puts rows into a plugin's tables: the fixture is explicit, and the plugin reads it with
   its own code instead of through a fake.
-- `memories` — memories to seed through the plugin's own `add_memory`, so their vectors are real;
-  the harness then backdates `created_at` and `updated_at` by `updated_days_ago`. They are not a
-  generic SQL fixture: a memory row without a vector is not a memory the search can find.
-- `files` — imported-style memory files: entries are seeded through `add_memory` (real vectors),
-  moved to the file name as their section, and given a `memory_file` row with the description.
+- `collections` — memory collections to seed through the plugin's own `create_collection` and
+  `add_memory`, so their vectors are real; the harness then backdates the collection and its
+  records by `updated_days_ago`. They are not a generic SQL fixture: a memory row without a vector
+  is not a memory the search can find.
 
 The harness starts the same embedded PostgreSQL as `--embedded` (pglite, a temporary data
 directory), creates `public.app_user`, `public.chat` and `public.app_group` with just an id for

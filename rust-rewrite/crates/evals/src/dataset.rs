@@ -73,13 +73,9 @@ pub struct WorldSpec {
     /// Statements run in the plugin's schema after its migrations, in this order.
     #[serde(default)]
     pub sql: Vec<String>,
-    /// Memories to seed through the plugin's own `add_memory`, before the conversation.
+    /// Collections with records to seed through the plugin's own tools before the conversation.
     #[serde(default)]
-    pub memories: Vec<SeedMemory>,
-    /// Imported-style memory files: entries are seeded through `add_memory` (real vectors) and
-    /// then attached to a file row, like the legacy importer keeps one file per legacy file.
-    #[serde(default)]
-    pub files: Vec<SeedFile>,
+    pub collections: Vec<SeedCollection>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -88,26 +84,10 @@ pub struct GroupSpec {
     pub name: String,
 }
 
-/// One memory the case starts with. The harness writes it through `add_memory` (so it carries a
-/// real vector) and then backdates it.
+/// One memory collection the case starts with. The harness writes it through
+/// `create_collection` and `add_memory` (so it carries real vectors), then backdates it.
 #[derive(Debug, Deserialize)]
-pub struct SeedMemory {
-    pub text: String,
-    pub section: String,
-    /// `personal` (default) or `group`.
-    #[serde(default)]
-    pub scope: Option<String>,
-    /// The group name for `scope = "group"`.
-    #[serde(default)]
-    pub group: Option<String>,
-    /// How many days ago the entry was last edited.
-    #[serde(default)]
-    pub updated_days_ago: i64,
-}
-
-/// One imported-style memory file: a named dossier with a description and its own facts.
-#[derive(Debug, Deserialize)]
-pub struct SeedFile {
+pub struct SeedCollection {
     pub name: String,
     #[serde(default)]
     pub description: String,
@@ -118,14 +98,14 @@ pub struct SeedFile {
     #[serde(default)]
     pub group: Option<String>,
     #[serde(default)]
-    pub entries: Vec<SeedFileEntry>,
+    pub records: Vec<SeedRecord>,
 }
 
-/// One fact inside a seeded memory file.
+/// One record inside a seeded collection.
 #[derive(Debug, Deserialize)]
-pub struct SeedFileEntry {
+pub struct SeedRecord {
     pub text: String,
-    /// How many days ago the fact was last edited.
+    /// How many days ago the record was last edited.
     #[serde(default)]
     pub updated_days_ago: i64,
 }
