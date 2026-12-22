@@ -1068,6 +1068,14 @@ pub fn MessageView(
                 .unwrap_or(false)
         })
     });
+    // Only the presence of thinking or tools may mount the group; tool updates must not
+    // recreate it and close the details the person already opened.
+    let has_tool_activity = Memo::new(move |_| {
+        messages.with(|list| {
+            list.get(index)
+                .is_some_and(|message| message.thinking.is_some() || !message.tools.is_empty())
+        })
+    });
     let article = if user { "msg user" } else { "msg assistant" };
     view! {
         <article class=move || {
@@ -1101,7 +1109,7 @@ pub fn MessageView(
                     })
             }}
             {move || {
-                (!user && (thinking.get().is_some() || !tools.get().is_empty()))
+                (!user && has_tool_activity.get())
                     .then(|| {
                         view! {
                             <ToolGroup thinking=thinking thinking_seconds=seconds tools=tools />
