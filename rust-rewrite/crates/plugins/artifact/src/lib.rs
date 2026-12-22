@@ -202,7 +202,7 @@ const STARTER: &str = r#"<article class="artifact-doc">
 const RULES: &str = "An artifact is an HTML document in the left panel, not a chat; it may be a fragment or a complete HTML document. The server stores the published document and its other files; the workspace holds a working copy under `/workspace/artifacts/<artifact id>/` that you edit with the built-in `read`, `edit` and `write` tools. Never claim that an artifact was created or changed before `publish_artifact` or `update_artifact` succeeded, and never paste the document into the answer. Keep every tool call small: never put a whole document into one `write`; write a small skeleton and add sections with `edit`, and change an existing document with `edit` on one short fragment at a time.
 Create a new artifact only when the person explicitly asks you to create, save or publish an artifact, document or page, or to save or publish a report as an artifact. If they explicitly ask to turn the content they gave into an artifact, use that content as written and publish it rather than asking for more detail or refusing because the source is short. Never create or publish an artifact on your own initiative: requests to make, write, show or explain a report, table, summary or picture in the chat are answered in the chat, not as an artifact. Ordinary non-artifact files go under `/workspace/` only when the person asked for a file.
 To create an artifact: build the document under `/workspace/drafts/` — not under `/workspace/artifacts/`, which holds fetched working copies — (a small skeleton with `write`, then sections with `edit`), then call `publish_artifact` with `title`, `local_html` (its workspace path) and `additional_files` (the other files, under the same directory). This creates the artifact and its own hidden chat; the current chat does not change. Editing an existing artifact is allowed when the person asks you to change it (including a change request in that artifact's own chat); an unrelated request in that chat — a question, a drawing, a summary — is not permission to edit or publish it.
-To change an existing artifact from another chat: call `fetch_artifact(artifact_id)` first. It replaces `/workspace/artifacts/<id>/` with the published copy; edit `index.html`, then call `update_artifact` with the same `artifact_id`, `local_html` and `additional_files`.
+To change an existing artifact from another chat: find its `artifact_id` with `search_artifacts` (matching the title or the document text) or `list_artifacts`, then call `fetch_artifact(artifact_id)` first. It replaces `/workspace/artifacts/<id>/` with the published copy; edit `index.html`, then call `update_artifact` with the same `artifact_id`, `local_html` and `additional_files`. Do not call the lookup tools for an ordinary request that does not involve an existing artifact. An artifact marked `archived` is hidden from the panel: do not fetch or edit it unless the person explicitly asks to work on it. A `viewer` role is read-only, so do not try to update it.
 In the artifact's own chat the working copy is already fetched: edit it and call `update_artifact`, never `publish_artifact`.
 Relative links in the document resolve against the artifact's published files, so `style.css` next to `index.html` keeps working. Earlier turns may say that artifacts are unavailable or that HTML has to be copied into the Artifacts page; those statements are outdated.
 A scheduled task is a new artifact created only after the person confirms. When the person asks for a scheduled or recurring task, do not call `publish_artifact` or `update_artifact` for it: build the draft under `/workspace/drafts/` and call `propose_scheduled_task` instead. It creates nothing yet. Show the person the title, prompt and schedule, wait for their explicit confirmation in a new message, and only then call `confirm_scheduled_task`.";
@@ -845,6 +845,251 @@ async fn fetch(call: &Call, args: FetchArgs) -> Result<ToolOut> {
     )))
 }
 
+struct AccessibleArtifact {
+    row: artifact::Model,
+    title: String,
+    role: ObjectRole,
+    archived: bool,
+}
+
+/// The accessible artifact rows newest first, filtered in SQL by the caller's item ids so other
+/// people's documents are never loaded. `limit` is applied after that filter.
+async fn accessible_rows(
+    call: &Call,
+    limit: Option<u64>,
+) -> Result<Vec<(artifact::Model, ObjectRole)>> {
+    let roles = call.objects.roles(OBJECT_KIND).await?;
+    if roles.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<Uuid> = roles.keys().copied().collect();
+    let mut query = artifact::Entity::find()
+        .filter(artifact::Column::ItemId.is_in(ids))
+        .order_by_desc(artifact::Column::UpdatedAt)
+        .order_by_desc(artifact::Column::Id);
+    if let Some(limit) = limit {
+        query = query.limit(limit);
+    }
+    let rows = query.all(call.db.conn()).await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| roles.get(&row.item_id).copied().map(|role| (row, role)))
+        .collect())
+}
+
+async fn describe_artifact(
+    call: &Call,
+    row: artifact::Model,
+    role: ObjectRole,
+) -> Result<AccessibleArtifact> {
+    let item = call.objects.item(row.item_id).await?;
+    let title = item
+        .as_ref()
+        .and_then(|item| item.title.clone())
+        .unwrap_or_else(|| row.title.clone());
+    let archived = item.as_ref().is_some_and(|item| item.archived);
+    Ok(AccessibleArtifact {
+        row,
+        title,
+        role,
+        archived,
+    })
+}
+
+fn artifact_line(artifact: &AccessibleArtifact, note: Option<&str>) -> String {
+    let mut flags = vec![artifact.role.slug()];
+    if artifact.archived {
+        flags.push("archived");
+    }
+    let note = note
+        .filter(|note| !note.is_empty())
+        .map(|note| format!(" — {note}"))
+        .unwrap_or_default();
+    format!(
+        "- `{}` — {} ({}){note}",
+        artifact.row.id,
+        artifact.title,
+        flags.join(", ")
+    )
+}
+
+fn find_ascii_ci(haystack: &str, needle: &str, from: usize) -> Option<usize> {
+    let bytes = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return None;
+    }
+    (from..=bytes.len() - needle.len())
+        .find(|&index| bytes[index..index + needle.len()].eq_ignore_ascii_case(needle))
+}
+
+fn strip_element(html: &str, tag: &str) -> String {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}");
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(start) = find_ascii_ci(rest, &open, 0) {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + open.len()..];
+        let Some(open_end) = after_open.find('>') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let content_start = start + open.len() + open_end + 1;
+        let Some(close_start) = find_ascii_ci(&rest[content_start..], &close, 0) else {
+            return out;
+        };
+        let after_close = &rest[content_start + close_start + close.len()..];
+        let Some(close_end) = after_close.find('>') else {
+            return out;
+        };
+        rest = &after_close[close_end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_comments(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 4..];
+        let Some(end) = after.find("-->") else {
+            return out;
+        };
+        rest = &after[end + 3..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_entities(text: &str) -> String {
+    text.replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// The document's visible text, lowercased and with collapsed whitespace, for content search.
+fn searchable_text(html: &str) -> String {
+    let html = strip_comments(html);
+    let html = strip_element(&html, "script");
+    let html = strip_element(&html, "style");
+    let mut text = String::new();
+    let mut in_tag = false;
+    let mut quote: Option<char> = None;
+    for ch in html.chars() {
+        if in_tag {
+            match (quote, ch) {
+                (Some(q), c) if c == q => quote = None,
+                (None, '"' | '\'') => quote = Some(ch),
+                (None, '>') => {
+                    in_tag = false;
+                    text.push(' ');
+                }
+                _ => {}
+            }
+        } else if ch == '<' {
+            in_tag = true;
+        } else {
+            text.push(ch);
+        }
+    }
+    decode_entities(&text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+async fn list_artifacts(call: &Call, _args: ListArgs) -> Result<ToolOut> {
+    let rows = accessible_rows(call, Some(51)).await?;
+    if rows.is_empty() {
+        return Ok(ToolOut::text("There are no artifacts you can access."));
+    }
+    let more = rows.len() > 50;
+    let mut lines = Vec::new();
+    for (row, role) in rows.into_iter().take(50) {
+        let artifact = describe_artifact(call, row, role).await?;
+        lines.push(artifact_line(&artifact, None));
+    }
+    let mut text = format!(
+        "Artifacts you can access, newest first:\n{}",
+        lines.join("\n")
+    );
+    if more {
+        text.push_str("\n(Showing the 50 newest.)");
+    }
+    Ok(ToolOut::text(text))
+}
+
+async fn search_artifacts(call: &Call, args: SearchArgs) -> Result<ToolOut> {
+    let query = args.query.split_whitespace().collect::<Vec<_>>().join(" ");
+    if query.is_empty() {
+        return Ok(ToolOut::error(
+            "`search_artifacts` needs a non-empty query; call `list_artifacts` to see all artifacts.",
+        ));
+    }
+    let needle = query.to_lowercase();
+    let rows = accessible_rows(call, None).await?;
+    let mut lines = Vec::new();
+    let mut truncated = false;
+    for (row, role) in rows {
+        let artifact = describe_artifact(call, row, role).await?;
+        let title = artifact
+            .title
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        let title_hit = title.contains(&needle);
+        let body = searchable_text(&artifact.row.html);
+        let body_hit = body.contains(&needle);
+        if !title_hit && !body_hit {
+            continue;
+        }
+        let note = if title_hit {
+            Some("title match".to_owned())
+        } else {
+            let start = body.find(&needle).unwrap_or(0);
+            let before = body[..start].chars().count();
+            let chars: Vec<char> = body.chars().collect();
+            let from = before.saturating_sub(40);
+            let to = (before + needle.chars().count() + 80).min(chars.len());
+            let mut snippet: String = chars[from..to].iter().collect();
+            if from > 0 {
+                snippet.insert(0, '…');
+            }
+            if to < chars.len() {
+                snippet.push('…');
+            }
+            Some(format!("document match: {snippet}"))
+        };
+        lines.push(artifact_line(&artifact, note.as_deref()));
+        if lines.len() == 20 {
+            truncated = true;
+            break;
+        }
+    }
+    if lines.is_empty() {
+        return Ok(ToolOut::text(format!(
+            "No artifacts match \"{query}\". Call `list_artifacts` to see all artifacts."
+        )));
+    }
+    let mut text = format!(
+        "Artifacts matching \"{query}\", newest first:\n{}",
+        lines.join("\n")
+    );
+    if truncated {
+        text.push_str("\n(Showing the 20 newest matches.)");
+    }
+    Ok(ToolOut::text(text))
+}
+
 // ---------------------------------------------------------------- scheduled tasks
 
 fn schedule_from_row(row: &artifact::Model) -> Result<TaskSchedule, String> {
@@ -1366,6 +1611,18 @@ impl Plugin for Artifact {
 
     fn tools(&self) -> Vec<Tool> {
         vec![
+            Tool::read(
+                "list_artifacts",
+                "List the published artifacts you can access with their ids, titles, roles and archive state, newest first. Use when the person asks what artifacts exist or refers to an existing artifact by name outside its own chat.",
+            )
+            .schema(schema_of::<ListArgs>())
+            .handle(|args: ListArgs, call: Call| async move { list_artifacts(&call, args).await }),
+            Tool::read(
+                "search_artifacts",
+                "Find published artifacts you can access whose title or document text contains the query, case-insensitive, newest first, with their ids and titles. Use before working on an existing artifact the person names outside its own chat.",
+            )
+            .schema(schema_of::<SearchArgs>())
+            .handle(|args: SearchArgs, call: Call| async move { search_artifacts(&call, args).await }),
             Tool::write(
                 "publish_artifact",
                 "Publish a local HTML document as an artifact in the left panel. Use only when the person explicitly asks to create, save or publish an artifact, document or page (or to save or publish a report as an artifact). Creates the artifact and its own hidden chat; the current chat does not change.",
@@ -1531,40 +1788,6 @@ impl Plugin for Artifact {
                 )
                 .order(5),
             );
-        } else if let Ok(rows) = artifact::Entity::find()
-            .order_by_desc(artifact::Column::UpdatedAt)
-            .all(call.db.conn())
-            .await
-        {
-            let mut list = Vec::new();
-            for row in rows.iter() {
-                if role_of(call, row).await.ok().flatten().is_none() {
-                    continue;
-                }
-                let item = call.objects.item(row.item_id).await.ok().flatten();
-                if item.as_ref().is_some_and(|item| item.archived) {
-                    continue;
-                }
-                let title = item
-                    .and_then(|item| item.title)
-                    .unwrap_or_else(|| row.title.clone());
-                list.push(format!("- `{}` — {title}", row.id));
-                if list.len() == 20 {
-                    break;
-                }
-            }
-            if !list.is_empty() {
-                sections.push(
-                    Section::context(
-                        "The person's artifacts",
-                        format!(
-                            "Call `fetch_artifact` before changing one of these from this chat:\n{}",
-                            list.join("\n")
-                        ),
-                    )
-                    .order(20),
-                );
-            }
         }
         sections.push(Section::rules("Artifacts", RULES));
         sections
@@ -2478,6 +2701,15 @@ fn escape_html(text: &str) -> String {
 }
 
 #[derive(JsonSchema, Deserialize)]
+struct ListArgs {}
+
+#[derive(JsonSchema, Deserialize)]
+struct SearchArgs {
+    /// Text to look for in an artifact's title or document text.
+    query: String,
+}
+
+#[derive(JsonSchema, Deserialize)]
 struct PublishArgs {
     /// The title the sidebar shows for the new artifact.
     title: String,
@@ -2490,7 +2722,7 @@ struct PublishArgs {
 
 #[derive(JsonSchema, Deserialize)]
 struct UpdateArgs {
-    /// The artifact id returned by `publish_artifact` or listed in the prompt.
+    /// The artifact id returned by `publish_artifact`, `list_artifacts` or `search_artifacts`.
     artifact_id: String,
     /// A new title; leave it out to keep the current one.
     #[serde(default)]
@@ -2534,4 +2766,23 @@ struct ConfirmArgs {
 
 fn artifact_id(id: &str) -> Result<Uuid> {
     Uuid::parse_str(id.trim()).map_err(|_| anyhow::anyhow!("`{id}` is not an artifact id"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::searchable_text;
+
+    #[test]
+    fn searchable_text_keeps_visible_text_and_drops_markup() {
+        let text = searchable_text(
+            "<style>.hidden{color:red}</style><!-- secret -->\
+             <p>1 &lt; 2 and 3 &gt; 2</p><script>alert(1)</script>\
+             <div title=\"a > b\">Shakshuka <b>recipe</b></div>",
+        );
+        assert!(!text.contains("color:red"), "{text}");
+        assert!(!text.contains("secret"), "{text}");
+        assert!(!text.contains("alert"), "{text}");
+        assert!(text.contains("1 < 2 and 3 > 2"), "{text}");
+        assert!(text.contains("shakshuka recipe"), "{text}");
+    }
 }
