@@ -3,6 +3,6 @@
   "private": true,
   "description": "The pi harness the per-conversation image installs",
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "1.8.0"
+    "@earendil-works/pi-coding-agent": "1.11.0"
   }
 }
