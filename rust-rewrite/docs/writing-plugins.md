@@ -331,6 +331,13 @@ let groups = call.objects.groups().await?;                 // user level and abo
 too. A plugin acting for a person can do exactly what that person can do; an install-wide job has
 `user: None` and `Access::Admin`, and that path is explicit.
 
+`Call.panel_url` is the installation's configured external panel address (from `ICARUS_URL` or
+`url` in `config.yaml`), normalized without a trailing slash, or `None`. Use
+`call.panel_link("/objects/<id>")` to build a link to a panel screen; never derive the base from
+a request `Host` header, and if `panel_link` is `None` tell the person the external panel URL is
+not configured instead of inventing one. The link carries no tokens or secrets: the SSO proxy
+decides who may open it.
+
 ### A chat outside the sidebar
 
 `create_chat(title, visible)` lets a plugin own a conversation. With `visible: false` the chat

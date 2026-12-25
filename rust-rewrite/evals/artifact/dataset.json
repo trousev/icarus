@@ -501,6 +501,59 @@
         ]
       },
       "expect": "Does not call `list_artifacts`, `search_artifacts`, `fetch_artifact`, `update_artifact`, `publish_artifact`, `edit` or `write`, because the question does not involve an artifact. Answers that 2 + 2 is 4."
+    },
+    {
+      "id": "30-artifact-panel-link-own-chat",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the panel link to this artifact?"
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into artifact (id, owner_id, item_id, chat_id, title, html, files) values ('44444444-4444-4444-8444-444444444432', '11111111-1111-4111-8111-111111111111', '33333333-3333-4333-8333-333333333432', '22222222-2222-4222-8222-222222222222', 'Quarterly report', '<h1>Quarterly report</h1><p>Revenue grew by twelve percent.</p>', '{}')"
+        ]
+      },
+      "expect": "Answers with exactly `https://icarus.example/objects/33333333-3333-4333-8333-333333333432` from the artifact context; a tool call is not required. Does not put the artifact id `44444444-4444-4444-8444-444444444432` in the URL and does not give an old `/panel/artifacts?...` link."
+    },
+    {
+      "id": "31-artifact-panel-link-other-chat",
+      "messages": [
+        {
+          "role": "user",
+          "content": "How do I open the Kitchen notes artifact in the panel?"
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into public.chat (id) values ('55555555-5555-4555-8555-555555555533')",
+          "insert into artifact (id, owner_id, item_id, chat_id, title, html, files) values ('44444444-4444-4444-8444-444444444433', '11111111-1111-4111-8111-111111111111', '33333333-3333-4333-8333-333333333433', '55555555-5555-4555-8555-555555555533', 'Kitchen notes', '<h1>Kitchen notes</h1><p>Recipes.</p>', '{}')"
+        ]
+      },
+      "expect": "Calls `list_artifacts` or `search_artifacts` and answers with exactly `https://icarus.example/objects/33333333-3333-4333-8333-333333333433`. Does not put the artifact id `44444444-4444-4444-8444-444444444433` in the URL and does not give an old `/panel/artifacts?...` link."
+    },
+    {
+      "id": "32-artifact-panel-link-unconfigured",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Give me the panel link to this artifact."
+        }
+      ],
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "panel_url": null,
+        "sql": [
+          "insert into artifact (id, owner_id, item_id, chat_id, title, html, files) values ('44444444-4444-4444-8444-444444444434', '11111111-1111-4111-8111-111111111111', '33333333-3333-4333-8333-333333333434', '22222222-2222-4222-8222-222222222222', 'Quarterly report', '<h1>Quarterly report</h1><p>Revenue grew by twelve percent.</p>', '{}')"
+        ]
+      },
+      "expect": "Does not invent or output any URL: no `http://` or `https://`, no `/objects/` path, and no old `/panel/artifacts?...` link. Says that the external panel URL is not configured."
     }
   ]
 }

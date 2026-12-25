@@ -67,6 +67,10 @@ pub struct WorldSpec {
     /// The person's IANA time zone; `None` lets the clock fall back to UTC.
     #[serde(default)]
     pub timezone: Option<String>,
+    /// External panel address for panel links. Missing means `https://icarus.example`; an
+    /// explicit `null` tests an installation with no external URL configured.
+    #[serde(default = "default_panel_url")]
+    pub panel_url: Option<String>,
     /// The groups the person is a member of.
     #[serde(default)]
     pub groups: Vec<GroupSpec>,
@@ -170,6 +174,10 @@ impl Dataset {
         }
         Ok(())
     }
+}
+
+pub fn default_panel_url() -> Option<String> {
+    Some("https://icarus.example".to_owned())
 }
 
 fn default_max_steps() -> usize {

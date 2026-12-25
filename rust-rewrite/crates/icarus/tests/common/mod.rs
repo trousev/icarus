@@ -253,6 +253,7 @@ impl Fixture {
             bridge_socket: None,
             default_timezone: None,
             telegram_api_base: "http://127.0.0.1:1".to_owned(),
+            panel_url: None,
         };
         configure(&mut config);
 

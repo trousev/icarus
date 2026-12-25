@@ -152,6 +152,10 @@ impl Engine for Service {
         }
     }
 
+    fn panel_url(&self) -> Option<String> {
+        self.config.panel_url.clone()
+    }
+
     async fn secret_readonly(
         &self,
         plugin: &'static str,

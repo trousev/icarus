@@ -70,6 +70,8 @@ services:
       ICARUS_CONFIG: /etc/icarus/config.yaml
       # Optional: when set, /v1 requires Authorization: Bearer <key>.
       ICARUS_API_KEY: ${ICARUS_API_KEY:-}
+      # Optional: external panel address for links the assistant gives (fallback: url in config.yaml).
+      ICARUS_URL: ${ICARUS_URL:-}
     volumes:
       - ${ICARUS_DATA_PATH:-/srv/icarus/data}:${ICARUS_DATA_PATH:-/srv/icarus/data}
       - ${ICARUS_CONFIG_PATH:-/srv/icarus/config}:/etc/icarus

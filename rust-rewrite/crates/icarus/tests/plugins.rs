@@ -4821,7 +4821,10 @@ async fn artifact_archives_from_the_sidebar_and_restores(pool: sqlx::PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn artifact_lookup_tools_list_search_and_respect_access(pool: sqlx::PgPool) {
-    let fixture = Fixture::new(pool).await;
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.panel_url = Some("https://icarus.example".to_owned());
+    })
+    .await;
     fixture.enable("artifact").await;
 
     let response = call(
@@ -4835,6 +4838,7 @@ async fn artifact_lookup_tools_list_search_and_respect_access(pool: sqlx::PgPool
     let kitchen = body(response).await;
     let kitchen_id = kitchen["artifactId"].as_str().unwrap().to_owned();
     let kitchen_item = kitchen["itemId"].as_str().unwrap().to_owned();
+    let kitchen_chat: Uuid = kitchen["chatId"].as_str().unwrap().parse().unwrap();
     fixture
         .db
         .execute_unprepared(&format!(
@@ -4855,6 +4859,7 @@ async fn artifact_lookup_tools_list_search_and_respect_access(pool: sqlx::PgPool
     assert_eq!(response.status(), StatusCode::CREATED);
     let plans = body(response).await;
     let plans_id = plans["artifactId"].as_str().unwrap().to_owned();
+    let plans_item = plans["itemId"].as_str().unwrap().to_owned();
 
     let response = call(
         fixture.state.clone(),
@@ -4937,6 +4942,37 @@ async fn artifact_lookup_tools_list_search_and_respect_access(pool: sqlx::PgPool
         text.contains("unless the person explicitly asks to work on it"),
         "{text}"
     );
+    assert!(!text.contains("/panel/artifacts?artifact="), "{text}");
+    let artifact_prompt = fixture
+        .state
+        .plugins
+        .prompt(
+            Some(local.clone()),
+            Access::User,
+            Some(icarus_plugin_api::ChatRef {
+                id: kitchen_chat,
+                owner_id: chat.owner_id,
+                title: Some("Kitchen notes".to_owned()),
+                private: false,
+            }),
+        )
+        .await
+        .unwrap()
+        .render();
+    assert!(
+        artifact_prompt.contains(&format!(
+            "Its panel URL is https://icarus.example/objects/{kitchen_item}."
+        )),
+        "{artifact_prompt}"
+    );
+    assert!(
+        !artifact_prompt.contains("/panel/artifacts?artifact="),
+        "{artifact_prompt}"
+    );
+    assert!(
+        !artifact_prompt.contains(&format!("objects/{kitchen_id}")),
+        "the link uses the item id, not the artifact id: {artifact_prompt}"
+    );
     let token = fixture.state.plugins.issue_token(chat.id);
     let (_, listed) = internal(
         fixture.state.clone(),
@@ -4954,6 +4990,26 @@ async fn artifact_lookup_tools_list_search_and_respect_access(pool: sqlx::PgPool
     assert!(listed_text.contains(&plans_id), "{listed_text}");
     assert!(listed_text.contains("archived"), "{listed_text}");
     assert!(listed_text.contains("(owner, archived)"), "{listed_text}");
+    assert!(
+        listed_text.contains(&format!("https://icarus.example/objects/{kitchen_item}")),
+        "{listed_text}"
+    );
+    assert!(
+        listed_text.contains(&format!("https://icarus.example/objects/{plans_item}")),
+        "{listed_text}"
+    );
+    assert!(
+        !listed_text.contains(&format!("https://icarus.example/objects/{old_item}")),
+        "an archived artifact has no panel link: {listed_text}"
+    );
+    assert!(
+        !listed_text.contains(&format!("/objects/{kitchen_id}")),
+        "the link uses the item id, not the artifact id: {listed_text}"
+    );
+    assert!(
+        !listed_text.contains("/panel/artifacts?artifact="),
+        "{listed_text}"
+    );
     assert!(!listed_text.contains(&secret_id), "{listed_text}");
     assert!(!listed_text.contains("Alice secret"), "{listed_text}");
 
@@ -4968,6 +5024,14 @@ async fn artifact_lookup_tools_list_search_and_respect_access(pool: sqlx::PgPool
     assert!(found_text.contains(&kitchen_id), "{found_text}");
     assert!(
         found_text.contains("document match: kitchen notes a good shakshuka recipe"),
+        "{found_text}"
+    );
+    assert!(
+        found_text.contains(&format!("https://icarus.example/objects/{kitchen_item}")),
+        "{found_text}"
+    );
+    assert!(
+        !found_text.contains("/panel/artifacts?artifact="),
         "{found_text}"
     );
     assert!(!found_text.contains(&plans_id), "{found_text}");
@@ -5020,6 +5084,170 @@ async fn artifact_lookup_tools_list_search_and_respect_access(pool: sqlx::PgPool
     assert!(bob_text.contains("(viewer)"), "{bob_text}");
     assert!(!bob_text.contains(&plans_id), "{bob_text}");
     assert!(!bob_text.contains("Kitchen notes (owner)"), "{bob_text}");
+}
+
+#[sqlx::test(migrations = false)]
+async fn artifact_publish_reports_the_items_panel_link(pool: sqlx::PgPool) {
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.panel_url = Some("https://icarus.example".to_owned());
+    })
+    .await;
+    fixture.enable("artifact").await;
+    let mock = mock_model(r#"{"title":"Initial","description":"Starts with a heading."}"#).await;
+    mock_provider(&fixture, &mock).await;
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/chats",
+        Some(json!({"title": "Ordinary chat"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let chat_id: Uuid = body(response).await["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let owner = repo::find_or_create_user(&fixture.db, "local", "local")
+        .await
+        .unwrap()
+        .id;
+    let drafts = fixture.user_workspace(owner).join("drafts");
+    std::fs::create_dir_all(&drafts).unwrap();
+    std::fs::write(drafts.join("launch.html"), "<h1>Launch</h1>").unwrap();
+    let token = fixture.state.plugins.issue_token(chat_id);
+    let (status, out) = internal(
+        fixture.state.clone(),
+        "/internal/tools/publish_artifact",
+        json!({
+            "token": token,
+            "arguments": {
+                "title": "Launch plan",
+                "local_html": "drafts/launch.html"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(out["isError"], false, "{out}");
+    let text = out["content"][0]["text"].as_str().unwrap();
+    let list = call(
+        fixture.state.clone(),
+        "GET",
+        "/api/plugins/artifact/data/artifacts",
+        None,
+    )
+    .await;
+    let list = body(list).await;
+    let item_id = list["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|artifact| artifact["title"] == "Launch plan")
+        .and_then(|artifact| artifact["itemId"].as_str())
+        .unwrap()
+        .to_owned();
+    assert!(
+        text.contains(&format!(
+            "Its panel URL is https://icarus.example/objects/{item_id}."
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("/panel/artifacts?artifact="), "{text}");
+}
+
+#[sqlx::test(migrations = false)]
+async fn artifact_tools_do_not_invent_links_without_panel_url(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    assert!(fixture.state.config.panel_url.is_none());
+    fixture.enable("artifact").await;
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/plugins/artifact/data/artifacts",
+        Some(json!({ "title": "Kitchen notes" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body(response).await;
+    let artifact_id = created["artifactId"].as_str().unwrap().to_owned();
+    let chat_id: Uuid = created["chatId"].as_str().unwrap().parse().unwrap();
+    let response = call(fixture.state.clone(), "POST", "/api/chats", Some(json!({}))).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let chat: Uuid = body(response).await["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let check_no_link = |text: &str, what: &str| {
+        assert!(
+            text.contains("external panel URL is not configured"),
+            "{what}: {text}"
+        );
+        assert!(
+            !text.contains("http://") && !text.contains("https://"),
+            "{what}: {text}"
+        );
+        assert!(!text.contains("/objects/"), "{what}: {text}");
+        assert!(!text.contains("/panel/artifacts"), "{what}: {text}");
+        assert!(
+            !text.contains(&format!("/objects/{artifact_id}")),
+            "{what}: {text}"
+        );
+    };
+
+    let token = fixture.state.plugins.issue_token(chat);
+    for (tool, args) in [
+        ("list_artifacts", json!({})),
+        ("search_artifacts", json!({"query": "kitchen"})),
+        ("fetch_artifact", json!({"artifact_id": artifact_id})),
+    ] {
+        let (status, out) = internal(
+            fixture.state.clone(),
+            &format!("/internal/tools/{tool}"),
+            json!({"token": token, "arguments": args}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{tool}: {out}");
+        assert_eq!(out["isError"], false, "{tool}: {out}");
+        check_no_link(out["content"][0]["text"].as_str().unwrap(), tool);
+    }
+
+    let local = caller(&fixture, "local").await;
+    let owner = local.id;
+    let prompt = fixture
+        .state
+        .plugins
+        .prompt(
+            Some(local),
+            Access::User,
+            Some(icarus_plugin_api::ChatRef {
+                id: chat_id,
+                owner_id: owner,
+                title: Some("Kitchen notes".to_owned()),
+                private: false,
+            }),
+        )
+        .await
+        .unwrap()
+        .render();
+    assert!(
+        prompt.contains("The external panel URL is not configured, so do not give a panel link."),
+        "{prompt}"
+    );
+    assert!(
+        !prompt.contains("http://") && !prompt.contains("https://"),
+        "{prompt}"
+    );
+    assert!(
+        !prompt.contains("/objects/33333333-"),
+        "no concrete object link in the context: {prompt}"
+    );
+    assert!(
+        !prompt.contains("/panel/artifacts?artifact="),
+        "no old artifact link in the context: {prompt}"
+    );
 }
 
 #[sqlx::test(migrations = false)]
@@ -5242,7 +5470,10 @@ async fn artifact_history_snapshots_changes_and_restores(pool: sqlx::PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn artifact_tool_updates_are_authored_by_icarus(pool: sqlx::PgPool) {
-    let fixture = Fixture::new(pool).await;
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.panel_url = Some("https://icarus.example".to_owned());
+    })
+    .await;
     fixture.enable("artifact").await;
     let mock =
         mock_model(r#"{"title":"Heading tweak","description":"The heading changed to Q3."}"#).await;
@@ -5287,6 +5518,32 @@ async fn artifact_tool_updates_are_authored_by_icarus(pool: sqlx::PgPool) {
     assert_eq!(out["isError"], false, "{out}");
     let text = out["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("Saved version v2"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "Its panel URL is https://icarus.example/objects/{item_id}."
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("/panel/artifacts?artifact="), "{text}");
+
+    let (status, fetched) = internal(
+        fixture.state.clone(),
+        "/internal/tools/fetch_artifact",
+        json!({
+            "token": token,
+            "arguments": { "artifact_id": artifact_id },
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fetched["isError"], false, "{fetched}");
+    let fetched_text = fetched["content"][0]["text"].as_str().unwrap();
+    assert!(
+        fetched_text.contains(&format!(
+            "Its panel URL is https://icarus.example/objects/{item_id}."
+        )),
+        "{fetched_text}"
+    );
 
     let history = call(
         fixture.state.clone(),

@@ -89,6 +89,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 case "$API_PORT" in '' | *[!0-9]*) die "--port takes a number, not '$API_PORT'" ;; esac
+export ICARUS_URL="${ICARUS_URL:-http://localhost:$API_PORT}"
 
 # The development database. Embedded is the service's own PostgreSQL from the bundled binaries: no
 # container, the data in $ICARUS_DATA_DIR/pg. `external` brings the compose.yaml container back —

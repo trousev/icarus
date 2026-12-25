@@ -193,6 +193,7 @@ there.
 - `title` — the title the chat already has, as when a person renamed it themselves; without it the
   engine's placeholder is written from the first prompt when the turn settles.
 - `groups` — the groups the person is a member of.
+- `panel_url` — external panel address for links; omitted means `https://icarus.example`, and an explicit `null` tests an installation where no external panel URL is configured.
 - `sql` — statements run in the plugin's own schema, in order, after its migrations. This is how
   a case puts rows into a plugin's tables: the fixture is explicit, and the plugin reads it with
   its own code instead of through a fake.

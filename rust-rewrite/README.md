@@ -160,6 +160,7 @@ Config besides `DATABASE_URL` and `ICARUS_ADDR`:
 | `ICARUS_API_KEY` | not set | when set, `/v1` requires `Authorization: Bearer` |
 | `ICARUS_CONFIG` | `config.yaml` | the YAML config of the service; `./script/server` substitutes `config.development.yaml` |
 | `ICARUS_TELEGRAM_API_BASE` | `https://api.telegram.org` | Bot API base, overridable for tests and a local stand |
+| `ICARUS_URL` | `url` in `config.yaml` when set | external panel address (for example `https://chat.trousev.pro`) used for panel links such as artifact URLs; without either, the assistant does not invent links |
 
 Stored keys (providers, search, MCP) live in the database, sealed with the installation master key
 `<data>/.secrets`. The service generates that file on the first run, mode 600, and has no environment
@@ -691,6 +692,7 @@ DOCKER_GID=<gid>            # getent group docker | cut -d: -f3
 # ICARUS_UID=1000           # who the service and pi run as, and who owns the data
 # ICARUS_GID=1000
 # ICARUS_API_KEY=...        # optional: /v1 then requires Authorization: Bearer
+# ICARUS_URL=https://chat.trousev.pro/  # optional: external panel address for links in chat
 ```
 
 `ICARUS_VERSION` pins both images: one number names the service and pi. The three path defaults
