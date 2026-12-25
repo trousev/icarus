@@ -2,6 +2,7 @@
 #
 #   .env next to this file (see .env.example):
 #     ICARUS_VERSION=0.1.547
+#     ICARUS_COMPOSE_PROJECT=icarus # optional, default icarus (set another name to run beside another stack)
 #     ICARUS_PORT=8080
 #     ICARUS_DATA_PATH=/var/media/icarus/data     # default /srv/icarus/data
 #     ICARUS_CONFIG_PATH=/var/media/icarus/config # default /srv/icarus/config
@@ -31,7 +32,7 @@
 #
 # The project name is fixed: `compose.yaml` next to this file is the development stack, and both
 # would otherwise share the directory's name and recreate each other's containers.
-name: icarus
+name: ${ICARUS_COMPOSE_PROJECT:-icarus}
 services:
   postgres:
     # pgvector is in the image, so the migration's CREATE EXTENSION vector works.
