@@ -160,7 +160,7 @@ Config besides `DATABASE_URL` and `ICARUS_ADDR`:
 | `ICARUS_API_KEY` | not set | when set, `/v1` requires `Authorization: Bearer` |
 | `ICARUS_CONFIG` | `config.yaml` | the YAML config of the service; `./script/server` substitutes `config.development.yaml` |
 | `ICARUS_TELEGRAM_API_BASE` | `https://api.telegram.org` | Bot API base, overridable for tests and a local stand |
-| `ICARUS_URL` | `url` in `config.yaml` when set | external panel address (for example `https://chat.trousev.pro`) used for panel links such as artifact URLs; without either, the assistant does not invent links |
+| `ICARUS_URL` | `url` in `config.yaml` when set | external panel address (for example `https://icarus.example`) used for panel links such as artifact URLs; without either, the assistant does not invent links |
 
 Stored keys (providers, search, MCP) live in the database, sealed with the installation master key
 `<data>/.secrets`. The service generates that file on the first run, mode 600, and has no environment
@@ -692,7 +692,7 @@ DOCKER_GID=<gid>            # getent group docker | cut -d: -f3
 # ICARUS_UID=1000           # who the service and pi run as, and who owns the data
 # ICARUS_GID=1000
 # ICARUS_API_KEY=...        # optional: /v1 then requires Authorization: Bearer
-# ICARUS_URL=https://chat.trousev.pro/  # optional: external panel address for links in chat
+# ICARUS_URL=https://icarus.example/  # optional: external panel address for links in chat
 ```
 
 `ICARUS_VERSION` pins both images: one number names the service and pi. The three path defaults
@@ -755,9 +755,10 @@ or `docker` group, `ICARUS_PORT=8080`, the deployed `ICARUS_VERSION`, the compos
 (`ICARUS_COMPOSE_PROJECT=icarus`) and the data paths. The paths default to `/srv/icarus/data`,
 `/srv/icarus/config` and `/srv/icarus/pg`; override them with `ICARUS_DATA_PATH`,
 `ICARUS_CONFIG_PATH` and `ICARUS_PG_PATH` in the local environment when generating `.env`.
-If `ICARUS_URL` is set, the external panel address is written to `.env` too; the deploy workflow
-sets it to `https://chat.trousev.pro` so artifact panel links work. If `.env` already exists,
-`ICARUS_VERSION` is updated (and `ICARUS_URL` when the variable is provided). The script uploads
+If `ICARUS_URL` is passed to `script/deploy`, the external panel address is written to `.env`
+too; the deploy workflow does not override deployment settings and leaves project, paths, port
+and `ICARUS_URL` to the server's `.env`. If `.env` already exists, `ICARUS_VERSION` is updated
+(and `ICARUS_URL` only when the variable is provided). The script uploads
 `compose.production.yaml` from the checkout, creates the configured host directories, validates
 the stack with `docker compose config`, and backs up the running installation under
 `<folder>/backups/<timestamp>/` (`icarus.sql.gz`, `icarus-data.tgz`, `icarus-config.tgz`, the old
