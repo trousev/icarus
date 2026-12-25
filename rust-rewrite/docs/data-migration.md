@@ -52,7 +52,7 @@ for the positional folder.
 ```
 manifest.json                 format, version, counts, unsupported[], notes[], nonGoals[]
 installation.json             users, providers, model roles, search providers, MCP, settings
-secrets.json                  optional, mode 0600; provider/search/MCP keys, Telegram token
+secrets.json                  optional, mode 0600; provider/search/MCP keys (never the Telegram token)
 persona/legacy-icarus.md      reference copy of the old icarus.md (not applied over the new split persona)
 users/
   <externalId>/
@@ -82,8 +82,8 @@ artifacts/<slug>/
 non-HTML artifacts (the new artifact plugin is HTML-only), skill bundle files beyond `SKILL.md`,
 missing session files, unsupported providers, MCP headers/OAuth/stdio secrets that the new model
 cannot represent, and any other item that would otherwise disappear silently. Notes record
-intentional losses or manual follow-ups (public links, legacy `/v1` API key, cross-person skill
-preferences, re-auth for OAuth MCP servers).
+intentional losses or manual follow-ups (public links, legacy `/v1` API key, the Telegram bot
+token, cross-person skill preferences, re-auth for OAuth MCP servers).
 
 ## Mapping
 
@@ -97,7 +97,7 @@ preferences, re-auth for OAuth MCP servers).
 | `speech` provider/model | `transcription` role + provider model | Uses the same provider key. |
 | Provider keys (`.env`, `keys.json`, `auth:`) | vault `ai_provider/<slug>` | Provider slug is derived from the API URL exactly like the panel does. Unknown provider kinds are reported unsupported. |
 | Search keys/env providers and router state | `plugin_websearch` providers/router + vault `websearch/*` | Legacy keyless `you-free` is migrated when enabled. |
-| `TELEGRAM_BOT_TOKEN` / `telegram.token` | vault `telegram/bot` | The bot token is checked/started by the new service on start. |
+| `TELEGRAM_BOT_TOKEN` / `telegram.token` | not migrated | Deliberately neither exported nor imported: the old bot keeps running while both services run in parallel. Enter the token in the new panel's Service settings when switching over. |
 | `users/<id>/chats.json` (and session chain) | `chat`, `chat_message`, `panel_item`, `chat_folder`, `channel_place` | Messages are the pi message snapshots in order; `/clear` becomes a `clear` divider row. Channel is `last_channel`; archive/folder/title/creation times are kept. A chat with no real messages (only `/clear` dividers count as no messages) whose session file is listed as missing in the export is imported as a hidden row without a `panel_item` or Telegram `channel_place`, so it does not appear as an empty ghost in the sidebar; re-importing removes a stale panel item and binding, unless the chat already gained messages in the new panel, and restores the item if a fixed export no longer reports the session file as missing. Legacy Telegram private places become `channel_place` rows; group chats are kept as chats without a bot binding (new Telegram supports private chats/topics). |
 | Legacy task chats (`task` mark) | hidden read-only run chat + `plugin_artifact.artifact_run` | The parent scheduled task becomes a scheduled artifact (see below). |
 | Artifact edit chats (`artifact` slug) | the artifact's hidden edit chat | The conversation history continues in the new hidden artifact chat. |

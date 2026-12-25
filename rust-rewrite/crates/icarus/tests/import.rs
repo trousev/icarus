@@ -395,6 +395,14 @@ async fn import_maps_every_entity_and_is_idempotent(pool: sqlx::PgPool) {
         first.verification
     );
     assert_eq!(first.unsupported.len(), 1);
+    assert!(
+        first
+            .notes
+            .iter()
+            .any(|note| note.contains("Telegram bot token is not migrated")),
+        "{:?}",
+        first.notes
+    );
 
     // Users, roles, profiles and Telegram links.
     let admin = count(
@@ -418,7 +426,7 @@ async fn import_maps_every_entity_and_is_idempotent(pool: sqlx::PgPool) {
     assert_eq!(count(&fixture.db, "select count(*) as value from model_role where role in ('main','cheap') and provider_slug='apideepinfracomv1openai'").await, 2);
     assert_eq!(count(&fixture.db, "select count(*) as value from service_setting where key='pi.idle_timeout_seconds' and value='1800'::jsonb").await, 1);
 
-    // Search plugin rows and secrets, Telegram token, MCP server + bearer token.
+    // Search plugin rows and secrets, MCP server + bearer token.
     assert_eq!(count(&fixture.db, "select count(*) as value from plugin_websearch.provider where task='search' and provider='tavily'").await, 1);
     assert_eq!(
         count(
@@ -428,13 +436,15 @@ async fn import_maps_every_entity_and_is_idempotent(pool: sqlx::PgPool) {
         .await,
         1
     );
+    // The old export may still carry telegramBotToken, but it must never reach the vault:
+    // the old bot stays live while the two services run in parallel.
     assert_eq!(
         count(
             &fixture.db,
             "select count(*) as value from api_key where feature='telegram' and object='bot'"
         )
         .await,
-        1
+        0
     );
     assert_eq!(count(&fixture.db, "select count(*) as value from plugin_mcp.server where name='Home Assistant' and auth='bearer'").await, 1);
     assert_eq!(
