@@ -1,0 +1,118 @@
+name: Rust deploy
+
+# Every push to main builds the Rust images for ./script/version and redeploys the production
+# stack in ~/deployments/icarus-rust over SSH. The deploy reuses the old Icarus deployment
+# secrets from the production environment (DEPLOY_HOST, DEPLOY_SSH_SECRET).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-rust-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: rust-rewrite
+
+jobs:
+  images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Version
+        id: version
+        run: |
+          version="$(./script/version)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: pi version
+        id: pi
+        run: echo "version=$(tr -d '[:space:]' < pi.version)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Service image
+        uses: docker/build-push-action@v6
+        with:
+          context: rust-rewrite
+          file: rust-rewrite/docker/service/Dockerfile
+          platforms: linux/amd64
+          build-args: ICARUS_VERSION=${{ steps.version.outputs.version }}
+          push: true
+          tags: ghcr.io/${{ github.repository }}:${{ steps.version.outputs.version }}
+          cache-from: type=gha,scope=icarus
+          cache-to: type=gha,scope=icarus
+
+      - name: pi image
+        uses: docker/build-push-action@v6
+        with:
+          context: rust-rewrite
+          file: rust-rewrite/docker/pi/Dockerfile
+          platforms: linux/amd64
+          build-args: |
+            PI_VERSION=${{ steps.pi.outputs.version }}
+            PRODUCT_VERSION=${{ steps.version.outputs.version }}
+          push: true
+          tags: ghcr.io/${{ github.repository }}-pi:${{ steps.version.outputs.version }}
+          cache-from: type=gha,scope=icarus-pi
+          cache-to: type=gha,scope=icarus-pi
+
+  deploy:
+    needs: images
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Configure SSH
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_SSH_SECRET: ${{ secrets.DEPLOY_SSH_SECRET }}
+        run: |
+          set -euo pipefail
+          test -n "$DEPLOY_HOST"
+          test -n "$DEPLOY_SSH_SECRET"
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_SECRET" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          cat >> ~/.ssh/config <<EOF
+          Host $DEPLOY_HOST
+            User trousev
+            IdentityFile ~/.ssh/deploy_key
+            StrictHostKeyChecking accept-new
+          EOF
+          chmod 600 ~/.ssh/config
+
+      - name: Deploy
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          ICARUS_COMPOSE_PROJECT: icarus-rust
+          ICARUS_DATA_PATH: /var/media/icarus/data
+          ICARUS_CONFIG_PATH: /var/media/icarus/config
+          ICARUS_PG_PATH: /var/media/icarus/pg
+        run: |
+          set -euo pipefail
+          ./script/deploy "trousev@${DEPLOY_HOST}:/home/trousev/deployments/icarus-rust"
