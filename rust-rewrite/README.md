@@ -764,6 +764,12 @@ only, so a rollback across a destructive migration is still a restore from the b
 The server needs Docker with the compose plugin and access to GHCR (run `docker login ghcr.io`
 there if the packages are private). Publish the release first with `./script/release`.
 
+Pushes to `main` also run the `Rust deploy` workflow: it builds the images for
+`./script/version`, then runs `./script/deploy` against
+`trousev@$DEPLOY_HOST:/home/trousev/deployments/icarus-rust` with the production environment's
+`DEPLOY_HOST` and `DEPLOY_SSH_SECRET`, project `icarus-rust` and data paths under
+`/var/media/icarus`.
+
 Rollback: point `ICARUS_VERSION` at the previous release and repeat.
 
 ### Data directories, backup and user
