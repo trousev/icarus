@@ -680,6 +680,7 @@ Edit `.env`:
 
 ```dotenv
 ICARUS_VERSION=<version>
+ICARUS_COMPOSE_PROJECT=icarus              # change to run another stack beside it
 ICARUS_PORT=8080
 ICARUS_DATA_PATH=/var/media/icarus/data   # default /srv/icarus/data
 ICARUS_CONFIG_PATH=/var/media/icarus/config # default /srv/icarus/config
@@ -748,10 +749,10 @@ Or deploy from a checkout over SSH with the pinned version of that checkout:
 
 The remote folder is the compose folder. When it has no `.env`, the script generates one with a
 random `POSTGRES_PASSWORD`, a matching `DATABASE_URL`, `DOCKER_GID` from the host's Docker socket
-or `docker` group, `ICARUS_PORT=8080`, the deployed `ICARUS_VERSION` and the data paths. The paths
-default to `/srv/icarus/data`, `/srv/icarus/config` and `/srv/icarus/pg`; override them with
-`ICARUS_DATA_PATH`, `ICARUS_CONFIG_PATH` and `ICARUS_PG_PATH` in the local environment when
-generating `.env`. If `.env` already exists, only `ICARUS_VERSION` is updated. The script uploads
+or `docker` group, `ICARUS_PORT=8080`, the deployed `ICARUS_VERSION`, the compose project name
+(`ICARUS_COMPOSE_PROJECT=icarus`) and the data paths. The paths default to `/srv/icarus/data`,
+`/srv/icarus/config` and `/srv/icarus/pg`; override them with `ICARUS_DATA_PATH`,
+`ICARUS_CONFIG_PATH` and `ICARUS_PG_PATH` in the local environment when generating `.env`. If `.env` already exists, only `ICARUS_VERSION` is updated. The script uploads
 `compose.production.yaml` from the checkout, creates the configured host directories, validates
 the stack with `docker compose config`, and backs up the running installation under
 `<folder>/backups/<timestamp>/` (`icarus.sql.gz`, `icarus-data.tgz`, `icarus-config.tgz`, the old
