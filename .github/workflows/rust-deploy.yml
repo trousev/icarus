@@ -109,11 +109,6 @@ jobs:
       - name: Deploy
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          ICARUS_COMPOSE_PROJECT: icarus-rust
-          ICARUS_URL: https://chat.trousev.pro
-          ICARUS_DATA_PATH: /var/media/icarus/data
-          ICARUS_CONFIG_PATH: /var/media/icarus/config
-          ICARUS_PG_PATH: /var/media/icarus/pg
         run: |
           set -euo pipefail
           ./script/deploy "trousev@${DEPLOY_HOST}:/home/trousev/deployments/icarus-rust"
