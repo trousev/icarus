@@ -755,10 +755,12 @@ export function exportLegacy(configPath: string, exportDir: string, options: { i
     (typeof secrets.TELEGRAM_BOT_TOKEN === 'string' ? secrets.TELEGRAM_BOT_TOKEN : '') ??
     ''
   ).trim();
+  if (telegramToken) {
+    notes.push('Telegram bot token is not migrated: the old bot keeps running in parallel; enter the token in the new panel when switching over');
+  }
   const exportedSecrets = {
     providers: providerKeys,
     search: searchSecrets,
-    telegramBotToken: telegramToken || undefined,
     mcp: mcpBearer,
     legacyApiKey: config.apiKey || undefined,
   };
@@ -871,7 +873,7 @@ export function exportLegacy(configPath: string, exportDir: string, options: { i
     unsupported,
     notes,
     nonGoals: ['workspaces-content'],
-    secretsIncluded: includeSecrets && Object.keys(providerKeys).length + Object.keys(searchSecrets).length + (telegramToken ? 1 : 0) + Object.keys(mcpBearer).length > 0,
+    secretsIncluded: includeSecrets && Object.keys(providerKeys).length + Object.keys(searchSecrets).length + Object.keys(mcpBearer).length > 0,
   };
   putJson('manifest.json', manifest);
   putJson('installation.json', {

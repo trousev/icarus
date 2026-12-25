@@ -35,6 +35,7 @@ use crate::{
 
 pub const FORMAT: &str = "icarus-legacy-export";
 pub const VERSION: u32 = 1;
+const TELEGRAM_TOKEN_NOTE: &str = "Telegram bot token is not migrated: the old bot keeps running in parallel; enter the token in the new panel when switching over";
 const LEGACY_ATTACHMENT_MARKER: &str = "[\u{041f}\u{043e}\u{043b}\u{044c}\u{0437}\u{043e}\u{0432}\u{0430}\u{0442}\u{0435}\u{043b}\u{044c} \u{043f}\u{0440}\u{0438}\u{043b}\u{043e}\u{0436}\u{0438}\u{043b} \u{0444}\u{0430}\u{0439}\u{043b}\u{044b}, \u{043e}\u{043d}\u{0438} \u{0443}\u{0436}\u{0435} \u{043b}\u{0435}\u{0436}\u{0430}\u{0442} \u{043d}\u{0430} \u{0434}\u{0438}\u{0441}\u{043a}\u{0435}:";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -534,12 +535,18 @@ pub fn dry_run(dir: &Path) -> anyhow::Result<ImportReport> {
         .to_string();
     let mut notes = manifest.notes.clone();
     notes.push(format!(
-        "secrets present in export: providers={}, search={}, telegram={}, mcp={}",
+        "secrets present in export: providers={}, search={}, mcp={}",
         secrets.providers.len(),
         secrets.search.len(),
-        secrets.telegram_bot_token.is_some(),
         secrets.mcp.len()
     ));
+    if secrets
+        .telegram_bot_token
+        .as_deref()
+        .is_some_and(|token| !token.trim().is_empty())
+    {
+        notes.push(TELEGRAM_TOKEN_NOTE.to_owned());
+    }
     if installation.users.is_empty() {
         bail!("installation.json has no users; an export without people cannot be imported");
     }
@@ -1027,26 +1034,6 @@ impl<'a> Importer<'a> {
                 )
                 .await?;
             }
-        }
-        Ok(())
-    }
-
-    async fn ensure_telegram(&mut self) -> anyhow::Result<()> {
-        if let Some(token) = self.secrets.telegram_bot_token.clone()
-            && !token.trim().is_empty()
-        {
-            let admin = self.admin_actor().await?;
-            self.keys
-                .put(
-                    Actor::Person(&admin),
-                    Feature::Telegram,
-                    crate::telegram::TOKEN_OBJECT,
-                    Owner::System,
-                    token.trim(),
-                )
-                .await
-                .map_err(|error| anyhow::anyhow!("telegram token: {error}"))?;
-            self.bump_imported("telegramToken", 1);
         }
         Ok(())
     }
@@ -3680,7 +3667,7 @@ pub async fn run(
     } else {
         None
     };
-    let report = ImportReport {
+    let mut report = ImportReport {
         mode: "import".to_owned(),
         source: source.clone(),
         format: manifest.format.clone(),
@@ -3696,6 +3683,13 @@ pub async fn run(
         verification: Vec::new(),
         backup,
     };
+    if secrets
+        .telegram_bot_token
+        .as_deref()
+        .is_some_and(|token| !token.trim().is_empty())
+    {
+        report.notes.push(TELEGRAM_TOKEN_NOTE.to_owned());
+    }
     let mut importer = Importer {
         db,
         config,
@@ -3730,7 +3724,6 @@ pub async fn run(
     }
     step!("providers", importer.ensure_providers());
     step!("search", importer.ensure_search());
-    step!("telegram", importer.ensure_telegram());
     step!("settings", importer.ensure_settings());
     step!("folders", importer.ensure_folders());
     step!("tasks", importer.ensure_tasks());

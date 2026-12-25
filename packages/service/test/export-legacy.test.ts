@@ -139,6 +139,7 @@ telegram:
       version: number;
       counts: Record<string, number>;
       unsupported: Array<{ kind: string; source: string }>;
+      notes?: string[];
     };
     assert.equal(manifest.format, 'icarus-legacy-export');
     assert.equal(manifest.version, 1);
@@ -171,7 +172,12 @@ telegram:
 
     const secrets = JSON.parse(fs.readFileSync(path.join(out, 'secrets.json'), 'utf8'));
     assert.equal(secrets.providers.deepinfra, 'sk-test');
-    assert.equal(secrets.telegramBotToken, '123:token');
+    assert.equal(secrets.telegramBotToken, undefined);
+    assert.ok(
+      (manifest.notes ?? []).some((note: string) =>
+        note.includes('Telegram bot token is not migrated'),
+      ),
+    );
 
     const chat = JSON.parse(fs.readFileSync(path.join(out, 'users/alice/chats/web-1/chat.json'), 'utf8'));
     assert.equal(chat.title, 'Berlin plans');
