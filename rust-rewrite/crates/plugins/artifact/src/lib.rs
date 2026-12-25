@@ -204,7 +204,8 @@ Create a new artifact only when the person explicitly asks you to create, save o
 To create an artifact: build the document under `/workspace/drafts/` — not under `/workspace/artifacts/`, which holds fetched working copies — (a small skeleton with `write`, then sections with `edit`), then call `publish_artifact` with `title`, `local_html` (its workspace path) and `additional_files` (the other files, under the same directory). This creates the artifact and its own hidden chat; the current chat does not change. Editing an existing artifact is allowed when the person asks you to change it (including a change request in that artifact's own chat); an unrelated request in that chat — a question, a drawing, a summary — is not permission to edit or publish it.
 To change an existing artifact from another chat: find its `artifact_id` with `search_artifacts` (matching the title or the document text) or `list_artifacts`, then call `fetch_artifact(artifact_id)` first. It replaces `/workspace/artifacts/<id>/` with the published copy; edit `index.html`, then call `update_artifact` with the same `artifact_id`, `local_html` and `additional_files`. Do not call the lookup tools for an ordinary request that does not involve an existing artifact. An artifact marked `archived` is hidden from the panel: do not fetch or edit it unless the person explicitly asks to work on it. A `viewer` role is read-only, so do not try to update it.
 In the artifact's own chat the working copy is already fetched: edit it and call `update_artifact`, never `publish_artifact`.
-Relative links in the document resolve against the artifact's published files, so `style.css` next to `index.html` keeps working. Earlier turns may say that artifacts are unavailable or that HTML has to be copied into the Artifacts page; those statements are outdated.
+Relative links in the document resolve against the artifact's published files, so `style.css` next to `index.html` keeps working. Earlier turns may say that artifacts are unavailable, that HTML has to be copied into the Artifacts page, or contain old `/panel/artifacts?...` links; those statements and links are outdated.
+Panel links: only use an artifact's panel URL exactly as returned by the artifact tools or context — it is the `/objects/<panel item id>` link on the configured external panel address. Never build a panel link yourself, never put the artifact id in it, and never use `/panel/artifacts?...` style links. If no panel URL was returned, say that the external panel URL is not configured and do not invent a link.
 A scheduled task is a new artifact created only after the person confirms. When the person asks for a scheduled or recurring task, do not call `publish_artifact` or `update_artifact` for it: build the draft under `/workspace/drafts/` and call `propose_scheduled_task` instead. It creates nothing yet. Show the person the title, prompt and schedule, wait for their explicit confirmation in a new message, and only then call `confirm_scheduled_task`.";
 
 const PAGE_STYLE: &str = r#":root {
@@ -768,8 +769,9 @@ async fn publish(call: &Call, args: PublishArgs) -> Result<ToolOut> {
     materialize(call, &row).await?;
     let snapshot = Snapshot::of(&row);
     let version = record_version(call, row.id, None, &snapshot, None).await?;
+    let panel = panel_note(call, row.item_id, false);
     Ok(ToolOut::text(format!(
-        "Published artifact `{}` \"{}\" ({}).{} Its working copy is `{}/`; change it with `read`/`edit` and publish again with `update_artifact`.",
+        "Published artifact `{}` \"{}\" ({}).{} Its working copy is `{}/`; change it with `read`/`edit` and publish again with `update_artifact`.{panel}",
         row.id,
         title,
         files_note(&names),
@@ -817,8 +819,10 @@ async fn update(call: &Call, args: UpdateArgs) -> Result<ToolOut> {
         }
         Some(record_version(call, row.id, Some(&before), &snapshot, None).await?)
     };
+    let archived = item_archived(call, row.item_id).await?;
+    let panel = panel_note(call, row.item_id, archived);
     Ok(ToolOut::text(format!(
-        "Updated artifact `{}` \"{}\" ({}).{} The working copy in `{}/` now matches the published document.",
+        "Updated artifact `{}` \"{}\" ({}).{} The working copy in `{}/` now matches the published document.{panel}",
         row.id,
         title,
         files_note(&names),
@@ -836,8 +840,10 @@ async fn fetch(call: &Call, args: FetchArgs) -> Result<ToolOut> {
     let row = readable_by_id(call, artifact_id(&args.artifact_id)?).await?;
     let names = file_names(&row);
     materialize(call, &row).await?;
+    let archived = item_archived(call, row.item_id).await?;
+    let panel = panel_note(call, row.item_id, archived);
     Ok(ToolOut::text(format!(
-        "Fetched artifact `{}` \"{}\" into `{}/`: `index.html` and {}. Edit them, then call `update_artifact` with the same paths.",
+        "Fetched artifact `{}` \"{}\" into `{}/`: `index.html` and {}. Edit them, then call `update_artifact` with the same paths.{panel}",
         row.id,
         row.title,
         container_dir(row.id),
@@ -896,7 +902,45 @@ async fn describe_artifact(
     })
 }
 
-fn artifact_line(artifact: &AccessibleArtifact, note: Option<&str>) -> String {
+/// Where the panel opens this object: the item id, never the artifact id.
+fn panel_link(call: &Call, item_id: Uuid, archived: bool) -> Option<String> {
+    if archived {
+        return None;
+    }
+    call.panel_link(&format!("/objects/{item_id}"))
+}
+
+async fn item_archived(call: &Call, item_id: Uuid) -> Result<bool> {
+    Ok(call
+        .objects
+        .item(item_id)
+        .await?
+        .is_some_and(|item| item.archived))
+}
+
+/// One note for a tool result, not repeated per line in a list.
+fn panel_note(call: &Call, item_id: Uuid, archived: bool) -> String {
+    if archived {
+        return " This artifact is archived, so it is hidden from the panel and has no panel link."
+            .to_owned();
+    }
+    match panel_link(call, item_id, false) {
+        Some(url) => format!(" Its panel URL is {url}."),
+        None => {
+            " The external panel URL is not configured, so no panel link is available.".to_owned()
+        }
+    }
+}
+
+fn no_panel_url_note(call: &Call) -> &'static str {
+    if call.panel_url.is_none() {
+        " The external panel URL is not configured, so no artifact panel links are available."
+    } else {
+        ""
+    }
+}
+
+fn artifact_line(call: &Call, artifact: &AccessibleArtifact, note: Option<&str>) -> String {
     let mut flags = vec![artifact.role.slug()];
     if artifact.archived {
         flags.push("archived");
@@ -905,8 +949,11 @@ fn artifact_line(artifact: &AccessibleArtifact, note: Option<&str>) -> String {
         .filter(|note| !note.is_empty())
         .map(|note| format!(" — {note}"))
         .unwrap_or_default();
+    let link = panel_link(call, artifact.row.item_id, artifact.archived)
+        .map(|url| format!(" — panel: {url}"))
+        .unwrap_or_default();
     format!(
-        "- `{}` — {} ({}){note}",
+        "- `{}` — {} ({}){note}{link}",
         artifact.row.id,
         artifact.title,
         flags.join(", ")
@@ -1009,16 +1056,20 @@ fn searchable_text(html: &str) -> String {
 async fn list_artifacts(call: &Call, _args: ListArgs) -> Result<ToolOut> {
     let rows = accessible_rows(call, Some(51)).await?;
     if rows.is_empty() {
-        return Ok(ToolOut::text("There are no artifacts you can access."));
+        return Ok(ToolOut::text(format!(
+            "There are no artifacts you can access.{}",
+            no_panel_url_note(call)
+        )));
     }
     let more = rows.len() > 50;
     let mut lines = Vec::new();
     for (row, role) in rows.into_iter().take(50) {
         let artifact = describe_artifact(call, row, role).await?;
-        lines.push(artifact_line(&artifact, None));
+        lines.push(artifact_line(call, &artifact, None));
     }
     let mut text = format!(
-        "Artifacts you can access, newest first:\n{}",
+        "Artifacts you can access, newest first:{}\n{}",
+        no_panel_url_note(call),
         lines.join("\n")
     );
     if more {
@@ -1069,7 +1120,7 @@ async fn search_artifacts(call: &Call, args: SearchArgs) -> Result<ToolOut> {
             }
             Some(format!("document match: {snippet}"))
         };
-        lines.push(artifact_line(&artifact, note.as_deref()));
+        lines.push(artifact_line(call, &artifact, note.as_deref()));
         if lines.len() == 20 {
             truncated = true;
             break;
@@ -1077,11 +1128,13 @@ async fn search_artifacts(call: &Call, args: SearchArgs) -> Result<ToolOut> {
     }
     if lines.is_empty() {
         return Ok(ToolOut::text(format!(
-            "No artifacts match \"{query}\". Call `list_artifacts` to see all artifacts."
+            "No artifacts match \"{query}\". Call `list_artifacts` to see all artifacts.{}",
+            no_panel_url_note(call)
         )));
     }
     let mut text = format!(
-        "Artifacts matching \"{query}\", newest first:\n{}",
+        "Artifacts matching \"{query}\", newest first:{}\n{}",
+        no_panel_url_note(call),
         lines.join("\n")
     );
     if truncated {
@@ -1534,8 +1587,9 @@ async fn confirm(call: &Call, args: ConfirmArgs) -> Result<ToolOut> {
         next,
     )
     .await?;
+    let panel = panel_note(call, row.item_id, false);
     Ok(ToolOut::text(format!(
-        "Created scheduled artifact `{}` \"{}\". It has its own hidden edit chat and will run its saved prompt on schedule; open it from the left panel.",
+        "Created scheduled artifact `{}` \"{}\". It has its own hidden edit chat and will run its saved prompt on schedule; open it from the left panel.{panel}",
         row.id, row.title
     )))
 }
@@ -1716,10 +1770,13 @@ impl Plugin for Artifact {
             && let Ok(Some(run)) = by_run_chat(call, chat.id).await
             && let Ok(Some(row)) = by_id(call, run.artifact_id).await
         {
-            let title = match call.objects.item(row.item_id).await {
-                Ok(Some(item)) => item.title.unwrap_or_else(|| row.title.clone()),
-                _ => row.title.clone(),
-            };
+            let item = call.objects.item(row.item_id).await.ok().flatten();
+            let title = item
+                .as_ref()
+                .and_then(|item| item.title.clone())
+                .unwrap_or_else(|| row.title.clone());
+            let archived = item.as_ref().is_some_and(|item| item.archived);
+            let panel = panel_note(call, row.item_id, archived);
             let files = files_note(&file_names(&row));
             let dir = container_dir(row.id);
             let path = format!("{dir}/index.html");
@@ -1742,7 +1799,7 @@ impl Plugin for Artifact {
                 Section::context(
                     "Scheduled artifact run",
                     format!(
-                        "This is a scheduled run of the HTML artifact \"{title}\" (id `{}`). {opening} Use `update_artifact` with artifact_id `{}`, title \"{title}\", local_html `{path}` and the same additional files. Update the existing information rather than starting from scratch; if nothing changed, leave the artifact as it is and answer briefly. Do not ask the person questions in a scheduled run.",
+                        "This is a scheduled run of the HTML artifact \"{title}\" (id `{}`).{panel} {opening} Use `update_artifact` with artifact_id `{}`, title \"{title}\", local_html `{path}` and the same additional files. Update the existing information rather than starting from scratch; if nothing changed, leave the artifact as it is and answer briefly. Do not ask the person questions in a scheduled run.",
                         row.id, row.id
                     ),
                 )
@@ -1756,9 +1813,23 @@ impl Plugin for Artifact {
         };
         let mut sections = Vec::new();
         if let Some(row) = &row {
-            let title = match call.objects.item(row.item_id).await {
-                Ok(Some(item)) => item.title.unwrap_or_else(|| row.title.clone()),
-                _ => row.title.clone(),
+            let item = call.objects.item(row.item_id).await.ok().flatten();
+            let title = item
+                .as_ref()
+                .and_then(|item| item.title.clone())
+                .unwrap_or_else(|| row.title.clone());
+            let archived = item.as_ref().is_some_and(|item| item.archived);
+            let panel = if archived {
+                " This artifact is archived and hidden from the panel, so it has no panel link."
+                    .to_owned()
+            } else {
+                match call.panel_link(&format!("/objects/{}", row.item_id)) {
+                    Some(url) => format!(" Its panel URL is {url}."),
+                    None => {
+                        " The external panel URL is not configured, so do not give a panel link."
+                            .to_owned()
+                    }
+                }
             };
             let files = files_note(&file_names(row));
             let dir = container_dir(row.id);
@@ -1782,7 +1853,7 @@ impl Plugin for Artifact {
                 Section::context(
                     "The artifact you are editing",
                     format!(
-                        "The person is looking at the HTML artifact \"{title}\" (id `{}`). {opening} When it is ready, publish it with `update_artifact`: artifact_id `{}`, title \"{title}\", local_html `{path}`, and the same additional files. Do not call `publish_artifact` for this artifact and do not paste the document into the answer; answer with a short summary of what changed.",
+                        "The person is looking at the HTML artifact \"{title}\" (id `{}`).{panel} {opening} When it is ready, publish it with `update_artifact`: artifact_id `{}`, title \"{title}\", local_html `{path}`, and the same additional files. Do not call `publish_artifact` for this artifact and do not paste the document into the answer; answer with a short summary of what changed.",
                         row.id, row.id
                     ),
                 )

@@ -825,6 +825,7 @@ impl Surface {
             settings: Arc::new(settings.clone()),
             files: None,
             workspace: Some(world.workspace().to_path_buf()),
+            panel_url: world.panel_url().map(str::to_owned),
             secrets: None,
             model: if manifest.has(Capability::Model) {
                 world.model()

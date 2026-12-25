@@ -28,6 +28,9 @@ pub struct Call {
     /// is mounted at `/workspace`; a plugin that keeps a document for the model to edit writes it
     /// here and names the `/workspace/...` path in its prompt.
     pub workspace: Option<PathBuf>,
+    /// The external address of the panel, normalized without a trailing slash, when the
+    /// installation configured one (`ICARUS_URL` or `url` in `config.yaml`). No secret.
+    pub panel_url: Option<String>,
     /// The vault door of this plugin when it declares `Secrets`.
     pub secrets: Option<Arc<dyn Secrets>>,
     /// One-shot completions when it declares `Model`.
@@ -111,6 +114,13 @@ impl Call {
         self.turns
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("this plugin declares no Turns capability"))
+    }
+
+    /// A link to a panel path on the configured external address, without doubling slashes.
+    pub fn panel_link(&self, path: &str) -> Option<String> {
+        let base = self.panel_url.as_deref()?;
+        let path = path.trim_start_matches('/');
+        Some(format!("{}/{path}", base.trim_end_matches('/')))
     }
 
     /// A file inside the plugin's own directory.

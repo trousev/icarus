@@ -385,6 +385,7 @@ impl Host {
             settings: Arc::new(settings),
             files,
             workspace,
+            panel_url: self.engine.panel_url(),
             secrets,
             model,
             turns,

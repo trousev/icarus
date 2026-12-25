@@ -78,6 +78,9 @@ pub trait Engine: Send + Sync {
     /// Where the installation keeps its data (plugin directories live in `plugins/<id>`).
     fn data_dir(&self) -> PathBuf;
 
+    /// The configured external panel address, normalized without a trailing slash.
+    fn panel_url(&self) -> Option<String>;
+
     /// The groups a person belongs to, for resolving group-scoped settings.
     async fn groups_of(&self, user: Uuid) -> anyhow::Result<Vec<Uuid>>;
 

@@ -24,7 +24,7 @@ use sea_orm::{
 use uuid::Uuid;
 
 use crate::{
-    dataset::{SeedCollection, WorldSpec},
+    dataset::{SeedCollection, WorldSpec, default_panel_url},
     runner::Step,
 };
 
@@ -129,6 +129,7 @@ impl Embedded {
             })),
             model,
             workspace: fresh_workspace(),
+            panel_url: spec.panel_url.clone(),
         })
     }
 
@@ -214,6 +215,7 @@ pub struct World {
     /// The owner's pi workspace: the artifact plugin keeps the document here for the model's
     /// own file tools.
     workspace: PathBuf,
+    panel_url: Option<String>,
 }
 
 /// A fresh workspace per case: `/workspace` in the container, this directory in the harness.
@@ -235,6 +237,7 @@ impl World {
             state: Arc::new(Mutex::new(State::default())),
             model: None,
             workspace: fresh_workspace(),
+            panel_url: default_panel_url(),
         }
     }
 
@@ -260,6 +263,10 @@ impl World {
 
     pub fn db(&self) -> &Db {
         &self.db
+    }
+
+    pub fn panel_url(&self) -> Option<&str> {
+        self.panel_url.as_deref()
     }
 
     /// The chat title after the plugin's event handlers.
