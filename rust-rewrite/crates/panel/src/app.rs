@@ -145,6 +145,19 @@ fn drop_allowed(item: &ChatSummary, target: &str) -> bool {
     }
 }
 
+/// Resolves the item a menu was opened for, whether it came from the sidebar or search results.
+fn find_menu_item(
+    items: &[ChatSummary],
+    search_results: Option<&[ChatSummary]>,
+    id: &str,
+) -> Option<ChatSummary> {
+    items
+        .iter()
+        .find(|item| item.id == id)
+        .or_else(|| search_results?.iter().find(|item| item.id == id))
+        .cloned()
+}
+
 fn menu_anchor(event: &web_sys::MouseEvent) -> (f64, f64, f64) {
     match event
         .current_target()
@@ -801,17 +814,26 @@ pub fn App() -> impl IntoView {
         drawer.set(false);
     };
 
+    let replace_item = move |updated: ChatSummary| {
+        items.update(|list| {
+            if let Some(current) = list.iter_mut().find(|current| current.id == updated.id) {
+                *current = updated.clone();
+            }
+        });
+        search_results.update(|current| {
+            if let Some(list) = current {
+                if let Some(item) = list.iter_mut().find(|current| current.id == updated.id) {
+                    *item = updated;
+                }
+            }
+        });
+    };
+
     let patch_item = move |item: ChatSummary, changes: api::ItemChangesOwned| {
         leptos::task::spawn_local(async move {
             match api::update_item(&item.id, &changes).await {
                 Ok(updated) => {
-                    items.update(|list| {
-                        if let Some(current) =
-                            list.iter_mut().find(|current| current.id == updated.id)
-                        {
-                            *current = updated;
-                        }
-                    });
+                    replace_item(updated);
                     if let Ok(list) = api::list_folders().await {
                         folders.set(list);
                     }
@@ -911,6 +933,16 @@ pub fn App() -> impl IntoView {
                             current.pinned = false;
                         }
                     });
+                    search_results.update(|current| {
+                        if let Some(list) = current {
+                            if let Some(current) =
+                                list.iter_mut().find(|current| current.id == item.id)
+                            {
+                                current.folder_id = Some(folder.id.clone());
+                                current.pinned = false;
+                            }
+                        }
+                    });
                     if let Ok(list) = api::list_folders().await {
                         folders.set(list);
                     }
@@ -973,11 +1005,17 @@ pub fn App() -> impl IntoView {
             match api::delete_folder(&id).await {
                 Ok(()) => {
                     folders.update(|list| list.retain(|folder| folder.id != id));
-                    items.update(|list| {
+                    let clear_folder = |list: &mut Vec<ChatSummary>| {
                         for item in list {
                             if item.folder_id.as_deref() == Some(id.as_str()) {
                                 item.folder_id = None;
                             }
+                        }
+                    };
+                    items.update(|list| clear_folder(list));
+                    search_results.update(|current| {
+                        if let Some(list) = current {
+                            clear_folder(list);
                         }
                     });
                 }
@@ -1885,6 +1923,7 @@ pub fn App() -> impl IntoView {
                                         if !searching.get() {
                                             return None;
                                         }
+                                        let _ = menu.get();
                                         Some(view! {
                                             <div class="chat-group-label">{move || tr("Search results")}</div>
                                             {move || match search_results.get() {
@@ -2200,7 +2239,11 @@ pub fn App() -> impl IntoView {
             let state = menu.get()?;
             match state.target.clone() {
                 MenuTarget::Item(id) => {
-                    let item = items.get().into_iter().find(|item| item.id == id)?;
+                    let item = find_menu_item(
+                        &items.get(),
+                        search_results.get().as_deref(),
+                        &id,
+                    )?;
                     let item_for_pin = item.clone();
                     let item_for_rename = item.clone();
                     let item_for_move = item.clone();
@@ -2366,5 +2409,16 @@ mod tests {
         assert!(drop_allowed(&task, "folder-id"));
         assert!(drop_allowed(&shared_task, "shared"));
         assert!(!drop_allowed(&ordinary, "shared"));
+    }
+
+    #[test]
+    fn menu_item_resolution_falls_back_to_search_results() {
+        let sidebar = vec![panel_item(false, false, false, None, false)];
+        let mut found = panel_item(false, false, false, Some("folder"), false);
+        found.id = "found-in-search".to_owned();
+        let search = vec![found];
+        assert!(find_menu_item(&sidebar, Some(&search), "found-in-search").is_some());
+        assert!(find_menu_item(&sidebar, None, "found-in-search").is_none());
+        assert!(find_menu_item(&sidebar, Some(&search), "item").is_some());
     }
 }
