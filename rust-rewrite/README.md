@@ -725,6 +725,26 @@ docker pull "ghcr.io/trousev/icarus-pi:$ICARUS_VERSION"
 docker compose -f compose.production.yaml up -d --wait
 ```
 
+Or deploy from a checkout over SSH with the pinned version of that checkout:
+
+```sh
+./script/deploy user@server:/path/to/folder
+```
+
+The remote folder is the compose folder. When it has no `.env`, the script generates one with a
+random `POSTGRES_PASSWORD`, a matching `DATABASE_URL`, `DOCKER_GID` from the host's Docker socket
+or `docker` group, `ICARUS_PORT=8080` and the deployed `ICARUS_VERSION`. If `.env` already
+exists, only `ICARUS_VERSION` is updated. The script uploads `compose.production.yaml` from the
+checkout, validates it with `docker compose config`, and backs up the running installation under
+`<folder>/backups/<timestamp>/` (`icarus.sql.gz`, `icarus-data.tgz`, `icarus-config.tgz`, the old
+`.env` and compose file). It then pulls both images for `./script/version`, updates
+`ICARUS_VERSION` in `.env`, runs `docker compose pull` and `up -d --wait`, and verifies the running
+service image, the pi image and `/api/health` with the expected version. If the update fails it
+restores the previous `.env` and compose file and tries `up -d --wait`; migrations are forward
+only, so a rollback across a destructive migration is still a restore from the backup above.
+The server needs Docker with the compose plugin and access to GHCR (run `docker login ghcr.io`
+there if the packages are private). Publish the release first with `./script/release`.
+
 Rollback: point `ICARUS_VERSION` at the previous release and repeat.
 
 ### Volumes, backup and user
