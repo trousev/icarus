@@ -466,8 +466,9 @@ The pi container (`crates/icarus/src/container.rs`) is started like this:
   into the variable from `ICARUS_PI_API_KEY_ENV`;
 - `~/.pi` from the host is not mounted: host keys, MCP and settings do not reach the container.
 
-`<host data>` is where the daemon keeps the data (`docker volume inspect icarus-data`), not the
-service's `/srv/icarus/data`: see `ICARUS_DATA_VOLUME` in [Production](#production).
+`<host data>` is where the host keeps the installation data: the configured `ICARUS_DATA_PATH`
+in production, mounted at the same absolute path inside the container, or the mountpoint of
+`ICARUS_DATA_VOLUME` when a named volume is used. See [Production](#production).
 
 To check the isolation (the container name comes from `docker ps`, prefix `icarus-pi-`):
 
@@ -662,20 +663,27 @@ to `ghcr.io` with a read-only token; otherwise `docker pull` fails.
 ### Install
 
 A host with Docker and the compose plugin, a port for the service, and an SSO proxy in front that
-sets the `Remote-User` header. `compose.production.yaml` is the whole stack and needs nothing prepared
-on the host: `icarus-data` holds the installation (chats, sessions, `.secrets`), `icarus-config` the
-service config, `icarus-pg` the database (Postgres is `pgvector/pgvector:pg18`), and only
-`127.0.0.1:${ICARUS_PORT}` is published.
+sets the `Remote-User` header. `compose.production.yaml` is the whole stack. Its state lives in
+three bind-mounted host directories: `ICARUS_DATA_PATH` holds the installation (chats, sessions,
+`.secrets`), `ICARUS_CONFIG_PATH` the service config, and `ICARUS_PG_PATH` the database (Postgres
+is `pgvector/pgvector:pg18`). Only `127.0.0.1:${ICARUS_PORT}` is published.
 
-1. Take the compose file from the release tag, with a `.env` next to it:
+1. Take the compose file and `.env.example` from the release tag, with a `.env` next to them:
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/trousev/icarus/v<version>/rust-rewrite/compose.production.yaml
+curl -fsSLO https://raw.githubusercontent.com/trousev/icarus/v<version>/rust-rewrite/.env.example
+cp .env.example .env
 ```
+
+Edit `.env`:
 
 ```dotenv
 ICARUS_VERSION=<version>
 ICARUS_PORT=8080
+ICARUS_DATA_PATH=/var/media/icarus/data   # default /srv/icarus/data
+ICARUS_CONFIG_PATH=/var/media/icarus/config # default /srv/icarus/config
+ICARUS_PG_PATH=/var/media/icarus/pg         # default /srv/icarus/pg
 POSTGRES_PASSWORD=<secret>
 DATABASE_URL=postgres://icarus:<secret>@postgres:5432/icarus
 DOCKER_GID=<gid>            # getent group docker | cut -d: -f3
@@ -684,7 +692,14 @@ DOCKER_GID=<gid>            # getent group docker | cut -d: -f3
 # ICARUS_API_KEY=...        # optional: /v1 then requires Authorization: Bearer
 ```
 
-`ICARUS_VERSION` pins both images: one number names the service and pi.
+`ICARUS_VERSION` pins both images: one number names the service and pi. The three path defaults
+live in `/srv/icarus`; use any absolute host paths you want, for example on a larger disk.
+The data directory is mounted at the same absolute path inside the container so pi containers on
+the host daemon receive it directly. Create the directories before starting:
+
+```sh
+mkdir -p "${ICARUS_DATA_PATH:-/srv/icarus/data}" "${ICARUS_CONFIG_PATH:-/srv/icarus/config}" "${ICARUS_PG_PATH:-/srv/icarus/pg}"
+```
 
 2. Pull both images and start. The pi image is not a compose service, so it is pulled explicitly:
 
@@ -733,9 +748,12 @@ Or deploy from a checkout over SSH with the pinned version of that checkout:
 
 The remote folder is the compose folder. When it has no `.env`, the script generates one with a
 random `POSTGRES_PASSWORD`, a matching `DATABASE_URL`, `DOCKER_GID` from the host's Docker socket
-or `docker` group, `ICARUS_PORT=8080` and the deployed `ICARUS_VERSION`. If `.env` already
-exists, only `ICARUS_VERSION` is updated. The script uploads `compose.production.yaml` from the
-checkout, validates it with `docker compose config`, and backs up the running installation under
+or `docker` group, `ICARUS_PORT=8080`, the deployed `ICARUS_VERSION` and the data paths. The paths
+default to `/srv/icarus/data`, `/srv/icarus/config` and `/srv/icarus/pg`; override them with
+`ICARUS_DATA_PATH`, `ICARUS_CONFIG_PATH` and `ICARUS_PG_PATH` in the local environment when
+generating `.env`. If `.env` already exists, only `ICARUS_VERSION` is updated. The script uploads
+`compose.production.yaml` from the checkout, creates the configured host directories, validates
+the stack with `docker compose config`, and backs up the running installation under
 `<folder>/backups/<timestamp>/` (`icarus.sql.gz`, `icarus-data.tgz`, `icarus-config.tgz`, the old
 `.env` and compose file). It then pulls both images for `./script/version`, updates
 `ICARUS_VERSION` in `.env`, runs `docker compose pull` and `up -d --wait`, and verifies the running
@@ -747,27 +765,29 @@ there if the packages are private). Publish the release first with `./script/rel
 
 Rollback: point `ICARUS_VERSION` at the previous release and repeat.
 
-### Volumes, backup and user
+### Data directories, backup and user
 
-The stack has named volumes and no host paths, while pi is a sibling container that the service starts
-on the same daemon: the service reads the data at `/srv/icarus/data`, but `docker run` needs the
-daemon's path for it. `ICARUS_DATA_VOLUME` is that answer — at startup the service asks
-`docker volume inspect` where the host keeps `icarus-data` and mounts the chat directories from
-there. The volume names are fixed in the compose file for the same reason: the project prefix must
-not rename them.
+The stack bind-mounts `ICARUS_DATA_PATH`, `ICARUS_CONFIG_PATH` and `ICARUS_PG_PATH` from the host
+(defaulting to `/srv/icarus/data`, `/srv/icarus/config` and `/srv/icarus/pg`). The data directory
+is mounted at the same absolute path inside the container, because pi is a sibling container on
+the same daemon and the service hands it that host path directly. The same works with a named
+volume via `ICARUS_DATA_VOLUME`, but the production compose uses host paths so the data and the
+database can live on another disk.
 
 Back up before a release with a destructive migration; expand/contract is the rule for the schema:
 
 ```sh
 docker compose -f compose.production.yaml exec postgres pg_dump -U icarus icarus | gzip > icarus.sql.gz
-docker run --rm -v icarus-data:/data -v "$PWD":/backup alpine tar czf /backup/icarus-data.tgz -C /data .
-docker run --rm -v icarus-config:/config -v "$PWD":/backup alpine tar czf /backup/icarus-config.tgz -C /config .
+tar czf icarus-data.tgz -C "${ICARUS_DATA_PATH:-/srv/icarus/data}" .
+tar czf icarus-config.tgz -C "${ICARUS_CONFIG_PATH:-/srv/icarus/config}" .
 ```
 
-Restore is the same in reverse: `tar xzf` back into the volume, `gunzip -c icarus.sql.gz |` into
-`psql`. `.secrets` lives in `icarus-data` — without it the stored keys are unreadable.
+Restore is the same in reverse: `tar xzf` back into the directory, `gunzip -c icarus.sql.gz |` into
+`psql`. `.secrets` lives in `ICARUS_DATA_PATH` — without it the stored keys are unreadable.
+For PostgreSQL, back up with `pg_dump` rather than copying `ICARUS_PG_PATH` while the database is
+running.
 
-`ICARUS_UID`/`ICARUS_GID` say who runs and owns all of it; the entrypoint re-owns the data volume
+`ICARUS_UID`/`ICARUS_GID` say who runs and owns all of it; the entrypoint re-owns the data directory
 when the number changes. The service controls the host Docker daemon through the socket — the price of
 running pi in containers — so the port must stay behind the proxy.
 
