@@ -84,13 +84,16 @@ QDATA="$(shquote "$DATA_PATH")"
 QCONFIG="$(shquote "$CONFIG_PATH")"
 QPG="$(shquote "$PG_PATH")"
 QPROJECT="$(shquote "$PROJECT")"
+QSCRIPT="$(shquote "$DIR/.deploy-script.sh")"
 
 say "deploying $VERSION to $HOST:$DIR"
 
 # Upload next to the target so the remote script can validate it before replacing anything.
 ssh "$HOST" "mkdir -p -- $QDIR && cat > $QDIR/.compose.production.yaml.deploy-new" < "$COMPOSE"
 
-ssh "$HOST" "bash -s -- $QDIR $QVER $QDATA $QCONFIG $QPG $QPROJECT" <<'REMOTE'
+# Run the remote logic from a file with stdin on /dev/null: a command that reads stdin must not
+# consume the rest of the script itself.
+ssh "$HOST" "cat > $QSCRIPT" <<'REMOTE'
 set -euo pipefail
 
 DIR="$1"
@@ -108,7 +111,8 @@ die() { printf '[x] %s\n' "$*" >&2; exit 1; }
 NEW="$DIR/.compose.production.yaml.deploy-new"
 COMPOSE="$DIR/compose.production.yaml"
 BACKUP_ROOT="$DIR/backups"
-trap 'rm -f "$NEW"' EXIT
+SCRIPT="$0"
+trap 'rm -f "$NEW" "$SCRIPT"' EXIT
 
 command -v docker >/dev/null 2>&1 || die 'docker not found on the server'
 docker compose version >/dev/null 2>&1 || die 'docker compose plugin not found on the server'
@@ -280,3 +284,5 @@ fi
 
 say "deployed and verified icarus:$VERSION; backup: $BACKUP"
 REMOTE
+
+ssh -n "$HOST" "bash $QSCRIPT $QDIR $QVER $QDATA $QCONFIG $QPG $QPROJECT"
