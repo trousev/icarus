@@ -754,7 +754,10 @@ random `POSTGRES_PASSWORD`, a matching `DATABASE_URL`, `DOCKER_GID` from the hos
 or `docker` group, `ICARUS_PORT=8080`, the deployed `ICARUS_VERSION`, the compose project name
 (`ICARUS_COMPOSE_PROJECT=icarus`) and the data paths. The paths default to `/srv/icarus/data`,
 `/srv/icarus/config` and `/srv/icarus/pg`; override them with `ICARUS_DATA_PATH`,
-`ICARUS_CONFIG_PATH` and `ICARUS_PG_PATH` in the local environment when generating `.env`. If `.env` already exists, only `ICARUS_VERSION` is updated. The script uploads
+`ICARUS_CONFIG_PATH` and `ICARUS_PG_PATH` in the local environment when generating `.env`.
+If `ICARUS_URL` is set, the external panel address is written to `.env` too; the deploy workflow
+sets it to `https://chat.trousev.pro` so artifact panel links work. If `.env` already exists,
+`ICARUS_VERSION` is updated (and `ICARUS_URL` when the variable is provided). The script uploads
 `compose.production.yaml` from the checkout, creates the configured host directories, validates
 the stack with `docker compose config`, and backs up the running installation under
 `<folder>/backups/<timestamp>/` (`icarus.sql.gz`, `icarus-data.tgz`, `icarus-config.tgz`, the old
