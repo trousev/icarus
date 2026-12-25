@@ -13,6 +13,8 @@
 #   docker pull "ghcr.io/trousev/icarus-pi:$ICARUS_VERSION"
 #   docker compose -f compose.production.yaml up -d --wait
 #
+# From a checkout the same update is run over SSH by `./script/deploy user@server:/path/to/folder`.
+#
 # The pi image is not a service here, so `docker compose pull` does not fetch it: the
 # explicit `docker pull` line above does. Both images carry the same product version.
 #
