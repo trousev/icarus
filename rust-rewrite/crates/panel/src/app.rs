@@ -70,6 +70,22 @@ fn capabilities_path(role: &str, pages: &[PluginPageLink]) -> Option<String> {
         .map(|page| plugin_page_path(&page.plugin, &page.id))
 }
 
+/// The signed-in person's username for the account button and menu. While the profile is
+/// still loading, or if the server gave no name, fall back to the generic label.
+fn account_label(profile: Option<&Profile>) -> String {
+    profile
+        .map(|profile| {
+            let login = profile.login.trim();
+            if login.is_empty() {
+                profile.display_name.trim().to_owned()
+            } else {
+                login.to_owned()
+            }
+        })
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| tr("You"))
+}
+
 fn settings_sections(admin: bool) -> Vec<SettingsEntry> {
     let mut sections: Vec<SettingsEntry> = vec![
         (
@@ -1193,12 +1209,17 @@ pub fn App() -> impl IntoView {
         .into_any()
     };
 
-    let account_avatar = move || match profile.get() {
-        Some(profile) => match profile.avatar_url {
+    let account_avatar = move || {
+        let person = profile.get();
+        let initial = account_label(person.as_ref())
+            .chars()
+            .next()
+            .unwrap_or(' ')
+            .to_string();
+        match person.and_then(|profile| profile.avatar_url) {
             Some(url) => view! { <img src=url alt="" /> }.into_any(),
-            None => view! { {tr("You").chars().next().unwrap_or(' ').to_string()} }.into_any(),
-        },
-        None => view! { {tr("You").chars().next().unwrap_or(' ').to_string()} }.into_any(),
+            None => view! { {initial} }.into_any(),
+        }
     };
 
     view! {
@@ -1972,8 +1993,9 @@ pub fn App() -> impl IntoView {
                                             {move || account_avatar()}
                                         </span>
                                         <span class="account-text">
-                                            <span class="account-name">{move || tr("You")}</span>
-                                            <span class="account-meta">{move || tr("Local profile")}</span>
+                                            <span class="account-name">
+                                                {move || account_label(profile.get().as_ref())}
+                                            </span>
                                         </span>
                                         <ChevronUpIcon />
                                     </button>
@@ -1994,9 +2016,8 @@ pub fn App() -> impl IntoView {
                                                                 {move || account_avatar()}
                                                             </span>
                                                             <span class="menu-identity">
-                                                                <span class="account-name">{move || tr("You")}</span>
-                                                                <span class="account-meta">
-                                                                    {move || tr("Local profile")}
+                                                                <span class="account-name">
+                                                                    {move || account_label(profile.get().as_ref())}
                                                                 </span>
                                                             </span>
                                                         </div>
@@ -2306,6 +2327,36 @@ mod tests {
             id: id.to_owned(),
             min_access: "user".to_owned(),
         }
+    }
+
+    fn person(login: &str, display_name: &str) -> Profile {
+        Profile {
+            id: "person".to_owned(),
+            login: login.to_owned(),
+            display_name: display_name.to_owned(),
+            role: "user".to_owned(),
+            telegram: None,
+            bot_language: "en".to_owned(),
+            ui_language: "en".to_owned(),
+            timezone: "UTC".to_owned(),
+            timezone_set: false,
+            avatar_url: None,
+            impersonating: None,
+        }
+    }
+
+    #[test]
+    fn account_label_prefers_the_username_and_falls_back_gracefully() {
+        assert_eq!(
+            account_label(Some(&person("alice", "Alice Smith"))),
+            "alice"
+        );
+        assert_eq!(
+            account_label(Some(&person("", "Alice Smith"))),
+            "Alice Smith"
+        );
+        assert_eq!(account_label(Some(&person(" ", " "))), "You");
+        assert_eq!(account_label(None), "You");
     }
 
     #[test]

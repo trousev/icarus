@@ -239,7 +239,6 @@
   "Loading the system prompt…": "Загружаю системный промпт…",
   "Loading…": "Загрузка…",
   "Loads a page and extracts its text for the answer.": "Загружает страницу и извлекает её текст для ответа.",
-  "Local profile": "Локальный профиль",
   "Log": "Лог",
   "Long-running work that plugins register. The schedule belongs to the plugin; a run keeps its log here.": "Долгие задачи, которые регистрируют плагины. Расписание задаёт плагин; у каждого запуска сохраняется лог.",
   "Low": "Низкое",
