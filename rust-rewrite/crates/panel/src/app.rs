@@ -183,6 +183,16 @@ impl SidebarSection {
     }
 }
 
+/// A search response belongs to the current query, not to an older request in flight.
+fn search_request_current(
+    current_seq: u64,
+    expected_seq: u64,
+    current_query: &str,
+    query: &str,
+) -> bool {
+    current_seq == expected_seq && current_query.trim() == query
+}
+
 /// Open sections that still have more items than the loaded list contains.
 fn pending_sections(
     items: &[ChatSummary],
@@ -316,6 +326,8 @@ pub fn App() -> impl IntoView {
     let pinned_count = RwSignal::new(0usize);
     let archived_count = RwSignal::new(0usize);
     let search_next_cursor = RwSignal::new(None::<String>);
+    let search_loading = RwSignal::new(false);
+    let search_seq = RwSignal::new(0u64);
     let loading_more = RwSignal::new(false);
     let search_loading_more = RwSignal::new(false);
     let chat_wake = RwSignal::new(None::<(u32, String)>);
@@ -508,23 +520,53 @@ pub fn App() -> impl IntoView {
     // one keystroke from hitting the database twice.
     Effect::new(move |_| {
         let query = chat_search.get();
+        let seq = search_seq.get_untracked() + 1;
+        search_seq.set(seq);
+        search_loading_more.set(false);
         if query.is_empty() {
             search_results.set(None);
             search_next_cursor.set(None);
+            search_loading.set(false);
             return;
         }
+        search_results.set(None);
+        search_next_cursor.set(None);
+        search_loading.set(true);
         leptos::task::spawn_local(async move {
             TimeoutFuture::new(150).await;
-            if chat_search.get_untracked() != query {
+            if !search_request_current(
+                search_seq.get_untracked(),
+                seq,
+                &chat_search.get_untracked(),
+                &query,
+            ) {
                 return;
             }
             match api::search_items(&query, None).await {
-                Ok(page) if chat_search.get_untracked() == query => {
+                Ok(page)
+                    if search_request_current(
+                        search_seq.get_untracked(),
+                        seq,
+                        &chat_search.get_untracked(),
+                        &query,
+                    ) =>
+                {
                     search_next_cursor.set(page.next_cursor);
                     search_results.set(Some(page.items));
+                    search_loading.set(false);
                 }
                 Ok(_) => {}
-                Err(cause) => error.set(Some(cause)),
+                Err(cause) => {
+                    if search_request_current(
+                        search_seq.get_untracked(),
+                        seq,
+                        &chat_search.get_untracked(),
+                        &query,
+                    ) {
+                        search_loading.set(false);
+                        error.set(Some(cause));
+                    }
+                }
             }
         });
     });
@@ -572,10 +614,20 @@ pub fn App() -> impl IntoView {
         if query.is_empty() {
             return;
         }
+        let seq = search_seq.get_untracked();
         search_loading_more.set(true);
         leptos::task::spawn_local(async move {
-            match api::search_items(&query, Some(&cursor)).await {
-                Ok(page) if chat_search.get_untracked() == query => {
+            let result = api::search_items(&query, Some(&cursor)).await;
+            if !search_request_current(
+                search_seq.get_untracked(),
+                seq,
+                &chat_search.get_untracked(),
+                &query,
+            ) {
+                return;
+            }
+            match result {
+                Ok(page) => {
                     search_next_cursor.set(page.next_cursor);
                     search_results.update(|current| {
                         if let Some(list) = current {
@@ -587,7 +639,6 @@ pub fn App() -> impl IntoView {
                         }
                     });
                 }
-                Ok(_) => {}
                 Err(cause) => error.set(Some(cause)),
             }
             search_loading_more.set(false);
@@ -2120,16 +2171,23 @@ pub fn App() -> impl IntoView {
                                         let _ = menu.get();
                                         Some(view! {
                                             <div class="chat-group-label">{move || tr("Search results")}</div>
-                                            {move || match search_results.get() {
-                                                Some(results) if results.is_empty() => {
+                                            {move || match (search_results.get(), search_loading.get()) {
+                                                (Some(results), _) if results.is_empty() => {
                                                     Some(view! {
                                                         <div class="folder-empty">{move || tr("Nothing found")}</div>
                                                     }.into_any())
                                                 }
-                                                Some(results) => {
+                                                (Some(results), _) => {
                                                     Some(results.into_iter().map(row).collect_view().into_any())
                                                 }
-                                                None => None,
+                                                (None, true) => {
+                                                    Some(view! {
+                                                        <div class="chat-loading" role="status">
+                                                            {move || tr("Searching…")}
+                                                        </div>
+                                                    }.into_any())
+                                                }
+                                                (None, false) => None,
                                             }}
                                         })
                                     }}
@@ -2702,5 +2760,13 @@ mod tests {
         assert!(find_menu_item(&sidebar, Some(&search), "found-in-search").is_some());
         assert!(find_menu_item(&sidebar, None, "found-in-search").is_none());
         assert!(find_menu_item(&sidebar, Some(&search), "item").is_some());
+    }
+
+    #[test]
+    fn stale_search_responses_are_ignored() {
+        assert!(search_request_current(2, 2, "abc", "abc"));
+        assert!(!search_request_current(3, 2, "abc", "abc"));
+        assert!(!search_request_current(2, 2, "abcd", "abc"));
+        assert!(!search_request_current(2, 2, "", "abc"));
     }
 }
