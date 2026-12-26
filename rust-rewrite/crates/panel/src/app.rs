@@ -1,6 +1,10 @@
 //! The panel: the sidebar of objects, the screens and the conversation.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 use gloo_timers::future::TimeoutFuture;
 use icarus_core::{Access, ChatFolder, ChatSummary, Profile};
@@ -142,6 +146,86 @@ fn drop_allowed(item: &ChatSummary, target: &str) -> bool {
         "recent" => !item.scheduled && !item.shared_with_me,
         "shared" => item.shared_with_me,
         _ => true,
+    }
+}
+
+/// A counted sidebar section with rows outside the loaded page(s).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SidebarSection {
+    Pinned,
+    Archived,
+    Folder(String),
+}
+
+impl SidebarSection {
+    fn key(&self, generation: u32, count: usize) -> String {
+        match self {
+            Self::Pinned => format!("{generation}:pinned:{count}"),
+            Self::Archived => format!("{generation}:archived:{count}"),
+            Self::Folder(id) => format!("{generation}:folder:{id}:{count}"),
+        }
+    }
+}
+
+/// Open sections that still have more items than the loaded list contains.
+fn pending_sections(
+    items: &[ChatSummary],
+    folders: &[ChatFolder],
+    pinned_count: usize,
+    archived_count: usize,
+    pinned_collapsed: bool,
+    archived_collapsed: bool,
+) -> Vec<(SidebarSection, usize)> {
+    let mut sections = Vec::new();
+    if !pinned_collapsed {
+        let loaded = items
+            .iter()
+            .filter(|item| item.pinned && !item.archived)
+            .count();
+        if pinned_count > loaded {
+            sections.push((SidebarSection::Pinned, pinned_count));
+        }
+    }
+    if !archived_collapsed {
+        let loaded = items.iter().filter(|item| item.archived).count();
+        if archived_count > loaded {
+            sections.push((SidebarSection::Archived, archived_count));
+        }
+    }
+    for folder in folders {
+        if folder.collapsed {
+            continue;
+        }
+        let loaded = items
+            .iter()
+            .filter(|item| {
+                !item.pinned
+                    && !item.archived
+                    && item.folder_id.as_deref() == Some(folder.id.as_str())
+            })
+            .count();
+        let total = folder.item_count.max(0) as usize;
+        if total > loaded {
+            sections.push((SidebarSection::Folder(folder.id.clone()), total));
+        }
+    }
+    sections
+}
+
+async fn fetch_section(section: SidebarSection) -> Result<Vec<ChatSummary>, String> {
+    let mut cursor = None;
+    let mut found = Vec::new();
+    loop {
+        let page = match &section {
+            SidebarSection::Pinned => api::list_pinned_items(cursor.as_deref()).await?,
+            SidebarSection::Archived => api::list_archived_items(cursor.as_deref()).await?,
+            SidebarSection::Folder(id) => api::list_folder_items(id, cursor.as_deref()).await?,
+        };
+        found.extend(page.items);
+        if page.next_cursor.is_none() {
+            return Ok(found);
+        }
+        cursor = page.next_cursor;
     }
 }
 
@@ -494,6 +578,97 @@ pub fn App() -> impl IntoView {
         });
     };
 
+    // A counted section can contain an old item past the first sidebar page. Fetch that section
+    // directly instead of walking all sidebar pages until the item shows up. Requests are keyed
+    // by identity and count, with bounded retries, so failures neither loop every frame nor leak
+    // across an identity switch.
+    let section_requests = RwSignal::new(HashSet::<String>::new());
+    let section_attempts = StoredValue::new(HashMap::<String, u32>::new());
+    Effect::new(move |_| {
+        let generation = bulletin_generation.get();
+        if !chat_query.get().trim().is_empty() {
+            let mut requests = section_requests.get_untracked();
+            if !requests.is_empty() {
+                requests.clear();
+                section_requests.set(requests);
+            }
+            return;
+        }
+        let current_items = items.get();
+        let current_folders = folders.get();
+        let pending = pending_sections(
+            &current_items,
+            &current_folders,
+            pinned_count.get(),
+            archived_count.get(),
+            pinned_collapsed.get(),
+            archived_collapsed.get(),
+        );
+        let pending_keys: HashSet<String> = pending
+            .iter()
+            .map(|(section, count)| section.key(generation, *count))
+            .collect();
+        section_attempts.update_value(|map| map.retain(|key, _| pending_keys.contains(key)));
+        let mut requests = section_requests.get();
+        let before = requests.clone();
+        requests.retain(|key| pending_keys.contains(key));
+        let mut to_fetch = Vec::new();
+        for (section, count) in pending {
+            let key = section.key(generation, count);
+            if requests.contains(&key) {
+                continue;
+            }
+            requests.insert(key.clone());
+            to_fetch.push((section, key));
+        }
+        if requests != before {
+            section_requests.set(requests);
+        }
+        for (section, key) in to_fetch {
+            let attempt =
+                section_attempts.with_value(|map| map.get(&key).copied().unwrap_or(0) + 1);
+            section_attempts.update_value(|map| {
+                map.insert(key.clone(), attempt);
+            });
+            let retry_key = key.clone();
+            leptos::task::spawn_local(async move {
+                let result = fetch_section(section).await;
+                if bulletin_generation.get_untracked() != generation {
+                    return;
+                }
+                match result {
+                    Ok(found) => {
+                        let active = active_id.get_untracked();
+                        items.update(|list| {
+                            for mut item in found {
+                                if item.chat_id.as_deref() == active.as_deref() {
+                                    item.unread = false;
+                                }
+                                if !list.iter().any(|current| current.id == item.id) {
+                                    list.push(item);
+                                }
+                            }
+                        });
+                    }
+                    Err(cause) => {
+                        error.set(Some(cause));
+                        if attempt < 3 {
+                            leptos::task::spawn_local(async move {
+                                TimeoutFuture::new(1_500 * attempt).await;
+                                if bulletin_generation.get_untracked() != generation {
+                                    return;
+                                }
+                                section_requests.update(|requests| {
+                                    requests.remove(&retry_key);
+                                });
+                            });
+                        }
+                    }
+                }
+            });
+        }
+    });
+
     // If the first page does not fill the sidebar there is nothing to scroll yet: top it up
     // until the list scrolls or there are no more pages.
     Effect::new(move |_| {
@@ -501,8 +676,6 @@ pub fn App() -> impl IntoView {
         let _ = search_results.get().map(|results| results.len());
         let _ = next_cursor.get();
         let _ = search_next_cursor.get();
-        let _ = loading_more.get();
-        let _ = search_loading_more.get();
         crate::js::request_animation_frame(move || {
             let Some(nav) = web_sys::window()
                 .and_then(|window| window.document())
@@ -2409,6 +2582,64 @@ mod tests {
         assert!(drop_allowed(&task, "folder-id"));
         assert!(drop_allowed(&shared_task, "shared"));
         assert!(!drop_allowed(&ordinary, "shared"));
+    }
+
+    fn folder(id: &str, item_count: i64, collapsed: bool) -> ChatFolder {
+        ChatFolder {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            collapsed,
+            item_count,
+        }
+    }
+
+    #[test]
+    fn old_items_in_open_sections_are_loaded_directly() {
+        let mut folded = panel_item(false, false, false, Some("f1"), false);
+        folded.id = "folded".to_owned();
+        let mut pinned = panel_item(true, false, false, None, false);
+        pinned.id = "pinned".to_owned();
+        let mut archived = panel_item(false, false, false, None, true);
+        archived.id = "archived".to_owned();
+
+        let open = vec![folder("f1", 1, false)];
+        let closed = vec![folder("f1", 1, true)];
+        assert_eq!(
+            pending_sections(&[], &open, 0, 0, false, false),
+            vec![(SidebarSection::Folder("f1".to_owned()), 1)]
+        );
+        assert!(pending_sections(&[], &closed, 0, 0, false, false).is_empty());
+        assert!(
+            pending_sections(std::slice::from_ref(&folded), &open, 0, 0, false, false).is_empty()
+        );
+        let pinned_in_folder = panel_item(true, false, false, Some("f1"), false);
+        assert!(
+            pending_sections(&[pinned_in_folder], &open, 0, 0, false, false)
+                .iter()
+                .any(|(section, _)| *section == SidebarSection::Folder("f1".to_owned()))
+        );
+
+        assert_eq!(
+            pending_sections(&[], &[], 1, 0, false, false),
+            vec![(SidebarSection::Pinned, 1)]
+        );
+        assert!(pending_sections(&[], &[], 1, 0, true, false).is_empty());
+        assert!(
+            pending_sections(std::slice::from_ref(&pinned), &[], 1, 0, false, false).is_empty()
+        );
+
+        assert_eq!(
+            pending_sections(&[], &[], 0, 1, false, false),
+            vec![(SidebarSection::Archived, 1)]
+        );
+        assert!(pending_sections(&[], &[], 0, 1, false, true).is_empty());
+        assert!(
+            pending_sections(std::slice::from_ref(&archived), &[], 0, 1, false, false).is_empty()
+        );
+
+        assert!(
+            pending_sections(&[folded, pinned, archived], &open, 1, 1, false, false).is_empty()
+        );
     }
 
     #[test]

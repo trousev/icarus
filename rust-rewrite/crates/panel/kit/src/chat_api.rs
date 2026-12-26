@@ -112,15 +112,58 @@ fn cursor_param(cursor: Option<&str>) -> String {
         .unwrap_or_default()
 }
 
-/// One page of the left panel: chats and the objects a plugin created, newest first.
-pub async fn list_items(cursor: Option<&str>) -> Result<PanelItemPage, String> {
-    let query = cursor_param(cursor);
-    let url = if query.is_empty() {
+fn panel_items_url(
+    cursor: Option<&str>,
+    folder: Option<&str>,
+    pinned: Option<bool>,
+    archived: Option<bool>,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(folder) = folder {
+        let encoded = js_sys::encode_uri_component(folder)
+            .as_string()
+            .unwrap_or_default();
+        parts.push(format!("folder={encoded}"));
+    }
+    if let Some(pinned) = pinned {
+        parts.push(format!("pinned={pinned}"));
+    }
+    if let Some(archived) = archived {
+        parts.push(format!("archived={archived}"));
+    }
+    let cursor = cursor_param(cursor);
+    if !cursor.is_empty() {
+        parts.push(cursor);
+    }
+    if parts.is_empty() {
         "/api/panel/items".to_owned()
     } else {
-        format!("/api/panel/items?{query}")
-    };
-    get(&url).await
+        format!("/api/panel/items?{}", parts.join("&"))
+    }
+}
+
+/// One page of the left panel: chats and the objects a plugin created, newest first.
+pub async fn list_items(cursor: Option<&str>) -> Result<PanelItemPage, String> {
+    get(&panel_items_url(cursor, None, None, None)).await
+}
+
+/// One page of the items in a folder, for loading a folder whose old item is past the first
+/// sidebar page.
+pub async fn list_folder_items(
+    folder: &str,
+    cursor: Option<&str>,
+) -> Result<PanelItemPage, String> {
+    get(&panel_items_url(cursor, Some(folder), None, None)).await
+}
+
+/// One page of the pinned items, outside the main sidebar page.
+pub async fn list_pinned_items(cursor: Option<&str>) -> Result<PanelItemPage, String> {
+    get(&panel_items_url(cursor, None, Some(true), None)).await
+}
+
+/// One page of the archived items, outside the main sidebar page.
+pub async fn list_archived_items(cursor: Option<&str>) -> Result<PanelItemPage, String> {
+    get(&panel_items_url(cursor, None, None, Some(true))).await
 }
 
 /// The whole sidebar as one snapshot, with the cursor that resumes `/api/panel/events`.

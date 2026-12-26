@@ -362,7 +362,9 @@ inline.
 `GET /api/chats` and `GET /api/panel/items` return `{items, nextCursor, pinnedCount, archivedCount}`:
 newest first by effective item time with the item id as a tie-breaker. Query parameters are `q`
 (title and message search), `cursor` (the `nextCursor` of the previous page), `limit` (default 30,
-max 100) and `archived` (`true`/`false`).
+max 100), `archived` (`true`/`false`), `pinned` (`true`/`false`) and `folder` (a folder id). The
+panel uses the section filters to load a folder, pinned or archive section directly when its old
+items are outside the first page.
 
 `GET /api/folders` lists the owner's folders alphabetically with `collapsed` and `itemCount`;
 `POST /api/folders` with `{name, chatId?}` creates a folder and moves a chat into it right away.

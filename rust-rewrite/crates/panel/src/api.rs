@@ -15,8 +15,9 @@ use icarus_panel_kit::http::{
 };
 
 pub use icarus_panel_kit::chat_api::{
-    create_folder, delete_folder, list_folders, list_items, panel_status, search_items,
-    update_folder, update_item, FolderChanges, ItemChangesOwned,
+    create_folder, delete_folder, list_archived_items, list_folder_items, list_folders, list_items,
+    list_pinned_items, panel_status, search_items, update_folder, update_item, FolderChanges,
+    ItemChangesOwned,
 };
 
 /// A profile edit; missing fields stay unchanged.
