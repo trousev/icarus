@@ -141,6 +141,10 @@ pub struct ListQuery {
     limit: Option<usize>,
     #[serde(default)]
     archived: Option<bool>,
+    #[serde(default)]
+    folder: Option<String>,
+    #[serde(default)]
+    pinned: Option<bool>,
 }
 
 pub async fn list(
@@ -190,12 +194,21 @@ async fn collect(
         .filter(|raw| !raw.is_empty())
         .map(parse_cursor)
         .transpose()?;
+    let folder = query
+        .folder
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty());
     let page = collect_page(
         &state,
         &user,
         only_chats,
-        &query.q,
-        query.archived,
+        PageFilters {
+            needle: &query.q,
+            archived: query.archived,
+            folder,
+            pinned: query.pinned,
+        },
         cursor,
         limit,
     )
@@ -203,16 +216,32 @@ async fn collect(
     Ok(Json(page))
 }
 
+#[derive(Default)]
+struct PageFilters<'a> {
+    needle: &'a str,
+    archived: Option<bool>,
+    folder: Option<&'a str>,
+    pinned: Option<bool>,
+}
+
 async fn collect_page(
     state: &AppState,
     user: &app_user::Model,
     only_chats: bool,
-    needle: &str,
-    archived: Option<bool>,
+    filters: PageFilters<'_>,
     cursor: Option<(i64, Uuid)>,
     limit: usize,
 ) -> Result<PanelItemPage, ApiError> {
-    let mut out = collect_visible(state, user, only_chats, needle, archived).await?;
+    let mut out =
+        collect_visible(state, user, only_chats, filters.needle, filters.archived).await?;
+    if let Some(folder) = filters.folder {
+        out.retain(|(_, _, item)| {
+            !item.pinned && !item.archived && item.folder_id.as_deref() == Some(folder)
+        });
+    }
+    if let Some(pinned) = filters.pinned {
+        out.retain(|(_, _, item)| item.pinned == pinned && !item.archived);
+    }
     let pinned_count = out
         .iter()
         .filter(|(_, _, item)| item.pinned && !item.archived)
@@ -369,7 +398,15 @@ pub async fn status(
 ) -> Result<Json<PanelSnapshot>, ApiError> {
     let user = access::member(&state, &headers).await?;
     let mark = state.panel.seq();
-    let page = collect_page(&state, &user, false, "", None, None, DEFAULT_PAGE_SIZE).await?;
+    let page = collect_page(
+        &state,
+        &user,
+        false,
+        PageFilters::default(),
+        None,
+        DEFAULT_PAGE_SIZE,
+    )
+    .await?;
     let folders = snapshot_folders(&state, &user).await?;
     Ok(Json(PanelSnapshot {
         items: page.items,
@@ -413,8 +450,15 @@ pub async fn bulletin_events(
     let (initial, live) = match bus.subscribe(user.id, resume.as_deref()) {
         Subscription::Replay { events, live } => (events, Some(live)),
         Subscription::Snapshot { mark, live } => {
-            let page =
-                collect_page(&state, &user, false, "", None, None, DEFAULT_PAGE_SIZE).await?;
+            let page = collect_page(
+                &state,
+                &user,
+                false,
+                PageFilters::default(),
+                None,
+                DEFAULT_PAGE_SIZE,
+            )
+            .await?;
             let folders = snapshot_folders(&state, &user).await?;
             let snapshot = PanelEvent::Snapshot {
                 seq: mark,

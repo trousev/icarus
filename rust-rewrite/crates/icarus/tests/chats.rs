@@ -1612,6 +1612,104 @@ async fn panel_status_returns_a_page_not_the_whole_sidebar(pool: sqlx::PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn panel_list_filters_a_folder_and_pinned_section(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let folded = create_id(fixture.state.clone(), "Old folded chat").await;
+    let folder = body(
+        create_folder(
+            fixture.state.clone(),
+            json!({"name": "Design", "itemId": folded}),
+        )
+        .await,
+    )
+    .await;
+    let folder_id = folder["id"].as_str().unwrap().to_owned();
+    let mut in_folder = vec![folded.to_string()];
+    for title in ["Second folded chat", "Third folded chat"] {
+        let id = create_id(fixture.state.clone(), title).await;
+        assert_eq!(
+            patch(fixture.state.clone(), id, json!({"folderId": folder_id}),)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        in_folder.push(id.to_string());
+    }
+    let pinned_folded = create_id(fixture.state.clone(), "Pinned folded chat").await;
+    assert_eq!(
+        patch(
+            fixture.state.clone(),
+            pinned_folded,
+            json!({"folderId": folder_id}),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        patch(
+            fixture.state.clone(),
+            pinned_folded,
+            json!({"pinned": true})
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let pinned = create_id(fixture.state.clone(), "Pinned chat").await;
+    assert_eq!(
+        patch(fixture.state.clone(), pinned, json!({"pinned": true}))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let recent = create_id(fixture.state.clone(), "Recent chat").await;
+
+    let mut cursor: Option<String> = None;
+    let mut seen = Vec::new();
+    loop {
+        let uri = match &cursor {
+            Some(cursor) => {
+                format!("/api/panel/items?folder={folder_id}&limit=2&cursor={cursor}")
+            }
+            None => format!("/api/panel/items?folder={folder_id}&limit=2"),
+        };
+        let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let page = body(call(fixture.state.clone(), request).await).await;
+        let items = page["items"].as_array().unwrap();
+        assert!(items.len() <= 2);
+        seen.extend(
+            items
+                .iter()
+                .map(|item| item["id"].as_str().unwrap().to_owned()),
+        );
+        cursor = page["nextCursor"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    seen.sort();
+    in_folder.sort();
+    assert_eq!(seen, in_folder);
+    assert!(!seen.iter().any(|id| id == &pinned_folded.to_string()));
+
+    let request = Request::builder()
+        .uri("/api/panel/items?pinned=true")
+        .body(Body::empty())
+        .unwrap();
+    let page = body(call(fixture.state.clone(), request).await).await;
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().any(|item| item["id"] == pinned.to_string()));
+    assert!(
+        items
+            .iter()
+            .any(|item| item["id"] == pinned_folded.to_string())
+    );
+    assert!(!items.iter().any(|item| item["id"] == recent.to_string()));
+}
+
+#[sqlx::test(migrations = false)]
 async fn chat_list_archive_filter_and_limit_bounds(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     let active = create_id(fixture.state.clone(), "Active").await;
