@@ -29,6 +29,9 @@
   --chart-rules: #6e5a8a;
   --shadow-modal: 0 24px 80px color-mix(in srgb, var(--ink) 24%, transparent);
   --scrim: color-mix(in srgb, #16130f 42%, transparent);
+  --floating-bg: color-mix(in srgb, var(--surface) 72%, transparent);
+  --floating-bg-hover: color-mix(in srgb, var(--surface) 92%, transparent);
+  --floating-border: color-mix(in srgb, var(--border) 78%, transparent);
   color-scheme: light;
 }
 
@@ -177,7 +180,8 @@ a { color: inherit; }
 }
 .icon-btn:hover { background: var(--bg); border-color: var(--border); color: var(--ink); }
 .icon-btn:active { transform: translateY(1px); }
-.icon-btn .od-icon, .menu-btn .od-icon { --od-icon-size: 17px; }
+.icon-btn .od-icon { --od-icon-size: 17px; }
+.menu-btn .od-icon { --od-icon-size: 16px; }
 
 .new-chat {
   display: flex;
@@ -729,20 +733,28 @@ a { color: inherit; }
 .menu-btn {
   display: none;
   position: absolute;
-  top: 12px;
-  left: 12px;
+  top: 8px;
+  left: 16px;
   z-index: 20;
   place-items: center;
-  width: 38px;
-  height: 38px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface);
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid var(--floating-border);
+  border-radius: 999px;
+  background: var(--floating-bg);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
   color: var(--ink);
+  box-shadow: var(--shadow-soft);
   cursor: pointer;
-  transition: background .16s var(--ease);
+  transition: background .16s var(--ease), border-color .16s var(--ease), transform .12s var(--ease);
 }
-.menu-btn:hover { background: var(--hover); }
+.menu-btn:hover {
+  background: var(--floating-bg-hover);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+}
+.menu-btn:active { transform: translateY(1px); }
 
 /* ---------- thread ---------- */
 .thread {
@@ -1161,7 +1173,7 @@ a { color: inherit; }
 }
 
 /* ---------- workspace files panel ---------- */
-.files-open-btn { position: absolute; top: 12px; right: 16px; z-index: 2; }
+.files-open-btn { position: absolute; top: 8px; right: 16px; z-index: 2; }
 .files-panel {
   position: relative;
   flex: none;
@@ -1181,13 +1193,19 @@ a { color: inherit; }
   z-index: 3;
   width: 30px;
   height: 30px;
-  border-color: var(--border);
+  border-color: var(--floating-border);
   border-radius: 999px;
-  background: var(--surface);
+  background: var(--floating-bg);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
   color: var(--ink);
   box-shadow: var(--shadow-soft);
+  transition: background .16s var(--ease), border-color .16s var(--ease), transform .12s var(--ease);
 }
-.files-close:hover { background: var(--bg); border-color: var(--border); }
+.files-close:hover {
+  background: var(--floating-bg-hover);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+}
 .files-close svg { width: 16px; height: 16px; }
 .files-tree {
   flex: 1 1 55%;
@@ -4637,7 +4655,7 @@ body.mcp-auth-open { overflow: hidden; }
 .artifact-fabs {
   position: absolute;
   top: 8px;
-  right: 24px;
+  right: 16px;
   z-index: 2;
   display: flex;
   align-items: center;
@@ -4649,16 +4667,21 @@ body.mcp-auth-open { overflow: hidden; }
   width: 30px;
   height: 30px;
   padding: 0;
-  border: 1px solid var(--border);
+  border: 1px solid var(--floating-border);
   border-radius: 999px;
-  background: var(--surface);
+  background: var(--floating-bg);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
   color: var(--ink);
   cursor: pointer;
   text-decoration: none;
   box-shadow: var(--shadow-soft);
   transition: background .16s var(--ease), border-color .16s var(--ease), transform .12s var(--ease);
 }
-.edit-fab:hover { background: var(--bg); border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); }
+.edit-fab:hover {
+  background: var(--floating-bg-hover);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+}
 .edit-fab:active { transform: translateY(1px); }
 .edit-fab svg { width: 16px; height: 16px; }
 .artifact-preview-bar {
