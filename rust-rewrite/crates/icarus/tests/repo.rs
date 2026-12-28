@@ -24,6 +24,7 @@ async fn migration_creates_tables(pool: sqlx::PgPool) {
     assert!(manager.has_table("chat").await.unwrap());
     assert!(manager.has_table("chat_folder").await.unwrap());
     assert!(manager.has_table("chat_message").await.unwrap());
+    assert!(manager.has_table("chat_usage").await.unwrap());
     assert!(manager.has_table("app_group").await.unwrap());
     assert!(manager.has_table("group_member").await.unwrap());
     assert!(manager.has_table("api_key").await.unwrap());
@@ -65,6 +66,106 @@ async fn an_old_models_array_becomes_rows(pool: sqlx::PgPool) {
     assert_eq!(models[1].context_window, 1_048_576);
     assert_eq!(models[1].max_tokens, 1_048_576);
     assert_eq!(models[1].cost_output, Some(0.6));
+}
+
+#[sqlx::test(migrations = false)]
+async fn chat_usage_backfills_existing_assistant_messages(pool: sqlx::PgPool) {
+    let db = sea_orm::DatabaseConnection::from(pool);
+    // Everything before chat usage, including the other 000024 migrations.
+    icarus::migration::Migrator::up(&db, Some(30))
+        .await
+        .unwrap();
+    let alice = user(&db, "alice").await;
+    let chat = repo::create_chat(&db, alice.id, "conv-1", "pi-1", None)
+        .await
+        .unwrap();
+    let payload = r#"{"role":"assistant","model":"fake-model","provider":"fake","timestamp":1700000000000,"usage":{"input":11,"output":7,"cacheRead":2,"cacheWrite":1,"totalTokens":21,"cost":{"total":0.0033}}}"#;
+    db.execute_unprepared(&format!(
+        "INSERT INTO chat_message (chat_id, seq, role, payload, session_id)
+         VALUES ('{}', 0, 'assistant', '{}'::jsonb, 'pi-1'),
+                ('{}', 1, 'assistant', '{{\"role\":\"assistant\",\"content\":[],\"timestamp\":1000}}'::jsonb, 'pi-1')",
+        chat.id, payload, chat.id
+    ))
+    .await
+    .unwrap();
+
+    icarus::migration::Migrator::up(&db, None).await.unwrap();
+    let stats = repo::chat_statistics(&db, chat.id).await.unwrap();
+    assert_eq!(stats.usage_messages, 1);
+    assert_eq!(stats.input_tokens, 11);
+    assert_eq!(stats.output_tokens, 7);
+    assert_eq!(stats.total_tokens, 21);
+    assert!((stats.cost_usd.unwrap() - 0.0033).abs() < 1e-9);
+    assert_eq!(stats.models, vec!["fake/fake-model"]);
+    assert_eq!(stats.assistant_messages, 2);
+}
+
+#[sqlx::test(migrations = false)]
+async fn timestamp_less_usage_messages_keep_stable_identity_across_saves(pool: sqlx::PgPool) {
+    let db = common::migrate(pool).await.unwrap();
+    let alice = user(&db, "alice").await;
+    let chat = repo::create_chat(&db, alice.id, "conv-1", "pi-1", None)
+        .await
+        .unwrap();
+    let message = serde_json::json!({
+        "role": "assistant",
+        "content": [{"type": "text", "text": "answer"}],
+        "model": "fake-model",
+        "provider": "fake",
+        "usage": {
+            "input": 11, "output": 7, "cacheRead": 2, "cacheWrite": 1,
+            "totalTokens": 21, "cost": {"total": 0.0033}
+        }
+    });
+    repo::save_history_session(
+        &db,
+        chat.id,
+        "pi-1",
+        std::slice::from_ref(&message),
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    repo::save_history_session(
+        &db,
+        chat.id,
+        "pi-1",
+        std::slice::from_ref(&message),
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    let stats = repo::chat_statistics(&db, chat.id).await.unwrap();
+    assert_eq!(stats.usage_messages, 1);
+    assert_eq!(stats.total_tokens, 21);
+
+    let mut second = message;
+    second["content"] = serde_json::json!([{"type": "text", "text": "another answer"}]);
+    repo::save_history_session(
+        &db,
+        chat.id,
+        "pi-1",
+        std::slice::from_ref(&second),
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    repo::save_history_session(
+        &db,
+        chat.id,
+        "pi-1",
+        std::slice::from_ref(&second),
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    let stats = repo::chat_statistics(&db, chat.id).await.unwrap();
+    assert_eq!(stats.usage_messages, 2);
+    assert_eq!(stats.total_tokens, 42);
 }
 
 #[sqlx::test(migrations = false)]
@@ -451,9 +552,9 @@ async fn owner_layout_migrates_to_personal_state(pool: sqlx::PgPool) {
     assert!(state.archived);
     assert_eq!(state.folder_id, Some(folder.id));
 
-    // Six latest migrations: Telegram chat id, message search text, leaving shared access,
-    // the skill/MCP access migration, scheduled items, then layout.
-    icarus::migration::Migrator::down(&db, Some(6))
+    // Seven latest migrations: chat usage, Telegram chat id, message search text, leaving
+    // shared access, the skill/MCP access migration, scheduled items, then layout.
+    icarus::migration::Migrator::down(&db, Some(7))
         .await
         .unwrap();
     assert!(

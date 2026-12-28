@@ -2045,7 +2045,7 @@ async fn command_list_and_unknown_rules_are_shared(pool: sqlx::PgPool) {
         .iter()
         .map(|command| command["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, vec!["stop", "compact", "clear", "archive"]);
+    assert_eq!(names, vec!["stop", "compact", "clear", "archive", "stats"]);
     assert_eq!(list[0]["source"], "builtin");
     assert!(list[1]["argumentHint"].is_string());
 
@@ -2073,6 +2073,179 @@ async fn command_list_and_unknown_rules_are_shared(pool: sqlx::PgPool) {
         .unwrap();
     let (_, localized) = run_command(fixture.state.clone(), None, "/stop").await;
     assert_ne!(localized["text"], "Nothing is running right now.");
+}
+
+#[sqlx::test(migrations = false)]
+async fn stats_command_reports_usage_and_survives_compaction_and_clear(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let local = repo::find_or_create_user(&fixture.db, "local", "local")
+        .await
+        .unwrap();
+    repo::update_profile_fields(&fixture.db, local.id, None, Some("en"), Some("en"), None)
+        .await
+        .unwrap();
+    let id = create_id(fixture.state.clone(), "Stats").await;
+
+    let (_, empty) = run_command(fixture.state.clone(), Some(id), "/stats").await;
+    assert_eq!(empty["handled"], true);
+    assert_eq!(empty["text"], "This chat has no messages yet.");
+
+    let response = send(fixture.state.clone(), id, "hello").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = text(response).await;
+    wait_until_idle(&fixture, id).await;
+
+    let (_, stats) = run_command(fixture.state.clone(), Some(id), "/stats").await;
+    let stats = stats["text"].as_str().unwrap();
+    assert!(
+        stats.contains("Messages: 2 (yours 1, from Icarus 1)"),
+        "{stats}"
+    );
+    assert!(stats.contains("Last activity: "), "{stats}");
+    assert!(
+        stats.contains("Tokens: 21 (input 11, output 7, cache read 2, cache write 1)"),
+        "{stats}"
+    );
+    assert!(stats.contains("Models: fake/fake-model"), "{stats}");
+    assert!(stats.contains("Cost: $0.0033"), "{stats}");
+
+    let response = send(fixture.state.clone(), id, "second").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = text(response).await;
+    wait_until_idle(&fixture, id).await;
+
+    let (_, stats) = run_command(fixture.state.clone(), Some(id), "/stats").await;
+    let stats = stats["text"].as_str().unwrap();
+    assert!(
+        stats.contains("Messages: 4 (yours 2, from Icarus 2)"),
+        "{stats}"
+    );
+    assert!(
+        stats.contains("Tokens: 42 (input 22, output 14, cache read 4, cache write 2)"),
+        "{stats}"
+    );
+    assert!(stats.contains("Cost: $0.0066"), "{stats}");
+
+    let (_, compacted) = run_command(fixture.state.clone(), Some(id), "/compact").await;
+    assert_eq!(compacted["handled"], true);
+    let (_, stats) = run_command(fixture.state.clone(), Some(id), "/stats").await;
+    let stats = stats["text"].as_str().unwrap();
+    assert!(stats.contains("Tokens: 42"), "{stats}");
+    assert!(stats.contains("Cost: $0.0066"), "{stats}");
+    assert!(stats.contains("Models: fake/fake-model"), "{stats}");
+
+    let (_, cleared) = run_command(fixture.state.clone(), Some(id), "/clear").await;
+    assert_eq!(cleared["cleared"], true);
+    let response = send(fixture.state.clone(), id, "after clear").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = text(response).await;
+    wait_until_idle(&fixture, id).await;
+
+    let (_, stats) = run_command(fixture.state.clone(), Some(id), "/stats").await;
+    let stats = stats["text"].as_str().unwrap();
+    assert!(
+        stats.contains("Messages: 4 (yours 2, from Icarus 2)"),
+        "{stats}"
+    );
+    assert!(
+        stats.contains("Tokens: 63 (input 33, output 21, cache read 6, cache write 3)"),
+        "{stats}"
+    );
+    assert!(stats.contains("Cost: $0.0099"), "{stats}");
+}
+
+#[sqlx::test(migrations = false)]
+async fn stats_is_read_only_and_open_to_shared_viewers(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let local = repo::find_or_create_user(&fixture.db, "local", "local")
+        .await
+        .unwrap();
+    repo::update_profile_fields(&fixture.db, local.id, None, Some("en"), Some("en"), None)
+        .await
+        .unwrap();
+    let chat = repo::create_read_only_chat(
+        &fixture.db,
+        local.id,
+        "readonly-conversation",
+        "readonly-session",
+        Some("Scheduled"),
+    )
+    .await
+    .unwrap();
+    repo::save_history_session(
+        &fixture.db,
+        chat.id,
+        "readonly-session",
+        &[
+            json!({"role": "user", "content": "hello", "timestamp": 1000}),
+            json!({
+                "role": "assistant",
+                "content": [{"type": "text", "text": "answer"}],
+                "timestamp": 2000,
+                "model": "fake-model",
+                "provider": "fake",
+                "usage": {
+                    "input": 11, "output": 7, "cacheRead": 2, "cacheWrite": 1,
+                    "totalTokens": 21, "cost": {"total": 0.0033}
+                }
+            }),
+        ],
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    let (status, stats) = run_command(fixture.state.clone(), Some(chat.id), "/stats").await;
+    assert_eq!(status, StatusCode::OK, "{stats}");
+    assert!(stats["text"].as_str().unwrap().contains("Tokens: 21"));
+
+    let bob = repo::find_or_create_user(&fixture.db, "bob", "Bob")
+        .await
+        .unwrap();
+    repo::set_user_role(&fixture.db, bob.id, "user")
+        .await
+        .unwrap();
+    repo::update_profile_fields(&fixture.db, bob.id, None, Some("en"), Some("en"), None)
+        .await
+        .unwrap();
+    icarus::permissions::grant(
+        &fixture.db,
+        icarus::permissions::CHAT,
+        chat.id,
+        icarus_core::SubjectKind::User,
+        Some(bob.id),
+        icarus_core::ObjectRole::Viewer,
+        local.id,
+    )
+    .await
+    .unwrap();
+    let payload = json!({"chatId": chat.id.to_string(), "text": "/stats"});
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/commands")
+        .header("Remote-User", "bob")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(payload.to_string()))
+        .unwrap();
+    let response = call(fixture.state.clone(), request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let stats = body(response).await;
+    assert!(
+        stats["text"].as_str().unwrap().contains("Tokens: 21"),
+        "{stats}"
+    );
+
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/commands")
+        .header("Remote-User", "bob")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"chatId": chat.id.to_string(), "text": "/clear"}).to_string(),
+        ))
+        .unwrap();
+    let response = call(fixture.state.clone(), request).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
 #[sqlx::test(migrations = false)]

@@ -1620,17 +1620,20 @@ pub async fn run_command(
         Some(raw) => {
             let id = Uuid::parse_str(raw).map_err(|_| ApiError::bad_request("invalid chat id"))?;
             let caller = Caller::User(user.id);
-            let archive = commands::parse_command(&request.text)
-                .is_some_and(|command| command.name == "archive");
-            if archive {
-                Some(chat_for(&state, id, &caller, ObjectRole::Viewer).await?)
+            let parsed = commands::parse_command(&request.text);
+            let read_only_command = parsed
+                .as_ref()
+                .is_some_and(|command| matches!(command.name.as_str(), "stats" | "archive"));
+            let role = if read_only_command {
+                ObjectRole::Viewer
             } else {
-                let chat = chat_for(&state, id, &caller, ObjectRole::Editor).await?;
-                if chat.read_only {
-                    return Err(ApiError::forbidden("this chat is read-only"));
-                }
-                Some(chat)
+                ObjectRole::Editor
+            };
+            let chat = chat_for(&state, id, &caller, role).await?;
+            if chat.read_only && !read_only_command {
+                return Err(ApiError::forbidden("this chat is read-only"));
             }
+            Some(chat)
         }
         None => None,
     };
