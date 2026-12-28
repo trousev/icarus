@@ -867,6 +867,10 @@ async fn service_settings_api_is_admin_only_and_validates(pool: sqlx::PgPool) {
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["piMemoryMb"], 1024);
+    assert_eq!(value["maxInstances"], 20);
+    assert_eq!(value["maxPerUser"], 10);
+    assert_eq!(value["idleTimeoutSeconds"], 3600);
+    assert_eq!(value["watchdogIntervalSeconds"], 60);
 
     // A regular member cannot read or change the service settings.
     let user = repo::find_or_create_user(&fixture.db, "member", "Member")
@@ -916,35 +920,104 @@ async fn service_settings_api_is_admin_only_and_validates(pool: sqlx::PgPool) {
     );
 
     // Out of range values are refused without touching the stored value.
+    for body in [
+        json!({"piMemoryMb": 64}),
+        json!({"piMemoryMb": 65537}),
+        json!({"maxInstances": 0}),
+        json!({"maxInstances": 1001}),
+        json!({"maxPerUser": 0}),
+        json!({"maxPerUser": 1001}),
+        json!({"idleTimeoutSeconds": 0}),
+        json!({"idleTimeoutSeconds": 31536001}),
+        json!({"watchdogIntervalSeconds": 0}),
+        json!({"watchdogIntervalSeconds": 86401}),
+    ] {
+        assert_eq!(
+            service_settings_call(&fixture, Some("local"), "PATCH", Some(body.clone()))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "{body}"
+        );
+    }
+    let settings = repo::settings(&fixture.db).await.unwrap();
+    assert_eq!(settings.memory_limit_mb, 1024);
+    assert_eq!(settings.max_instances, 20);
+    assert_eq!(settings.max_per_user, 10);
+    assert_eq!(settings.idle_timeout, Duration::from_secs(3600));
+    assert_eq!(settings.watchdog_interval, Duration::from_secs(60));
+
+    // A mixed request with one invalid field changes nothing.
     assert_eq!(
         service_settings_call(
             &fixture,
             Some("local"),
             "PATCH",
-            Some(json!({"piMemoryMb": 64})),
+            Some(json!({"piMemoryMb": 4096, "maxInstances": 0})),
         )
         .await
         .status(),
         StatusCode::BAD_REQUEST
     );
-    assert_eq!(
-        repo::settings(&fixture.db).await.unwrap().memory_limit_mb,
-        1024
-    );
+    let settings = repo::settings(&fixture.db).await.unwrap();
+    assert_eq!(settings.memory_limit_mb, 1024);
+    assert_eq!(settings.max_instances, 20);
+
+    // Boundary values are accepted.
+    for body in [
+        json!({"maxInstances": 1, "maxPerUser": 1000}),
+        json!({"maxInstances": 1000, "maxPerUser": 1}),
+        json!({"idleTimeoutSeconds": 1, "watchdogIntervalSeconds": 86400}),
+        json!({"idleTimeoutSeconds": 31536000, "watchdogIntervalSeconds": 1}),
+        json!({"piMemoryMb": 128}),
+        json!({"piMemoryMb": 65536}),
+    ] {
+        let response =
+            service_settings_call(&fixture, Some("local"), "PATCH", Some(body.clone())).await;
+        assert_eq!(response.status(), StatusCode::OK, "{body}");
+    }
+
+    // A partial update leaves the other fields alone.
+    let response = service_settings_call(
+        &fixture,
+        Some("local"),
+        "PATCH",
+        Some(json!({"piMemoryMb": 2048})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let settings = repo::settings(&fixture.db).await.unwrap();
+    assert_eq!(settings.memory_limit_mb, 2048);
+    assert_eq!(settings.max_instances, 1000);
+    assert_eq!(settings.max_per_user, 1);
+    assert_eq!(settings.idle_timeout, Duration::from_secs(31_536_000));
+    assert_eq!(settings.watchdog_interval, Duration::from_secs(1));
 
     let response = service_settings_call(
         &fixture,
         Some("local"),
         "PATCH",
-        Some(json!({"piMemoryMb": 4096})),
+        Some(json!({
+            "piMemoryMb": 4096,
+            "maxInstances": 5,
+            "maxPerUser": 2,
+            "idleTimeoutSeconds": 120,
+            "watchdogIntervalSeconds": 15,
+        })),
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["piMemoryMb"], 4096);
-    assert_eq!(
-        repo::settings(&fixture.db).await.unwrap().memory_limit_mb,
-        4096
-    );
+    assert_eq!(value["maxInstances"], 5);
+    assert_eq!(value["maxPerUser"], 2);
+    assert_eq!(value["idleTimeoutSeconds"], 120);
+    assert_eq!(value["watchdogIntervalSeconds"], 15);
+    let settings = repo::settings(&fixture.db).await.unwrap();
+    assert_eq!(settings.memory_limit_mb, 4096);
+    assert_eq!(settings.max_instances, 5);
+    assert_eq!(settings.max_per_user, 2);
+    assert_eq!(settings.idle_timeout, Duration::from_secs(120));
+    assert_eq!(settings.watchdog_interval, Duration::from_secs(15));
 }

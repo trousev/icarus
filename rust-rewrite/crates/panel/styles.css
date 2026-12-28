@@ -2537,7 +2537,7 @@ body.lightbox-open { overflow: hidden; }
 .field-prefix,
 .field-suffix { font-family: var(--font-mono); font-size: 13px; color: var(--muted); }
 .field-suffix { margin-left: auto; flex: none; }
-.service-memory-field { max-width: 180px; }
+.service-limit-field { max-width: 180px; }
 .telegram-token-row {
   display: flex;
   align-items: center;
