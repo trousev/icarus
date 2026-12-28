@@ -4,6 +4,7 @@
 
 pub mod api;
 pub mod format;
+pub mod interactions;
 pub mod reply;
 pub mod topics;
 
@@ -30,8 +31,10 @@ use crate::{
     repo,
 };
 
-use api::{Message, TelegramApi, TelegramError, TelegramUser, Update};
+use api::{CallbackQuery, Message, TelegramApi, TelegramError, TelegramUser, Update};
 use reply::TelegramReply;
+
+pub use interactions::Interactions;
 
 const POLL_TIMEOUT_SECONDS: u64 = 50;
 const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(3);
@@ -556,8 +559,16 @@ impl TelegramBot {
                 Ok(updates) => {
                     backoff = RETRY_AFTER_FAILURE;
                     self.state.telegram.clear_error().await;
-                    for update in updates {
+                    for mut update in updates {
                         offset = Some(update.update_id + 1);
+                        // A button press must not wait behind the turn it is meant to unblock.
+                        if let Some(query) = update.callback_query.take() {
+                            let bot = Arc::clone(self);
+                            tokio::spawn(async move {
+                                bot.handle_callback(query).await;
+                            });
+                            continue;
+                        }
                         self.enqueue(update).await;
                     }
                 }
@@ -620,11 +631,19 @@ impl TelegramBot {
         }
     }
 
-    pub async fn handle_update(&self, update: Update) {
+    pub async fn handle_update(&self, mut update: Update) {
+        if let Some(query) = update.callback_query.take() {
+            self.handle_callback(query).await;
+            return;
+        }
         let Some(message) = update.message else {
             return;
         };
         let _ = self.handle_message(message).await;
+    }
+
+    async fn handle_callback(&self, query: CallbackQuery) {
+        self.state.interactions.handle_query(&self.api, query).await;
     }
 
     async fn handle_message(&self, message: Message) -> Result<(), TelegramError> {

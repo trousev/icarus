@@ -216,6 +216,7 @@ async fn a_real_pi_container_gets_the_prompt_and_calls_a_plugin_tool(pool: sqlx:
         plugins: host.clone(),
         telegram: Arc::new(icarus::telegram::Controller::new()),
         panel: Arc::new(icarus::panel_events::PanelBus::new()),
+        interactions: engine.interactions.clone(),
     };
     // The bridge socket the containers have mounted.
     let bridge = tokio::net::UnixListener::bind(&socket).unwrap();

@@ -23,10 +23,10 @@ use axum::http::HeaderMap;
 use chrono::{DateTime, Utc};
 use icarus_core::Access;
 use icarus_plugin_api::{
-    Call, Capability, ChatRef, CommandOut, Db, Event, Extension, GET_TOOL_SCHEMA, GET_TOOLS, Job,
-    JobLog, JobSchedule, Manifest, Model, Prompt, PromptPart, PromptReport, Result, RouteError,
-    RouteHost, Secrets, Section, SessionFile, SettingDef, Settings, Tool, ToolCollection, ToolInfo,
-    ToolMode, ToolOut, Turns, UserRef, system_collection,
+    Call, Capability, ChatRef, CommandOut, Db, Event, Extension, GET_TOOL_SCHEMA, GET_TOOLS,
+    Interactions, Job, JobLog, JobSchedule, Manifest, Model, Prompt, PromptPart, PromptReport,
+    Result, RouteError, RouteHost, Secrets, Section, SessionFile, SettingDef, Settings, Tool,
+    ToolCollection, ToolInfo, ToolMode, ToolOut, Turns, UserRef, system_collection,
 };
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 use serde_json::{Value, json};
@@ -362,6 +362,11 @@ impl Host {
                 engine: self.engine.clone(),
             }) as Arc<dyn Turns>
         });
+        let interactions: Option<Arc<dyn Interactions>> =
+            manifest.has(Capability::Interactions).then(|| {
+                self.engine
+                    .interactions(manifest.id, user.as_ref(), access, chat.as_ref())
+            });
         // A chat's workspace belongs to its owner; a plugin page works in the caller's own.
         let workspace_owner = chat
             .as_ref()
@@ -389,6 +394,7 @@ impl Host {
             secrets,
             model,
             turns,
+            interactions,
             read_only,
             private,
         })
@@ -1710,6 +1716,7 @@ fn capability_label(capability: Capability) -> String {
             Capability::LocalFiles => "localFiles",
             Capability::PiExtension => "piExtension",
             Capability::Session => "session",
+            Capability::Interactions => "interactions",
             Capability::Prompt(_) => unreachable!(),
         }
         .to_owned(),
@@ -1772,6 +1779,28 @@ impl icarus_plugin_api::RouteEnv for Host {
                 .await
                 .map_err(RouteError::from),
         }
+    }
+
+    async fn call_as(&self, plugin: &'static str, user_id: Uuid) -> Result<Call, RouteError> {
+        if !self.enabled(plugin) {
+            return Err(RouteError::not_found(format!(
+                "the plugin `{plugin}` is switched off"
+            )));
+        }
+        let user = self
+            .engine
+            .user(user_id)
+            .await
+            .map_err(RouteError::from)?
+            .ok_or_else(|| RouteError::forbidden("there is no such person"))?;
+        if user.access < Access::User {
+            return Err(RouteError::forbidden(
+                "no access yet: an administrator has to grant it",
+            ));
+        }
+        self.call(plugin, Some(user.clone()), user.access, None)
+            .await
+            .map_err(RouteError::from)
     }
 
     async fn setting_at(
