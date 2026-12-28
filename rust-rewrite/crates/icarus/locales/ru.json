@@ -47,5 +47,12 @@
   "command_archive_failed": "Не получилось архивировать: {reason}",
   "command_left_shared": "Убрал разговор из ваших чатов: доступ к общему разговору снят.",
   "command_leave_failed": "Не получилось снять доступ: {reason}",
-  "command_stop_failed": "Не получилось остановиться: {reason}"
+  "command_stop_failed": "Не получилось остановиться: {reason}",
+  "signin_required": "🔐 Чтобы продолжить, войди в «{subject}» через браузер.\n\nНажми «Войти», авторизуйся и вернись в чат.",
+  "signin_button": "Войти",
+  "signin_cancel": "Отмена",
+  "signin_signed_in": "✅ Вход выполнен. Можно возвращаться в чат.",
+  "signin_cancelled": "❌ Вход отменён.",
+  "signin_expired": "⌛ Срок ссылки для входа истёк. Попроси ещё раз.",
+  "signin_failed": "⚠️ Вход не получился."
 }

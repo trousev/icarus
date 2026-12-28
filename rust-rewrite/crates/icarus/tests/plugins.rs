@@ -11,10 +11,11 @@ use std::{
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use http_body_util::BodyExt;
 use icarus::http::{AppState, router};
+use icarus::telegram::{TelegramBot, api::TelegramApi};
 use icarus::{plugin_engine, repo};
 use icarus_plugin_api::{
     ABI, Access, Call, Capability, ChatRef, Command, CommandOut, Event, Manifest, Plugin,
@@ -3757,6 +3758,71 @@ async fn mock_mcp(oauth: bool) -> String {
     url
 }
 
+#[derive(Clone)]
+struct TelegramMock {
+    base: String,
+    calls: Arc<Mutex<Vec<Value>>>,
+    next_id: Arc<Mutex<i64>>,
+}
+
+impl TelegramMock {
+    async fn start() -> Self {
+        let state = Self {
+            base: String::new(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+            next_id: Arc::new(Mutex::new(500)),
+        };
+        let app = Router::new()
+            .fallback(any(fake_telegram))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Self {
+            base: format!("http://{addr}"),
+            ..state
+        }
+    }
+
+    fn calls(&self, method: &str) -> Vec<Value> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call["method"] == method)
+            .map(|call| call["body"].clone())
+            .collect()
+    }
+}
+
+async fn fake_telegram(
+    axum::extract::State(state): axum::extract::State<TelegramMock>,
+    uri: axum::http::Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    let method = uri.path().rsplit('/').next().unwrap_or("").to_owned();
+    state
+        .calls
+        .lock()
+        .unwrap()
+        .push(json!({"method": method, "body": body}));
+    match method.as_str() {
+        "getUpdates" => Json(json!({"ok": true, "result": []})).into_response(),
+        "sendMessage" => {
+            let mut id = state.next_id.lock().unwrap();
+            let message_id = *id;
+            *id += 1;
+            Json(json!({"ok": true, "result": {"message_id": message_id}})).into_response()
+        }
+        "editMessageText" | "deleteMessage" => {
+            Json(json!({"ok": true, "result": {"message_id": 500}})).into_response()
+        }
+        _ => Json(json!({"ok": true, "result": true})).into_response(),
+    }
+}
+
 #[sqlx::test(migrations = false)]
 async fn mcp_servers_share_with_groups_and_never_show_tokens(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
@@ -4767,6 +4833,221 @@ async fn mcp_oauth_resumes_the_call_after_the_person_signs_in(pool: sqlx::PgPool
     )
     .await;
     assert!(body(response).await.is_null(), "the wait is over");
+}
+
+#[sqlx::test(migrations = false)]
+async fn mcp_oauth_signs_in_from_telegram_with_inline_buttons(pool: sqlx::PgPool) {
+    let telegram = TelegramMock::start().await;
+    let base = telegram.base.clone();
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.telegram_api_base = base;
+        config.panel_url = Some("https://icarus.example".to_owned());
+        config.panel_dev_user = None;
+    })
+    .await;
+    fixture.set_telegram_token("test-token").await;
+    fixture.enable("mcp").await;
+    let alice_id = user_with_role(&fixture, "alice", "user").await;
+    repo::update_user_profile(&fixture.db, alice_id, Some(Some("alice_tg")), Some("en"))
+        .await
+        .unwrap();
+    let alice = caller(&fixture, "alice").await;
+    let url = mock_mcp(true).await;
+    let response = create_mcp(
+        &fixture, "alice", "GitLab", "http", "oauth", &url, "", "", "user", None,
+    )
+    .await;
+    let status = response.status();
+    let created = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+
+    let chat = repo::create_chat(
+        &fixture.db,
+        alice_id,
+        &Uuid::new_v4().to_string(),
+        &Uuid::new_v4().to_string(),
+        Some("Telegram chat"),
+    )
+    .await
+    .unwrap();
+    repo::create_channel_place(
+        &fixture.db,
+        "telegram",
+        "900",
+        "",
+        "700",
+        chat.id,
+        json!({}),
+    )
+    .await
+    .unwrap();
+    let chat_ref = icarus_plugin_api::ChatRef {
+        id: chat.id,
+        owner_id: alice_id,
+        title: chat.title.clone(),
+        private: false,
+    };
+    let bot = TelegramBot::new(
+        fixture.state.clone(),
+        TelegramApi::new(&telegram.base, "test-token"),
+    );
+
+    let plugins = fixture.state.plugins.clone();
+    let alice_call = alice.clone();
+    let chat_for_call = chat_ref.clone();
+    let mut waiting = tokio::spawn(async move {
+        plugins
+            .call_tool(
+                "mcp__gitlab__ping",
+                json!({}),
+                Some(alice_call),
+                Access::User,
+                Some(chat_for_call),
+            )
+            .await
+    });
+    let mut sent = None;
+    for _ in 0..100 {
+        if let Some(message) = telegram.calls("sendMessage").into_iter().next() {
+            sent = Some(message);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let sent = sent.expect("telegram receives the sign-in prompt");
+    assert!(sent["text"].as_str().unwrap().contains("GitLab"), "{sent}");
+    let buttons = &sent["reply_markup"]["inline_keyboard"][0];
+    assert_eq!(buttons[0]["text"], "Sign in", "{sent}");
+    let authorize_url = buttons[0]["url"].as_str().unwrap();
+    assert!(authorize_url.contains("/authorize"), "{sent}");
+    assert!(
+        buttons[1]["text"].as_str().unwrap().contains("Cancel"),
+        "{sent}"
+    );
+    let callback_data = buttons[1]["callback_data"].as_str().unwrap();
+    assert!(callback_data.starts_with("signin:"), "{sent}");
+
+    // A callback from somebody else must not cancel Alice's sign-in.
+    let wrong: icarus::telegram::api::Update = serde_json::from_value(json!({
+        "update_id": 2,
+        "callback_query": {
+            "id": "wrong",
+            "from": {"id": 999, "username": "mallory_tg"},
+            "message": {"message_id": 500, "chat": {"id": 900, "type": "private"}},
+            "data": callback_data
+        }
+    }))
+    .unwrap();
+    bot.handle_update(wrong).await;
+    assert!(telegram.calls("editMessageText").is_empty());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut waiting)
+            .await
+            .is_err(),
+        "a callback from another person must not end the wait"
+    );
+
+    // Alice cancels with the inline button.
+    let cancel: icarus::telegram::api::Update = serde_json::from_value(json!({
+        "update_id": 3,
+        "callback_query": {
+            "id": "cancel",
+            "from": {"id": 700, "username": "alice_tg"},
+            "message": {"message_id": 500, "chat": {"id": 900, "type": "private"}},
+            "data": callback_data
+        }
+    }))
+    .unwrap();
+    bot.handle_update(cancel).await;
+    let out = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(out.is_error && out.text.contains("cancelled"), "{out:?}");
+    let edits = telegram.calls("editMessageText");
+    assert!(
+        edits.iter().any(|edit| {
+            edit["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("cancelled"))
+                && edit["reply_markup"]["inline_keyboard"] == json!([])
+        }),
+        "{edits:?}"
+    );
+
+    // Start again and complete the browser sign-in without a panel session: the state names
+    // the person, so a phone browser opened from Telegram can finish the flow.
+    let plugins = fixture.state.plugins.clone();
+    let alice_call = alice.clone();
+    let chat_for_call = chat_ref;
+    let waiting = tokio::spawn(async move {
+        plugins
+            .call_tool(
+                "mcp__gitlab__ping",
+                json!({}),
+                Some(alice_call),
+                Access::User,
+                Some(chat_for_call),
+            )
+            .await
+    });
+    let mut second = None;
+    for _ in 0..100 {
+        let messages = telegram.calls("sendMessage");
+        if messages.len() >= 2 {
+            second = messages.into_iter().nth(1);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let second = second.expect("the second wait sends a fresh prompt");
+    let authorize_url = second["reply_markup"]["inline_keyboard"][0][0]["url"]
+        .as_str()
+        .unwrap();
+    let state = authorize_url
+        .split("state=")
+        .nth(1)
+        .and_then(|part| part.split('&').next())
+        .expect("the authorization URL carries the state")
+        .to_owned();
+    let response = call_as(
+        fixture.state.clone(),
+        None,
+        "GET",
+        &format!("/api/plugins/mcp/data/oauth/callback?state={state}&code=test-code"),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = String::from_utf8(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(page.contains("All set"), "{page}");
+    let out = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!out.is_error, "{out:?}");
+    assert_eq!(out.text, "pong");
+    let edits = telegram.calls("editMessageText");
+    assert!(
+        edits.iter().any(|edit| {
+            edit["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("Signed in"))
+                && edit["reply_markup"]["inline_keyboard"] == json!([])
+        }),
+        "{edits:?}"
+    );
 }
 
 // ------------------------------------------------------------ artifacts

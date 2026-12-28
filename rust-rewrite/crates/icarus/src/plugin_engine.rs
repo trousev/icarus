@@ -12,8 +12,9 @@ use std::{
 use axum::http::HeaderMap;
 use icarus_core::Access;
 use icarus_plugin_api::{
-    ChatRef, FolderRef, GeneralScope, GroupRef, ItemRef, MessageRef, ModelRequest, ObjectAccess,
-    ObjectRole, Objects, Role, RouteError, SubjectKind, TranscriptionRequest, UserRef,
+    ChatRef, FolderRef, GeneralScope, GroupRef, Interactions, ItemRef, LinkPrompt, LinkRequest,
+    MessageRef, ModelRequest, ObjectAccess, ObjectRole, Objects, Role, RouteError, SubjectKind,
+    TranscriptionRequest, UserRef,
 };
 use icarus_plugin_host::engine::Engine;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
@@ -49,6 +50,7 @@ pub struct Service {
     pub keys: Arc<Vault>,
     pub model: ModelClient,
     pub panel: Arc<PanelBus>,
+    pub interactions: Arc<crate::telegram::Interactions>,
     runtime: OnceLock<Runtime>,
 }
 
@@ -61,6 +63,7 @@ impl Service {
             keys,
             model,
             panel: Arc::new(PanelBus::new()),
+            interactions: Arc::new(crate::telegram::Interactions::new()),
             runtime: OnceLock::new(),
         }
     }
@@ -125,6 +128,23 @@ impl Engine for Service {
             default_timezone: self.config.default_timezone.clone(),
             panel: self.panel.clone(),
             pi: self.runtime.get().and_then(|runtime| runtime.pi.upgrade()),
+        })
+    }
+
+    fn interactions(
+        &self,
+        _plugin: &'static str,
+        user: Option<&UserRef>,
+        _access: Access,
+        chat: Option<&ChatRef>,
+    ) -> Arc<dyn Interactions> {
+        Arc::new(InteractionsDoor {
+            db: self.db.clone(),
+            config: self.config.clone(),
+            keys: self.keys.clone(),
+            interactions: self.interactions.clone(),
+            user: user.cloned(),
+            chat: chat.cloned(),
         })
     }
 
@@ -341,6 +361,7 @@ impl Engine for Service {
             plugins: host,
             telegram: Arc::new(crate::telegram::Controller::new()),
             panel: self.panel.clone(),
+            interactions: self.interactions.clone(),
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let sink = Arc::new(RunSink { tx });
@@ -378,6 +399,85 @@ impl Engine for Service {
     ) -> anyhow::Result<()> {
         repo::copy_object_access(&self.db, source_kind, source_id, permissions::CHAT, chat).await?;
         Ok(())
+    }
+}
+
+struct InteractionsDoor {
+    db: DatabaseConnection,
+    config: Config,
+    keys: Arc<Vault>,
+    interactions: Arc<crate::telegram::Interactions>,
+    user: Option<UserRef>,
+    chat: Option<ChatRef>,
+}
+
+impl InteractionsDoor {
+    async fn target(&self) -> Option<crate::telegram::interactions::Target> {
+        let user = self.user.as_ref()?;
+        if user.access < Access::User {
+            return None;
+        }
+        let chat = self.chat.as_ref()?;
+        let places = repo::channel_places_for_chat(&self.db, chat.id)
+            .await
+            .ok()?;
+        let place = places
+            .into_iter()
+            .find(|place| place.channel == channel::TELEGRAM)?;
+        let (chat_id, thread_id, telegram_user_id) = crate::telegram::interactions::parse_place(
+            &place.external_chat,
+            &place.external_thread,
+            &place.external_user,
+        )?;
+        Some(crate::telegram::interactions::Target {
+            user_id: user.id,
+            telegram_user_id,
+            chat_id,
+            thread_id,
+            language: user.language.clone(),
+        })
+    }
+
+    async fn api(&self) -> Option<crate::telegram::api::TelegramApi> {
+        let token = self
+            .keys
+            .peek(
+                Actor::Service,
+                Feature::Telegram,
+                crate::telegram::TOKEN_OBJECT,
+                Owner::System,
+            )
+            .await
+            .ok()?;
+        Some(crate::telegram::api::TelegramApi::new(
+            &self.config.telegram_api_base,
+            token.expose(),
+        ))
+    }
+}
+
+#[async_trait::async_trait]
+impl Interactions for InteractionsDoor {
+    async fn can_present(&self) -> bool {
+        self.target().await.is_some() && self.api().await.is_some()
+    }
+
+    async fn present_link(
+        &self,
+        request: LinkRequest,
+    ) -> anyhow::Result<Option<Arc<dyn LinkPrompt>>> {
+        let Some(target) = self.target().await else {
+            return Ok(None);
+        };
+        let Some(api) = self.api().await else {
+            return Ok(None);
+        };
+        let prompt = self
+            .interactions
+            .present(api, target, request)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        Ok(Some(prompt))
     }
 }
 
