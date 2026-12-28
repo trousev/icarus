@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use axum::http::HeaderMap;
 use icarus_core::Access;
 use icarus_plugin_api::{
-    ChatRef, ModelRequest, Objects, Recipient, Role, RouteError, TranscriptionRequest, Turns,
-    UserRef,
+    ChatRef, Interactions, ModelRequest, Objects, Recipient, Role, RouteError,
+    TranscriptionRequest, Turns, UserRef,
 };
 use uuid::Uuid;
 
@@ -24,6 +24,15 @@ pub trait Engine: Send + Sync {
         user: Option<&UserRef>,
         access: Access,
     ) -> Arc<dyn Objects>;
+
+    /// Channel prompts for this chat, when the plugin declares `Interactions`.
+    fn interactions(
+        &self,
+        plugin: &'static str,
+        user: Option<&UserRef>,
+        access: Access,
+        chat: Option<&ChatRef>,
+    ) -> Arc<dyn Interactions>;
 
     /// One name behind a plugin's vault door; every read is audited by the engine.
     async fn secret(

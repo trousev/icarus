@@ -832,3 +832,10 @@ gives pi and all its children 4 GB, so the cap leaves 1 GB for pi. A bare `cargo
 jobs limit but not the cgroup; when it matters, wrap it:
 `./script/limit cargo build --release`.
 
+The machine also has one global build queue. The `cargo`, `rustc` and `cargo-clippy` wrappers on
+`PATH` take an exclusive `flock` on
+`${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/agent-build.lock` for every build-like command, so only
+one agent compiles at a time across all worktrees. Waiting is expected: a queued build sleeps in
+userspace and is not hung, so do not kill or retry it. `cargo run`, `cargo test` and `cargo bench`
+release the lock after the build and run outside it; doc tests stay locked.
+

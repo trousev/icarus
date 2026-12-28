@@ -48,6 +48,8 @@ pub enum Capability {
     Session,
     /// Direct Telegram messages to the caller or people who share a group with them.
     Delivery,
+    /// Prompts the person in the conversation's channel (a link button with a cancel action).
+    Interactions,
 }
 
 /// Which part of the system prompt a section is. Soul and tools are deliberately separate: a

@@ -838,6 +838,7 @@ impl Surface {
             } else {
                 None
             },
+            interactions: None,
             read_only: false,
             private,
         }

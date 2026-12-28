@@ -164,6 +164,7 @@ was never declared is a bug the plugin author sees immediately.
 | `Ui` | pages in "AI capabilities", and their routes | personas, memory |
 | `PluginApi` | a typed API other plugins may call | memory (`recall` uses it) |
 | `PiExtension` | a TypeScript extension shipped into the container | generic API (no bundled plugin needs it today) |
+| `Interactions` | link prompts with a cancel action in the conversation's channel | MCP (sign-in in Telegram) |
 
 `Prompt(Soul)` and `Tools` are deliberately separate: a tool-only plugin and a voice-only plugin
 are different products and should not ask for each other's privileges. `Model` is separate too:

@@ -133,6 +133,7 @@ working. The check covers:
 | anything from `Call.delivery()` | `Delivery` |
 | `event()` | `Events` |
 | `local_file()` | `LocalFiles` |
+| `Call.interactions` | `Interactions` |
 
 `Call` already gives you only the doors you declared: an undeclared door is `None`, and a section
 whose part you did not declare is dropped with a warning.
@@ -140,6 +141,31 @@ whose part you did not declare is dropped with a warning.
 At startup the host also refuses duplicate plugin ids, tool names (global namespace — the model
 calls them by name), page ids, job names and extension file names, an `abi` other than `ABI`,
 and a `requires` naming a plugin that is not installed or forming a cycle.
+
+### Prompting the person in their channel
+
+A plugin that has to ask the person for an action while a tool call waits (for example an OAuth
+sign-in) declares `Capability::Interactions` and uses `Call.interactions`:
+
+```rust
+let interactions = call.interactions.as_ref()?;
+if interactions.can_present().await {
+    let prompt = interactions
+        .present_link(LinkRequest { subject: "GitLab".into(), url })
+        .await?
+        .expect("the channel can show it");
+    tokio::select! {
+        _ = prompt.cancelled() => { /* the person pressed Cancel */ }
+        _ = oauth_callback => prompt.finish(LinkState::SignedIn).await,
+        _ = tokio::time::sleep(timeout) => prompt.finish(LinkState::Expired).await,
+    }
+}
+```
+
+The engine owns the channel: today Telegram receives a message with a localised URL button and a
+Cancel callback button, verifies that the callback comes from the person and chat that started the
+prompt, and edits the message when the plugin finishes it. `can_present()` is false for chats with
+no channel that can show a prompt, so the plugin can keep its panel UI as the fallback.
 
 ### Local files in chat
 
@@ -263,7 +289,7 @@ fn commands(&self) -> Vec<Command> {
 
 The engine owns parsing, access checks, palette rendering and the service chip in the feed; the
 plugin only returns the text and whether it failed. Command names are global and lowercase, and
-the engine reserves `stop`, `compact`, `clear`, `topic` and `topics`. A switched-off plugin's command is neither
+the engine reserves `stop`, `compact`, `clear`, `archive`, `topic` and `topics`. A switched-off plugin's command is neither
 listed nor callable.
 
 ## Settings
