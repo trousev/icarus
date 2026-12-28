@@ -168,6 +168,7 @@ there.
   "chat": "22222222-2222-4222-8222-222222222222",
   "title": "Q3 roadmap",
   "groups": [{ "id": "33333333-3333-4333-8333-333333333331", "name": "Writers" }],
+  "folders": [{ "id": "44444444-4444-4444-8444-444444444401", "name": "Work" }],
   "sql": [
     "insert into persona (id, owner_id, name, instruction, target_kind, target_id) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'Ada', 'You are Ada, a punctilious librarian.', 'user', '11111111-1111-4111-8111-111111111111')"
   ],
@@ -193,6 +194,7 @@ there.
 - `title` — the title the chat already has, as when a person renamed it themselves; without it the
   engine's placeholder is written from the first prompt when the turn settles.
 - `groups` — the groups the person is a member of.
+- `folders` — the person's chat folders at the start of the case. Folder creation and moving the current chat between folders work in the world; explicit `chat_id`/`item_id` targeting of other chats or non-chat panel items is covered by integration tests instead. The transcript ends with `[folders]` (sorted names) and `[chat folder]` when any folder exists or the current chat has one.
 - `panel_url` — external panel address for links; omitted means `https://icarus.example`, and an explicit `null` tests an installation where no external panel URL is configured.
 - `sql` — statements run in the plugin's own schema, in order, after its migrations. This is how
   a case puts rows into a plugin's tables: the fixture is explicit, and the plugin reads it with
@@ -210,8 +212,8 @@ the `export_dynamic` linker flag in `build.rs`), because the memory schema needs
 It boots only when a case declares a world, so a database-free plugin pays nothing at run time.
 Keep the output on a terminal or a pipe: the embedded backend adds stdout to its event loop, and a
 regular file there makes it stop at boot. `./script/evals --plugin memory | tee run.log` is fine.
-What the world does not carry, the harness does not fake: a second person, history, folders and
-the vault are not there yet.
+What the world does not carry, the harness does not fake: a second person, history, non-chat
+panel items in folders, and the vault are not there yet.
 
 ```bash
 cd rust-rewrite
@@ -293,8 +295,8 @@ dataset grows by cases that caught a real decision, not by examples generated to
 The harness is deliberately small. Extend it when a plugin genuinely needs more of the engine,
 and keep the extension visible and testable:
 
-- the world's missing engine: other people, history and folders in `world.rs`, and the engine
-  tables a migration points a foreign key at;
+- the world's missing engine: other people, history and non-chat panel items in `world.rs`, and
+  the engine tables a migration points a foreign key at;
 - a `Secrets` door for plugins that read the vault (the `Model` door is real: a plugin that
   declares `Model` gets completions, recorded in the transcript, and embeddings from the same
   OpenAI-compatible endpoint under `ICARUS_EVAL_EMBEDDING_MODEL`, default `BAAI/bge-m3`);

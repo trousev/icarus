@@ -74,6 +74,9 @@ pub struct WorldSpec {
     /// The groups the person is a member of.
     #[serde(default)]
     pub groups: Vec<GroupSpec>,
+    /// The person's chat folders at the start of the case.
+    #[serde(default)]
+    pub folders: Vec<FolderSpec>,
     /// Statements run in the plugin's schema after its migrations, in this order.
     #[serde(default)]
     pub sql: Vec<String>,
@@ -84,6 +87,12 @@ pub struct WorldSpec {
 
 #[derive(Debug, Deserialize)]
 pub struct GroupSpec {
+    pub id: Uuid,
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FolderSpec {
     pub id: Uuid,
     pub name: String,
 }

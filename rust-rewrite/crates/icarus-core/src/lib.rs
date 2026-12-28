@@ -200,6 +200,21 @@ pub enum TaskSchedule {
 /// Title length in "Recent" — as in the prototype. An AI title is cut to the same width.
 pub const TITLE_LIMIT: usize = 34;
 
+/// The longest folder name the panel and the plugin API accept.
+pub const FOLDER_NAME_LIMIT: usize = 64;
+
+/// A trimmed folder name, or the error the panel and the plugin API both report.
+pub fn clean_folder_name(raw: &str) -> Result<String, &'static str> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("empty folder name");
+    }
+    if name.chars().count() > FOLDER_NAME_LIMIT {
+        return Err("folder name is too long");
+    }
+    Ok(name.to_owned())
+}
+
 /// The title of a chat from the first line of the prompt: whitespace collapsed, cut at
 /// [`TITLE_LIMIT`] characters, the cut marked with an ellipsis instead of trailing punctuation.
 /// An empty prompt gives an empty title; the caller decides what to call the chat then.
