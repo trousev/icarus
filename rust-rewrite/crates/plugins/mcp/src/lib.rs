@@ -162,6 +162,7 @@ pub(crate) async fn begin_flow(
 
 async fn wait_for(env: &routes::Env, call: &Call, row: &server::Model) -> Result<String> {
     let user = call.user_id()?;
+    let generation = env.auth.generation(user, row.id);
     let (wait_id, receiver) = env.auth.wait(
         user,
         call.chat.as_ref().map(|chat| chat.id),
@@ -169,7 +170,7 @@ async fn wait_for(env: &routes::Env, call: &Call, row: &server::Model) -> Result
         &row.name,
     );
     let mut flow_state = None;
-    let mut prompt: Option<std::sync::Arc<dyn LinkPrompt>> = None;
+    let mut prompt: Option<Arc<dyn LinkPrompt>> = None;
     if let Some(interactions) = call.interactions.as_ref()
         && interactions.can_present().await
     {
@@ -210,11 +211,23 @@ async fn wait_for(env: &routes::Env, call: &Call, row: &server::Model) -> Result
     }
     match await_sign_in(receiver, prompt.as_ref(), WAIT).await {
         WaitOutcome::Authorized(credentials) => {
+            let access_token = credentials.access_token.clone();
+            let wrote = env
+                .auth
+                .write_if_current(user, row.id, Some(generation), async {
+                    servers::write_oauth(call, row.id, user, &credentials).await
+                })
+                .await?;
+            if !wrote {
+                if let Some(prompt) = prompt.as_ref() {
+                    prompt.finish(LinkState::Cancelled).await;
+                }
+                anyhow::bail!("the MCP sign-in was cancelled because the person signed out");
+            }
             if let Some(prompt) = prompt.as_ref() {
                 prompt.finish(LinkState::SignedIn).await;
             }
-            servers::write_oauth(call, row.id, user, &credentials).await?;
-            Ok(credentials.access_token)
+            Ok(access_token)
         }
         WaitOutcome::Cancelled => {
             env.auth.remove_wait(wait_id);
@@ -264,6 +277,7 @@ async fn token_for(env: &routes::Env, call: &Call, row: &server::Model) -> Resul
         }
         "oauth" => {
             let user = call.user_id()?;
+            let generation = env.auth.generation(user, row.id);
             if let Some(credentials) = servers::read_oauth(call, row.id, user).await? {
                 if credentials.fresh() {
                     return Ok(Some(credentials.access_token));
@@ -271,7 +285,17 @@ async fn token_for(env: &routes::Env, call: &Call, row: &server::Model) -> Resul
                 if credentials.refresh_token.is_some()
                     && let Ok(refreshed) = oauth::refresh(&credentials).await
                 {
-                    servers::write_oauth(call, row.id, user, &refreshed).await?;
+                    let wrote = env
+                        .auth
+                        .write_if_current(user, row.id, Some(generation), async {
+                            servers::write_oauth(call, row.id, user, &refreshed).await
+                        })
+                        .await?;
+                    if !wrote {
+                        anyhow::bail!(
+                            "the MCP sign-in was cancelled because the person signed out"
+                        );
+                    }
                     return Ok(Some(refreshed.access_token));
                 }
             }
@@ -284,11 +308,20 @@ async fn token_for(env: &routes::Env, call: &Call, row: &server::Model) -> Resul
 /// A rejected token means the server wants a new grant: refresh once, then wait for a person.
 async fn oauth_retry(env: &routes::Env, call: &Call, row: &server::Model) -> Result<String> {
     let user = call.user_id()?;
+    let generation = env.auth.generation(user, row.id);
     if let Some(credentials) = servers::read_oauth(call, row.id, user).await?
         && credentials.refresh_token.is_some()
         && let Ok(refreshed) = oauth::refresh(&credentials).await
     {
-        servers::write_oauth(call, row.id, user, &refreshed).await?;
+        let wrote = env
+            .auth
+            .write_if_current(user, row.id, Some(generation), async {
+                servers::write_oauth(call, row.id, user, &refreshed).await
+            })
+            .await?;
+        if !wrote {
+            anyhow::bail!("the MCP sign-in was cancelled because the person signed out");
+        }
         return Ok(refreshed.access_token);
     }
     wait_for(env, call, row).await
@@ -363,19 +396,74 @@ fn tools_for(_row: &server::Model, slug: &str, tools: &[ToolView]) -> Vec<ToolIn
         .collect()
 }
 
+fn is_oauth_http(row: &server::Model) -> bool {
+    row.transport == "http" && row.auth == "oauth"
+}
+
+/// The sign-out tool sits inside the server's own collection. A server that already announces a
+/// `sign_out` keeps its tool: Icarus uses the next free name.
+fn sign_out_raw(row: &server::Model) -> String {
+    let announced = servers::tools_of(row);
+    let mut candidate = "sign_out".to_owned();
+    if !announced.iter().any(|tool| tool.name == candidate) {
+        return candidate;
+    }
+    let mut index = 2;
+    loop {
+        candidate = format!("icarus_sign_out_{index}");
+        if !announced.iter().any(|tool| tool.name == candidate) {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
+fn sign_out_tool(row: &server::Model, slug: &str) -> ToolInfo {
+    let name = qualified(slug, &sign_out_raw(row));
+    let description = format!(
+        "Sign out of the `{}` MCP server for the current person: clears their stored OAuth grant without deleting the server or changing its other tools. Use it directly when the person asks to sign out or to switch accounts on this server; signing out is reversible and does not ask for confirmation.",
+        row.name
+    );
+    ToolInfo {
+        name,
+        description,
+        schema: empty_schema(),
+        plugin: "mcp",
+    }
+}
+
+fn collection_description(row: &server::Model, slug: &str) -> String {
+    if !is_oauth_http(row) {
+        return row.description.clone();
+    }
+    let tool = qualified(slug, &sign_out_raw(row));
+    let hint = format!("OAuth; sign out: `{tool}`.");
+    if row.description.trim().is_empty() {
+        hint
+    } else {
+        format!("{} {hint}", row.description.trim())
+    }
+}
+
 fn collection_for(row: &server::Model, slug: &str) -> ToolCollection {
-    let tools = if row.transport == "http" {
-        tools_for(row, slug, &servers::tools_of(row))
+    let cached = servers::tools_of(row);
+    let mut tools = if row.transport == "http" {
+        tools_for(row, slug, &cached)
     } else {
         Vec::new()
     };
-    ToolCollection::new(
+    if is_oauth_http(row) {
+        tools.push(sign_out_tool(row, slug));
+    }
+    let mut collection = ToolCollection::new(
         row.name.clone(),
-        row.description.clone(),
+        collection_description(row, slug),
         ToolVisibility::Brief,
         tools,
         "mcp",
-    )
+    );
+    collection.needs_probe = row.transport == "http" && cached.is_empty();
+    collection
 }
 
 fn collections_for(rows: &[&server::Model]) -> Vec<ToolCollection> {
@@ -384,6 +472,41 @@ fn collections_for(rows: &[&server::Model]) -> Vec<ToolCollection> {
         .zip(slugs.iter())
         .map(|(row, slug)| collection_for(row, slug))
         .collect()
+}
+
+async fn sign_out(env: &routes::Env, call: &Call, row: &server::Model) -> Result<ToolOut> {
+    if call.private {
+        return Ok(ToolOut::error(
+            "this is a private conversation: MCP sign-out is unavailable",
+        ));
+    }
+    if call.access < Access::User || call.user.is_none() {
+        return Ok(ToolOut::error(
+            "no MCP servers are available in this conversation",
+        ));
+    }
+    if !is_oauth_http(row) {
+        return Ok(ToolOut::error(format!(
+            "the MCP server `{}` does not use a personal OAuth sign-in",
+            row.name
+        )));
+    }
+    let user = call.user_id()?;
+    let had_grant = servers::read_oauth(call, row.id, user).await?.is_some();
+    env.auth
+        .sign_out(user, row.id, servers::clear_oauth(call, row.id, user))
+        .await?;
+    if had_grant {
+        Ok(ToolOut::text(format!(
+            "Signed out of the MCP server `{}` for the current person. The stored OAuth grant was removed; a different account can sign in again from the MCP page.",
+            row.name
+        )))
+    } else {
+        Ok(ToolOut::text(format!(
+            "You were not signed in to the MCP server `{}`; there is no stored OAuth grant to clear.",
+            row.name
+        )))
+    }
 }
 
 #[icarus_plugin_api::async_trait]
@@ -450,10 +573,17 @@ impl Plugin for Mcp {
         let slug = &slugs[index];
         if row.transport == "http" && servers::tools_of(row).is_empty() {
             let probed = list_tools(&self.env, call, row).await?;
-            let tools = tools_for(row, slug, &probed);
+            // The probe persisted the announced tools; use them for the sign-out name too, so a
+            // server announcing `sign_out` keeps its own tool.
+            let mut fresh = row.clone();
+            fresh.tools = serde_json::to_value(&probed)?;
+            let mut tools = tools_for(&fresh, slug, &probed);
+            if is_oauth_http(&fresh) {
+                tools.push(sign_out_tool(&fresh, slug));
+            }
             return Ok(Some(ToolCollection::new(
-                row.name.clone(),
-                row.description.clone(),
+                fresh.name.clone(),
+                collection_description(&fresh, slug),
                 ToolVisibility::Brief,
                 tools,
                 "mcp",
@@ -491,6 +621,9 @@ impl Plugin for Mcp {
             let Some(raw) = tool_name.strip_prefix(&prefix) else {
                 continue;
             };
+            if is_oauth_http(row) && raw == sign_out_raw(row) {
+                return Ok(Some(sign_out(&self.env, call, row).await?));
+            }
             return match call_tool(&self.env, call, row, raw, arguments).await {
                 Ok(text) => Ok(Some(ToolOut::text(text))),
                 Err(error) => Ok(Some(ToolOut::error(format!("{error:#}")))),
@@ -545,6 +678,68 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
     use tokio::sync::{oneshot, watch};
+
+    fn row(auth: &str, tools: Value) -> server::Model {
+        let now = chrono::Utc::now();
+        server::Model {
+            id: uuid::Uuid::nil(),
+            owner_id: uuid::Uuid::nil(),
+            name: "GitLab".to_owned(),
+            description: "Projects.".to_owned(),
+            transport: "http".to_owned(),
+            auth: auth.to_owned(),
+            url: "https://gitlab.example/mcp".to_owned(),
+            command: String::new(),
+            args: json!([]),
+            header_name: "Authorization".to_owned(),
+            prefix: "Bearer".to_owned(),
+            tools,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn sign_out_name_never_shadows_an_announced_tool() {
+        let plain = row("oauth", json!([]));
+        assert_eq!(sign_out_raw(&plain), "sign_out");
+        let taken = row(
+            "oauth",
+            json!([
+                {"name": "sign_out"},
+                {"name": "icarus_sign_out_2"}
+            ]),
+        );
+        assert_eq!(sign_out_raw(&taken), "icarus_sign_out_3");
+    }
+
+    #[test]
+    fn oauth_collection_exposes_sign_out_and_asks_for_a_probe() {
+        let oauth = row("oauth", json!([]));
+        let collection = collection_for(&oauth, "gitlab");
+        assert!(collection.needs_probe);
+        assert!(collection.description.contains("mcp__gitlab__sign_out"));
+        let names: Vec<&str> = collection
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["mcp__gitlab__sign_out"]);
+
+        let bearer = row("bearer", json!([]));
+        let collection = collection_for(&bearer, "gitlab");
+        assert!(collection.needs_probe);
+        assert!(!collection.description.contains("sign_out"));
+        assert!(collection.tools.is_empty());
+
+        let cached = row(
+            "none",
+            json!([{"name": "ping", "description": "Answers pong"}]),
+        );
+        let collection = collection_for(&cached, "gitlab");
+        assert!(!collection.needs_probe);
+        assert_eq!(collection.tools.len(), 1);
+    }
 
     struct FakePrompt {
         receiver: watch::Receiver<Option<bool>>,

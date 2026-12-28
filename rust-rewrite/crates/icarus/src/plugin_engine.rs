@@ -218,6 +218,29 @@ impl Engine for Service {
         Ok(())
     }
 
+    async fn delete_secret(
+        &self,
+        plugin: &'static str,
+        name: &str,
+        user: Option<Uuid>,
+    ) -> anyhow::Result<()> {
+        let Some(user) = user else {
+            anyhow::bail!("only a person can remove a plugin secret");
+        };
+        let user = repo::find_user(&self.db, user)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("there is no person {user}"))?;
+        self.keys
+            .revoke(
+                Actor::Person(&user),
+                Feature::plugin(plugin),
+                name,
+                Owner::System,
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn secret_hints(
         &self,
         plugin: &'static str,

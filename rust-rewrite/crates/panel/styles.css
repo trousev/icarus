@@ -4564,6 +4564,9 @@ body.lightbox-open { overflow: hidden; }
 }
 .mcp-login-btn.is-done:hover { background: transparent; }
 .mcp-login-btn[hidden] { display: none; }
+.mcp-auth-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.mcp-signout-btn { white-space: nowrap; }
+.mcp-signout-btn[hidden] { display: none; }
 .mcp-check-result { display: grid; gap: 9px; }
 .mcp-inline-editor { padding: 2px 18px 18px; }
 .mcp-inline-editor .provider-editor { margin: 0; }

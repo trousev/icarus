@@ -720,7 +720,9 @@ impl Surface {
                 .iter()
                 .find(|collection| collection.name.to_lowercase() == wanted)
             {
-                if collection.source != "engine" && collection.tools.is_empty() {
+                if collection.source != "engine"
+                    && (collection.tools.is_empty() || collection.needs_probe)
+                {
                     let call = self.call(settings, world);
                     match self
                         .plugin
@@ -826,7 +828,11 @@ impl Surface {
             files: None,
             workspace: Some(world.workspace().to_path_buf()),
             panel_url: world.panel_url().map(str::to_owned),
-            secrets: None,
+            secrets: if manifest.has(Capability::Secrets) {
+                Some(world.secrets())
+            } else {
+                None
+            },
             model: if manifest.has(Capability::Model) {
                 world.model()
             } else {

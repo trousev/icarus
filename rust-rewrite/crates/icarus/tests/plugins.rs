@@ -17,7 +17,10 @@ use chrono::{DateTime, Utc};
 use http_body_util::BodyExt;
 use icarus::http::{AppState, router};
 use icarus::telegram::{TelegramBot, api::TelegramApi};
-use icarus::{plugin_engine, repo};
+use icarus::{
+    keys::{Actor, Feature, Owner},
+    plugin_engine, repo,
+};
 use icarus_plugin_api::{
     ABI, Access, Call, Capability, ChatRef, Command, CommandOut, Event, Manifest, Plugin,
     ScopeKind, SettingDef, Tool, ToolOut, TranscriptionRequest, schema_of,
@@ -3728,6 +3731,65 @@ fn mcp_server<'a>(overview: &'a Value, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no `{name}` in {overview}"))
 }
 
+fn vault_short(id: &str) -> String {
+    id.chars()
+        .filter(|character| *character != '-')
+        .take(16)
+        .collect()
+}
+
+async fn seed_mcp_oauth(fixture: &Fixture, server_id: &str, login: &str, expired: bool) -> Uuid {
+    seed_mcp_oauth_with(fixture, server_id, login, "access-token-1234", expired).await
+}
+
+async fn seed_mcp_oauth_with(
+    fixture: &Fixture,
+    server_id: &str,
+    login: &str,
+    token: &str,
+    expired: bool,
+) -> Uuid {
+    let user = repo::find_or_create_user(&fixture.db, login, login)
+        .await
+        .unwrap();
+    let credentials = json!({
+        "accessToken": token,
+        "refreshToken": if expired { Value::Null } else { json!("refresh-token-1234") },
+        "tokenType": "Bearer",
+        "scope": "mcp",
+        "expiresAt": if expired { json!(0) } else { Value::Null },
+        "authorizationEndpoint": "https://auth.example/authorize",
+        "tokenEndpoint": "https://auth.example/token",
+        "registrationEndpoint": null,
+        "issuer": "https://auth.example",
+        "resource": "https://gitlab.example/mcp",
+        "clientId": "client-1234",
+        "clientSecret": null,
+        "tokenEndpointAuthMethod": "none",
+        "redirectUri": "http://127.0.0.1/callback",
+        "authorizedAt": 0,
+    })
+    .to_string();
+    let key = format!(
+        "oauth.{}.{}",
+        vault_short(server_id),
+        vault_short(&user.id.to_string())
+    );
+    fixture
+        .state
+        .keys
+        .put(
+            Actor::Person(&user),
+            Feature::plugin("mcp"),
+            &key,
+            Owner::System,
+            &credentials,
+        )
+        .await
+        .unwrap();
+    user.id
+}
+
 #[derive(Clone)]
 struct MockState {
     base: String,
@@ -4935,6 +4997,352 @@ async fn mcp_oauth_resumes_the_call_after_the_person_signs_in(pool: sqlx::PgPool
     )
     .await;
     assert!(body(response).await.is_null(), "the wait is over");
+}
+
+#[sqlx::test(migrations = false)]
+async fn mcp_sign_out_is_personal_and_keeps_the_server(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("mcp").await;
+    user_with_role(&fixture, "alice", "user").await;
+    let bob_id = user_with_role(&fixture, "bob", "user").await;
+    user_with_role(&fixture, "guest", "guest").await;
+    let response = create_mcp(
+        &fixture,
+        "alice",
+        "GitLab",
+        "http",
+        "oauth",
+        "https://gitlab.example/mcp",
+        "",
+        "",
+        "user",
+        None,
+    )
+    .await;
+    let status = response.status();
+    let created = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let response = grant_object(
+        &fixture,
+        "alice",
+        "mcp_server",
+        &id,
+        "user",
+        Some(&bob_id.to_string()),
+        "viewer",
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    seed_mcp_oauth(&fixture, &id, "alice", false).await;
+    seed_mcp_oauth(&fixture, &id, "bob", true).await;
+
+    // Bob's grant has expired, but it is still stored: the page knows there is something to
+    // sign out of, even though the connection is not currently authorized.
+    let bob_view = mcp_overview(&fixture, "bob").await;
+    assert_eq!(mcp_server(&bob_view, "GitLab")["hasGrant"], true);
+    assert_eq!(mcp_server(&bob_view, "GitLab")["authorized"], false);
+
+    // A viewer who does not own the server may sign out of their own grant.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "DELETE",
+        &format!("/api/plugins/mcp/data/servers/{id}/oauth"),
+        None,
+    )
+    .await;
+    let status = response.status();
+    let signed_out = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{signed_out}");
+    assert_eq!(signed_out["hasGrant"], false);
+    assert_eq!(signed_out["authorized"], false);
+
+    // The server and Alice's own grant are untouched.
+    let alice_view = mcp_overview(&fixture, "alice").await;
+    assert_eq!(mcp_names(&alice_view), vec!["GitLab".to_owned()]);
+    assert_eq!(mcp_server(&alice_view, "GitLab")["hasGrant"], true);
+    assert_eq!(mcp_server(&alice_view, "GitLab")["authorized"], true);
+    assert_eq!(mcp_server(&alice_view, "GitLab")["role"], "owner");
+
+    // A guest cannot call the endpoint at all.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("guest"),
+        "DELETE",
+        &format!("/api/plugins/mcp/data/servers/{id}/oauth"),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // The shared bearer token belongs to the server, not to a person: it is not signed out.
+    let response = create_mcp(
+        &fixture,
+        "alice",
+        "Shared",
+        "http",
+        "bearer",
+        "https://shared.example/mcp",
+        "",
+        "secret-9999",
+        "user",
+        None,
+    )
+    .await;
+    let status = response.status();
+    let bearer = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{bearer}");
+    let bearer_id = bearer["id"].as_str().unwrap().to_owned();
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "DELETE",
+        &format!("/api/plugins/mcp/data/servers/{bearer_id}/oauth"),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let overview = mcp_overview(&fixture, "alice").await;
+    assert_eq!(mcp_server(&overview, "Shared")["tokenHint"], "9999");
+}
+
+#[sqlx::test(migrations = false)]
+async fn mcp_sign_out_tool_is_offered_for_oauth_servers_and_clears_the_grant(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("mcp").await;
+    user_with_role(&fixture, "alice", "user").await;
+    let response = create_mcp(
+        &fixture,
+        "alice",
+        "GitLab",
+        "http",
+        "oauth",
+        "https://gitlab.example/mcp",
+        "",
+        "",
+        "user",
+        None,
+    )
+    .await;
+    let status = response.status();
+    let created = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let response = create_mcp(
+        &fixture,
+        "alice",
+        "Shared",
+        "http",
+        "bearer",
+        "https://shared.example/mcp",
+        "",
+        "secret-9999",
+        "user",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = create_mcp(
+        &fixture,
+        "alice",
+        "Open",
+        "http",
+        "none",
+        "https://open.example/mcp",
+        "",
+        "",
+        "user",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    seed_mcp_oauth(&fixture, &id, "alice", false).await;
+    let alice = caller(&fixture, "alice").await;
+
+    // The sign-out tool lives in the OAuth server's own collection, and its description says
+    // what it signs out of. A bearer server does not get one.
+    let session = fixture
+        .state
+        .plugins
+        .session(Some(alice.clone()), Access::User, None)
+        .await
+        .unwrap();
+    assert!(
+        session.prompt.contains("mcp__gitlab__sign_out"),
+        "{}",
+        session.prompt
+    );
+    assert!(
+        session.tools.contains(&"mcp__gitlab__sign_out".to_owned()),
+        "{:?}",
+        session.tools
+    );
+    assert!(
+        session.tool_defs.iter().any(|tool| {
+            tool.name == "mcp__gitlab__sign_out"
+                && tool.schema["type"] == "object"
+                && tool.description.contains("GitLab")
+                && tool.description.contains("OAuth")
+        }),
+        "{:?}",
+        session.tool_defs
+    );
+    assert!(
+        !session
+            .tools
+            .iter()
+            .any(|tool| tool.starts_with("mcp__shared__sign_out"))
+    );
+    assert!(
+        !session
+            .tools
+            .iter()
+            .any(|tool| tool.starts_with("mcp__open__sign_out"))
+    );
+
+    let schema = fixture
+        .state
+        .plugins
+        .call_tool(
+            "get_tool_schema",
+            json!({"tool_name": "mcp__gitlab__sign_out"}),
+            Some(alice.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!schema.is_error, "{schema:?}");
+    assert!(schema.text.contains("\"type\": \"object\""), "{schema:?}");
+
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "mcp__gitlab__sign_out",
+            json!({}),
+            Some(alice.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!out.is_error, "{out:?}");
+    assert!(out.text.contains("Signed out"), "{out:?}");
+    let overview = mcp_overview(&fixture, "alice").await;
+    assert_eq!(mcp_server(&overview, "GitLab")["hasGrant"], false);
+    assert_eq!(
+        mcp_names(&overview),
+        vec!["GitLab".to_owned(), "Open".to_owned(), "Shared".to_owned()]
+    );
+
+    // Signing out again is idempotent and never touches the server.
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "mcp__gitlab__sign_out",
+            json!({}),
+            Some(alice.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!out.is_error, "{out:?}");
+    assert!(out.text.contains("not signed in"), "{out:?}");
+
+    // A private conversation gets neither the tool nor a way to call it.
+    let chat = icarus_plugin_api::ChatRef {
+        id: Uuid::new_v4(),
+        owner_id: alice.id,
+        title: None,
+        private: true,
+    };
+    let private_session = fixture
+        .state
+        .plugins
+        .session(Some(alice.clone()), Access::User, Some(chat.clone()))
+        .await
+        .unwrap();
+    assert!(
+        !private_session
+            .tools
+            .contains(&"mcp__gitlab__sign_out".to_owned()),
+        "{:?}",
+        private_session.tools
+    );
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "mcp__gitlab__sign_out",
+            json!({}),
+            Some(alice),
+            Access::User,
+            Some(chat),
+        )
+        .await
+        .unwrap();
+    assert!(out.is_error, "{out:?}");
+}
+
+#[sqlx::test(migrations = false)]
+async fn mcp_sign_out_does_not_hide_lazy_tools_of_oauth_server(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("mcp").await;
+    user_with_role(&fixture, "alice", "user").await;
+    let url = mock_mcp(true).await;
+    let response = create_mcp(
+        &fixture, "alice", "GitLab", "http", "oauth", &url, "", "", "user", None,
+    )
+    .await;
+    let status = response.status();
+    let created = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    seed_mcp_oauth_with(&fixture, &id, "alice", "test-token", false).await;
+    let alice = caller(&fixture, "alice").await;
+
+    // The collection already carries the sign-out tool, but it still has to probe the server
+    // when the person asks for its tools: the synthetic tool must not hide the real ones.
+    let tools = fixture
+        .state
+        .plugins
+        .call_tool(
+            "get_tools",
+            json!({"collection_name": "GitLab"}),
+            Some(alice.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!tools.is_error, "{tools:?}");
+    assert!(tools.text.contains("mcp__gitlab__sign_out"), "{tools:?}");
+    assert!(tools.text.contains("mcp__gitlab__ping"), "{tools:?}");
+    assert!(tools.text.contains("Answers pong"), "{tools:?}");
+
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "mcp__gitlab__sign_out",
+            json!({}),
+            Some(alice),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!out.is_error, "{out:?}");
+    assert!(out.text.contains("Signed out"), "{out:?}");
 }
 
 #[sqlx::test(migrations = false)]

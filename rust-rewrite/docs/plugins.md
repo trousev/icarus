@@ -523,8 +523,9 @@ renamed the chat, and that the tool result came back to the model.
 6. **MCP** — done: servers as rows with one audience (`user`, `group` or `system`) and one global
    switch; the bearer token sits under the plugin's vault door and travels with the server, while an
    OAuth grant belongs to one person. HTTP servers are collections of callable tools backed by the plugin's own Rust client,
-   so a missing grant holds the call while the chat shows the sign-in card; stdin servers go to pi
-   through a generated `mcp.json` (`Session`).
+   so a missing grant holds the call while the chat shows the sign-in card; an OAuth server also
+   offers a sign-out tool in its collection that clears only the caller's grant. Stdin servers go
+   to pi through a generated `mcp.json` (`Session`).
 
 **Non-goals.** Hot reload of Rust plugins, dynamic libraries, a sandbox for untrusted plugin code,
 a marketplace, a second UI stack, and moving engine features (people, groups, chats, providers)

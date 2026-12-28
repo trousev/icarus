@@ -822,7 +822,9 @@ impl Host {
                     .iter()
                     .find(|collection| collection.name.to_lowercase() == wanted)
                 {
-                    if collection.source != "engine" && collection.tools.is_empty() {
+                    if collection.source != "engine"
+                        && (collection.tools.is_empty() || collection.needs_probe)
+                    {
                         // A lazy collection (an MCP server whose tools were never listed):
                         // ask its owner to probe now.
                         if let Some(plugin) = self.plugin_for_collection(collection.source) {

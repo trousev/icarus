@@ -80,6 +80,9 @@ pub struct WorldSpec {
     /// Statements run in the plugin's schema after its migrations, in this order.
     #[serde(default)]
     pub sql: Vec<String>,
+    /// Values in the plugin's vault door before the conversation, keyed by vault name.
+    #[serde(default)]
+    pub secrets: BTreeMap<String, String>,
     /// Collections with records to seed through the plugin's own tools before the conversation.
     #[serde(default)]
     pub collections: Vec<SeedCollection>,

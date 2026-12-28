@@ -547,7 +547,8 @@ usually has to query across all owners.
   inside it. The directory exists; subdirectories are yours to create.
 - `Secrets` gives you one vault door named by your plugin id:
   `call.secrets()?.get("api_key").await?` returns `Option<String>`, and the read is audited like a
-  provider key. `put` stores one. Values never land in `plugin_setting`.
+  provider key. `put` stores one and `remove` deletes it (removing a missing name is fine). Values
+  never land in `plugin_setting`.
 
 ## An API for other plugins
 
