@@ -12,16 +12,16 @@ description: >
 This is the gate between "implemented" and "ready-to-merge PR". If an item is not satisfied, go
 back and fix it; do not open the PR with a missing check.
 
-Run Rust commands from `rust-rewrite/` unless stated. Builds are capped by `./script/limit` inside
+Run Rust commands from `` unless stated. Builds are capped by `./script/limit` inside
 the scripts; do not run uncapped workspace builds.
 
 ## 1. Automated checks
 
 - Relevant targeted tests while iterating; final full gate:
-  - `cd rust-rewrite && ./script/lint`
-  - `cd rust-rewrite && ./script/test`
-- Panel-only logic tests when relevant: `cd rust-rewrite/crates/panel && cargo test`
-- If the panel changed: `cd rust-rewrite && ./script/panel --release` (the bundle is embedded at
+  - `./script/lint`
+  - `./script/test`
+- Panel-only logic tests when relevant: `cd crates/panel && cargo test`
+- If the panel changed: `./script/panel --release` (the bundle is embedded at
   compile time).
 - If plugins/host changed: `cargo test -p icarus --test plugins` (with `DATABASE_URL` or via
   `./script/test`) and Docker-backed `pi_bridge` when the bridge/pi path changed.
@@ -30,9 +30,9 @@ the scripts; do not run uncapped workspace builds.
 ## 2. Evals (when the change has an AI surface)
 
 - New plugin or changed prompt/tools/extension/settings/events/jobs: dataset
-  `rust-rewrite/evals/<plugin>/dataset.json` exists/updated (10–20 labelled cases, negative/implicit/
+  `evals/<plugin>/dataset.json` exists/updated (10–20 labelled cases, negative/implicit/
   explicit, multi-turn, settings, checkable labels).
-- Run `cd rust-rewrite && ./script/evals --plugin <id>`.
+- Run `./script/evals --plugin <id>`.
 - **Stability:** rerun any failed case. Record exact pass/fail counts; state whether a failure is
   deterministic (fix it) or flaky (rerun and report honestly). Do not claim stable after a single
   lucky pass; if results are unstable, explain the failure mode and fix the eval/behaviour or mark
@@ -44,7 +44,7 @@ the scripts; do not run uncapped workspace builds.
 
 Tests are not enough; exercise the real feature the way a user does.
 
-- Start the service on a free worktree port: `cd rust-rewrite && ./script/server --port <port>`
+- Start the service on a free worktree port: `./script/server --port <port>`
   (never 8080 or the main checkout's data). Wait until it is actually ready; stop it when done.
 - **UI:** use the browser (Chrome DevTools / `browser-debug` skill) against the live instance.
   Check the real flow: loading, success, empty/error where relevant, navigation/back, console
@@ -54,7 +54,7 @@ Tests are not enough; exercise the real feature the way a user does.
   capture a screenshot of the stand when useful.
 - **Backend-only / no UI:** live evidence is sufficient (curl/transcript/log of real requests,
   DB/state check, real job/event run). Do not fake a UI screenshot.
-- Capture screenshots for UI changes under `rust-rewrite/docs/screenshots/<feature>/` with clear
+- Capture screenshots for UI changes under `docs/screenshots/<feature>/` with clear
   names. Commit and push them before putting raw links in the PR body. Keep them in the branch so
   GitHub can render them.
 

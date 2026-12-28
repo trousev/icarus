@@ -1,11 +1,8 @@
 #!/usr/bin/env bash
-# Icarus environment setup: install dependencies and lay out local configs.
-# Runs after `git clone` and after every `git pull`.
+# Rewrite dependencies: Rust crates and the WASM target for the panel.
+# Run it after git clone and after every git pull.
 #
 #   ./script/update
-#
-# In CI (CI=true) installation goes strictly by the lockfile: if package.json and pnpm-lock.yaml
-# have diverged, the step fails instead of quietly rewriting the lockfile.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -15,69 +12,28 @@ say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m[!]\033[0m %s\n' "$*" >&2; }
 die() { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 
-# --- node ---------------------------------------------------------------------
-# The code is run directly as TypeScript (`node file.ts`), node >= 22.19 can do that.
-if ! command -v node >/dev/null 2>&1; then
-  die 'не нашёл node. Нужен node >= 22.19 (см. .nvmrc / engines в package.json)'
-fi
-node -e 'const [maj, min] = process.versions.node.split(".").map(Number);
-  if (maj < 22 || (maj === 22 && min < 19)) {
-    console.error(`[x] node ${process.versions.node} слишком старый: нужен >= 22.19`);
-    process.exit(1);
-  }' || exit 1
+# --- rust ---------------------------------------------------------------------
+command -v cargo >/dev/null 2>&1 || die 'cargo not found: install rustup (https://rustup.rs)'
+cargo -V >/dev/null 2>&1 || die 'cargo does not start — check rustup'
 
-# --- pnpm ---------------------------------------------------------------------
-# The pnpm version is pinned by the packageManager field in package.json; corepack picks it up.
-if ! command -v pnpm >/dev/null 2>&1; then
-  if command -v corepack >/dev/null 2>&1; then
-    say 'pnpm не найден — включаю через corepack'
-    corepack enable >/dev/null 2>&1 || true
-  fi
-fi
-command -v pnpm >/dev/null 2>&1 \
-  || die 'не нашёл pnpm. Поставь его: `corepack enable pnpm` или `npm install -g pnpm`'
-
-# --- dependencies -------------------------------------------------------------
-if [ -n "${CI:-}" ]; then
-  say "pnpm install --frozen-lockfile (node $(node -v), pnpm $(pnpm -v))"
-  pnpm install --frozen-lockfile
-else
-  say "pnpm install (node $(node -v), pnpm $(pnpm -v))"
-  pnpm install
+if command -v rustup >/dev/null 2>&1 && ! rustup target list --installed | grep -qx wasm32-unknown-unknown; then
+  say 'adding the wasm32 target for the panel'
+  rustup target add wasm32-unknown-unknown
 fi
 
-# --- local configs ------------------------------------------------------------
-# We copy the samples only if the file does not exist yet: we do not overwrite what is configured.
-if [ ! -f config.yaml ]; then
-  cp config.example.yaml config.yaml
-  warn 'создал config.yaml из примера — поправь людей, модели и пути'
+# --- panel --------------------------------------------------------------------
+if ! command -v trunk >/dev/null 2>&1; then
+  warn 'trunk not found: install it with `cargo install trunk --locked` (needed to build the panel)'
 fi
 
-# Keys live in .env in the root. No file — take the sample, and if an old
-# packages/service/.env is left, move the keys from there: before the move it was the working place of the keys.
-if [ ! -f .env ]; then
-  if [ -f packages/service/.env ]; then
-    cp packages/service/.env .env
-    warn 'перенёс ключи из packages/service/.env в .env (старый файл не трогал)'
-  else
-    cp .env.example .env
-    warn 'создал .env из примера — положи туда ключи провайдеров (в git не попадает)'
-  fi
-  chmod 600 .env
-fi
+say 'cargo fetch'
+cargo fetch
 
-if [ -f packages/service/.env ]; then
-  warn 'packages/service/.env больше не читается: ключи берутся из .env в корне — старый можно удалить'
-fi
+say 'panel crates'
+( cd crates/panel && cargo fetch )
 
-# --- what next ----------------------------------------------------------------
-cat <<'EOF'
+# --- docker -------------------------------------------------------------------
+# Not required for the install itself, but without it ./script/server cannot start the database.
+command -v docker >/dev/null 2>&1 || warn 'docker not found: ./script/server will not be able to start PostgreSQL'
 
-Готово. Дальше:
-  ./script/lint            типы и линтер
-  ./script/test            тесты (докер и модель не нужны)
-  ./script/server          собрать docker-compose.yml и поднять стек на :8081
-                           (образ человека ./script/server соберёт сам)
-  ./script/server -d       то же в фоне: переживёт терминал и перезагрузку
-  ./script/server --down   погасить стек
-EOF
+say 'done. Next: ./script/panel && ./script/server'

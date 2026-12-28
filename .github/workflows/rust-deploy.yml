@@ -1,7 +1,7 @@
 name: Rust deploy
 
 # Every push to main builds the Rust images for ./script/version and redeploys the production
-# stack in ~/deployments/icarus-rust over SSH. The deploy reuses the old Icarus deployment
+# stack in ~/deployments/icarus-rust over SSH. The deploy reuses the existing deployment
 # secrets from the production environment (DEPLOY_HOST, DEPLOY_SSH_SECRET).
 on:
   push:
@@ -14,10 +14,6 @@ concurrency:
 
 permissions:
   contents: read
-
-defaults:
-  run:
-    working-directory: rust-rewrite
 
 jobs:
   images:
@@ -53,8 +49,8 @@ jobs:
       - name: Service image
         uses: docker/build-push-action@v6
         with:
-          context: rust-rewrite
-          file: rust-rewrite/docker/service/Dockerfile
+          context: .
+          file: docker/service/Dockerfile
           platforms: linux/amd64
           build-args: ICARUS_VERSION=${{ steps.version.outputs.version }}
           push: true
@@ -65,8 +61,8 @@ jobs:
       - name: pi image
         uses: docker/build-push-action@v6
         with:
-          context: rust-rewrite
-          file: rust-rewrite/docker/pi/Dockerfile
+          context: .
+          file: docker/pi/Dockerfile
           platforms: linux/amd64
           build-args: |
             PI_VERSION=${{ steps.pi.outputs.version }}

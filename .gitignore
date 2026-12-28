@@ -1,7 +1,3 @@
-node_modules/
-.venv/
-__pycache__/
-*.pyc
 # keys: providers and tools (.env in the root, sample — .env.example)
 .env
 .env.*
@@ -11,13 +7,10 @@ keys.json
 keys.json.bak
 # a draft with keys: so that keys written by hand do not accidentally go into git
 KEYS
-.pytest_cache/
-dist/
-build/
 *.log
 .DS_Store
 
-# dsh working copies (isolated worktrees for tasks)
+# isolated worktrees for tasks
 .dsh-worktrees/
 
 # Icarus runtime data (containers, memory volumes, sessions)
@@ -27,13 +20,13 @@ data/
 # local service config (keys — in .env, see above)
 config.yaml
 
-# the stack that ./script/server builds from config.yaml
+# the stack that ./script/server builds
 /docker-compose.yml
 
 # Rust
-/rust-rewrite/target/
-/rust-rewrite/crates/panel/dist/
-/rust-rewrite/crates/panel/target/
+/target/
+/crates/panel/dist/
+/crates/panel/target/
 
 # eval transcripts: generated, contain model answers, not committed
-/rust-rewrite/evals/*/results/
+/evals/*/results/

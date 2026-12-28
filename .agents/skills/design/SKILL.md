@@ -16,7 +16,7 @@ mockup.
 - `design/VISUALS.md` — taste: what the owner loves, guaranteed nitpicks and checklist.
 - `design/DESIGN_SYSTEM.md` — tokens, typography, layout, components, states and panel map.
 - `design/ARCHITECTURE.md` and `AGENTS.md` — access levels, plugin/panel boundaries, language rules.
-- Existing panel code/styles in `rust-rewrite/crates/panel/` and the nearest existing plugin page:
+- Existing panel code/styles in `crates/panel/` and the nearest existing plugin page:
   reuse existing classes, tokens, controls, dialogs and layouts instead of inventing a new visual
   language.
 
@@ -35,10 +35,10 @@ mockup.
    - access and server enforcement (hiding a control is not permission);
    - explicit non-goals and any deliberate deviation from a pattern.
 4. **Prototype only if it removes uncertainty.** For a new complex screen or tricky interaction, a
-   throwaway HTML mockup may be written to `rust-rewrite/target/design/<feature>.html` (ignored by
+   throwaway HTML mockup may be written to `target/design/<feature>.html` (ignored by
    git) and inspected in the browser. Do not commit mockups. The approved design brief and the
    implementation are the source of truth. For a substantial new plugin/screen, commit a feature
-   design doc at `rust-rewrite/docs/design/<feature>.md`; for a small change keep the brief in the
+   design doc at `docs/design/<feature>.md`; for a small change keep the brief in the
    task/PR.
 5. **Review the design.**
    - New plugin, new screen, cross-cutting redesign: after the brief, run a **blind review with two
