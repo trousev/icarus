@@ -19,7 +19,7 @@ use icarus_plugin_host::Host;
 use crate::{
     access_api, admin_api, chat_api, config::Config, diagnostics, impersonation, keys::Vault,
     local_files, maintenance_api, openai, panel_events::PanelBus, pi::Pi, plugins_api, profile_api,
-    providers_api, service_settings_api, workspace_files,
+    providers_api, service_settings_api, transcription_api, workspace_files,
 };
 
 #[derive(Clone)]
@@ -104,6 +104,12 @@ fn api(state: AppState) -> Router {
             post(chat_api::send_queued_now),
         )
         .route("/api/chats/{id}/events", get(chat_api::events))
+        .route(
+            "/api/transcribe",
+            post(transcription_api::transcribe).layer(DefaultBodyLimit::max(
+                transcription_api::MAX_AUDIO_BYTES + 1024 * 1024,
+            )),
+        )
         .route(
             "/api/commands",
             get(chat_api::list_commands).post(chat_api::run_command),

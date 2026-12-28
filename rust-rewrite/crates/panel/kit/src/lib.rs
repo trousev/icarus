@@ -16,6 +16,7 @@ pub mod markdown;
 pub mod mcp_auth;
 pub mod parts;
 pub mod share;
+pub mod voice;
 
 pub use i18n::{tr, trn, trp};
 pub use share::ShareDialog;
