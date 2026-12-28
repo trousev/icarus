@@ -13,6 +13,7 @@ use axum::http::{Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
+use chrono::{DateTime, Utc};
 use http_body_util::BodyExt;
 use icarus::http::{AppState, router};
 use icarus::telegram::{TelegramBot, api::TelegramApi};
@@ -3534,6 +3535,107 @@ async fn a_job_runs_only_while_its_plugin_is_on(pool: sqlx::PgPool) {
         .unwrap();
 }
 
+// ------------------------------------------------------------ scheduled jobs
+
+static SCHEDULED_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SCHEDULED_DUE: std::sync::Mutex<Option<DateTime<Utc>>> = std::sync::Mutex::new(None);
+
+/// A plugin whose job is driven by a due time kept outside the database, so the test controls
+/// when the host should wake.
+struct ScheduledProbe;
+
+static SCHEDULED_PROBE: Manifest = Manifest {
+    id: "scheduled_probe",
+    name: "Scheduled probe",
+    description: "A plugin with a schedule-driven job.",
+    version: "0.1.0",
+    abi: ABI,
+    requires: &[],
+    capabilities: &[Capability::Jobs],
+};
+
+#[icarus_plugin_api::async_trait]
+impl Plugin for ScheduledProbe {
+    fn manifest(&self) -> &'static Manifest {
+        &SCHEDULED_PROBE
+    }
+
+    fn jobs(&self) -> Vec<icarus_plugin_api::Job> {
+        vec![icarus_plugin_api::Job::scheduled(
+            "due",
+            "Scheduled probe",
+            "Run when the probe's due time arrives.",
+            |_call: Call| async {
+                let due = *SCHEDULED_DUE.lock().unwrap();
+                Ok(due)
+            },
+            |_call: Call, _log: icarus_plugin_api::JobLog| async {
+                SCHEDULED_RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                *SCHEDULED_DUE.lock().unwrap() = None;
+                Ok(())
+            },
+        )]
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_scheduled_job_waits_for_due_time_and_wakes_on_reschedule(pool: sqlx::PgPool) {
+    SCHEDULED_RUNS.store(0, std::sync::atomic::Ordering::SeqCst);
+    *SCHEDULED_DUE.lock().unwrap() = Some(Utc::now() - chrono::Duration::seconds(1));
+    let fixture = Fixture::with_plugins(pool, vec![Box::new(ScheduledProbe)]).await;
+    fixture.state.plugins.spawn_jobs();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        SCHEDULED_RUNS.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a disabled scheduled job must not run"
+    );
+
+    // Switching it on reports a due time in the past: the host runs it immediately.
+    fixture.enable("scheduled_probe").await;
+    assert!(
+        eventually(|| async { SCHEDULED_RUNS.load(std::sync::atomic::Ordering::SeqCst) == 1 })
+            .await,
+        "the scheduled job did not run after being switched on with a past due time"
+    );
+
+    // A far-future due time sleeps instead of polling.
+    *SCHEDULED_DUE.lock().unwrap() = Some(Utc::now() + chrono::Duration::seconds(2));
+    icarus_plugin_api::HostApi::reschedule_job(
+        fixture.state.plugins.as_ref(),
+        "scheduled_probe",
+        "due",
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        SCHEDULED_RUNS.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the scheduled job ran before its due time"
+    );
+
+    // Rescheduling to a past due time wakes the runner without waiting for the old timer.
+    *SCHEDULED_DUE.lock().unwrap() = Some(Utc::now() - chrono::Duration::seconds(1));
+    icarus_plugin_api::HostApi::reschedule_job(
+        fixture.state.plugins.as_ref(),
+        "scheduled_probe",
+        "due",
+    )
+    .unwrap();
+    assert!(
+        eventually(|| async { SCHEDULED_RUNS.load(std::sync::atomic::Ordering::SeqCst) == 2 })
+            .await,
+        "rescheduling did not wake the scheduled job"
+    );
+
+    fixture
+        .state
+        .plugins
+        .set_enabled("scheduled_probe", false, None)
+        .await
+        .unwrap();
+}
+
 // ------------------------------------------------------------ MCP
 
 #[allow(clippy::too_many_arguments)]
@@ -6433,6 +6535,299 @@ async fn scheduled_artifact_runs_in_a_read_only_chat_and_records_failures(pool: 
             .unwrap()
             .contains("provider rejected the key"),
         "{failed}"
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn scheduled_artifacts_wake_at_the_earliest_due_time_and_run_all_due(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("artifact").await;
+    let mock = mock_model(r#"{"title":"Initial","description":"Starts empty."}"#).await;
+    mock_provider(&fixture, &mock).await;
+    let first_item = create_scheduled_artifact_via_tools(
+        &fixture,
+        "Parcels morning",
+        "Check my morning parcels.",
+        json!({"kind": "daily", "time": "09:00"}),
+        "UTC",
+    )
+    .await;
+    let second_item = create_scheduled_artifact_via_tools(
+        &fixture,
+        "Parcels evening",
+        "Check my evening parcels.",
+        json!({"kind": "daily", "time": "18:00"}),
+        "UTC",
+    )
+    .await;
+
+    async fn artifact_id(fixture: &Fixture, item_id: &str) -> String {
+        let detail = call(
+            fixture.state.clone(),
+            "GET",
+            &format!("/api/plugins/artifact/data/artifacts/{item_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(detail.status(), StatusCode::OK);
+        body(detail).await["artifactId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+    let first_id = artifact_id(&fixture, &first_item).await;
+    let second_id = artifact_id(&fixture, &second_item).await;
+
+    // Both artifacts become due together shortly after the runner starts.
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            "update plugin_artifact.artifact
+             set next_run_at = now() + interval '300 milliseconds'
+             where id in ('{first_id}', '{second_id}')"
+        ))
+        .await
+        .unwrap();
+    fixture.state.plugins.spawn_jobs();
+
+    let views = fixture.state.plugins.job_views().await.unwrap();
+    let scheduler = views
+        .iter()
+        .find(|view| view.plugin == "artifact" && view.id == "scheduler")
+        .expect("the artifact scheduler is registered");
+    assert_eq!(scheduler.schedule, "scheduled");
+    assert_eq!(scheduler.interval_seconds, None);
+
+    for item_id in [&first_item, &second_item] {
+        let mut succeeded = false;
+        for _ in 0..240 {
+            let response = call(
+                fixture.state.clone(),
+                "GET",
+                &format!("/api/plugins/artifact/data/artifacts/{item_id}/runs"),
+                None,
+            )
+            .await;
+            let runs = body(response).await["runs"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if runs
+                .iter()
+                .any(|run| run["status"].as_str() == Some("succeeded"))
+            {
+                succeeded = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            succeeded,
+            "the due scheduled artifact {item_id} did not run automatically"
+        );
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_due_artifact_with_a_running_run_does_not_spin_the_scheduler(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("artifact").await;
+    let mock = mock_model(r#"{"title":"Initial","description":"Starts empty."}"#).await;
+    mock_provider(&fixture, &mock).await;
+    let item_id = create_scheduled_artifact_via_tools(
+        &fixture,
+        "Parcels running",
+        "Check my parcels.",
+        json!({"kind": "daily", "time": "09:00"}),
+        "UTC",
+    )
+    .await;
+    let detail = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}"),
+        None,
+    )
+    .await;
+    let created = body(detail).await;
+    let artifact_id = created["artifactId"].as_str().unwrap().to_owned();
+    let edit_chat = created["chatId"].as_str().unwrap().to_owned();
+    let run_id = Uuid::new_v4();
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            "update plugin_artifact.artifact
+             set next_run_at = now() - interval '1 minute'
+             where id = '{artifact_id}';
+             insert into plugin_artifact.artifact_run
+                 (id, artifact_id, chat_id, scheduled_for, started_at, status)
+             values
+                 ('{run_id}', '{artifact_id}', '{edit_chat}', now(), now(), 'running');"
+        ))
+        .await
+        .unwrap();
+    fixture.state.plugins.spawn_jobs();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let spins = fixture
+        .db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select count(*)::bigint as count from public.job_run
+             where plugin_id = 'artifact' and job = 'scheduler'"
+                .to_owned(),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<i64>("", "count")
+        .unwrap();
+    assert_eq!(spins, 0, "the scheduler job spun while the run was active");
+
+    // When the active run finishes, rescheduling catches up the missed due run once.
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            "update plugin_artifact.artifact_run
+             set status = 'failed', finished_at = now()
+             where id = '{run_id}'"
+        ))
+        .await
+        .unwrap();
+    icarus_plugin_api::HostApi::reschedule_job(
+        fixture.state.plugins.as_ref(),
+        "artifact",
+        "scheduler",
+    )
+    .unwrap();
+    let mut caught_up = false;
+    for _ in 0..240 {
+        let response = call(
+            fixture.state.clone(),
+            "GET",
+            &format!("/api/plugins/artifact/data/artifacts/{item_id}/runs"),
+            None,
+        )
+        .await;
+        let runs = body(response).await["runs"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if runs
+            .iter()
+            .any(|run| run["status"].as_str() == Some("succeeded"))
+        {
+            caught_up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(caught_up, "the missed scheduled run was not caught up");
+}
+
+#[sqlx::test(migrations = false)]
+async fn manual_run_wakes_the_scheduler_for_a_missed_schedule(pool: sqlx::PgPool) {
+    let fixture = Fixture::with_env(pool, vec![("FAKE_PI_DELAY".to_owned(), "2".to_owned())]).await;
+    fixture.enable("artifact").await;
+    let mock = mock_model(r#"{"title":"Initial","description":"Starts empty."}"#).await;
+    mock_provider(&fixture, &mock).await;
+    let item_id = create_scheduled_artifact_via_tools(
+        &fixture,
+        "Parcels manual",
+        "Check my parcels.",
+        json!({"kind": "daily", "time": "09:00"}),
+        "UTC",
+    )
+    .await;
+    let detail = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}"),
+        None,
+    )
+    .await;
+    let artifact_id = body(detail).await["artifactId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            "update plugin_artifact.artifact
+             set next_run_at = now() + interval '1 hour'
+             where id = '{artifact_id}'"
+        ))
+        .await
+        .unwrap();
+    fixture.state.plugins.spawn_jobs();
+    // Let the spawned runner read the far-future due time before the manual run starts.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/schedule/run"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let artifact_uuid: Uuid = artifact_id.parse().unwrap();
+    let mut running = false;
+    for _ in 0..200 {
+        let row = fixture
+            .db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "select count(*)::bigint as count from plugin_artifact.artifact_run
+                 where artifact_id = $1 and status = 'running'",
+                [artifact_uuid.into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        if row.try_get::<i64>("", "count").unwrap() > 0 {
+            running = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(running, "the manual run did not start");
+    // Make the schedule due while the manual run is still active. Only the real run-now route
+    // wakes the runner when that run finishes and catches up the missed schedule.
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            "update plugin_artifact.artifact
+             set next_run_at = now() - interval '1 minute'
+             where id = '{artifact_id}'"
+        ))
+        .await
+        .unwrap();
+
+    let mut succeeded = 0;
+    for _ in 0..400 {
+        let response = call(
+            fixture.state.clone(),
+            "GET",
+            &format!("/api/plugins/artifact/data/artifacts/{item_id}/runs"),
+            None,
+        )
+        .await;
+        let runs = body(response).await["runs"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        succeeded = runs
+            .iter()
+            .filter(|run| run["status"].as_str() == Some("succeeded"))
+            .count();
+        if succeeded >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        succeeded, 2,
+        "run now did not wake the scheduler to catch up the due schedule"
     );
 }
 

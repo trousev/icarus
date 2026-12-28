@@ -369,14 +369,17 @@ after a finished turn and `chat.created` when the panel creates a chat; `chat.ti
 is emitted by the providers endpoint when the chosen provider or model really changes; memory
 listens for the `embedding` role and starts its reindex job.
 
-Jobs are the long work. A plugin declares either a period (`Job::new`) or an on-demand type
-(`Job::on_demand`); the host runs one instance of each at a time, records every run in `job_run`
-(status, start, finish, log) and exposes them on the universal **Maintenance** screen inside "AI
-capabilities". That screen is engine-owned: one row per job type, the schedule is read-only, and an
-on-demand job has a run button and a live log. A plugin starts a job through
-`HostApi::trigger_job`; memory does that when its embedding model changes, and the job re-embeds
-every row whose vector came from another model. A switched-off plugin's jobs are not listed and
-cannot be started, so switching it on needs no restart.
+Jobs are the long work. A plugin declares a period (`Job::new`/`Job::every`), an on-demand type
+(`Job::on_demand`) or a schedule-driven job (`Job::scheduled`) whose `next_due` callback reads the
+next instant it should run; the host sleeps until that instant, re-reads it at startup and after
+every run, and wakes early on `HostApi::reschedule_job` when a plugin changes its own schedule
+state. The host runs one instance of each job at a time, records every run in `job_run` (status,
+start, finish, log) and exposes them on the universal **Maintenance** screen inside "AI
+capabilities". That screen is engine-owned: one row per job type, the schedule is read-only, and a
+job has a run button and a live log. A plugin starts a job through `HostApi::trigger_job`; memory
+does that when its embedding model changes, and the job re-embeds every row whose vector came from
+another model. A switched-off plugin's jobs are not listed and cannot be started, so switching it
+on needs no restart.
 
 The UI decision is Leptos components in a plugin's own UI crate. The mechanics:
 

@@ -479,7 +479,7 @@ providers endpoint emits `model_role.changed` when a role really changes.
 
 ## Jobs
 
-Two forms. A periodic job keeps the old shape:
+Three forms. A periodic job keeps the old shape:
 
 ```rust
 fn jobs(&self) -> Vec<Job> {
@@ -509,9 +509,34 @@ fn jobs(&self) -> Vec<Job> {
 }
 ```
 
+A job driven by its own due times sleeps until the next one instead of polling on a fixed period.
+`next_due` reads the persistent state (for example the plugin table's earliest due timestamp) and
+returns the next instant, or `None` when nothing is scheduled. After a change that could make it
+earlier, call `HostApi::reschedule_job` from the plugin's handler or tool (keep a `Weak<dyn
+HostApi>` from `start`); the host re-reads `next_due` at startup, after every run and on that wake:
+
+```rust
+fn jobs(&self) -> Vec<Job> {
+    vec![Job::scheduled(
+        "scheduler",
+        "Scheduled work",
+        "Run work whose due time has arrived.",
+        |call: Call| async move {
+            // Read the earliest due timestamp from your own table.
+            next_due(&call).await
+        },
+        |call: Call, log: JobLog| async move {
+            log.line("Starting");
+            // Run everything due, then update the stored next timestamp.
+            Ok(())
+        },
+    )]
+}
+```
+
 The host runs one instance of each job at a time, records every run in `job_run` and shows it on
 **AI capabilities → Maintenance**: one row per type, read-only schedule, status and logs. The screen
-can start an on-demand job; a plugin can start one through `HostApi::trigger_job` (memory does it
+can start any job; a plugin can start one through `HostApi::trigger_job` (memory does it
 after `model_role.changed`). A switched-off plugin's jobs are not listed and cannot be started.
 Jobs run as the installation (`user: None`), so an install-wide job must not assume a person and
 usually has to query across all owners.
