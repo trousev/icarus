@@ -232,6 +232,22 @@ pub const DEFAULT_PI_MEMORY_MB: u64 = 1024;
 pub const MIN_PI_MEMORY_MB: u64 = 128;
 /// The largest memory cap the service settings accept for one pi container, in megabytes.
 pub const MAX_PI_MEMORY_MB: u64 = 65536;
+/// The smallest total live-pi instance limit the service settings accept.
+pub const MIN_PI_MAX_INSTANCES: u64 = 1;
+/// The largest total live-pi instance limit the service settings accept.
+pub const MAX_PI_MAX_INSTANCES: u64 = 1000;
+/// The smallest per-person live-pi instance limit the service settings accept.
+pub const MIN_PI_MAX_PER_USER: u64 = 1;
+/// The largest per-person live-pi instance limit the service settings accept.
+pub const MAX_PI_MAX_PER_USER: u64 = 1000;
+/// The smallest idle timeout the service settings accept, in seconds.
+pub const MIN_PI_IDLE_TIMEOUT_SECONDS: u64 = 1;
+/// The largest idle timeout the service settings accept, in seconds (one year).
+pub const MAX_PI_IDLE_TIMEOUT_SECONDS: u64 = 31_536_000;
+/// The smallest watchdog interval the service settings accept, in seconds.
+pub const MIN_PI_WATCHDOG_INTERVAL_SECONDS: u64 = 1;
+/// The largest watchdog interval the service settings accept, in seconds (one day).
+pub const MAX_PI_WATCHDOG_INTERVAL_SECONDS: u64 = 86_400;
 
 /// The installation-wide settings an administrator edits on the service settings screen.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,6 +255,14 @@ pub const MAX_PI_MEMORY_MB: u64 = 65536;
 pub struct ServiceSettings {
     /// Memory cap of one pi container, in megabytes.
     pub pi_memory_mb: u64,
+    /// Maximum number of live pi containers in total.
+    pub max_instances: u64,
+    /// Maximum number of live pi containers per person.
+    pub max_per_user: u64,
+    /// Seconds a pi container lives without activity before the watchdog stops it.
+    pub idle_timeout_seconds: u64,
+    /// Seconds between background watchdog checks.
+    pub watchdog_interval_seconds: u64,
     /// The Telegram channel as the service sees it now.
     pub telegram: TelegramSettings,
 }
@@ -261,6 +285,14 @@ pub struct TelegramSettings {
 pub struct ServiceSettingsUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pi_memory_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_instances: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_per_user: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watchdog_interval_seconds: Option<u64>,
     /// A new Telegram bot token, validated with Telegram before it is stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telegram_token: Option<String>,

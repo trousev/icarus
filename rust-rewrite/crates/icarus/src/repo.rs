@@ -1636,7 +1636,7 @@ pub async fn settings(db: &DatabaseConnection) -> Result<Settings, DbErr> {
     })
 }
 
-pub async fn set_setting(db: &DatabaseConnection, key: &str, value: Value) -> Result<(), DbErr> {
+async fn write_setting<C: ConnectionTrait>(db: &C, key: &str, value: Value) -> Result<(), DbErr> {
     let existing = service_setting::Entity::find_by_id(key.to_owned())
         .one(db)
         .await?;
@@ -1657,6 +1657,23 @@ pub async fn set_setting(db: &DatabaseConnection, key: &str, value: Value) -> Re
             .await?;
         }
     }
+    Ok(())
+}
+
+pub async fn set_setting(db: &DatabaseConnection, key: &str, value: Value) -> Result<(), DbErr> {
+    write_setting(db, key, value).await
+}
+
+/// Write several settings in one transaction, so a failure leaves none of them changed.
+pub async fn set_settings(
+    db: &DatabaseConnection,
+    values: Vec<(&'static str, Value)>,
+) -> Result<(), DbErr> {
+    let transaction = db.begin().await?;
+    for (key, value) in values {
+        write_setting(&transaction, key, value).await?;
+    }
+    transaction.commit().await?;
     Ok(())
 }
 
