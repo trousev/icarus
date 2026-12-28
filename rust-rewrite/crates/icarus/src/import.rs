@@ -774,6 +774,12 @@ impl<'a> Importer<'a> {
                      on conflict (external_id) do update
                      set display_name = excluded.display_name,
                          role = excluded.role,
+                         telegram_chat_id = case
+                             when excluded.telegram is not null
+                                  and excluded.telegram is distinct from app_user.telegram
+                             then null
+                             else app_user.telegram_chat_id
+                         end,
                          telegram = coalesce(excluded.telegram, app_user.telegram),
                          bot_language = excluded.bot_language,
                          ui_language = excluded.ui_language,
@@ -1934,6 +1940,16 @@ impl<'a> Importer<'a> {
                                 val(place.chat_id.to_string()),
                                 Value::Uuid(Some(chat_id)),
                                 json_val(metadata),
+                            ],
+                        )
+                        .await?;
+                        exec(
+                            self.db,
+                            "update app_user set telegram_chat_id = $1
+                             where id = $2 and telegram is not null and telegram_chat_id is null",
+                            [
+                                Value::BigInt(Some(place.chat_id)),
+                                Value::Uuid(Some(user_id)),
                             ],
                         )
                         .await?;

@@ -23,17 +23,17 @@ use axum::http::HeaderMap;
 use chrono::{DateTime, Utc};
 use icarus_core::Access;
 use icarus_plugin_api::{
-    Call, Capability, ChatRef, CommandOut, Db, Event, Extension, GET_TOOL_SCHEMA, GET_TOOLS,
-    Interactions, Job, JobLog, JobSchedule, Manifest, Model, Prompt, PromptPart, PromptReport,
-    Result, RouteError, RouteHost, Secrets, Section, SessionFile, SettingDef, Settings, Tool,
-    ToolCollection, ToolInfo, ToolMode, ToolOut, Turns, UserRef, system_collection,
+    Call, Capability, ChatRef, CommandOut, Db, Delivery, Event, Extension, GET_TOOL_SCHEMA,
+    GET_TOOLS, Interactions, Job, JobLog, JobSchedule, Manifest, Model, Prompt, PromptPart,
+    PromptReport, Result, RouteError, RouteHost, Secrets, Section, SessionFile, SettingDef,
+    Settings, Tool, ToolCollection, ToolInfo, ToolMode, ToolOut, Turns, UserRef, system_collection,
 };
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    engine::{Engine, ModelDoor, SecretsDoor},
+    engine::{DeliveryDoor, Engine, ModelDoor, SecretsDoor},
     registry::{Registered, Registry},
 };
 
@@ -362,6 +362,12 @@ impl Host {
                 engine: self.engine.clone(),
             }) as Arc<dyn Turns>
         });
+        let delivery: Option<Arc<dyn Delivery>> = manifest.has(Capability::Delivery).then(|| {
+            Arc::new(DeliveryDoor {
+                engine: self.engine.clone(),
+                user: user.as_ref().map(|user| user.id),
+            }) as Arc<dyn Delivery>
+        });
         let interactions: Option<Arc<dyn Interactions>> =
             manifest.has(Capability::Interactions).then(|| {
                 self.engine
@@ -394,6 +400,7 @@ impl Host {
             secrets,
             model,
             turns,
+            delivery,
             interactions,
             read_only,
             private,
@@ -1716,6 +1723,7 @@ fn capability_label(capability: Capability) -> String {
             Capability::LocalFiles => "localFiles",
             Capability::PiExtension => "piExtension",
             Capability::Session => "session",
+            Capability::Delivery => "delivery",
             Capability::Interactions => "interactions",
             Capability::Prompt(_) => unreachable!(),
         }

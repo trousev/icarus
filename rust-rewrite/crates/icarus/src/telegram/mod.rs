@@ -1084,6 +1084,29 @@ impl TelegramBot {
                 .await;
             return None;
         }
+        // The numeric chat id is the only address Bot API accepts for a private user; saving it
+        // here lets the person send to themselves and lets others send to them later. The update
+        // is conditional on the username still being linked, so a stale message cannot overwrite
+        // a fresh link after a profile change.
+        if user.telegram_chat_id != Some(chat_id)
+            && let Some(expected) = user.telegram.clone()
+        {
+            match repo::capture_user_telegram_chat_id(&self.state.db, user.id, chat_id, &expected)
+                .await
+            {
+                Ok(Some(updated)) => return Some(updated),
+                Ok(None) => {
+                    tracing::warn!(
+                        user_id = %user.id,
+                        "Telegram username changed while capturing the chat id"
+                    );
+                    return None;
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "saving the Telegram chat id failed");
+                }
+            }
+        }
         Some(user)
     }
 

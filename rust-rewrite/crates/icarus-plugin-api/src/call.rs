@@ -6,7 +6,9 @@ use icarus_core::Access;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::{ChatRef, Db, Interactions, Model, Objects, Result, Secrets, Settings, Turns, UserRef};
+use crate::{
+    ChatRef, Db, Delivery, Interactions, Model, Objects, Result, Secrets, Settings, Turns, UserRef,
+};
 
 /// What a plugin gets per call: who is asking, what the chat is, and the doors it declared.
 ///
@@ -37,6 +39,8 @@ pub struct Call {
     pub model: Option<Arc<dyn Model>>,
     /// Scheduled-task turns when it declares `Turns`.
     pub turns: Option<Arc<dyn Turns>>,
+    /// Direct Telegram messages when it declares `Delivery`.
+    pub delivery: Option<Arc<dyn Delivery>>,
     /// Channel prompts when it declares `Interactions`.
     pub interactions: Option<Arc<dyn Interactions>>,
     /// Inspection prompt assembly: no writes to the database, workspace or plugin files.
@@ -116,6 +120,12 @@ impl Call {
         self.turns
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("this plugin declares no Turns capability"))
+    }
+
+    pub fn delivery(&self) -> Result<&Arc<dyn Delivery>> {
+        self.delivery
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("this plugin declares no Delivery capability"))
     }
 
     /// A link to a panel path on the configured external address, without doubling slashes.

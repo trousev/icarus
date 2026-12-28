@@ -10,6 +10,7 @@ pub mod call;
 pub mod collection;
 pub mod command;
 pub mod db;
+pub mod delivery;
 pub mod event;
 pub mod interaction;
 pub mod manifest;
@@ -38,6 +39,7 @@ pub use collection::{
 };
 pub use command::{Command, CommandOut};
 pub use db::Db;
+pub use delivery::{Delivery, Recipient};
 pub use event::Event;
 pub use interaction::{Interactions, LinkPrompt, LinkRequest, LinkState};
 pub use manifest::{Capability, Manifest, PromptPart};

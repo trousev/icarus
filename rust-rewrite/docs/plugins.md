@@ -149,6 +149,7 @@ was never declared is a bug the plugin author sees immediately.
 | `Schema` | a schema of its own, with migrations | memory |
 | `Objects` | the engine API: chats, folders, people, groups | titles, personas |
 | `Turns` | schedule run chats: create a hidden read-only chat as an owner and run a turn in it | artifact |
+| `Delivery` | direct Telegram messages to the caller or people who share a group with them | messaging |
 | `Files` | `data_dir/plugins/<id>` and nothing else | — |
 | `Secrets` | named doors in the vault, audited as today | websearch |
 | `Settings` | declared settings, install/group/user scoped | titles, websearch, personas |

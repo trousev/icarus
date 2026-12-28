@@ -7326,17 +7326,22 @@ async fn legacy_skill_and_mcp_access_migrate_to_object_access(pool: sqlx::PgPool
     icarus::migration::Migrator::up(&db, Some(26))
         .await
         .unwrap();
-    let alice = repo::find_or_create_user(&db, "alice", "Alice")
-        .await
-        .unwrap();
-    let bob = repo::find_or_create_user(&db, "bob", "Bob").await.unwrap();
-    let _carol = repo::find_or_create_user(&db, "carol", "Carol")
-        .await
-        .unwrap();
-    let team = repo::create_group(&db, "Team").await.unwrap();
-    repo::add_group_member(&db, team.id, alice.id)
-        .await
-        .unwrap();
+    // Users and the group are inserted directly because the entity model already has the
+    // profile columns from later migrations, while this schema is intentionally partial.
+    let alice = Uuid::new_v4();
+    let bob = Uuid::new_v4();
+    let _carol = Uuid::new_v4();
+    let team = Uuid::new_v4();
+    db.execute_unprepared(&format!(
+        "insert into app_user (id, external_id, display_name) values
+           ('{alice}', 'alice', 'Alice'),
+           ('{bob}', 'bob', 'Bob'),
+           ('{_carol}', 'carol', 'Carol');
+         insert into app_group (id, name) values ('{team}', 'Team');
+         insert into group_member (group_id, user_id) values ('{team}', '{alice}')"
+    ))
+    .await
+    .unwrap();
 
     // Old plugin tables, created by the old migrations only.
     let plugins = icarus_pluginset::install();
@@ -7384,14 +7389,14 @@ async fn legacy_skill_and_mcp_access_migrate_to_object_access(pool: sqlx::PgPool
            ('55555555-5555-4555-8555-555555555555', '{}', 'global', 'd', 'http', 'none',
             'https://example.com/mcp', '', '[]'::jsonb, 'Authorization', 'Bearer',
             'system', null, true, '[]'::jsonb)",
-        alice.id,
-        bob.id,
-        alice.id,
-        team.id,
-        alice.id,
-        alice.id,
-        bob.id,
-        alice.id
+        alice,
+        bob,
+        alice,
+        team,
+        alice,
+        alice,
+        bob,
+        alice
     ))
     .await
     .unwrap();
@@ -7422,8 +7427,8 @@ async fn legacy_skill_and_mcp_access_migrate_to_object_access(pool: sqlx::PgPool
                 )
             })
             .collect();
-        let expected_owner = ("user".to_owned(), alice.id.to_string(), "owner".to_owned());
-        let expected_viewer = ("user".to_owned(), bob.id.to_string(), "viewer".to_owned());
+        let expected_owner = ("user".to_owned(), alice.to_string(), "owner".to_owned());
+        let expected_viewer = ("user".to_owned(), bob.to_string(), "viewer".to_owned());
         assert!(found.contains(&expected_owner), "{found:?}");
         assert!(found.contains(&expected_viewer), "{found:?}");
     }
@@ -7435,7 +7440,7 @@ async fn legacy_skill_and_mcp_access_migrate_to_object_access(pool: sqlx::PgPool
                 "select count(*)::bigint as n from object_access
                  where object_kind='skill' and object_id='22222222-2222-4222-8222-222222222222'
                    and subject_kind='group' and subject_id='{}' and role='editor'",
-                team.id
+                team
             ),
         ))
         .await
