@@ -1131,6 +1131,7 @@ async fn archiving_a_telegram_topic_replies_before_deleting_it(pool: sqlx::PgPoo
         config.telegram_api_base = fake.base.clone();
     })
     .await;
+    fixture.set_telegram_token("test-token").await;
     person(&fixture, "alice", "alice_tg").await;
     let bot = TelegramBot::new(
         fixture.state.clone(),
