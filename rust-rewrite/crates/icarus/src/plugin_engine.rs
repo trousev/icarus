@@ -10,7 +10,7 @@ use std::{
 };
 
 use axum::http::HeaderMap;
-use icarus_core::Access;
+use icarus_core::{Access, ChatFolder};
 use icarus_plugin_api::{
     ChatRef, FolderRef, GeneralScope, GroupRef, Interactions, ItemRef, LinkPrompt, LinkRequest,
     MessageRef, ModelRequest, ObjectAccess, ObjectRole, Objects, Recipient, Role, RouteError,
@@ -625,6 +625,13 @@ impl ObjectsImpl {
             .ok_or_else(|| anyhow::anyhow!("this plugin acts as the installation, not as a person"))
     }
 
+    fn require_member(&self) -> anyhow::Result<&UserRef> {
+        if self.access < Access::User {
+            anyhow::bail!("this needs the access level `user`");
+        }
+        self.myself()
+    }
+
     fn viewer(&self) -> permissions::Viewer {
         match &self.user {
             Some(user) => permissions::Viewer::User(user.id),
@@ -923,13 +930,24 @@ impl Objects for ObjectsImpl {
     }
 
     async fn set_folder(&self, chat_id: Uuid, folder: Option<Uuid>) -> anyhow::Result<()> {
-        let user = self.myself()?;
+        self.require_member()?;
         if self.chat_role(chat_id).await?.is_none() {
             anyhow::bail!("this chat is not yours");
         }
         let item = repo::panel_item_for_chat(&self.db, chat_id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("this chat has no panel item"))?;
+        self.set_item_folder(item.id, folder).await
+    }
+
+    async fn set_item_folder(&self, item_id: Uuid, folder: Option<Uuid>) -> anyhow::Result<()> {
+        let user = self.require_member()?;
+        let item = repo::find_panel_item(&self.db, item_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("this item does not exist or is not visible to you"))?;
+        if self.item_role(&item).await?.is_none() {
+            anyhow::bail!("this item does not exist or is not visible to you");
+        }
         if let Some(folder) = folder {
             repo::find_folder(&self.db, folder)
                 .await?
@@ -971,7 +989,7 @@ impl Objects for ObjectsImpl {
     }
 
     async fn folders(&self) -> anyhow::Result<Vec<FolderRef>> {
-        let user = self.myself()?;
+        let user = self.require_member()?;
         Ok(repo::list_folders(&self.db, user.id)
             .await?
             .into_iter()
@@ -980,6 +998,23 @@ impl Objects for ObjectsImpl {
                 name: folder.name,
             })
             .collect())
+    }
+
+    async fn create_folder(&self, name: &str) -> anyhow::Result<FolderRef> {
+        let user = self.require_member()?;
+        let name = repo::clean_folder_name(name).map_err(anyhow::Error::msg)?;
+        let folder = repo::create_folder(&self.db, user.id, &name).await?;
+        let view = ChatFolder {
+            id: folder.id.to_string(),
+            name: folder.name.clone(),
+            collapsed: folder.collapsed,
+            item_count: 0,
+        };
+        panel_events::emit_folder_created(&self.panel, user.id, &view);
+        Ok(FolderRef {
+            id: folder.id,
+            name: folder.name,
+        })
     }
 
     async fn users(&self) -> anyhow::Result<Vec<UserRef>> {

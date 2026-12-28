@@ -483,6 +483,11 @@ pub async fn delete_channel_place(db: &DatabaseConnection, place_id: Uuid) -> Re
     Ok(())
 }
 
+/// The one validation shared by the panel and plugin APIs for a folder name.
+pub fn clean_folder_name(raw: &str) -> Result<String, &'static str> {
+    icarus_core::clean_folder_name(raw)
+}
+
 /// Create a chat folder.
 pub async fn create_folder(
     db: &DatabaseConnection,

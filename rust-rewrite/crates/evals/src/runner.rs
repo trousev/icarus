@@ -87,6 +87,12 @@ pub struct CaseRun {
     /// Completions the plugin asked the engine for, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugin_calls: Vec<PluginCall>,
+    /// The person's folder names after the plugin's tools, when the case has any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<String>,
+    /// The current chat's folder name after the plugin's tools.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_folder: Option<String>,
     /// Successful Telegram direct messages the plugin sent during the case.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deliveries: Vec<DeliveryRecord>,
@@ -142,6 +148,8 @@ pub async fn run(
                         steps,
                         title: None,
                         plugin_calls: Vec::new(),
+                        folders: world.folder_names(),
+                        chat_folder: world.chat_folder(),
                         deliveries: world.deliveries(),
                         error: Some(format!("{error:#}")),
                     };
@@ -200,6 +208,8 @@ pub async fn run(
         steps,
         title: world.title(),
         plugin_calls: world.plugin_calls(),
+        folders: world.folder_names(),
+        chat_folder: world.chat_folder(),
         deliveries: world.deliveries(),
         error,
     }
@@ -312,6 +322,16 @@ pub fn render(run: &CaseRun) -> String {
         }
         lines.push(format!("[its prompt] {}", call.prompt));
         lines.push(format!("[its answer] {}", call.answer));
+        lines.push(String::new());
+    }
+    if !run.folders.is_empty() || run.chat_folder.is_some() {
+        lines.push("[folders]".to_owned());
+        lines.push(serde_json::to_string(&run.folders).unwrap_or_else(|_| "[]".to_owned()));
+        lines.push(String::new());
+        lines.push(format!(
+            "[chat folder] {}",
+            run.chat_folder.as_deref().unwrap_or("none")
+        ));
         lines.push(String::new());
     }
     if let Some(error) = &run.error {

@@ -96,14 +96,7 @@ pub struct DeleteFolderResponse {
 }
 
 fn clean_folder_name(raw: &str) -> Result<String, ApiError> {
-    let name = raw.trim();
-    if name.is_empty() {
-        return Err(ApiError::bad_request("empty folder name"));
-    }
-    if name.chars().count() > 64 {
-        return Err(ApiError::bad_request("folder name is too long"));
-    }
-    Ok(name.to_owned())
+    repo::clean_folder_name(raw).map_err(ApiError::bad_request)
 }
 
 #[derive(Deserialize)]

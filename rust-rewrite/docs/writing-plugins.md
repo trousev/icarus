@@ -354,7 +354,7 @@ let history = call.objects.history(chat.id).await?;        // role + text, panel
 let groups = call.objects.groups().await?;                 // user level and above
 ```
 
-`chats(limit)`, `folders()`, `users()`, `members(group)`, `set_folder`, `set_pinned` are there
+`chats(limit)`, `folders()`, `create_folder`, `users()`, `members(group)`, `set_folder`, `set_item_folder`, `set_pinned` are there
 too. A plugin acting for a person can do exactly what that person can do; an install-wide job has
 `user: None` and `Access::Admin`, and that path is explicit.
 
@@ -787,6 +787,7 @@ labelled dataset in `evals/<id>/dataset.json` (10–20 conversations) and a gree
 | Plugin | Shows |
 |---|---|
 | `crates/plugins/clock` | a per-turn `Context` marker, a Rust tool, a per-user setting and a stable prompt rule |
+| `crates/plugins/folders` | read/write tools over `Objects`: list and create folders and move chats or panel items into them |
 | `crates/plugins/titles` | a tool, an event, `Objects`, the cheap model |
 | `crates/plugins/personas` | a schema, audiences and permissions, the soul and rules, a page and its routes |
 | `crates/plugins/websearch` | provider routing with priorities, vault keys, a schema, tools and a page |
