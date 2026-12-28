@@ -219,6 +219,22 @@ impl Auth {
         cancelled
     }
 
+    /// Drop a waiter that ended without an outcome (cancel, timeout).
+    pub fn remove_wait(&self, id: Uuid) {
+        self.waiters
+            .lock()
+            .expect("the auth waiters lock is not poisoned")
+            .remove(&id);
+    }
+
+    /// Drop a pending flow whose prompt was cancelled or failed before sign-in.
+    pub fn drop_flow(&self, state: &str) {
+        self.flows
+            .lock()
+            .expect("the auth flows lock is not poisoned")
+            .remove(state);
+    }
+
     /// A flow started by the panel: it may or may not be attached to a waiting call.
     pub fn add_flow(&self, flow: oauth::Flow, user: Uuid, server: Uuid, wait: Option<Uuid>) {
         let now = Instant::now();

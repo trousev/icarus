@@ -9,7 +9,8 @@ use async_trait::async_trait;
 use axum::http::HeaderMap;
 use icarus_core::Access;
 use icarus_plugin_api::{
-    ChatRef, ModelRequest, Objects, Role, RouteError, TranscriptionRequest, Turns, UserRef,
+    ChatRef, Interactions, ModelRequest, Objects, Recipient, Role, RouteError,
+    TranscriptionRequest, Turns, UserRef,
 };
 use uuid::Uuid;
 
@@ -23,6 +24,15 @@ pub trait Engine: Send + Sync {
         user: Option<&UserRef>,
         access: Access,
     ) -> Arc<dyn Objects>;
+
+    /// Channel prompts for this chat, when the plugin declares `Interactions`.
+    fn interactions(
+        &self,
+        plugin: &'static str,
+        user: Option<&UserRef>,
+        access: Access,
+        chat: Option<&ChatRef>,
+    ) -> Arc<dyn Interactions>;
 
     /// One name behind a plugin's vault door; every read is audited by the engine.
     async fn secret(
@@ -114,6 +124,12 @@ pub trait Engine: Send + Sync {
         source_kind: &str,
         source_id: Uuid,
     ) -> anyhow::Result<()>;
+
+    /// People the caller may message directly on Telegram: themselves and their group members.
+    async fn delivery_recipients(&self, user: Option<Uuid>) -> anyhow::Result<Vec<Recipient>>;
+
+    /// Send one direct Telegram message with all access and shared-group checks enforced.
+    async fn send_delivery(&self, user: Option<Uuid>, to: Uuid, text: &str) -> anyhow::Result<()>;
 }
 
 /// A `Call`'s secrets door: the plugin id is bound here, so a plugin can only read its own keys.
@@ -204,5 +220,22 @@ impl Turns for TurnsDoor {
         self.engine
             .copy_chat_access(chat_id, source_kind, source_id)
             .await
+    }
+}
+
+/// A `Call`'s delivery door: the caller is bound here, and the engine enforces the privacy rule.
+pub struct DeliveryDoor {
+    pub engine: Arc<dyn Engine>,
+    pub user: Option<Uuid>,
+}
+
+#[async_trait]
+impl icarus_plugin_api::Delivery for DeliveryDoor {
+    async fn recipients(&self) -> anyhow::Result<Vec<Recipient>> {
+        self.engine.delivery_recipients(self.user).await
+    }
+
+    async fn send(&self, to: Uuid, text: &str) -> anyhow::Result<()> {
+        self.engine.send_delivery(self.user, to, text).await
     }
 }

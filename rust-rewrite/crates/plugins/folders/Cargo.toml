@@ -1,0 +1,15 @@
+[package]
+name = "icarus-plugin-folders"
+description = "Chat folders: list, create and move chats or items into folders"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+schemars = "1"
+icarus-core = { path = "../../icarus-core" }
+icarus-plugin-api = { path = "../../icarus-plugin-api" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = "1"

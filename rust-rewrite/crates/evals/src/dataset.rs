@@ -74,6 +74,9 @@ pub struct WorldSpec {
     /// The groups the person is a member of.
     #[serde(default)]
     pub groups: Vec<GroupSpec>,
+    /// The person's chat folders at the start of the case.
+    #[serde(default)]
+    pub folders: Vec<FolderSpec>,
     /// Statements run in the plugin's schema after its migrations, in this order.
     #[serde(default)]
     pub sql: Vec<String>,
@@ -83,10 +86,31 @@ pub struct WorldSpec {
     /// Collections with records to seed through the plugin's own tools before the conversation.
     #[serde(default)]
     pub collections: Vec<SeedCollection>,
+    /// Pre-filtered delivery recipients for the fixture; shared groups are not recomputed here.
+    #[serde(default)]
+    pub people: Vec<RecipientSpec>,
+    /// Whether the caller themselves can receive a Telegram direct message.
+    #[serde(default = "default_true")]
+    pub self_telegram_ready: bool,
+}
+
+/// One reachable person in a delivery case; the caller is always included separately.
+#[derive(Debug, Deserialize)]
+pub struct RecipientSpec {
+    pub id: Uuid,
+    pub display_name: String,
+    #[serde(default = "default_true")]
+    pub telegram_ready: bool,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct GroupSpec {
+    pub id: Uuid,
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FolderSpec {
     pub id: Uuid,
     pub name: String,
 }

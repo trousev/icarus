@@ -15,12 +15,17 @@ use std::{sync::Arc, time::Duration};
 
 use axum::Router;
 use icarus_plugin_api::{
-    ABI, Access, Call, Capability, Manifest, Migration, PageDef, Plugin, Result, RouteHost,
-    SessionFile, ToolCollection, ToolInfo, ToolOut, ToolVisibility, empty_schema,
+    ABI, Access, Call, Capability, LinkPrompt, LinkRequest, LinkState, Manifest, Migration,
+    PageDef, Plugin, Result, RouteHost, SessionFile, ToolCollection, ToolInfo, ToolOut,
+    ToolVisibility, empty_schema,
 };
 use serde_json::{Value, json};
 
-use crate::{auth::Outcome, entity::server, servers::ToolView};
+use crate::{
+    auth::Outcome,
+    entity::server,
+    servers::{OAuthCredentials, ToolView},
+};
 
 pub struct Mcp {
     env: Arc<routes::Env>,
@@ -55,6 +60,7 @@ static MANIFEST: Manifest = Manifest {
         Capability::Tools,
         Capability::Ui,
         Capability::Session,
+        Capability::Interactions,
     ],
 };
 
@@ -104,17 +110,107 @@ alter table server drop column target_kind, drop column target_id, drop column e
 
 const WAIT: Duration = Duration::from_secs(10 * 60);
 
+#[derive(Debug)]
+enum WaitOutcome {
+    Authorized(Box<OAuthCredentials>),
+    Cancelled,
+    Abandoned,
+    Timeout,
+}
+
+async fn await_sign_in(
+    mut receiver: tokio::sync::oneshot::Receiver<Outcome>,
+    prompt: Option<&std::sync::Arc<dyn LinkPrompt>>,
+    timeout: Duration,
+) -> WaitOutcome {
+    if let Some(prompt) = prompt {
+        tokio::select! {
+            result = &mut receiver => match result {
+                Ok(Outcome::Authorized(credentials)) => WaitOutcome::Authorized(credentials),
+                Ok(Outcome::Cancelled) => WaitOutcome::Cancelled,
+                Err(_) => WaitOutcome::Abandoned,
+            },
+            _ = prompt.cancelled() => WaitOutcome::Cancelled,
+            _ = tokio::time::sleep(timeout) => WaitOutcome::Timeout,
+        }
+    } else {
+        match tokio::time::timeout(timeout, &mut receiver).await {
+            Ok(Ok(Outcome::Authorized(credentials))) => WaitOutcome::Authorized(credentials),
+            Ok(Ok(Outcome::Cancelled)) => WaitOutcome::Cancelled,
+            Ok(Err(_)) => WaitOutcome::Abandoned,
+            Err(_) => WaitOutcome::Timeout,
+        }
+    }
+}
+
+/// Start an OAuth flow and attach it to a waiting call, if there is one.
+pub(crate) async fn begin_flow(
+    auth: &auth::Auth,
+    call: &Call,
+    row: &server::Model,
+    user: uuid::Uuid,
+    wait: Option<uuid::Uuid>,
+    origin: &str,
+) -> Result<(String, String)> {
+    let stored = servers::read_oauth(call, row.id, user).await?;
+    let flow = oauth::start(row, origin, stored.as_ref()).await?;
+    let state = flow.state.clone();
+    let url = flow.url.clone();
+    auth.add_flow(flow, user, row.id, wait);
+    Ok((state, url))
+}
+
 async fn wait_for(env: &routes::Env, call: &Call, row: &server::Model) -> Result<String> {
     let user = call.user_id()?;
     let generation = env.auth.generation(user, row.id);
-    let (_, receiver) = env.auth.wait(
+    let (wait_id, receiver) = env.auth.wait(
         user,
         call.chat.as_ref().map(|chat| chat.id),
         row.id,
         &row.name,
     );
-    match tokio::time::timeout(WAIT, receiver).await {
-        Ok(Ok(Outcome::Authorized(credentials))) => {
+    let mut flow_state = None;
+    let mut prompt: Option<Arc<dyn LinkPrompt>> = None;
+    if let Some(interactions) = call.interactions.as_ref()
+        && interactions.can_present().await
+    {
+        let Some(origin) = call.panel_url.as_deref() else {
+            env.auth.remove_wait(wait_id);
+            anyhow::bail!(
+                "the external panel URL is not configured, so Telegram cannot open the OAuth sign-in"
+            );
+        };
+        let (state, url) = match begin_flow(&env.auth, call, row, user, Some(wait_id), origin).await
+        {
+            Ok(started) => started,
+            Err(error) => {
+                env.auth.remove_wait(wait_id);
+                return Err(error);
+            }
+        };
+        match interactions
+            .present_link(LinkRequest {
+                subject: row.name.clone(),
+                url,
+            })
+            .await
+        {
+            Ok(Some(found)) => {
+                flow_state = Some(state);
+                prompt = Some(found);
+            }
+            Ok(None) => {
+                env.auth.drop_flow(&state);
+            }
+            Err(error) => {
+                env.auth.remove_wait(wait_id);
+                env.auth.drop_flow(&state);
+                return Err(error);
+            }
+        }
+    }
+    match await_sign_in(receiver, prompt.as_ref(), WAIT).await {
+        WaitOutcome::Authorized(credentials) => {
             let access_token = credentials.access_token.clone();
             let wrote = env
                 .auth
@@ -123,13 +219,46 @@ async fn wait_for(env: &routes::Env, call: &Call, row: &server::Model) -> Result
                 })
                 .await?;
             if !wrote {
+                if let Some(prompt) = prompt.as_ref() {
+                    prompt.finish(LinkState::Cancelled).await;
+                }
                 anyhow::bail!("the MCP sign-in was cancelled because the person signed out");
+            }
+            if let Some(prompt) = prompt.as_ref() {
+                prompt.finish(LinkState::SignedIn).await;
             }
             Ok(access_token)
         }
-        Ok(Ok(Outcome::Cancelled)) => anyhow::bail!("the person cancelled the MCP authorization"),
-        Ok(Err(_)) => anyhow::bail!("the MCP authorization was abandoned"),
-        Err(_) => anyhow::bail!("the MCP authorization timed out"),
+        WaitOutcome::Cancelled => {
+            env.auth.remove_wait(wait_id);
+            if let Some(state) = flow_state.as_deref() {
+                env.auth.drop_flow(state);
+            }
+            if let Some(prompt) = prompt.as_ref() {
+                prompt.finish(LinkState::Cancelled).await;
+            }
+            anyhow::bail!("the person cancelled the MCP authorization")
+        }
+        WaitOutcome::Abandoned => {
+            env.auth.remove_wait(wait_id);
+            if let Some(state) = flow_state.as_deref() {
+                env.auth.drop_flow(state);
+            }
+            if let Some(prompt) = prompt.as_ref() {
+                prompt.finish(LinkState::Failed).await;
+            }
+            anyhow::bail!("the MCP authorization was abandoned")
+        }
+        WaitOutcome::Timeout => {
+            env.auth.remove_wait(wait_id);
+            if let Some(state) = flow_state.as_deref() {
+                env.auth.drop_flow(state);
+            }
+            if let Some(prompt) = prompt.as_ref() {
+                prompt.finish(LinkState::Expired).await;
+            }
+            anyhow::bail!("the MCP authorization timed out")
+        }
     }
 }
 
@@ -547,6 +676,8 @@ impl Plugin for Mcp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::{oneshot, watch};
 
     fn row(auth: &str, tools: Value) -> server::Model {
         let now = chrono::Utc::now();
@@ -608,5 +739,78 @@ mod tests {
         let collection = collection_for(&cached, "gitlab");
         assert!(!collection.needs_probe);
         assert_eq!(collection.tools.len(), 1);
+    }
+
+    struct FakePrompt {
+        receiver: watch::Receiver<Option<bool>>,
+        finished: Arc<Mutex<Vec<LinkState>>>,
+    }
+
+    #[icarus_plugin_api::async_trait]
+    impl LinkPrompt for FakePrompt {
+        async fn cancelled(&self) {
+            let mut receiver = self.receiver.clone();
+            loop {
+                if receiver.borrow().is_some() {
+                    return;
+                }
+                if receiver.changed().await.is_err() {
+                    return;
+                }
+            }
+        }
+
+        async fn finish(&self, state: LinkState) {
+            self.finished.lock().unwrap().push(state);
+        }
+    }
+
+    struct Fake {
+        prompt: Arc<dyn LinkPrompt>,
+        cancel: watch::Sender<Option<bool>>,
+        finished: Arc<Mutex<Vec<LinkState>>>,
+    }
+
+    fn fake_prompt() -> Fake {
+        let (tx, rx) = watch::channel(None);
+        let finished = Arc::new(Mutex::new(Vec::new()));
+        Fake {
+            prompt: Arc::new(FakePrompt {
+                receiver: rx,
+                finished: finished.clone(),
+            }),
+            cancel: tx,
+            finished,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_channel_prompt_ends_the_wait() {
+        let fake = fake_prompt();
+        fake.cancel.send(Some(true)).unwrap();
+        let (_tx, rx) = oneshot::channel();
+        let result = await_sign_in(rx, Some(&fake.prompt), Duration::from_secs(1)).await;
+        assert!(matches!(result, WaitOutcome::Cancelled));
+        fake.prompt.finish(LinkState::Cancelled).await;
+        assert_eq!(*fake.finished.lock().unwrap(), vec![LinkState::Cancelled]);
+    }
+
+    #[tokio::test]
+    async fn timeout_asks_the_channel_prompt_to_close() {
+        let fake = fake_prompt();
+        let (_tx, rx) = oneshot::channel();
+        let result = await_sign_in(rx, Some(&fake.prompt), Duration::from_millis(20)).await;
+        assert!(matches!(result, WaitOutcome::Timeout));
+        fake.prompt.finish(LinkState::Expired).await;
+        assert_eq!(*fake.finished.lock().unwrap(), vec![LinkState::Expired]);
+    }
+
+    #[tokio::test]
+    async fn an_authorized_callback_resumes_the_wait() {
+        let fake = fake_prompt();
+        let (tx, rx) = oneshot::channel();
+        tx.send(Outcome::Authorized(Box::default())).unwrap();
+        let result = await_sign_in(rx, Some(&fake.prompt), Duration::from_secs(1)).await;
+        assert!(matches!(result, WaitOutcome::Authorized(_)));
     }
 }

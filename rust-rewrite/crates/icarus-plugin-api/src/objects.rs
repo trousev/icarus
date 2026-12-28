@@ -94,9 +94,15 @@ pub trait Objects: Send + Sync {
     async fn set_scheduled(&self, id: Uuid, scheduled: bool) -> Result<()>;
     async fn history(&self, chat: Uuid) -> Result<Vec<MessageRef>>;
     async fn rename_chat(&self, chat: Uuid, title: &str) -> Result<()>;
+    /// Move a chat's panel item into a folder of the current person, or out of any folder.
     async fn set_folder(&self, chat: Uuid, folder: Option<Uuid>) -> Result<()>;
+    /// Move any panel item the caller can see into a folder of the current person, or out of
+    /// any folder.
+    async fn set_item_folder(&self, item: Uuid, folder: Option<Uuid>) -> Result<()>;
     async fn set_pinned(&self, chat: Uuid, pinned: bool) -> Result<()>;
     async fn folders(&self) -> Result<Vec<FolderRef>>;
+    /// Create a folder owned by the current person, with the panel's name rules.
+    async fn create_folder(&self, name: &str) -> Result<FolderRef>;
     async fn users(&self) -> Result<Vec<UserRef>>;
     /// The groups the caller is a member of: a persona may be assigned to one of them.
     async fn groups(&self) -> Result<Vec<GroupRef>>;

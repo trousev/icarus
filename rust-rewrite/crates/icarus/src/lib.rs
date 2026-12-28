@@ -41,6 +41,7 @@ pub mod repo;
 pub mod secrets;
 pub mod service_settings_api;
 pub mod telegram;
+pub mod transcription_api;
 pub mod workspace_files;
 
 /// Everything the server needs to live: settings, the database and the key vault.
@@ -133,6 +134,7 @@ impl App {
             plugins: host,
             telegram: telegram.clone(),
             panel: engine.panel.clone(),
+            interactions: engine.interactions.clone(),
         };
         // A provider saved before its catalog was stored gets one refresh at boot.
         providers_api::spawn_refresh(state.clone());

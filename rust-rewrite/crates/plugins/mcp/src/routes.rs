@@ -439,17 +439,19 @@ async fn oauth_start(
         return Err(bad("this MCP server does not use OAuth"));
     }
     let user = call.user_id().map_err(bad)?;
-    let stored = servers::read_oauth(&call, row.id, user)
-        .await
-        .map_err(bad)?;
-    let flow = oauth::start(&row, &oauth::origin(&headers), stored.as_ref())
-        .await
-        .map_err(bad)?;
     let wait = write
         .chat
         .and_then(|chat| plugin.auth.waiter_for(user, Some(chat), row.id));
-    let url = flow.url.clone();
-    plugin.auth.add_flow(flow, user, row.id, wait);
+    let (_, url) = crate::begin_flow(
+        &plugin.auth,
+        &call,
+        &row,
+        user,
+        wait,
+        &oauth::origin(&headers),
+    )
+    .await
+    .map_err(bad)?;
     Ok(Json(StartResult { url }))
 }
 
@@ -498,13 +500,6 @@ async fn callback(
     let (Some(state), Some(code)) = (query.state.as_deref(), query.code.as_deref()) else {
         return page("Authorization failed", "The server did not return a code.").into_response();
     };
-    let Ok(call) = host.call("mcp", &headers).await else {
-        return page(
-            "Authorization failed",
-            "The service could not identify the person who started the sign-in.",
-        )
-        .into_response();
-    };
     let Some((flow, user, server, wait, generation)) = plugin.auth.take_flow(state) else {
         return page(
             "Authorization failed",
@@ -512,13 +507,27 @@ async fn callback(
         )
         .into_response();
     };
-    if call.user_id().ok() != Some(user) {
-        return page(
-            "Authorization failed",
-            "This sign-in belongs to another person.",
-        )
-        .into_response();
-    }
+    let call = match host.call_optional("mcp", &headers).await {
+        Ok(call) if call.user.is_some() => {
+            if call.user_id().ok() != Some(user) {
+                return page(
+                    "Authorization failed",
+                    "This sign-in belongs to another person.",
+                )
+                .into_response();
+            }
+            call
+        }
+        Ok(_) => match host.call_as("mcp", user).await {
+            Ok(call) => call,
+            Err(error) => {
+                return page("Authorization failed", &error.message).into_response();
+            }
+        },
+        Err(error) => {
+            return page("Authorization failed", &error.message).into_response();
+        }
+    };
     match oauth::complete(&flow, code).await {
         Ok(credentials) => {
             let wrote = match plugin

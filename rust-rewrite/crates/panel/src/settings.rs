@@ -2,7 +2,12 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use icarus_core::{Profile, ServiceSettings, ServiceSettingsUpdate};
+use icarus_core::{
+    Profile, ServiceSettings, ServiceSettingsUpdate, MAX_PI_IDLE_TIMEOUT_SECONDS,
+    MAX_PI_MAX_INSTANCES, MAX_PI_MAX_PER_USER, MAX_PI_MEMORY_MB, MAX_PI_WATCHDOG_INTERVAL_SECONDS,
+    MIN_PI_IDLE_TIMEOUT_SECONDS, MIN_PI_MAX_INSTANCES, MIN_PI_MAX_PER_USER, MIN_PI_MEMORY_MB,
+    MIN_PI_WATCHDOG_INTERVAL_SECONDS,
+};
 use leptos::prelude::*;
 use leptos::{ev, html};
 use wasm_bindgen::{JsCast, JsValue};
@@ -423,7 +428,11 @@ fn UserPanel(
 #[component]
 fn ServiceSettingsPanel() -> impl IntoView {
     let saved = RwSignal::new(None::<ServiceSettings>);
-    let value = RwSignal::new(String::new());
+    let pi_memory_mb = RwSignal::new(String::new());
+    let max_instances = RwSignal::new(String::new());
+    let max_per_user = RwSignal::new(String::new());
+    let idle_timeout_seconds = RwSignal::new(String::new());
+    let watchdog_interval_seconds = RwSignal::new(String::new());
     let telegram_input = RwSignal::new(String::new());
     let error = RwSignal::new(None::<String>);
     let saving = RwSignal::new(false);
@@ -433,7 +442,14 @@ fn ServiceSettingsPanel() -> impl IntoView {
         leptos::task::spawn_local(async move {
             match crate::api::get_service_settings().await {
                 Ok(settings) => {
-                    value.set(settings.pi_memory_mb.to_string());
+                    fill_limit_fields(
+                        &settings,
+                        pi_memory_mb,
+                        max_instances,
+                        max_per_user,
+                        idle_timeout_seconds,
+                        watchdog_interval_seconds,
+                    );
                     saved.set(Some(settings));
                     error.set(None);
                 }
@@ -446,30 +462,98 @@ fn ServiceSettingsPanel() -> impl IntoView {
         if saving.get_untracked() || saving_telegram.get_untracked() {
             return;
         }
-        let raw = value.get_untracked().trim().to_owned();
-        let parsed: Result<u64, _> = raw.parse();
-        let Ok(pi_memory_mb) = parsed else {
-            error.set(Some(tr("Enter a whole number of megabytes.")));
+        let Some(current) = saved.get_untracked() else {
             return;
         };
-        if saved.get_untracked().map(|settings| settings.pi_memory_mb) == Some(pi_memory_mb) {
+        let mut changes = ServiceSettingsUpdate::default();
+        let take = |result: Result<Option<u64>, String>, slot: &mut Option<u64>| -> bool {
+            match result {
+                Ok(value) => {
+                    *slot = value;
+                    true
+                }
+                Err(message) => {
+                    error.set(Some(message));
+                    false
+                }
+            }
+        };
+        let mut valid = true;
+        valid &= take(
+            limit_change(
+                &tr("Memory per pi"),
+                &tr("MB"),
+                &pi_memory_mb.get_untracked(),
+                current.pi_memory_mb,
+                MIN_PI_MEMORY_MB,
+                MAX_PI_MEMORY_MB,
+            ),
+            &mut changes.pi_memory_mb,
+        );
+        valid &= take(
+            limit_change(
+                &tr("Maximum instances"),
+                &tr("pcs"),
+                &max_instances.get_untracked(),
+                current.max_instances,
+                MIN_PI_MAX_INSTANCES,
+                MAX_PI_MAX_INSTANCES,
+            ),
+            &mut changes.max_instances,
+        );
+        valid &= take(
+            limit_change(
+                &tr("Maximum per user"),
+                &tr("pcs"),
+                &max_per_user.get_untracked(),
+                current.max_per_user,
+                MIN_PI_MAX_PER_USER,
+                MAX_PI_MAX_PER_USER,
+            ),
+            &mut changes.max_per_user,
+        );
+        valid &= take(
+            limit_change(
+                &tr("Idle timeout"),
+                &tr("s"),
+                &idle_timeout_seconds.get_untracked(),
+                current.idle_timeout_seconds,
+                MIN_PI_IDLE_TIMEOUT_SECONDS,
+                MAX_PI_IDLE_TIMEOUT_SECONDS,
+            ),
+            &mut changes.idle_timeout_seconds,
+        );
+        valid &= take(
+            limit_change(
+                &tr("Watchdog interval"),
+                &tr("s"),
+                &watchdog_interval_seconds.get_untracked(),
+                current.watchdog_interval_seconds,
+                MIN_PI_WATCHDOG_INTERVAL_SECONDS,
+                MAX_PI_WATCHDOG_INTERVAL_SECONDS,
+            ),
+            &mut changes.watchdog_interval_seconds,
+        );
+        if !valid {
+            return;
+        }
+        if changes == ServiceSettingsUpdate::default() {
             error.set(None);
             return;
         }
         saving.set(true);
         leptos::task::spawn_local(async move {
-            let changes = ServiceSettingsUpdate {
-                pi_memory_mb: Some(pi_memory_mb),
-                ..Default::default()
-            };
             match crate::api::update_service_settings(&changes).await {
                 Ok(updated) => {
-                    value.set(updated.pi_memory_mb.to_string());
-                    saved.update(|slot| {
-                        if let Some(settings) = slot {
-                            settings.pi_memory_mb = updated.pi_memory_mb;
-                        }
-                    });
+                    fill_limit_fields(
+                        &updated,
+                        pi_memory_mb,
+                        max_instances,
+                        max_per_user,
+                        idle_timeout_seconds,
+                        watchdog_interval_seconds,
+                    );
+                    saved.set(Some(updated));
                     error.set(None);
                 }
                 Err(message) => error.set(Some(message)),
@@ -477,6 +561,10 @@ fn ServiceSettingsPanel() -> impl IntoView {
             saving.set(false);
         });
     };
+
+    let on_change = Callback::new(move |()| save());
+    let disabled =
+        Signal::derive(move || saving.get() || saving_telegram.get() || saved.get().is_none());
 
     view! {
         <p class="admin-kicker">{move || tr("Service settings")}</p>
@@ -486,30 +574,51 @@ fn ServiceSettingsPanel() -> impl IntoView {
                 .map(|message| view! { <p class="admin-error" role="alert">{message}</p> })
         }}
         <div class="settings-list">
-            <div class="settings-row">
-                <div class="settings-row-head">
-                    <div class="settings-row-title">{move || tr("Memory per pi")}</div>
-                </div>
-                <div class="field service-memory-field">
-                    <input
-                        id="service-memory"
-                        name="piMemoryMb"
-                        type="text"
-                        inputmode="numeric"
-                        pattern="[0-9]*"
-                        autocomplete="off"
-                        spellcheck="false"
-                        prop:value=move || value.get()
-                        disabled=move || {
-                            saving.get() || saving_telegram.get() || saved.get().is_none()
-                        }
-                        aria-label=move || tr("Memory per pi")
-                        on:input=move |event| value.set(event_target_value(&event))
-                        on:change=move |_| save()
-                    />
-                    <span class="field-suffix">{move || tr("MB")}</span>
-                </div>
-            </div>
+            <LimitRow
+                id="service-memory"
+                name="piMemoryMb"
+                title=tr_signal("Memory per pi")
+                suffix=tr_signal("MB")
+                value=pi_memory_mb
+                disabled=disabled
+                on_change=on_change
+            />
+            <LimitRow
+                id="service-max-instances"
+                name="maxInstances"
+                title=tr_signal("Maximum instances")
+                suffix=tr_signal("pcs")
+                value=max_instances
+                disabled=disabled
+                on_change=on_change
+            />
+            <LimitRow
+                id="service-max-per-user"
+                name="maxPerUser"
+                title=tr_signal("Maximum per user")
+                suffix=tr_signal("pcs")
+                value=max_per_user
+                disabled=disabled
+                on_change=on_change
+            />
+            <LimitRow
+                id="service-idle-timeout"
+                name="idleTimeoutSeconds"
+                title=tr_signal("Idle timeout")
+                suffix=tr_signal("s")
+                value=idle_timeout_seconds
+                disabled=disabled
+                on_change=on_change
+            />
+            <LimitRow
+                id="service-watchdog-interval"
+                name="watchdogIntervalSeconds"
+                title=tr_signal("Watchdog interval")
+                suffix=tr_signal("s")
+                value=watchdog_interval_seconds
+                disabled=disabled
+                on_change=on_change
+            />
             <div class="settings-row">
                 <div class="settings-row-head">
                     <div class="settings-row-title">{move || tr("Telegram bot")}</div>
@@ -618,6 +727,99 @@ fn ServiceSettingsPanel() -> impl IntoView {
             </div>
         </div>
     }
+}
+
+#[component]
+fn LimitRow(
+    id: &'static str,
+    name: &'static str,
+    title: Signal<String>,
+    suffix: Signal<String>,
+    value: RwSignal<String>,
+    disabled: Signal<bool>,
+    on_change: Callback<()>,
+) -> impl IntoView {
+    view! {
+        <div class="settings-row">
+            <div class="settings-row-head">
+                <div class="settings-row-title">{move || title.get()}</div>
+            </div>
+            <div class="field service-limit-field">
+                <input
+                    id=id
+                    name=name
+                    type="text"
+                    inputmode="numeric"
+                    pattern="[0-9]*"
+                    autocomplete="off"
+                    spellcheck="false"
+                    prop:value=move || value.get()
+                    disabled=move || disabled.get()
+                    aria-label=move || title.get()
+                    on:input=move |event| value.set(event_target_value(&event))
+                    on:change=move |_| on_change.run(())
+                />
+                <span class="field-suffix">{move || suffix.get()}</span>
+            </div>
+        </div>
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LimitError {
+    NotWholeNumber,
+    OutOfRange,
+}
+
+/// Parse an edited limit, skipping fields whose text still matches the stored value.
+/// A legacy out-of-range value in an untouched field must not block editing another one.
+fn limit_value(raw: &str, current: u64, min: u64, max: u64) -> Result<Option<u64>, LimitError> {
+    let raw = raw.trim();
+    if raw == current.to_string() {
+        return Ok(None);
+    }
+    let value: u64 = raw.parse().map_err(|_| LimitError::NotWholeNumber)?;
+    if !(min..=max).contains(&value) {
+        return Err(LimitError::OutOfRange);
+    }
+    Ok(Some(value))
+}
+
+fn limit_change(
+    label: &str,
+    unit: &str,
+    raw: &str,
+    current: u64,
+    min: u64,
+    max: u64,
+) -> Result<Option<u64>, String> {
+    limit_value(raw, current, min, max).map_err(|error| match error {
+        LimitError::NotWholeNumber => tr("Enter a whole number."),
+        LimitError::OutOfRange => trp(
+            "{field} must be between {min} and {max} {unit}.",
+            &[
+                ("field", label),
+                ("min", &min.to_string()),
+                ("max", &max.to_string()),
+                ("unit", unit),
+            ],
+        ),
+    })
+}
+
+fn fill_limit_fields(
+    settings: &ServiceSettings,
+    pi_memory_mb: RwSignal<String>,
+    max_instances: RwSignal<String>,
+    max_per_user: RwSignal<String>,
+    idle_timeout_seconds: RwSignal<String>,
+    watchdog_interval_seconds: RwSignal<String>,
+) {
+    pi_memory_mb.set(settings.pi_memory_mb.to_string());
+    max_instances.set(settings.max_instances.to_string());
+    max_per_user.set(settings.max_per_user.to_string());
+    idle_timeout_seconds.set(settings.idle_timeout_seconds.to_string());
+    watchdog_interval_seconds.set(settings.watchdog_interval_seconds.to_string());
 }
 
 fn save_telegram_token(
@@ -1221,4 +1423,34 @@ fn clean_telegram(value: &str) -> String {
         .chars()
         .filter(|character| !character.is_whitespace())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{limit_value, LimitError};
+
+    #[test]
+    fn an_unchanged_limit_skips_range_checks() {
+        assert_eq!(limit_value("5000", 5000, 1, 1000), Ok(None));
+        assert_eq!(limit_value(" 0 ", 0, 1, 1000), Ok(None));
+    }
+
+    #[test]
+    fn an_edited_limit_must_be_a_whole_number_in_range() {
+        assert_eq!(limit_value("1", 20, 1, 1000), Ok(Some(1)));
+        assert_eq!(limit_value("1000", 20, 1, 1000), Ok(Some(1000)));
+        assert_eq!(limit_value("0", 20, 1, 1000), Err(LimitError::OutOfRange));
+        assert_eq!(
+            limit_value("1001", 20, 1, 1000),
+            Err(LimitError::OutOfRange)
+        );
+        assert_eq!(
+            limit_value("-1", 20, 1, 1000),
+            Err(LimitError::NotWholeNumber)
+        );
+        assert_eq!(
+            limit_value("abc", 20, 1, 1000),
+            Err(LimitError::NotWholeNumber)
+        );
+    }
 }

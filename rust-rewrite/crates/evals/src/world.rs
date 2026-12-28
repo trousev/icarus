@@ -13,9 +13,9 @@ use std::{
 
 use anyhow::Context;
 use icarus_plugin_api::{
-    ChatRef, Db, FolderRef, GeneralScope, GroupRef, ItemRef, MessageRef, Model, ModelRequest,
-    ObjectAccess, ObjectRole, Objects, Plugin, Result, Role, Secrets, SubjectKind,
-    TranscriptionRequest, UserRef, async_trait,
+    ChatRef, Db, Delivery, FolderRef, GeneralScope, GroupRef, ItemRef, MessageRef, Model,
+    ModelRequest, ObjectAccess, ObjectRole, Objects, Plugin, Recipient, Result, Role, Secrets,
+    SubjectKind, TranscriptionRequest, UserRef, async_trait,
 };
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection,
@@ -125,12 +125,31 @@ impl Embedded {
             db: Db::new(conn.clone(), schema),
             state: Arc::new(Mutex::new(State {
                 chat,
+                folders: spec
+                    .folders
+                    .iter()
+                    .map(|folder| FolderRef {
+                        id: folder.id,
+                        name: folder.name.clone(),
+                    })
+                    .collect(),
                 ..State::default()
             })),
             model,
             workspace: fresh_workspace(),
             panel_url: spec.panel_url.clone(),
             secrets: Arc::new(Mutex::new(spec.secrets.clone().into_iter().collect())),
+            people: spec
+                .people
+                .iter()
+                .map(|person| Recipient {
+                    id: person.id,
+                    display_name: person.display_name.clone(),
+                    is_self: false,
+                    telegram_ready: person.telegram_ready,
+                })
+                .collect(),
+            self_telegram_ready: spec.self_telegram_ready,
         })
     }
 
@@ -218,6 +237,8 @@ pub struct World {
     workspace: PathBuf,
     panel_url: Option<String>,
     secrets: Arc<Mutex<HashMap<String, String>>>,
+    people: Vec<Recipient>,
+    self_telegram_ready: bool,
 }
 
 /// A fresh workspace per case: `/workspace` in the container, this directory in the harness.
@@ -241,6 +262,8 @@ impl World {
             workspace: fresh_workspace(),
             panel_url: default_panel_url(),
             secrets: Arc::new(Mutex::new(HashMap::new())),
+            people: Vec::new(),
+            self_telegram_ready: true,
         }
     }
 
@@ -280,9 +303,55 @@ impl World {
             .and_then(|chat| chat.title.clone())
     }
 
+    /// The person's folder names after the plugin's tool calls, alphabetical.
+    pub fn folder_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .state()
+            .folders
+            .iter()
+            .map(|folder| folder.name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The name of the folder the current chat sits in after the plugin's tool calls.
+    pub fn chat_folder(&self) -> Option<String> {
+        let state = self.state();
+        let chat = state.chat.as_ref()?;
+        let folder_id = state.item_folders.get(&chat.id)?;
+        state
+            .folders
+            .iter()
+            .find(|folder| folder.id == *folder_id)
+            .map(|folder| folder.name.clone())
+    }
+
     /// The completions the plugin asked the engine for, in order.
     pub fn plugin_calls(&self) -> Vec<PluginCall> {
         self.state().calls.clone()
+    }
+
+    /// Successful Telegram direct messages recorded during the case.
+    pub fn deliveries(&self) -> Vec<DeliveryRecord> {
+        self.state().deliveries.clone()
+    }
+
+    pub fn delivery(&self) -> Arc<dyn Delivery> {
+        let mut recipients = Vec::new();
+        if let Some(user) = &self.user {
+            recipients.push(Recipient {
+                id: user.id,
+                display_name: user.display_name.clone(),
+                is_self: true,
+                telegram_ready: self.self_telegram_ready,
+            });
+        }
+        recipients.extend(self.people.iter().cloned());
+        Arc::new(DeliveryDoor {
+            recipients,
+            state: Arc::clone(&self.state),
+        })
     }
 
     /// The conversation as the engine would have saved it after the turn; the chat gets the
@@ -440,6 +509,51 @@ struct State {
     chat: Option<ChatRef>,
     history: Vec<MessageRef>,
     calls: Vec<PluginCall>,
+    folders: Vec<FolderRef>,
+    /// Folder assignment of panel items by item id. A chat item's id equals its chat id.
+    item_folders: HashMap<Uuid, Uuid>,
+    deliveries: Vec<DeliveryRecord>,
+}
+
+/// One successful direct message a plugin asked the engine to send.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct DeliveryRecord {
+    pub to: String,
+    pub text: String,
+}
+
+struct DeliveryDoor {
+    recipients: Vec<Recipient>,
+    state: Arc<Mutex<State>>,
+}
+
+#[async_trait]
+impl Delivery for DeliveryDoor {
+    async fn recipients(&self) -> Result<Vec<Recipient>> {
+        Ok(self.recipients.clone())
+    }
+
+    async fn send(&self, to: Uuid, text: &str) -> Result<()> {
+        let recipient = self
+            .recipients
+            .iter()
+            .find(|recipient| recipient.id == to)
+            .ok_or_else(|| anyhow::anyhow!("there is no such recipient"))?;
+        if !recipient.telegram_ready {
+            anyhow::bail!(
+                "{} has not sent a message to the Icarus Telegram bot yet",
+                recipient.display_name
+            );
+        }
+        if text.trim().is_empty() {
+            anyhow::bail!("the message text is empty");
+        }
+        self.state.lock().unwrap().deliveries.push(DeliveryRecord {
+            to: recipient.display_name.clone(),
+            text: text.to_owned(),
+        });
+        Ok(())
+    }
 }
 
 /// One completion a plugin asked the engine for: the prompt and what came back.
@@ -660,7 +774,9 @@ impl Objects for WorldObjects {
             return Ok(Some(item));
         }
         // A chat the world declares is a visible panel chat, like a chat created from the panel.
-        let chat = self.state().chat.clone().filter(|chat| chat.id == id);
+        let state = self.state();
+        let chat = state.chat.clone().filter(|chat| chat.id == id);
+        let folder_id = state.item_folders.get(&id).copied();
         Ok(chat.map(|chat| ItemRef {
             id,
             kind: "chat".to_owned(),
@@ -671,7 +787,7 @@ impl Objects for WorldObjects {
             pinned: false,
             archived: false,
             scheduled: false,
-            folder_id: None,
+            folder_id,
         }))
     }
 
@@ -781,8 +897,38 @@ impl Objects for WorldObjects {
         Ok(())
     }
 
-    async fn set_folder(&self, _chat: Uuid, _folder: Option<Uuid>) -> Result<()> {
-        anyhow::bail!("the eval world has no chats")
+    async fn set_folder(&self, chat: Uuid, folder: Option<Uuid>) -> Result<()> {
+        let known = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            state.chat.as_ref().is_some_and(|known| known.id == chat)
+        };
+        if !known {
+            anyhow::bail!("this chat is not yours");
+        }
+        self.set_item_folder(chat, folder).await
+    }
+
+    async fn set_item_folder(&self, item: Uuid, folder: Option<Uuid>) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let known = state.chat.as_ref().is_some_and(|chat| chat.id == item);
+        if !known {
+            anyhow::bail!("this item does not exist or is not visible to you");
+        }
+        if let Some(folder) = folder {
+            if !state.folders.iter().any(|known| known.id == folder) {
+                anyhow::bail!("this folder is not yours");
+            }
+            state.item_folders.insert(item, folder);
+        } else {
+            state.item_folders.remove(&item);
+        }
+        Ok(())
     }
 
     async fn set_pinned(&self, _chat: Uuid, _pinned: bool) -> Result<()> {
@@ -790,7 +936,28 @@ impl Objects for WorldObjects {
     }
 
     async fn folders(&self) -> Result<Vec<FolderRef>> {
-        Ok(Vec::new())
+        let mut folders = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .folders
+            .clone();
+        folders.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(folders)
+    }
+
+    async fn create_folder(&self, name: &str) -> Result<FolderRef> {
+        let name = icarus_core::clean_folder_name(name).map_err(anyhow::Error::msg)?;
+        let folder = FolderRef {
+            id: Uuid::new_v4(),
+            name,
+        };
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .folders
+            .push(folder.clone());
+        Ok(folder)
     }
 
     async fn users(&self) -> Result<Vec<UserRef>> {

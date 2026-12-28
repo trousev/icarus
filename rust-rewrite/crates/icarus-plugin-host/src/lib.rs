@@ -23,17 +23,17 @@ use axum::http::HeaderMap;
 use chrono::{DateTime, Utc};
 use icarus_core::Access;
 use icarus_plugin_api::{
-    Call, Capability, ChatRef, CommandOut, Db, Event, Extension, GET_TOOL_SCHEMA, GET_TOOLS, Job,
-    JobLog, JobSchedule, Manifest, Model, Prompt, PromptPart, PromptReport, Result, RouteError,
-    RouteHost, Secrets, Section, SessionFile, SettingDef, Settings, Tool, ToolCollection, ToolInfo,
-    ToolMode, ToolOut, Turns, UserRef, system_collection,
+    Call, Capability, ChatRef, CommandOut, Db, Delivery, Event, Extension, GET_TOOL_SCHEMA,
+    GET_TOOLS, Interactions, Job, JobLog, JobSchedule, Manifest, Model, Prompt, PromptPart,
+    PromptReport, Result, RouteError, RouteHost, Secrets, Section, SessionFile, SettingDef,
+    Settings, Tool, ToolCollection, ToolInfo, ToolMode, ToolOut, Turns, UserRef, system_collection,
 };
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    engine::{Engine, ModelDoor, SecretsDoor},
+    engine::{DeliveryDoor, Engine, ModelDoor, SecretsDoor},
     registry::{Registered, Registry},
 };
 
@@ -47,6 +47,8 @@ pub struct Host {
     tokens: RwLock<HashMap<String, Uuid>>,
     /// Where `HostApi::trigger_job` hands a request to `spawn_jobs`' runner.
     job_trigger: OnceLock<tokio::sync::mpsc::UnboundedSender<(String, String)>>,
+    /// Wake-ups for schedule-driven jobs, keyed by plugin id and job name.
+    job_wakes: RwLock<HashMap<(&'static str, &'static str), Arc<tokio::sync::Notify>>>,
 }
 
 /// What a pi container needs at start: the prompt it snapshots, the tool set, the volatile
@@ -110,6 +112,7 @@ impl Host {
             enabled: RwLock::new(HashMap::new()),
             tokens: RwLock::new(HashMap::new()),
             job_trigger: OnceLock::new(),
+            job_wakes: RwLock::new(HashMap::new()),
         }))
     }
 
@@ -228,6 +231,7 @@ impl Host {
                     .await
                     .with_context(|| format!("starting plugin `{}`", plugin.id()))?;
             }
+            self.wake_plugin_jobs(plugin.id());
         }
         Ok(())
     }
@@ -362,6 +366,17 @@ impl Host {
                 engine: self.engine.clone(),
             }) as Arc<dyn Turns>
         });
+        let delivery: Option<Arc<dyn Delivery>> = manifest.has(Capability::Delivery).then(|| {
+            Arc::new(DeliveryDoor {
+                engine: self.engine.clone(),
+                user: user.as_ref().map(|user| user.id),
+            }) as Arc<dyn Delivery>
+        });
+        let interactions: Option<Arc<dyn Interactions>> =
+            manifest.has(Capability::Interactions).then(|| {
+                self.engine
+                    .interactions(manifest.id, user.as_ref(), access, chat.as_ref())
+            });
         // A chat's workspace belongs to its owner; a plugin page works in the caller's own.
         let workspace_owner = chat
             .as_ref()
@@ -389,6 +404,8 @@ impl Host {
             secrets,
             model,
             turns,
+            delivery,
+            interactions,
             read_only,
             private,
         })
@@ -1101,9 +1118,9 @@ Schema:
         Ok(())
     }
 
-    /// The scheduled half of the job runner: one task per interval job, plus the channel that
-    /// `HostApi::trigger_job` and the panel use. A switched-off plugin's job ticks and does
-    /// nothing, so switching it on needs no restart.
+    /// The scheduled half of the job runner: one task per interval or schedule-driven job, plus
+    /// the channel that `HostApi::trigger_job` and the panel use. A switched-off plugin's job
+    /// waits and does nothing, so switching it on needs no restart.
     pub fn spawn_jobs(self: &Arc<Self>) {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
         let _ = self.job_trigger.set(tx);
@@ -1123,31 +1140,162 @@ Schema:
 
         for plugin in &self.registry.plugins {
             for (position, job) in plugin.jobs.iter().enumerate() {
-                let JobSchedule::Every(interval) = job.schedule else {
-                    continue;
-                };
-                let weak = Arc::downgrade(self);
-                let index = plugin.index;
-                let name = job.name;
-                tokio::spawn(async move {
-                    loop {
-                        tokio::time::sleep(interval).await;
-                        let Some(host) = weak.upgrade() else {
-                            break;
-                        };
-                        let plugin = &host.registry.plugins[index];
-                        if !host.enabled(plugin.id()) {
-                            continue;
-                        }
-                        if plugin.jobs.get(position).is_none() {
-                            break;
-                        }
-                        if let Err(error) = host.run_scheduled(index, position).await {
-                            tracing::error!(job = name, error = %error, "plugin job");
-                        }
+                match job.schedule {
+                    JobSchedule::Every(interval) => {
+                        let weak = Arc::downgrade(self);
+                        let index = plugin.index;
+                        let name = job.name;
+                        tokio::spawn(async move {
+                            loop {
+                                tokio::time::sleep(interval).await;
+                                let Some(host) = weak.upgrade() else {
+                                    break;
+                                };
+                                let plugin = &host.registry.plugins[index];
+                                if !host.enabled(plugin.id()) {
+                                    continue;
+                                }
+                                if plugin.jobs.get(position).is_none() {
+                                    break;
+                                }
+                                if let Err(error) = host.run_scheduled(index, position).await {
+                                    tracing::error!(job = name, error = %error, "plugin job");
+                                }
+                            }
+                        });
                     }
-                });
+                    JobSchedule::Scheduled => {
+                        let wake = Arc::new(tokio::sync::Notify::new());
+                        if let Ok(mut wakes) = self.job_wakes.write() {
+                            wakes.insert((plugin.id(), job.name), wake.clone());
+                        }
+                        let weak = Arc::downgrade(self);
+                        let index = plugin.index;
+                        let name = job.name;
+                        tokio::spawn(async move {
+                            loop {
+                                let Some(host) = weak.upgrade() else {
+                                    break;
+                                };
+                                if host.registry.plugins[index].jobs.get(position).is_none() {
+                                    break;
+                                }
+                                let plugin_id = host.registry.plugins[index].id();
+                                if !host.enabled(plugin_id) {
+                                    drop(host);
+                                    wake.notified().await;
+                                    continue;
+                                }
+                                let call = match host
+                                    .call_index(index, None, Access::Admin, None, false)
+                                    .await
+                                {
+                                    Ok(call) => call,
+                                    Err(error) => {
+                                        tracing::error!(
+                                            job = name,
+                                            error = %error,
+                                            "preparing scheduled plugin job"
+                                        );
+                                        drop(host);
+                                        tokio::select! {
+                                            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+                                            _ = wake.notified() => {}
+                                        }
+                                        continue;
+                                    }
+                                };
+                                let next = match host.registry.plugins[index].jobs[position]
+                                    .next_due(call)
+                                    .await
+                                {
+                                    Ok(next) => next,
+                                    Err(error) => {
+                                        tracing::error!(
+                                            job = name,
+                                            error = %error,
+                                            "reading the next due time of a plugin job"
+                                        );
+                                        drop(host);
+                                        tokio::select! {
+                                            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+                                            _ = wake.notified() => {}
+                                        }
+                                        continue;
+                                    }
+                                };
+                                let Some(next) = next else {
+                                    drop(host);
+                                    wake.notified().await;
+                                    continue;
+                                };
+                                let now = Utc::now();
+                                if next > now {
+                                    let wait =
+                                        (next - now).to_std().unwrap_or(std::time::Duration::ZERO);
+                                    drop(host);
+                                    tokio::select! {
+                                        _ = tokio::time::sleep(wait) => {}
+                                        _ = wake.notified() => {}
+                                    }
+                                    continue;
+                                }
+                                let outcome = host.run_scheduled(index, position).await;
+                                match outcome {
+                                    Ok(true) => {}
+                                    Ok(false) => {
+                                        // A manual run is still in progress; the completed
+                                        // trigger_job path wakes this task. The short fallback
+                                        // avoids waiting forever if that run failed early.
+                                        drop(host);
+                                        tokio::select! {
+                                            _ = wake.notified() => {}
+                                            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                                        }
+                                    }
+                                    Err(error) => {
+                                        tracing::error!(job = name, error = %error, "plugin job");
+                                        drop(host);
+                                        tokio::select! {
+                                            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+                                            _ = wake.notified() => {}
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    JobSchedule::OnDemand => {}
+                }
             }
+        }
+    }
+
+    fn wake_plugin_jobs(&self, plugin: &'static str) {
+        let wakes: Vec<Arc<tokio::sync::Notify>> = self
+            .job_wakes
+            .read()
+            .map(|wakes| {
+                wakes
+                    .iter()
+                    .filter(|((owner, _), _)| *owner == plugin)
+                    .map(|(_, wake)| wake.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for wake in wakes {
+            wake.notify_one();
+        }
+    }
+
+    fn notify_job_finished(&self, plugin: &'static str, job: &'static str) {
+        if let Some(wake) = self
+            .job_wakes
+            .read()
+            .ok()
+            .and_then(|wakes| wakes.get(&(plugin, job)).cloned())
+        {
+            wake.notify_one();
         }
     }
 
@@ -1165,12 +1313,21 @@ Schema:
         if !self.enabled(plugin) {
             anyhow::bail!("plugin `{plugin}` is switched off");
         }
-        let run = self.start_run(index, position).await?;
+        let title = self.registry.plugins[index].jobs[position].title;
+        let run = self
+            .start_run(index, position)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("`{title}` is already running"))?;
         let host = self.clone();
         let plugin = plugin.to_owned();
         let job = job.to_owned();
         tokio::spawn(async move {
-            if let Err(error) = host.execute_job(index, position, run).await {
+            let result = host.execute_job(index, position, run).await;
+            host.notify_job_finished(
+                host.registry.plugins[index].id(),
+                host.registry.plugins[index].jobs[position].name,
+            );
+            if let Err(error) = result {
                 tracing::error!(%plugin, %job, error = %error, "plugin job");
             }
         });
@@ -1215,9 +1372,10 @@ Schema:
                     schedule: match job.schedule {
                         JobSchedule::OnDemand => "on_demand",
                         JobSchedule::Every(_) => "every",
+                        JobSchedule::Scheduled => "scheduled",
                     },
                     interval_seconds: match job.schedule {
-                        JobSchedule::OnDemand => None,
+                        JobSchedule::OnDemand | JobSchedule::Scheduled => None,
                         JobSchedule::Every(interval) => Some(interval.as_secs()),
                     },
                     runs,
@@ -1227,35 +1385,36 @@ Schema:
         Ok(views)
     }
 
-    async fn run_scheduled(self: &Arc<Self>, index: usize, position: usize) -> anyhow::Result<()> {
-        let run = self.start_run(index, position).await?;
-        self.execute_job(index, position, run).await
+    async fn run_scheduled(
+        self: &Arc<Self>,
+        index: usize,
+        position: usize,
+    ) -> anyhow::Result<bool> {
+        let Some(run) = self.start_run(index, position).await? else {
+            return Ok(false);
+        };
+        self.execute_job(index, position, run).await?;
+        Ok(true)
     }
 
-    async fn start_run(&self, index: usize, position: usize) -> anyhow::Result<Uuid> {
+    /// Returns `None` when a run of the same job is already in progress.
+    async fn start_run(&self, index: usize, position: usize) -> anyhow::Result<Option<Uuid>> {
         let plugin = &self.registry.plugins[index];
         let job = plugin
             .jobs
             .get(position)
             .ok_or_else(|| anyhow::anyhow!("the job went away"))?;
-        let running = self
+        let id = Uuid::new_v4();
+        // The partial unique index `job_run_running` is the single-flight guard: a concurrent
+        // trigger loses the insert instead of both runners passing a separate SELECT.
+        let row = self
             .db
             .query_one_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "select 1 from job_run
-                 where plugin_id = $1 and job = $2 and status = 'running'",
-                [plugin.id().to_owned().into(), job.name.to_owned().into()],
-            ))
-            .await?;
-        if running.is_some() {
-            anyhow::bail!("`{}` is already running", job.title);
-        }
-        let id = Uuid::new_v4();
-        self.db
-            .execute_raw(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
                 "insert into job_run (id, plugin_id, job, status)
-                 values ($1, $2, $3, 'running')",
+                 values ($1, $2, $3, 'running')
+                 on conflict (plugin_id, job) where status = 'running' do nothing
+                 returning id",
                 [
                     id.into(),
                     plugin.id().to_owned().into(),
@@ -1263,7 +1422,10 @@ Schema:
                 ],
             ))
             .await?;
-        Ok(id)
+        match row {
+            Some(row) => Ok(Some(row.try_get("", "id")?)),
+            None => Ok(None),
+        }
     }
 
     async fn execute_job(
@@ -1391,6 +1553,30 @@ impl icarus_plugin_api::HostApi for Host {
         Ok(())
     }
 
+    fn reschedule_job(&self, plugin: &'static str, job: &'static str) -> Result<()> {
+        let index = self
+            .registry
+            .index_of(plugin)
+            .ok_or_else(|| anyhow::anyhow!("there is no plugin `{plugin}`"))?;
+        let registered = self.registry.plugins[index]
+            .jobs
+            .iter()
+            .find(|candidate| candidate.name == job)
+            .ok_or_else(|| anyhow::anyhow!("plugin `{plugin}` has no job `{job}`"))?;
+        if registered.schedule != JobSchedule::Scheduled {
+            anyhow::bail!("job `{plugin}/{job}` is not schedule-driven");
+        }
+        if let Some(wake) = self
+            .job_wakes
+            .read()
+            .ok()
+            .and_then(|wakes| wakes.get(&(plugin, job)).cloned())
+        {
+            wake.notify_one();
+        }
+        Ok(())
+    }
+
     fn db(&self) -> &DatabaseConnection {
         &self.db
     }
@@ -1504,7 +1690,7 @@ pub struct JobView {
     pub id: &'static str,
     pub title: &'static str,
     pub description: &'static str,
-    /// `on_demand` or `every`.
+    /// `on_demand`, `every` or `scheduled`.
     pub schedule: &'static str,
     pub interval_seconds: Option<u64>,
     pub runs: Vec<JobRunView>,
@@ -1712,6 +1898,8 @@ fn capability_label(capability: Capability) -> String {
             Capability::LocalFiles => "localFiles",
             Capability::PiExtension => "piExtension",
             Capability::Session => "session",
+            Capability::Delivery => "delivery",
+            Capability::Interactions => "interactions",
             Capability::Prompt(_) => unreachable!(),
         }
         .to_owned(),
@@ -1774,6 +1962,28 @@ impl icarus_plugin_api::RouteEnv for Host {
                 .await
                 .map_err(RouteError::from),
         }
+    }
+
+    async fn call_as(&self, plugin: &'static str, user_id: Uuid) -> Result<Call, RouteError> {
+        if !self.enabled(plugin) {
+            return Err(RouteError::not_found(format!(
+                "the plugin `{plugin}` is switched off"
+            )));
+        }
+        let user = self
+            .engine
+            .user(user_id)
+            .await
+            .map_err(RouteError::from)?
+            .ok_or_else(|| RouteError::forbidden("there is no such person"))?;
+        if user.access < Access::User {
+            return Err(RouteError::forbidden(
+                "no access yet: an administrator has to grant it",
+            ));
+        }
+        self.call(plugin, Some(user.clone()), user.access, None)
+            .await
+            .map_err(RouteError::from)
     }
 
     async fn setting_at(

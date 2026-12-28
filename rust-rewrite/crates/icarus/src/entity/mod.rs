@@ -10,6 +10,7 @@ pub mod chat;
 pub mod chat_attachment;
 pub mod chat_folder;
 pub mod chat_message;
+pub mod chat_usage;
 pub mod group_member;
 pub mod key_use;
 pub mod model_role;

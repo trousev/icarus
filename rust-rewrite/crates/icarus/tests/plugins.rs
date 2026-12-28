@@ -11,10 +11,12 @@ use std::{
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
+use chrono::{DateTime, Utc};
 use http_body_util::BodyExt;
 use icarus::http::{AppState, router};
+use icarus::telegram::{TelegramBot, api::TelegramApi};
 use icarus::{
     keys::{Actor, Feature, Owner},
     plugin_engine, repo,
@@ -3536,6 +3538,107 @@ async fn a_job_runs_only_while_its_plugin_is_on(pool: sqlx::PgPool) {
         .unwrap();
 }
 
+// ------------------------------------------------------------ scheduled jobs
+
+static SCHEDULED_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SCHEDULED_DUE: std::sync::Mutex<Option<DateTime<Utc>>> = std::sync::Mutex::new(None);
+
+/// A plugin whose job is driven by a due time kept outside the database, so the test controls
+/// when the host should wake.
+struct ScheduledProbe;
+
+static SCHEDULED_PROBE: Manifest = Manifest {
+    id: "scheduled_probe",
+    name: "Scheduled probe",
+    description: "A plugin with a schedule-driven job.",
+    version: "0.1.0",
+    abi: ABI,
+    requires: &[],
+    capabilities: &[Capability::Jobs],
+};
+
+#[icarus_plugin_api::async_trait]
+impl Plugin for ScheduledProbe {
+    fn manifest(&self) -> &'static Manifest {
+        &SCHEDULED_PROBE
+    }
+
+    fn jobs(&self) -> Vec<icarus_plugin_api::Job> {
+        vec![icarus_plugin_api::Job::scheduled(
+            "due",
+            "Scheduled probe",
+            "Run when the probe's due time arrives.",
+            |_call: Call| async {
+                let due = *SCHEDULED_DUE.lock().unwrap();
+                Ok(due)
+            },
+            |_call: Call, _log: icarus_plugin_api::JobLog| async {
+                SCHEDULED_RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                *SCHEDULED_DUE.lock().unwrap() = None;
+                Ok(())
+            },
+        )]
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_scheduled_job_waits_for_due_time_and_wakes_on_reschedule(pool: sqlx::PgPool) {
+    SCHEDULED_RUNS.store(0, std::sync::atomic::Ordering::SeqCst);
+    *SCHEDULED_DUE.lock().unwrap() = Some(Utc::now() - chrono::Duration::seconds(1));
+    let fixture = Fixture::with_plugins(pool, vec![Box::new(ScheduledProbe)]).await;
+    fixture.state.plugins.spawn_jobs();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        SCHEDULED_RUNS.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a disabled scheduled job must not run"
+    );
+
+    // Switching it on reports a due time in the past: the host runs it immediately.
+    fixture.enable("scheduled_probe").await;
+    assert!(
+        eventually(|| async { SCHEDULED_RUNS.load(std::sync::atomic::Ordering::SeqCst) == 1 })
+            .await,
+        "the scheduled job did not run after being switched on with a past due time"
+    );
+
+    // A far-future due time sleeps instead of polling.
+    *SCHEDULED_DUE.lock().unwrap() = Some(Utc::now() + chrono::Duration::seconds(2));
+    icarus_plugin_api::HostApi::reschedule_job(
+        fixture.state.plugins.as_ref(),
+        "scheduled_probe",
+        "due",
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        SCHEDULED_RUNS.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the scheduled job ran before its due time"
+    );
+
+    // Rescheduling to a past due time wakes the runner without waiting for the old timer.
+    *SCHEDULED_DUE.lock().unwrap() = Some(Utc::now() - chrono::Duration::seconds(1));
+    icarus_plugin_api::HostApi::reschedule_job(
+        fixture.state.plugins.as_ref(),
+        "scheduled_probe",
+        "due",
+    )
+    .unwrap();
+    assert!(
+        eventually(|| async { SCHEDULED_RUNS.load(std::sync::atomic::Ordering::SeqCst) == 2 })
+            .await,
+        "rescheduling did not wake the scheduled job"
+    );
+
+    fixture
+        .state
+        .plugins
+        .set_enabled("scheduled_probe", false, None)
+        .await
+        .unwrap();
+}
+
 // ------------------------------------------------------------ MCP
 
 #[allow(clippy::too_many_arguments)]
@@ -3817,6 +3920,71 @@ async fn mock_mcp(oauth: bool) -> String {
         axum::serve(listener, app).await.unwrap();
     });
     url
+}
+
+#[derive(Clone)]
+struct TelegramMock {
+    base: String,
+    calls: Arc<Mutex<Vec<Value>>>,
+    next_id: Arc<Mutex<i64>>,
+}
+
+impl TelegramMock {
+    async fn start() -> Self {
+        let state = Self {
+            base: String::new(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+            next_id: Arc::new(Mutex::new(500)),
+        };
+        let app = Router::new()
+            .fallback(any(fake_telegram))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Self {
+            base: format!("http://{addr}"),
+            ..state
+        }
+    }
+
+    fn calls(&self, method: &str) -> Vec<Value> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call["method"] == method)
+            .map(|call| call["body"].clone())
+            .collect()
+    }
+}
+
+async fn fake_telegram(
+    axum::extract::State(state): axum::extract::State<TelegramMock>,
+    uri: axum::http::Uri,
+    Json(body): Json<Value>,
+) -> Response {
+    let method = uri.path().rsplit('/').next().unwrap_or("").to_owned();
+    state
+        .calls
+        .lock()
+        .unwrap()
+        .push(json!({"method": method, "body": body}));
+    match method.as_str() {
+        "getUpdates" => Json(json!({"ok": true, "result": []})).into_response(),
+        "sendMessage" => {
+            let mut id = state.next_id.lock().unwrap();
+            let message_id = *id;
+            *id += 1;
+            Json(json!({"ok": true, "result": {"message_id": message_id}})).into_response()
+        }
+        "editMessageText" | "deleteMessage" => {
+            Json(json!({"ok": true, "result": {"message_id": 500}})).into_response()
+        }
+        _ => Json(json!({"ok": true, "result": true})).into_response(),
+    }
 }
 
 #[sqlx::test(migrations = false)]
@@ -5177,6 +5345,221 @@ async fn mcp_sign_out_does_not_hide_lazy_tools_of_oauth_server(pool: sqlx::PgPoo
     assert!(out.text.contains("Signed out"), "{out:?}");
 }
 
+#[sqlx::test(migrations = false)]
+async fn mcp_oauth_signs_in_from_telegram_with_inline_buttons(pool: sqlx::PgPool) {
+    let telegram = TelegramMock::start().await;
+    let base = telegram.base.clone();
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.telegram_api_base = base;
+        config.panel_url = Some("https://icarus.example".to_owned());
+        config.panel_dev_user = None;
+    })
+    .await;
+    fixture.set_telegram_token("test-token").await;
+    fixture.enable("mcp").await;
+    let alice_id = user_with_role(&fixture, "alice", "user").await;
+    repo::update_user_profile(&fixture.db, alice_id, Some(Some("alice_tg")), Some("en"))
+        .await
+        .unwrap();
+    let alice = caller(&fixture, "alice").await;
+    let url = mock_mcp(true).await;
+    let response = create_mcp(
+        &fixture, "alice", "GitLab", "http", "oauth", &url, "", "", "user", None,
+    )
+    .await;
+    let status = response.status();
+    let created = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+
+    let chat = repo::create_chat(
+        &fixture.db,
+        alice_id,
+        &Uuid::new_v4().to_string(),
+        &Uuid::new_v4().to_string(),
+        Some("Telegram chat"),
+    )
+    .await
+    .unwrap();
+    repo::create_channel_place(
+        &fixture.db,
+        "telegram",
+        "900",
+        "",
+        "700",
+        chat.id,
+        json!({}),
+    )
+    .await
+    .unwrap();
+    let chat_ref = icarus_plugin_api::ChatRef {
+        id: chat.id,
+        owner_id: alice_id,
+        title: chat.title.clone(),
+        private: false,
+    };
+    let bot = TelegramBot::new(
+        fixture.state.clone(),
+        TelegramApi::new(&telegram.base, "test-token"),
+    );
+
+    let plugins = fixture.state.plugins.clone();
+    let alice_call = alice.clone();
+    let chat_for_call = chat_ref.clone();
+    let mut waiting = tokio::spawn(async move {
+        plugins
+            .call_tool(
+                "mcp__gitlab__ping",
+                json!({}),
+                Some(alice_call),
+                Access::User,
+                Some(chat_for_call),
+            )
+            .await
+    });
+    let mut sent = None;
+    for _ in 0..100 {
+        if let Some(message) = telegram.calls("sendMessage").into_iter().next() {
+            sent = Some(message);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let sent = sent.expect("telegram receives the sign-in prompt");
+    assert!(sent["text"].as_str().unwrap().contains("GitLab"), "{sent}");
+    let buttons = &sent["reply_markup"]["inline_keyboard"][0];
+    assert_eq!(buttons[0]["text"], "Sign in", "{sent}");
+    let authorize_url = buttons[0]["url"].as_str().unwrap();
+    assert!(authorize_url.contains("/authorize"), "{sent}");
+    assert!(
+        buttons[1]["text"].as_str().unwrap().contains("Cancel"),
+        "{sent}"
+    );
+    let callback_data = buttons[1]["callback_data"].as_str().unwrap();
+    assert!(callback_data.starts_with("signin:"), "{sent}");
+
+    // A callback from somebody else must not cancel Alice's sign-in.
+    let wrong: icarus::telegram::api::Update = serde_json::from_value(json!({
+        "update_id": 2,
+        "callback_query": {
+            "id": "wrong",
+            "from": {"id": 999, "username": "mallory_tg"},
+            "message": {"message_id": 500, "chat": {"id": 900, "type": "private"}},
+            "data": callback_data
+        }
+    }))
+    .unwrap();
+    bot.handle_update(wrong).await;
+    assert!(telegram.calls("editMessageText").is_empty());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut waiting)
+            .await
+            .is_err(),
+        "a callback from another person must not end the wait"
+    );
+
+    // Alice cancels with the inline button.
+    let cancel: icarus::telegram::api::Update = serde_json::from_value(json!({
+        "update_id": 3,
+        "callback_query": {
+            "id": "cancel",
+            "from": {"id": 700, "username": "alice_tg"},
+            "message": {"message_id": 500, "chat": {"id": 900, "type": "private"}},
+            "data": callback_data
+        }
+    }))
+    .unwrap();
+    bot.handle_update(cancel).await;
+    let out = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(out.is_error && out.text.contains("cancelled"), "{out:?}");
+    let edits = telegram.calls("editMessageText");
+    assert!(
+        edits.iter().any(|edit| {
+            edit["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("cancelled"))
+                && edit["reply_markup"]["inline_keyboard"] == json!([])
+        }),
+        "{edits:?}"
+    );
+
+    // Start again and complete the browser sign-in without a panel session: the state names
+    // the person, so a phone browser opened from Telegram can finish the flow.
+    let plugins = fixture.state.plugins.clone();
+    let alice_call = alice.clone();
+    let chat_for_call = chat_ref;
+    let waiting = tokio::spawn(async move {
+        plugins
+            .call_tool(
+                "mcp__gitlab__ping",
+                json!({}),
+                Some(alice_call),
+                Access::User,
+                Some(chat_for_call),
+            )
+            .await
+    });
+    let mut second = None;
+    for _ in 0..100 {
+        let messages = telegram.calls("sendMessage");
+        if messages.len() >= 2 {
+            second = messages.into_iter().nth(1);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let second = second.expect("the second wait sends a fresh prompt");
+    let authorize_url = second["reply_markup"]["inline_keyboard"][0][0]["url"]
+        .as_str()
+        .unwrap();
+    let state = authorize_url
+        .split("state=")
+        .nth(1)
+        .and_then(|part| part.split('&').next())
+        .expect("the authorization URL carries the state")
+        .to_owned();
+    let response = call_as(
+        fixture.state.clone(),
+        None,
+        "GET",
+        &format!("/api/plugins/mcp/data/oauth/callback?state={state}&code=test-code"),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = String::from_utf8(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(page.contains("All set"), "{page}");
+    let out = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!out.is_error, "{out:?}");
+    assert_eq!(out.text, "pong");
+    let edits = telegram.calls("editMessageText");
+    assert!(
+        edits.iter().any(|edit| {
+            edit["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("Signed in"))
+                && edit["reply_markup"]["inline_keyboard"] == json!([])
+        }),
+        "{edits:?}"
+    );
+}
+
 // ------------------------------------------------------------ artifacts
 
 #[sqlx::test(migrations = false)]
@@ -5225,6 +5608,290 @@ async fn artifact_archives_from_the_sidebar_and_restores(pool: sqlx::PgPool) {
     .await;
     assert_eq!(restored.status(), StatusCode::OK);
     assert_eq!(body(restored).await["archived"], false);
+}
+
+#[sqlx::test(migrations = false)]
+async fn artifact_local_storage_is_private_per_person_and_artifact(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("artifact").await;
+
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/plugins/artifact/data/artifacts",
+        Some(json!({ "title": "Counter" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body(response).await;
+    let item_id = created["itemId"].as_str().unwrap().to_owned();
+
+    let storage_url = format!("/api/plugins/artifact/data/artifacts/{item_id}/storage");
+    let response = call(fixture.state.clone(), "GET", &storage_url, None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body(response).await["entries"], json!({}));
+
+    let response = call(
+        fixture.state.clone(),
+        "PATCH",
+        &storage_url,
+        Some(json!({"ops": [
+            {"op": "set", "key": "count", "value": "7"},
+            {"op": "set", "key": "payload", "value": "</script><script>alert(1)</script>"}
+        ]})),
+    )
+    .await;
+    let status = response.status();
+    let saved = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["entries"]["count"], "7");
+
+    let page = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/page"),
+        None,
+    )
+    .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let page = String::from_utf8(
+        page.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(page.contains("icarus:artifact-storage"), "{page}");
+    assert!(page.contains("\"count\":\"7\""), "{page}");
+    assert!(page.contains("\"persist\":true"), "{page}");
+    assert!(
+        !page.contains("</script><script>alert(1)"),
+        "the snapshot must not break out of its script tag: {page}"
+    );
+    assert!(page.contains("\\u003c/script\\u003e"), "{page}");
+
+    // Older version pages read the same per-person snapshot and keep the bridge.
+    let history = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/history"),
+        None,
+    )
+    .await;
+    let history = body(history).await;
+    let first_version = history["versions"][0]["id"].as_str().unwrap().to_owned();
+    let version_page = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/history/{first_version}/page"),
+        None,
+    )
+    .await;
+    let version_page = String::from_utf8(
+        version_page
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(version_page.contains("\"count\":\"7\""), "{version_page}");
+    assert!(version_page.contains("\"persist\":true"), "{version_page}");
+    assert!(
+        !version_page.contains("icarus:artifact-editing"),
+        "{version_page}"
+    );
+
+    // Another person with viewer access has their own private bucket.
+    let bob = user_with_role(&fixture, "bob", "user").await;
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            "insert into object_access (object_kind, object_id, subject_kind, subject_id, role)
+             values ('artifact', '{item_id}', 'user', '{bob}', 'viewer')"
+        ))
+        .await
+        .unwrap();
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "GET",
+        &storage_url,
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body(response).await["entries"], json!({}));
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "PATCH",
+        &storage_url,
+        Some(json!({"ops": [{"op": "set", "key": "count", "value": "42"}]})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bob_page = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/page"),
+        None,
+    )
+    .await;
+    let bob_page = String::from_utf8(
+        bob_page
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(bob_page.contains("\"count\":\"42\""), "{bob_page}");
+    assert!(!bob_page.contains("\"count\":\"7\""), "{bob_page}");
+
+    let owner_page = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/page"),
+        None,
+    )
+    .await;
+    let owner_page = String::from_utf8(
+        owner_page
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(owner_page.contains("\"count\":\"7\""), "{owner_page}");
+    assert!(!owner_page.contains("\"count\":\"42\""), "{owner_page}");
+
+    // Removing a key leaves the other keys intact.
+    let response = call(
+        fixture.state.clone(),
+        "PATCH",
+        &storage_url,
+        Some(json!({"ops": [{"op": "remove", "key": "payload"}]})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let stored = body(response).await;
+    assert_eq!(stored["entries"], json!({"count": "7"}));
+
+    // Clear only clears the caller's own bucket.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "PATCH",
+        &storage_url,
+        Some(json!({"ops": [{"op": "clear"}]})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body(response).await["entries"], json!({}));
+    let owner_storage = call(fixture.state.clone(), "GET", &storage_url, None).await;
+    assert_eq!(body(owner_storage).await["entries"], json!({"count": "7"}));
+
+    // NUL and oversized values are clean 400s and leave the stored data untouched.
+    let response = call(
+        fixture.state.clone(),
+        "PATCH",
+        &storage_url,
+        Some(json!({"ops": [{"op": "set", "key": "bad", "value": "a\0b"}]})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = call(
+        fixture.state.clone(),
+        "PATCH",
+        &storage_url,
+        Some(json!({"ops": [{"op": "set", "key": "huge", "value": "x".repeat(70_000)}]})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let owner_storage = call(fixture.state.clone(), "GET", &storage_url, None).await;
+    assert_eq!(body(owner_storage).await["entries"], json!({"count": "7"}));
+
+    // No access and anonymous callers look like a missing artifact; storage never creates versions.
+    let _alice = user_with_role(&fixture, "alice", "user").await;
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "GET",
+        &storage_url,
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "PATCH",
+        &storage_url,
+        Some(json!({"ops": [{"op": "set", "key": "count", "value": "1"}]})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let history = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/history"),
+        None,
+    )
+    .await;
+    assert_eq!(body(history).await["versions"].as_array().unwrap().len(), 1);
+}
+
+#[sqlx::test(migrations = false)]
+async fn artifact_local_storage_requires_a_signed_in_person(pool: sqlx::PgPool) {
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.panel_dev_user = None;
+        config.panel_dev_role = None;
+    })
+    .await;
+    fixture.enable("artifact").await;
+    let _local = user_with_role(&fixture, "local", "admin").await;
+    let response = call_as(
+        fixture.state.clone(),
+        Some("local"),
+        "POST",
+        "/api/plugins/artifact/data/artifacts",
+        Some(json!({ "title": "Private storage" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let item_id = body(response).await["itemId"].as_str().unwrap().to_owned();
+    let storage_url = format!("/api/plugins/artifact/data/artifacts/{item_id}/storage");
+    let response = call_as(
+        fixture.state.clone(),
+        None,
+        "PATCH",
+        &storage_url,
+        Some(json!({"ops": [{"op": "set", "key": "count", "value": "1"}]})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = call_as(fixture.state.clone(), None, "GET", &storage_url, None).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = call_as(
+        fixture.state.clone(),
+        None,
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/page"),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 #[sqlx::test(migrations = false)]
@@ -6564,6 +7231,299 @@ async fn scheduled_artifact_runs_in_a_read_only_chat_and_records_failures(pool: 
 }
 
 #[sqlx::test(migrations = false)]
+async fn scheduled_artifacts_wake_at_the_earliest_due_time_and_run_all_due(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("artifact").await;
+    let mock = mock_model(r#"{"title":"Initial","description":"Starts empty."}"#).await;
+    mock_provider(&fixture, &mock).await;
+    let first_item = create_scheduled_artifact_via_tools(
+        &fixture,
+        "Parcels morning",
+        "Check my morning parcels.",
+        json!({"kind": "daily", "time": "09:00"}),
+        "UTC",
+    )
+    .await;
+    let second_item = create_scheduled_artifact_via_tools(
+        &fixture,
+        "Parcels evening",
+        "Check my evening parcels.",
+        json!({"kind": "daily", "time": "18:00"}),
+        "UTC",
+    )
+    .await;
+
+    async fn artifact_id(fixture: &Fixture, item_id: &str) -> String {
+        let detail = call(
+            fixture.state.clone(),
+            "GET",
+            &format!("/api/plugins/artifact/data/artifacts/{item_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(detail.status(), StatusCode::OK);
+        body(detail).await["artifactId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+    let first_id = artifact_id(&fixture, &first_item).await;
+    let second_id = artifact_id(&fixture, &second_item).await;
+
+    // Both artifacts become due together shortly after the runner starts.
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            "update plugin_artifact.artifact
+             set next_run_at = now() + interval '300 milliseconds'
+             where id in ('{first_id}', '{second_id}')"
+        ))
+        .await
+        .unwrap();
+    fixture.state.plugins.spawn_jobs();
+
+    let views = fixture.state.plugins.job_views().await.unwrap();
+    let scheduler = views
+        .iter()
+        .find(|view| view.plugin == "artifact" && view.id == "scheduler")
+        .expect("the artifact scheduler is registered");
+    assert_eq!(scheduler.schedule, "scheduled");
+    assert_eq!(scheduler.interval_seconds, None);
+
+    for item_id in [&first_item, &second_item] {
+        let mut succeeded = false;
+        for _ in 0..240 {
+            let response = call(
+                fixture.state.clone(),
+                "GET",
+                &format!("/api/plugins/artifact/data/artifacts/{item_id}/runs"),
+                None,
+            )
+            .await;
+            let runs = body(response).await["runs"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if runs
+                .iter()
+                .any(|run| run["status"].as_str() == Some("succeeded"))
+            {
+                succeeded = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            succeeded,
+            "the due scheduled artifact {item_id} did not run automatically"
+        );
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_due_artifact_with_a_running_run_does_not_spin_the_scheduler(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("artifact").await;
+    let mock = mock_model(r#"{"title":"Initial","description":"Starts empty."}"#).await;
+    mock_provider(&fixture, &mock).await;
+    let item_id = create_scheduled_artifact_via_tools(
+        &fixture,
+        "Parcels running",
+        "Check my parcels.",
+        json!({"kind": "daily", "time": "09:00"}),
+        "UTC",
+    )
+    .await;
+    let detail = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}"),
+        None,
+    )
+    .await;
+    let created = body(detail).await;
+    let artifact_id = created["artifactId"].as_str().unwrap().to_owned();
+    let edit_chat = created["chatId"].as_str().unwrap().to_owned();
+    let run_id = Uuid::new_v4();
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            "update plugin_artifact.artifact
+             set next_run_at = now() - interval '1 minute'
+             where id = '{artifact_id}';
+             insert into plugin_artifact.artifact_run
+                 (id, artifact_id, chat_id, scheduled_for, started_at, status)
+             values
+                 ('{run_id}', '{artifact_id}', '{edit_chat}', now(), now(), 'running');"
+        ))
+        .await
+        .unwrap();
+    fixture.state.plugins.spawn_jobs();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let spins = fixture
+        .db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select count(*)::bigint as count from public.job_run
+             where plugin_id = 'artifact' and job = 'scheduler'"
+                .to_owned(),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<i64>("", "count")
+        .unwrap();
+    assert_eq!(spins, 0, "the scheduler job spun while the run was active");
+
+    // When the active run finishes, rescheduling catches up the missed due run once.
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            "update plugin_artifact.artifact_run
+             set status = 'failed', finished_at = now()
+             where id = '{run_id}'"
+        ))
+        .await
+        .unwrap();
+    icarus_plugin_api::HostApi::reschedule_job(
+        fixture.state.plugins.as_ref(),
+        "artifact",
+        "scheduler",
+    )
+    .unwrap();
+    let mut caught_up = false;
+    for _ in 0..240 {
+        let response = call(
+            fixture.state.clone(),
+            "GET",
+            &format!("/api/plugins/artifact/data/artifacts/{item_id}/runs"),
+            None,
+        )
+        .await;
+        let runs = body(response).await["runs"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if runs
+            .iter()
+            .any(|run| run["status"].as_str() == Some("succeeded"))
+        {
+            caught_up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(caught_up, "the missed scheduled run was not caught up");
+}
+
+#[sqlx::test(migrations = false)]
+async fn manual_run_wakes_the_scheduler_for_a_missed_schedule(pool: sqlx::PgPool) {
+    let fixture = Fixture::with_env(pool, vec![("FAKE_PI_DELAY".to_owned(), "2".to_owned())]).await;
+    fixture.enable("artifact").await;
+    let mock = mock_model(r#"{"title":"Initial","description":"Starts empty."}"#).await;
+    mock_provider(&fixture, &mock).await;
+    let item_id = create_scheduled_artifact_via_tools(
+        &fixture,
+        "Parcels manual",
+        "Check my parcels.",
+        json!({"kind": "daily", "time": "09:00"}),
+        "UTC",
+    )
+    .await;
+    let detail = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}"),
+        None,
+    )
+    .await;
+    let artifact_id = body(detail).await["artifactId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            "update plugin_artifact.artifact
+             set next_run_at = now() + interval '1 hour'
+             where id = '{artifact_id}'"
+        ))
+        .await
+        .unwrap();
+    fixture.state.plugins.spawn_jobs();
+    // Let the spawned runner read the far-future due time before the manual run starts.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/schedule/run"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let artifact_uuid: Uuid = artifact_id.parse().unwrap();
+    let mut running = false;
+    for _ in 0..200 {
+        let row = fixture
+            .db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "select count(*)::bigint as count from plugin_artifact.artifact_run
+                 where artifact_id = $1 and status = 'running'",
+                [artifact_uuid.into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        if row.try_get::<i64>("", "count").unwrap() > 0 {
+            running = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(running, "the manual run did not start");
+    // Make the schedule due while the manual run is still active. Only the real run-now route
+    // wakes the runner when that run finishes and catches up the missed schedule.
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            "update plugin_artifact.artifact
+             set next_run_at = now() - interval '1 minute'
+             where id = '{artifact_id}'"
+        ))
+        .await
+        .unwrap();
+
+    let mut succeeded = 0;
+    for _ in 0..400 {
+        let response = call(
+            fixture.state.clone(),
+            "GET",
+            &format!("/api/plugins/artifact/data/artifacts/{item_id}/runs"),
+            None,
+        )
+        .await;
+        let runs = body(response).await["runs"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        succeeded = runs
+            .iter()
+            .filter(|run| run["status"].as_str() == Some("succeeded"))
+            .count();
+        if succeeded >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        succeeded, 2,
+        "run now did not wake the scheduler to catch up the due schedule"
+    );
+}
+
+#[sqlx::test(migrations = false)]
 async fn scheduled_task_tools_create_only_after_explicit_confirmation(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     fixture.enable("artifact").await;
@@ -7453,17 +8413,22 @@ async fn legacy_skill_and_mcp_access_migrate_to_object_access(pool: sqlx::PgPool
     icarus::migration::Migrator::up(&db, Some(26))
         .await
         .unwrap();
-    let alice = repo::find_or_create_user(&db, "alice", "Alice")
-        .await
-        .unwrap();
-    let bob = repo::find_or_create_user(&db, "bob", "Bob").await.unwrap();
-    let _carol = repo::find_or_create_user(&db, "carol", "Carol")
-        .await
-        .unwrap();
-    let team = repo::create_group(&db, "Team").await.unwrap();
-    repo::add_group_member(&db, team.id, alice.id)
-        .await
-        .unwrap();
+    // Users and the group are inserted directly because the entity model already has the
+    // profile columns from later migrations, while this schema is intentionally partial.
+    let alice = Uuid::new_v4();
+    let bob = Uuid::new_v4();
+    let _carol = Uuid::new_v4();
+    let team = Uuid::new_v4();
+    db.execute_unprepared(&format!(
+        "insert into app_user (id, external_id, display_name) values
+           ('{alice}', 'alice', 'Alice'),
+           ('{bob}', 'bob', 'Bob'),
+           ('{_carol}', 'carol', 'Carol');
+         insert into app_group (id, name) values ('{team}', 'Team');
+         insert into group_member (group_id, user_id) values ('{team}', '{alice}')"
+    ))
+    .await
+    .unwrap();
 
     // Old plugin tables, created by the old migrations only.
     let plugins = icarus_pluginset::install();
@@ -7511,14 +8476,14 @@ async fn legacy_skill_and_mcp_access_migrate_to_object_access(pool: sqlx::PgPool
            ('55555555-5555-4555-8555-555555555555', '{}', 'global', 'd', 'http', 'none',
             'https://example.com/mcp', '', '[]'::jsonb, 'Authorization', 'Bearer',
             'system', null, true, '[]'::jsonb)",
-        alice.id,
-        bob.id,
-        alice.id,
-        team.id,
-        alice.id,
-        alice.id,
-        bob.id,
-        alice.id
+        alice,
+        bob,
+        alice,
+        team,
+        alice,
+        alice,
+        bob,
+        alice
     ))
     .await
     .unwrap();
@@ -7549,8 +8514,8 @@ async fn legacy_skill_and_mcp_access_migrate_to_object_access(pool: sqlx::PgPool
                 )
             })
             .collect();
-        let expected_owner = ("user".to_owned(), alice.id.to_string(), "owner".to_owned());
-        let expected_viewer = ("user".to_owned(), bob.id.to_string(), "viewer".to_owned());
+        let expected_owner = ("user".to_owned(), alice.to_string(), "owner".to_owned());
+        let expected_viewer = ("user".to_owned(), bob.to_string(), "viewer".to_owned());
         assert!(found.contains(&expected_owner), "{found:?}");
         assert!(found.contains(&expected_viewer), "{found:?}");
     }
@@ -7562,7 +8527,7 @@ async fn legacy_skill_and_mcp_access_migrate_to_object_access(pool: sqlx::PgPool
                 "select count(*)::bigint as n from object_access
                  where object_kind='skill' and object_id='22222222-2222-4222-8222-222222222222'
                    and subject_kind='group' and subject_id='{}' and role='editor'",
-                team.id
+                team
             ),
         ))
         .await
@@ -7901,7 +8866,7 @@ impl Plugin for ReservedCommand {
 
     fn commands(&self) -> Vec<Command> {
         vec![
-            Command::new("stop", "Trying to take stop")
+            Command::new("archive", "Trying to take archive")
                 .handle(|_args: String, _call: Call| async move { Ok(CommandOut::text("nope")) }),
         ]
     }

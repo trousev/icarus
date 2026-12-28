@@ -10,14 +10,17 @@ use std::collections::{HashMap, HashSet};
 use chrono::Utc;
 use icarus_core::{AccessEntry, GeneralScope, ObjectAccess, ObjectRole, SubjectKind};
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, Set, TransactionTrait,
-    sea_query::OnConflict,
+    ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QuerySelect, Set,
+    TransactionTrait, sea_query::OnConflict,
 };
 use uuid::Uuid;
 
 use crate::entity::{app_group, app_user, group_member, object_access, panel_item};
 
 pub const CHAT: &str = "chat";
+
+/// A person-specific marker excluding them from every grant on the object.
+const LEFT_ROLE: &str = "left";
 
 /// Who is asking for an object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +119,15 @@ pub async fn role_for(
 ) -> Result<Option<ObjectRole>, DbErr> {
     let groups = groups_of(db, viewer).await?;
     let rows = rows_for(db, kind, id).await?;
+    if let Viewer::User(id) = viewer
+        && rows.iter().any(|row| {
+            row.subject_kind == SubjectKind::User.slug()
+                && row.subject_id == id
+                && row.role == LEFT_ROLE
+        })
+    {
+        return Ok(None);
+    }
     Ok(rows
         .iter()
         .filter(|row| applies(row, viewer, &groups))
@@ -134,8 +146,23 @@ pub async fn roles_for(
         .filter(object_access::Column::ObjectKind.eq(kind))
         .all(db)
         .await?;
+    let left: HashSet<Uuid> = match viewer {
+        Viewer::User(id) => rows
+            .iter()
+            .filter(|row| {
+                row.subject_kind == SubjectKind::User.slug()
+                    && row.subject_id == id
+                    && row.role == LEFT_ROLE
+            })
+            .map(|row| row.object_id)
+            .collect(),
+        Viewer::Anonymous => HashSet::new(),
+    };
     let mut roles = HashMap::new();
     for row in rows.iter().filter(|row| applies(row, viewer, &groups)) {
+        if left.contains(&row.object_id) {
+            continue;
+        }
         if let Some(role) = ObjectRole::parse(&row.role) {
             rank(&mut roles, row.object_id, role);
         }
@@ -153,6 +180,11 @@ pub async fn audience(
 ) -> Result<HashSet<Uuid>, DbErr> {
     let mut users = HashSet::from([owner_id]);
     let rows = rows_for(db, kind, id).await?;
+    let left: HashSet<Uuid> = rows
+        .iter()
+        .filter(|row| row.subject_kind == SubjectKind::User.slug() && row.role == LEFT_ROLE)
+        .map(|row| row.subject_id)
+        .collect();
     for row in rows {
         if ObjectRole::parse(&row.role).is_none() {
             continue;
@@ -175,6 +207,7 @@ pub async fn audience(
             _ => {}
         }
     }
+    users.retain(|user| !left.contains(user));
     Ok(users)
 }
 
@@ -185,8 +218,24 @@ pub async fn all_roles(
 ) -> Result<HashMap<(String, Uuid), ObjectRole>, DbErr> {
     let groups = groups_of(db, viewer).await?;
     let rows = object_access::Entity::find().all(db).await?;
+    let left: HashSet<(String, Uuid)> = match viewer {
+        Viewer::User(id) => rows
+            .iter()
+            .filter(|row| {
+                row.subject_kind == SubjectKind::User.slug()
+                    && row.subject_id == id
+                    && row.role == LEFT_ROLE
+            })
+            .map(|row| (row.object_kind.clone(), row.object_id))
+            .collect(),
+        Viewer::Anonymous => HashSet::new(),
+    };
     let mut roles = HashMap::new();
     for row in rows.iter().filter(|row| applies(row, viewer, &groups)) {
+        let key = (row.object_kind.clone(), row.object_id);
+        if left.contains(&key) {
+            continue;
+        }
         if let Some(role) = ObjectRole::parse(&row.role) {
             let key = (row.object_kind.clone(), row.object_id);
             roles
@@ -578,6 +627,75 @@ pub async fn access_view(
         scope,
         general_role,
     })
+}
+
+/// Leave a shared object: exclude this person from every grant until it is shared with them
+/// again. The owner cannot leave their own object.
+pub async fn leave(
+    db: &DatabaseConnection,
+    kind: &str,
+    id: Uuid,
+    actor: Uuid,
+) -> Result<(), PermissionError> {
+    let txn = db.begin().await?;
+    let rows = object_access::Entity::find()
+        .filter(object_access::Column::ObjectKind.eq(kind))
+        .filter(object_access::Column::ObjectId.eq(id))
+        .lock_exclusive()
+        .all(&txn)
+        .await?;
+    let is_owner = rows.iter().any(|row| {
+        row.subject_kind == SubjectKind::User.slug()
+            && row.subject_id == actor
+            && row.role == ObjectRole::Owner.slug()
+    });
+    if is_owner {
+        return Err(PermissionError::Forbidden(
+            "the owner cannot leave their own object",
+        ));
+    }
+    let groups: Vec<Uuid> = group_member::Entity::find()
+        .filter(group_member::Column::UserId.eq(actor))
+        .all(&txn)
+        .await?
+        .into_iter()
+        .map(|row| row.group_id)
+        .collect();
+    let has_access = rows.iter().any(|row| {
+        applies(row, Viewer::User(actor), &groups)
+            && row.role != LEFT_ROLE
+            && ObjectRole::parse(&row.role).is_some()
+    });
+    if !has_access {
+        return Err(PermissionError::NotFound("object access"));
+    }
+    let now = Utc::now();
+    object_access::Entity::insert(object_access::ActiveModel {
+        object_kind: Set(kind.to_owned()),
+        object_id: Set(id),
+        subject_kind: Set(SubjectKind::User.slug().to_owned()),
+        subject_id: Set(actor),
+        role: Set(LEFT_ROLE.to_owned()),
+        created_at: Set(now),
+        updated_at: Set(now),
+    })
+    .on_conflict(
+        OnConflict::columns([
+            object_access::Column::ObjectKind,
+            object_access::Column::ObjectId,
+            object_access::Column::SubjectKind,
+            object_access::Column::SubjectId,
+        ])
+        .update_columns([
+            object_access::Column::Role,
+            object_access::Column::UpdatedAt,
+        ])
+        .to_owned(),
+    )
+    .exec_without_returning(&txn)
+    .await?;
+    txn.commit().await?;
+    Ok(())
 }
 
 /// Remove every grant of a deleted object.

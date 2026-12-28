@@ -839,6 +839,12 @@ impl Surface {
                 None
             },
             turns: None,
+            delivery: if manifest.has(Capability::Delivery) {
+                Some(world.delivery())
+            } else {
+                None
+            },
+            interactions: None,
             read_only: false,
             private,
         }

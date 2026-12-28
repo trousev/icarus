@@ -11,6 +11,8 @@ pub struct Model {
     pub display_name: String,
     pub role: String,
     pub telegram: Option<String>,
+    /// Telegram numeric chat id, saved from an incoming private message.
+    pub telegram_chat_id: Option<i64>,
     pub bot_language: String,
     pub ui_language: String,
     /// IANA time zone chosen by the person; `None` means auto/fallback UTC.
