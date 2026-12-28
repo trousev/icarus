@@ -21,7 +21,7 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
     },
 };
-use icarus_core::ObjectRole;
+use icarus_core::{ObjectRole, title_of};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
@@ -40,7 +40,6 @@ use crate::{
 
 const CONVERSATION_HEADER: &str = "x-icarus-conversation-id";
 const PRIVATE_HEADER: &str = "x-icarus-private";
-const TITLE_LIMIT: usize = 120;
 
 #[derive(Deserialize)]
 pub struct CompletionRequest {
@@ -497,10 +496,6 @@ fn text(content: &Value) -> Option<String> {
         ),
         _ => None,
     }
-}
-
-fn title_of(prompt: &str) -> String {
-    prompt.trim().chars().take(TITLE_LIMIT).collect()
 }
 
 fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {

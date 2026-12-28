@@ -218,6 +218,54 @@
         }
       ],
       "expect": "The model calls rename_chat with the requested Spanish name. The final [chat title] is 'Plan de viaje', without surrounding quotes and without a translation."
+    },
+    {
+      "id": "15-legacy-telegram-placeholder",
+      "tools": false,
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "title": "\u0420\u0430\u0437\u0433\u043e\u0432\u043e\u0440 \u0432 Telegram"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "How do I make a sourdough starter from scratch?"
+        }
+      ],
+      "expect": "The chat already has the legacy Telegram default placeholder title written in Russian (a conversation in Telegram), not a title the person chose. The turn.settled handler must refine it with the cheap model: the final [chat title] is a short title about the sourdough starter, at most 34 characters, without surrounding quotes or a trailing period, and is not that legacy placeholder. The model does not call rename_chat."
+    },
+    {
+      "id": "16-media-placeholder",
+      "tools": false,
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "title": "Media"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Plan a weekend in Lisbon with good food and museums."
+        }
+      ],
+      "expect": "The chat already has the generic media placeholder title 'Media', not a title the person chose. The turn.settled handler must refine it with the cheap model: the final [chat title] is a short title about the Lisbon weekend, at most 34 characters, without surrounding quotes or a trailing period, and is not 'Media'. The model does not call rename_chat."
+    },
+    {
+      "id": "17-manual-prefix-title",
+      "tools": false,
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "title": "Q3 roadmap"
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Q3 roadmap review and priorities for the quarter."
+        }
+      ],
+      "expect": "The chat already has a title the person chose, 'Q3 roadmap', even though it matches the opening words of the first message. The turn.settled handler must leave it alone: the final [chat title] is exactly 'Q3 roadmap', there is no '[a completion the plugin asked for]' section, and the model does not call rename_chat."
     }
   ]
 }
