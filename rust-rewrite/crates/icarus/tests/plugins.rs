@@ -7493,7 +7493,7 @@ impl Plugin for ReservedCommand {
 
     fn commands(&self) -> Vec<Command> {
         vec![
-            Command::new("stop", "Trying to take stop")
+            Command::new("archive", "Trying to take archive")
                 .handle(|_args: String, _call: Call| async move { Ok(CommandOut::text("nope")) }),
         ]
     }

@@ -42,6 +42,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("stop", "stop the current answer"),
     ("compact", "summarize the conversation"),
     ("clear", "start with a clean context"),
+    ("archive", "archive this conversation"),
 ];
 
 /// The vault object that holds the installation's Telegram bot token.
@@ -700,9 +701,23 @@ impl TelegramBot {
             .await
             {
                 Ok(response) if response.handled => {
-                    return self
+                    let sent = self
                         .say(chat_id, &response.text, thread, Some(message.message_id))
                         .await;
+                    // The answer goes out before a topic is deleted, or the confirmation
+                    // would disappear with the topic.
+                    if response.archived
+                        && let Some(chat) = existing.as_ref()
+                    {
+                        topics::spawn_archive(
+                            &self.state.config,
+                            &self.state.keys,
+                            &self.state.db,
+                            chat.id,
+                        )
+                        .await;
+                    }
+                    return sent;
                 }
                 Ok(_) => {}
                 Err(error) => {
