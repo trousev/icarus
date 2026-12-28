@@ -39,5 +39,18 @@
   "command_unavailable": "Эта команда сейчас недоступна.",
   "command_failed": "Команда не выполнилась: {reason}",
   "command_topic_removed": "Команд /topic и /topics больше нет: топики заводятся в клиенте Telegram.",
-  "command_stop_failed": "Не получилось остановиться: {reason}"
+  "command_stop_failed": "Не получилось остановиться: {reason}",
+  "command_stats_description": "статистика чата",
+  "command_stats_empty": "В этом чате ещё нет сообщений.",
+  "command_stats_failed": "Не получилось посчитать статистику: {reason}",
+  "command_stats_messages": "Сообщений: {count} (ваших {user}, от Икара {assistant})",
+  "command_stats_last_activity": "Последняя активность: {time}",
+  "command_stats_tokens": "Токенов: {total} (вход {input}, выход {output}, из кэша {cache_read}, запись в кэш {cache_write})",
+  "command_stats_models": "Модели: {models}",
+  "command_stats_no_models": "Модели: пока не записаны",
+  "command_stats_cost": "Стоимость: {cost}",
+  "command_stats_cost_unknown": "Стоимость: пока нет данных",
+  "command_stats_no_usage": "Расход токенов ещё не записан.",
+  "command_stats_unknown_time": "неизвестно",
+  "command_stats_cost_partial": "Стоимость: {cost} записано (у части ходов не было цены)"
 }

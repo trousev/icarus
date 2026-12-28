@@ -1111,7 +1111,11 @@ async fn telegram_commands_use_the_shared_executor(pool: sqlx::PgPool) {
             .any(|message| message["role"] == "divider")
     );
 
-    bot.handle_update(update_json(private_message(4, 700, "alice_tg", "/nope")))
+    bot.handle_update(update_json(private_message(4, 700, "alice_tg", "/stats")))
+        .await;
+    assert!(fake.has_text("Tokens: 21"));
+
+    bot.handle_update(update_json(private_message(5, 700, "alice_tg", "/nope")))
         .await;
     assert!(fake.has_text("I do not know that command."));
     assert_eq!(

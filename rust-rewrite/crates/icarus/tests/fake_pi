@@ -106,6 +106,29 @@ def write_history_unlocked(messages):
     os.replace(tmp, HISTORY_PATH)
 
 
+
+def assistant_meta():
+    return {
+        "api": "fake",
+        "provider": "fake",
+        "model": "fake-model",
+        "usage": {
+            "input": 11,
+            "output": 7,
+            "cacheRead": 2,
+            "cacheWrite": 1,
+            "reasoning": 0,
+            "totalTokens": 21,
+            "cost": {
+                "input": 0.001,
+                "output": 0.002,
+                "cacheRead": 0.0001,
+                "cacheWrite": 0.0002,
+                "total": 0.0033,
+            },
+        },
+    }
+
 def log_prompt(message):
     if not LOG_PATH:
         return
@@ -132,13 +155,13 @@ def run_tools(message, timestamp, abort):
             {"type": "text", "text": "Checking now."},
             {"type": "toolCall", "id": "call_1", "name": "bash",
              "arguments": {"command": "ls -la"}},
-        ]},
+        ], **assistant_meta()},
         {"role": "toolResult", "toolCallId": "call_1", "toolName": "bash",
          "content": [{"type": "text", "text": "file.txt"}],
          "isError": False, "timestamp": timestamp + 2000},
         {"role": "assistant", "timestamp": timestamp + 3000, "content": [
             {"type": "text", "text": "Done: file.txt."},
-        ]},
+        ], **assistant_meta()},
     ]
     with STATE_LOCK:
         save_session_unlocked(messages)
@@ -211,14 +234,14 @@ def run_crash(message, timestamp, write_session=True, stale=False):
                 {"type": "text", "text": "Checking now."},
                 {"type": "toolCall", "id": "call_1", "name": "bash",
                  "arguments": {"command": "ls -la"}},
-            ]},
+            ], **assistant_meta()},
             {"role": "toolResult", "toolCallId": "call_1", "toolName": "bash",
              "content": [{"type": "text", "text": "file.txt"}],
              "isError": False, "timestamp": timestamp + 2000},
             {"role": "assistant", "timestamp": timestamp + 3000, "content": [
                 {"type": "toolCall", "id": "call_2", "name": "bash",
                  "arguments": {"command": "sleep 999"}},
-            ]},
+            ], **assistant_meta()},
         ]
     if write_session:
         with STATE_LOCK:
@@ -268,12 +291,14 @@ def run_answer(message, images, timestamp, abort):
             "stopReason": "aborted",
             "errorMessage": "Request was aborted",
             "timestamp": timestamp,
+            **assistant_meta(),
         }
     else:
         answer_message = {
             "role": "assistant",
             "content": [{"type": "text", "text": answer}],
             "timestamp": timestamp,
+            **assistant_meta(),
         }
     with STATE_LOCK:
         messages = load_session_unlocked() + [answer_message]

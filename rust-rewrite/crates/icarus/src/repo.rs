@@ -683,6 +683,128 @@ pub async fn list_chats(
         .await
 }
 
+/// Chat statistics for `/stats`: stored message counts and last activity, plus the persistent
+/// token/model/cost totals accumulated across snapshots, compaction and `/clear`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatStatistics {
+    pub user_messages: i64,
+    pub assistant_messages: i64,
+    pub last_activity: Option<DateTime<Utc>>,
+    pub usage_messages: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub total_tokens: i64,
+    pub cost_usd: Option<f64>,
+    pub cost_messages: i64,
+    pub models: Vec<String>,
+}
+
+impl ChatStatistics {
+    pub fn message_count(&self) -> i64 {
+        self.user_messages + self.assistant_messages
+    }
+}
+
+pub async fn chat_statistics(
+    db: &DatabaseConnection,
+    chat_id: Uuid,
+) -> Result<ChatStatistics, DbErr> {
+    let activity = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            r#"
+            SELECT
+                count(*) FILTER (WHERE role = 'user')::bigint AS user_messages,
+                count(*) FILTER (WHERE role = 'assistant')::bigint AS assistant_messages,
+                max(CASE
+                    WHEN role <> 'clear' THEN COALESCE(
+                        CASE
+                            WHEN jsonb_typeof(payload->'timestamp') = 'number'
+                                 AND (payload->>'timestamp') ~ '^-?[0-9]+$'
+                            THEN CASE
+                                WHEN (payload->>'timestamp')::bigint < 1000000000000
+                                THEN (payload->>'timestamp')::bigint * 1000
+                                ELSE (payload->>'timestamp')::bigint
+                            END
+                        END,
+                        (extract(epoch FROM created_at) * 1000)::bigint
+                    )
+                END) AS last_activity_ms
+            FROM chat_message
+            WHERE chat_id = $1
+            "#,
+            [chat_id.into()],
+        ))
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("chat_message".to_owned()))?;
+    let user_messages: i64 = activity.try_get("", "user_messages")?;
+    let assistant_messages: i64 = activity.try_get("", "assistant_messages")?;
+    let last_activity_ms: Option<i64> = activity.try_get("", "last_activity_ms")?;
+    let last_activity = last_activity_ms.and_then(DateTime::<Utc>::from_timestamp_millis);
+
+    let usage = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            r#"
+            SELECT
+                count(*)::bigint AS usage_messages,
+                COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
+                COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
+                COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+                COALESCE(SUM(cache_write_tokens), 0)::bigint AS cache_write_tokens,
+                COALESCE(SUM(total_tokens), 0)::bigint AS total_tokens,
+                SUM(cost_usd) AS cost_usd,
+                count(cost_usd)::bigint AS cost_messages
+            FROM chat_usage
+            WHERE chat_id = $1
+            "#,
+            [chat_id.into()],
+        ))
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("chat_usage".to_owned()))?;
+    let rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            r#"
+            SELECT DISTINCT provider, model
+            FROM chat_usage
+            WHERE chat_id = $1
+              AND (provider <> '' OR model <> '')
+            ORDER BY provider, model
+            "#,
+            [chat_id.into()],
+        ))
+        .await?;
+    let mut models = Vec::with_capacity(rows.len());
+    for row in rows {
+        let provider: String = row.try_get("", "provider")?;
+        let model: String = row.try_get("", "model")?;
+        let label = match (provider.trim().is_empty(), model.trim().is_empty()) {
+            (false, false) => format!("{}/{}", provider.trim(), model.trim()),
+            (false, true) => provider.trim().to_owned(),
+            (true, false) => model.trim().to_owned(),
+            (true, true) => continue,
+        };
+        models.push(label);
+    }
+    Ok(ChatStatistics {
+        user_messages,
+        assistant_messages,
+        last_activity,
+        usage_messages: usage.try_get("", "usage_messages")?,
+        input_tokens: usage.try_get("", "input_tokens")?,
+        output_tokens: usage.try_get("", "output_tokens")?,
+        cache_read_tokens: usage.try_get("", "cache_read_tokens")?,
+        cache_write_tokens: usage.try_get("", "cache_write_tokens")?,
+        total_tokens: usage.try_get("", "total_tokens")?,
+        cost_usd: usage.try_get("", "cost_usd")?,
+        cost_messages: usage.try_get("", "cost_messages")?,
+        models,
+    })
+}
+
 /// The chat's history snapshot in message order.
 pub async fn chat_history(
     db: &DatabaseConnection,
@@ -1348,6 +1470,7 @@ pub async fn save_history(
         .one(&txn)
         .await?
         .ok_or_else(|| DbErr::RecordNotFound("chat".to_owned()))?;
+    record_usage(&txn, chat_id, &chat.pi_session_id, messages).await?;
     let mut chat: chat::ActiveModel = chat.into();
     chat.updated_at = Set(Utc::now());
     chat.unread = Set(true);
@@ -1365,6 +1488,113 @@ fn normalize_timestamp(timestamp: i64) -> i64 {
 
 fn message_timestamp(message: &Value) -> Option<i64> {
     message["timestamp"].as_i64().map(normalize_timestamp)
+}
+
+fn token_count(value: Option<&Value>) -> i64 {
+    value
+        .and_then(|value| {
+            value
+                .as_i64()
+                .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok()))
+                .or_else(|| {
+                    value
+                        .as_f64()
+                        .filter(|v| v.is_finite())
+                        .map(|v| v.max(0.0).round() as i64)
+                })
+        })
+        .unwrap_or_default()
+        .max(0)
+}
+
+fn usage_cost(usage: &Value) -> Option<f64> {
+    let cost = usage.get("cost")?;
+    if let Some(total) = cost.as_f64() {
+        return Some(total);
+    }
+    if let Some(total) = cost.get("total").and_then(Value::as_f64) {
+        return Some(total);
+    }
+    let mut found = false;
+    let mut sum = 0.0;
+    for key in ["input", "output", "cacheRead", "cacheWrite"] {
+        if let Some(part) = cost.get(key).and_then(Value::as_f64) {
+            found = true;
+            sum += part;
+        }
+    }
+    found.then_some(sum)
+}
+
+/// Persist the usage-bearing assistant messages of a saved snapshot. The uniqueness key makes
+/// this idempotent when a later snapshot still contains earlier turns.
+async fn record_usage(
+    txn: &DatabaseTransaction,
+    chat_id: Uuid,
+    session_id: &str,
+    messages: &[Value],
+) -> Result<(), DbErr> {
+    for payload in messages {
+        if payload["role"] != "assistant" {
+            continue;
+        }
+        let Some(usage) = payload.get("usage").filter(|value| value.is_object()) else {
+            continue;
+        };
+        let input_tokens = token_count(usage.get("input"));
+        let output_tokens = token_count(usage.get("output"));
+        let cache_read_tokens = token_count(usage.get("cacheRead"));
+        let cache_write_tokens = token_count(usage.get("cacheWrite"));
+        let total_tokens = usage
+            .get("totalTokens")
+            .or_else(|| usage.get("total"))
+            .filter(|value| value.is_number())
+            .map(|value| token_count(Some(value)))
+            .unwrap_or(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens);
+        let model = payload["model"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let provider = payload["provider"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let timestamp = message_timestamp(payload).unwrap_or_default();
+        let cost = usage_cost(usage);
+        txn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            r#"
+            INSERT INTO chat_usage (
+                chat_id, session_id, message_timestamp, message_key, model, provider,
+                input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                total_tokens, cost_usd
+            )
+            VALUES (
+                $1, $2, $3, md5(($4::jsonb)::text), $5, $6,
+                $7, $8, $9, $10, $11, $12
+            )
+            ON CONFLICT (chat_id, session_id, message_key) DO NOTHING
+            "#,
+            [
+                chat_id.into(),
+                session_id.into(),
+                timestamp.into(),
+                payload.to_string().into(),
+                model.into(),
+                provider.into(),
+                input_tokens.into(),
+                output_tokens.into(),
+                cache_read_tokens.into(),
+                cache_write_tokens.into(),
+                total_tokens.into(),
+                sea_orm::Value::Double(cost),
+            ],
+        ))
+        .await?;
+    }
+    Ok(())
 }
 
 /// Replace the history snapshot of one pi session, keeping earlier sessions and clear dividers.
@@ -1471,6 +1701,7 @@ pub async fn save_history_session(
     if !rows.is_empty() {
         chat_message::Entity::insert_many(rows).exec(&txn).await?;
     }
+    record_usage(&txn, chat_id, session_id, &payloads).await?;
 
     let chat = chat::Entity::find_by_id(chat_id)
         .one(&txn)

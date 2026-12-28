@@ -42,6 +42,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("stop", "stop the current answer"),
     ("compact", "summarize the conversation"),
     ("clear", "start with a clean context"),
+    ("stats", "chat statistics: messages, tokens, models, cost"),
 ];
 
 /// The vault object that holds the installation's Telegram bot token.
