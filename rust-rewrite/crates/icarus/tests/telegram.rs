@@ -46,6 +46,8 @@ struct FakeState {
     failures: Arc<Mutex<HashMap<String, Value>>>,
     /// One-shot failures removed by the first matching call.
     fail_once: Arc<Mutex<HashMap<String, Value>>>,
+    /// Method name -> (calls before the delay starts, artificial delay).
+    delays: Arc<Mutex<HashMap<String, (usize, Duration)>>>,
 }
 
 struct FakeBot {
@@ -60,6 +62,7 @@ impl FakeBot {
             next_message_id: Arc::new(AtomicI64::new(100)),
             failures: Arc::new(Mutex::new(HashMap::new())),
             fail_once: Arc::new(Mutex::new(HashMap::new())),
+            delays: Arc::new(Mutex::new(HashMap::new())),
         };
         let app = Router::new()
             .fallback(any(fake_handler))
@@ -139,6 +142,18 @@ impl FakeBot {
             .filter(|call| call.method == method)
             .count()
     }
+
+    fn delay(&self, method: &str, delay: Duration) {
+        self.delay_from(method, 0, delay);
+    }
+
+    fn delay_from(&self, method: &str, skip: usize, delay: Duration) {
+        self.state
+            .delays
+            .lock()
+            .unwrap()
+            .insert(method.to_owned(), (skip, delay));
+    }
 }
 
 async fn fake_handler(State(state): State<FakeState>, uri: Uri, bytes: Bytes) -> Response {
@@ -160,6 +175,22 @@ async fn fake_handler(State(state): State<FakeState>, uri: Uri, bytes: Bytes) ->
         method: method.clone(),
         body: body.clone(),
     });
+    let call_number = state
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|call| call.method == method)
+        .count();
+    let delay = state
+        .delays
+        .lock()
+        .unwrap()
+        .get(&method)
+        .and_then(|(skip, delay)| (call_number > *skip).then_some(*delay));
+    if let Some(delay) = delay {
+        tokio::time::sleep(delay).await;
+    }
     if let Some(failure) = state.failures.lock().unwrap().get(&method).cloned() {
         return Json(failure).into_response();
     }
@@ -271,6 +302,31 @@ async fn wait_for_call(fake: &FakeBot, method: &str, predicate: impl Fn(&FakeCal
     })
     .await
     .unwrap_or_else(|_| panic!("timed out waiting for {method}"));
+}
+
+async fn wait_for_typing(fake: &FakeBot, expected: usize, within: Duration) {
+    tokio::time::timeout(within, async {
+        while fake.call_count("sendChatAction") < expected {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for {expected} typing refresh(es), got {}",
+            fake.call_count("sendChatAction")
+        )
+    });
+}
+
+async fn wait_for_send_message(fake: &FakeBot, within: Duration) {
+    tokio::time::timeout(within, async {
+        while fake.call_count("sendMessage") == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for sendMessage");
 }
 
 async fn wait_for_count(fake: &FakeBot, method: &str, expected: usize) {
@@ -441,6 +497,199 @@ async fn telegram_answer_waits_and_is_sent_once_without_edits(pool: sqlx::PgPool
             .split_whitespace()
             .collect::<Vec<_>>()
     );
+}
+
+#[sqlx::test(migrations = false)]
+async fn telegram_typing_stays_alive_through_long_thinking_and_stops_on_finish(pool: sqlx::PgPool) {
+    let fixture = Fixture::with_env(
+        pool,
+        vec![("FAKE_PI_THINK_DELAY".to_owned(), "8".to_owned())],
+    )
+    .await;
+    person(&fixture, "alice", "alice_tg").await;
+    let fake = FakeBot::start().await;
+    // A slow final message proves the heartbeat was stopped before sending the answer:
+    // otherwise it would tick again while sendMessage is still in flight.
+    fake.delay("sendMessage", Duration::from_secs(5));
+    let api = TelegramApi::new(&fake.base, "test-token");
+    let bot = Arc::new(TelegramBot::new(fixture.state.clone(), api));
+
+    let running = {
+        let bot = Arc::clone(&bot);
+        tokio::spawn(async move {
+            bot.handle_update(update_json(private_message(
+                14,
+                700,
+                "alice_tg",
+                "slow think",
+            )))
+            .await;
+        })
+    };
+    wait_for_typing(&fake, 2, Duration::from_millis(6500)).await;
+    assert!(
+        fake.messages().is_empty(),
+        "typing must refresh before the answer is sent"
+    );
+    wait_for_send_message(&fake, Duration::from_secs(20)).await;
+    let sending = fake.call_count("sendChatAction");
+    tokio::time::sleep(Duration::from_millis(4500)).await;
+    assert_eq!(
+        fake.call_count("sendChatAction"),
+        sending,
+        "typing must stop when the turn finishes, before the final message"
+    );
+    running.await.unwrap();
+    assert!(fake.has_text("echo: slow think"));
+}
+
+#[sqlx::test(migrations = false)]
+async fn telegram_typing_stays_alive_through_long_tool_execution(pool: sqlx::PgPool) {
+    let fixture = Fixture::with_env(
+        pool,
+        vec![("FAKE_PI_TOOL_DELAY".to_owned(), "8".to_owned())],
+    )
+    .await;
+    person(&fixture, "alice", "alice_tg").await;
+    let fake = FakeBot::start().await;
+    let api = TelegramApi::new(&fake.base, "test-token");
+    let bot = Arc::new(TelegramBot::new(fixture.state.clone(), api));
+
+    let running = {
+        let bot = Arc::clone(&bot);
+        tokio::spawn(async move {
+            bot.handle_update(update_json(private_message(
+                15,
+                700,
+                "alice_tg",
+                "[[tools]] slow tool",
+            )))
+            .await;
+        })
+    };
+    wait_for_typing(&fake, 2, Duration::from_millis(6500)).await;
+    assert!(
+        fake.messages().is_empty(),
+        "typing must refresh while the tool is still running"
+    );
+    running.await.unwrap();
+
+    assert!(fake.has_text("Done: file.txt."));
+}
+
+#[sqlx::test(migrations = false)]
+async fn telegram_typing_stops_on_turn_error(pool: sqlx::PgPool) {
+    let fixture = Fixture::with_env(
+        pool,
+        vec![("FAKE_PI_THINK_DELAY".to_owned(), "8".to_owned())],
+    )
+    .await;
+    person(&fixture, "alice", "alice_tg").await;
+    let fake = FakeBot::start().await;
+    fake.delay("sendMessage", Duration::from_secs(5));
+    let api = TelegramApi::new(&fake.base, "test-token");
+    let bot = Arc::new(TelegramBot::new(fixture.state.clone(), api));
+
+    let running = {
+        let bot = Arc::clone(&bot);
+        tokio::spawn(async move {
+            bot.handle_update(update_json(private_message(
+                16,
+                700,
+                "alice_tg",
+                "[[error]] broken",
+            )))
+            .await;
+        })
+    };
+    wait_for_typing(&fake, 2, Duration::from_millis(6500)).await;
+    wait_for_send_message(&fake, Duration::from_secs(20)).await;
+    let sending = fake.call_count("sendChatAction");
+    tokio::time::sleep(Duration::from_millis(4500)).await;
+    assert_eq!(
+        fake.call_count("sendChatAction"),
+        sending,
+        "typing must stop when the turn fails, before the warning is sent"
+    );
+    running.await.unwrap();
+    assert!(fake.has_text("The turn failed"));
+}
+
+#[sqlx::test(migrations = false)]
+async fn telegram_typing_stops_on_stop(pool: sqlx::PgPool) {
+    let fixture =
+        Fixture::with_env(pool, vec![("FAKE_PI_DELAY".to_owned(), "15".to_owned())]).await;
+    person(&fixture, "alice", "alice_tg").await;
+    let fake = FakeBot::start().await;
+    let api = TelegramApi::new(&fake.base, "test-token");
+    let bot = Arc::new(TelegramBot::new(fixture.state.clone(), api));
+
+    let running = {
+        let bot = Arc::clone(&bot);
+        tokio::spawn(async move {
+            bot.handle_update(update_json(private_message(
+                17,
+                700,
+                "alice_tg",
+                "slow stop",
+            )))
+            .await;
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while fixture.prompts().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the turn did not start");
+    wait_for_typing(&fake, 2, Duration::from_millis(6500)).await;
+
+    bot.handle_update(update_json(private_message(18, 700, "alice_tg", "/stop")))
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("stop must cancel the turn before it finishes naturally")
+        .unwrap();
+
+    let settled = fake.call_count("sendChatAction");
+    tokio::time::sleep(Duration::from_millis(4500)).await;
+    assert_eq!(
+        fake.call_count("sendChatAction"),
+        settled,
+        "typing must stop when the person stops the turn"
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn telegram_typing_stop_does_not_wait_for_an_in_flight_refresh(pool: sqlx::PgPool) {
+    let fixture =
+        Fixture::with_env(pool, vec![("FAKE_PI_DELAY".to_owned(), "4.5".to_owned())]).await;
+    person(&fixture, "alice", "alice_tg").await;
+    let fake = FakeBot::start().await;
+    // Only the heartbeat after the initial action hangs; stopping the turn must not wait 60s.
+    fake.delay_from("sendChatAction", 1, Duration::from_secs(60));
+    let api = TelegramApi::new(&fake.base, "test-token");
+    let bot = Arc::new(TelegramBot::new(fixture.state.clone(), api));
+
+    let running = {
+        let bot = Arc::clone(&bot);
+        tokio::spawn(async move {
+            bot.handle_update(update_json(private_message(
+                19,
+                700,
+                "alice_tg",
+                "slow heartbeat",
+            )))
+            .await;
+        })
+    };
+    wait_for_typing(&fake, 2, Duration::from_millis(6500)).await;
+    tokio::time::timeout(Duration::from_secs(20), running)
+        .await
+        .expect("finishing must not wait for the stalled typing refresh")
+        .unwrap();
+    assert!(fake.has_text("echo: slow heartbeat"));
 }
 
 #[sqlx::test(migrations = false)]
@@ -1118,10 +1367,60 @@ async fn telegram_commands_use_the_shared_executor(pool: sqlx::PgPool) {
     bot.handle_update(update_json(private_message(5, 700, "alice_tg", "/nope")))
         .await;
     assert!(fake.has_text("I do not know that command."));
+    bot.handle_update(update_json(private_message(5, 700, "alice_tg", "/archive")))
+        .await;
+    assert!(fake.has_text("Archived. The conversation is kept in Archived."));
     assert_eq!(
         fixture.prompts().len(),
         1,
         "commands must not reach pi as messages"
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn archiving_a_telegram_topic_replies_before_deleting_it(pool: sqlx::PgPool) {
+    let fake = FakeBot::start().await;
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.telegram_api_base = fake.base.clone();
+    })
+    .await;
+    fixture.set_telegram_token("test-token").await;
+    person(&fixture, "alice", "alice_tg").await;
+    let bot = TelegramBot::new(
+        fixture.state.clone(),
+        TelegramApi::new(&fake.base, "test-token"),
+    );
+
+    let mut hello = private_message(1, 700, "alice_tg", "hello topic");
+    hello["message_thread_id"] = json!(42);
+    hello["is_topic_message"] = json!(true);
+    bot.handle_update(update_json(hello)).await;
+    let mut archive = private_message(2, 700, "alice_tg", "/archive");
+    archive["message_thread_id"] = json!(42);
+    archive["is_topic_message"] = json!(true);
+    bot.handle_update(update_json(archive)).await;
+
+    wait_for_call(&fake, "deleteForumTopic", |call| {
+        call.body["message_thread_id"] == 42
+    })
+    .await;
+    let calls = fake.calls();
+    let reply = calls
+        .iter()
+        .position(|call| {
+            call.method == "sendMessage"
+                && call.body["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Archived"))
+        })
+        .expect("the archive answer was sent");
+    let delete = calls
+        .iter()
+        .position(|call| call.method == "deleteForumTopic")
+        .expect("the topic was deleted");
+    assert!(
+        reply < delete,
+        "the confirmation must be sent before the topic is deleted"
     );
 }
 
@@ -1263,4 +1562,306 @@ async fn saved_token_starts_the_bot_at_boot(pool: sqlx::PgPool) {
     assert_eq!(value["telegram"]["botId"], 1);
     assert_eq!(value["telegram"]["botUsername"], "test_bot");
     fixture.state.telegram.stop().await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn incoming_message_saves_the_telegram_chat_id(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let alice_id = person(&fixture, "alice", "alice_tg").await;
+    let fake = FakeBot::start().await;
+    let bot = TelegramBot::new(
+        fixture.state.clone(),
+        TelegramApi::new(&fake.base, "test-token"),
+    );
+
+    bot.handle_update(update_json(private_message(
+        50,
+        700,
+        "alice_tg",
+        "remember my chat",
+    )))
+    .await;
+
+    let saved = repo::find_user(&fixture.db, alice_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.telegram_chat_id, Some(900));
+
+    // Saving the same username keeps the link; switching to another account clears it until
+    // the new Telegram account messages the bot.
+    let same = repo::update_user_profile(&fixture.db, alice_id, Some(Some("alice_tg")), Some("en"))
+        .await
+        .unwrap();
+    assert_eq!(same.telegram_chat_id, Some(900));
+    let changed =
+        repo::update_user_profile(&fixture.db, alice_id, Some(Some("alice_other")), Some("en"))
+            .await
+            .unwrap();
+    assert_eq!(changed.telegram_chat_id, None);
+
+    // A group update never reaches identify and cannot set or overwrite the private chat id.
+    repo::update_user_profile(&fixture.db, alice_id, Some(Some("alice_tg")), Some("en"))
+        .await
+        .unwrap();
+    let mut group_message = private_message(51, 701, "alice_tg", "from a group");
+    group_message["chat"] = json!({"id": -100123, "type": "group"});
+    bot.handle_update(update_json(group_message)).await;
+    let still_unset = repo::find_user(&fixture.db, alice_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_unset.telegram_chat_id, None);
+
+    // Capturing with a username that no longer matches the profile is refused, so a stale
+    // incoming message cannot attach the previous account's chat id.
+    let captured = repo::capture_user_telegram_chat_id(&fixture.db, alice_id, 123, "alice_other")
+        .await
+        .unwrap();
+    assert!(captured.is_none());
+    let still_unset = repo::find_user(&fixture.db, alice_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_unset.telegram_chat_id, None);
+}
+
+#[sqlx::test(migrations = false)]
+async fn direct_messages_respect_groups_access_and_telegram_link(pool: sqlx::PgPool) {
+    let fake = FakeBot::start().await;
+    let base = fake.base.clone();
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.telegram_api_base = base;
+    })
+    .await;
+    fixture.set_telegram_token("test-token").await;
+    fixture.enable("messaging").await;
+
+    let alice = repo::find_or_create_user(&fixture.db, "alice", "Alice")
+        .await
+        .unwrap();
+    repo::set_user_role(&fixture.db, alice.id, "user")
+        .await
+        .unwrap();
+    repo::update_user_profile(&fixture.db, alice.id, Some(Some("alice_tg")), Some("en"))
+        .await
+        .unwrap();
+    let alice = repo::set_user_telegram_chat_id(&fixture.db, alice.id, 444)
+        .await
+        .unwrap();
+
+    let vitya = repo::find_or_create_user(&fixture.db, "vitya", "Vitya")
+        .await
+        .unwrap();
+    repo::set_user_role(&fixture.db, vitya.id, "user")
+        .await
+        .unwrap();
+    repo::set_user_telegram_chat_id(&fixture.db, vitya.id, 555)
+        .await
+        .unwrap();
+
+    let outsider = repo::find_or_create_user(&fixture.db, "outsider", "Outsider")
+        .await
+        .unwrap();
+    repo::set_user_role(&fixture.db, outsider.id, "user")
+        .await
+        .unwrap();
+    repo::set_user_telegram_chat_id(&fixture.db, outsider.id, 666)
+        .await
+        .unwrap();
+
+    let boris = repo::find_or_create_user(&fixture.db, "boris", "Boris")
+        .await
+        .unwrap();
+    repo::set_user_role(&fixture.db, boris.id, "user")
+        .await
+        .unwrap();
+    repo::update_user_profile(&fixture.db, boris.id, Some(Some("boris_tg")), Some("en"))
+        .await
+        .unwrap();
+
+    let guest = repo::find_or_create_user(&fixture.db, "guest", "Guest")
+        .await
+        .unwrap();
+    repo::update_user_profile(&fixture.db, guest.id, Some(Some("guest_tg")), Some("en"))
+        .await
+        .unwrap();
+    repo::set_user_telegram_chat_id(&fixture.db, guest.id, 777)
+        .await
+        .unwrap();
+
+    let group = repo::create_group(&fixture.db, "Team").await.unwrap();
+    for member in [alice.id, vitya.id, boris.id, guest.id] {
+        repo::add_group_member(&fixture.db, group.id, member)
+            .await
+            .unwrap();
+    }
+
+    let caller = icarus::plugin_engine::caller(&alice);
+    let args = json!({"recipient": "Vitya", "text": "hello Vitya"});
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "send_telegram_message",
+            args,
+            Some(caller.clone()),
+            icarus_plugin_api::Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("Vitya"));
+    let sent = fake
+        .calls()
+        .into_iter()
+        .find(|call| call.method == "sendMessage")
+        .expect("a Telegram sendMessage call");
+    assert_eq!(sent.body["chat_id"], json!(555));
+    assert_eq!(sent.body["text"], json!("hello Vitya"));
+
+    // Sending to oneself works and uses the saved private chat id.
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "send_telegram_message",
+            json!({"recipient": "me", "text": "note to self"}),
+            Some(caller.clone()),
+            icarus_plugin_api::Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!out.is_error, "{}", out.text);
+    assert!(fake.calls().iter().any(|call| call.method == "sendMessage"
+        && call.body["chat_id"] == json!(444)
+        && call.body["text"] == json!("note to self")));
+
+    // A shared person who has not started the bot is refused with a clear reason.
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "send_telegram_message",
+            json!({"recipient": "Boris", "text": "report is ready"}),
+            Some(caller.clone()),
+            icarus_plugin_api::Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(out.is_error);
+    assert!(out.text.contains("Boris"));
+    assert!(out.text.contains("Telegram"), "{}", out.text);
+
+    // Someone outside every shared group is not offered as a recipient.
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "send_telegram_message",
+            json!({"recipient": "Outsider", "text": "should not send"}),
+            Some(caller.clone()),
+            icarus_plugin_api::Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(out.is_error);
+    assert!(out.text.contains("No reachable person"), "{}", out.text);
+
+    // Even a direct engine call enforces the shared-group rule and target access.
+    let engine = fixture.state.plugins.engine();
+    let error = engine
+        .send_delivery(Some(alice.id), outsider.id, "not allowed")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("share a group"), "{error}");
+    let error = engine
+        .send_delivery(Some(alice.id), guest.id, "not allowed")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("no access"), "{error}");
+    let error = engine
+        .send_delivery(Some(guest.id), guest.id, "not allowed")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("access level"), "{error}");
+    let error = engine
+        .send_delivery(None, vitya.id, "not allowed")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("only a person"), "{error}");
+    let error = engine.delivery_recipients(None).await.unwrap_err();
+    assert!(error.to_string().contains("only a person"), "{error}");
+
+    // A private conversation refuses the write tool server-side and calls no Telegram API.
+    let private_chat = icarus_plugin_api::ChatRef {
+        id: uuid::Uuid::new_v4(),
+        owner_id: alice.id,
+        title: Some("Private".to_owned()),
+        private: true,
+    };
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "send_telegram_message",
+            json!({"recipient": "Vitya", "text": "not here"}),
+            Some(caller.clone()),
+            icarus_plugin_api::Access::User,
+            Some(private_chat),
+        )
+        .await
+        .unwrap();
+    assert!(out.is_error, "{}", out.text);
+    assert_eq!(
+        fake.calls()
+            .iter()
+            .filter(|call| call.method == "sendMessage")
+            .count(),
+        2,
+        "refused sends must not call Telegram"
+    );
+
+    // A Telegram API failure comes back as a tool error the model can relay.
+    fake.fail("sendMessage");
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "send_telegram_message",
+            json!({"recipient": "Vitya", "text": "will fail"}),
+            Some(caller),
+            icarus_plugin_api::Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(out.is_error, "{}", out.text);
+    assert!(out.text.contains("Could not send"), "{}", out.text);
+}
+
+#[sqlx::test(migrations = false)]
+async fn direct_message_needs_a_configured_bot(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let alice = repo::find_or_create_user(&fixture.db, "alice", "Alice")
+        .await
+        .unwrap();
+    repo::set_user_role(&fixture.db, alice.id, "user")
+        .await
+        .unwrap();
+    repo::set_user_telegram_chat_id(&fixture.db, alice.id, 444)
+        .await
+        .unwrap();
+    let error = fixture
+        .state
+        .plugins
+        .engine()
+        .send_delivery(Some(alice.id), alice.id, "hello")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("not configured"), "{error}");
 }

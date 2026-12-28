@@ -2045,7 +2045,7 @@ async fn command_list_and_unknown_rules_are_shared(pool: sqlx::PgPool) {
         .iter()
         .map(|command| command["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, vec!["stop", "compact", "clear", "stats"]);
+    assert_eq!(names, vec!["stop", "compact", "clear", "archive", "stats"]);
     assert_eq!(list[0]["source"], "builtin");
     assert!(list[1]["argumentHint"].is_string());
 
@@ -2316,6 +2316,58 @@ async fn compact_and_clear_update_the_feed_and_keep_memory(pool: sqlx::PgPool) {
         messages
             .iter()
             .any(|message| message["text"] == "echo: after clear")
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn archive_command_archives_owned_chat_and_keeps_history(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let local = repo::find_or_create_user(&fixture.db, "local", "local")
+        .await
+        .unwrap();
+    repo::update_profile_fields(&fixture.db, local.id, None, Some("en"), Some("en"), None)
+        .await
+        .unwrap();
+    let id = create_id(fixture.state.clone(), "Archive me").await;
+    let response = send(fixture.state.clone(), id, "hello").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = text(response).await;
+
+    let (_, archived) = run_command(fixture.state.clone(), Some(id), "/archive").await;
+    assert_eq!(archived["handled"], true);
+    assert_eq!(archived["failed"], false);
+    assert_eq!(archived["archived"], true);
+    assert_eq!(
+        archived["text"],
+        "Archived. The conversation is kept in Archived."
+    );
+    let item = repo::find_panel_item(&fixture.db, id)
+        .await
+        .unwrap()
+        .unwrap();
+    let state = repo::panel_item_state(&fixture.db, item.id, local.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(state.archived);
+    let feed = detail(fixture.state.clone(), id).await;
+    assert!(
+        feed["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["text"] == "echo: hello")
+    );
+
+    let (_, again) = run_command(fixture.state.clone(), Some(id), "/archive").await;
+    assert_eq!(again["handled"], true);
+    assert_eq!(again["text"], "This conversation is already archived.");
+
+    let (_, no_chat) = run_command(fixture.state.clone(), None, "/archive").await;
+    assert_eq!(no_chat["handled"], true);
+    assert_eq!(
+        no_chat["text"],
+        "There is nothing to archive yet: the conversation has not started."
     );
 }
 

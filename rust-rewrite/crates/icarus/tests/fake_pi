@@ -28,6 +28,8 @@ SESSION_ID = argument("--session-id") or "fake"
 HISTORY_PATH = os.environ.get("ICARUS_HISTORY_PATH")
 LOG_PATH = os.environ.get("FAKE_PI_LOG")
 DELAY = float(os.environ.get("FAKE_PI_DELAY", "0"))
+THINK_DELAY = float(os.environ.get("FAKE_PI_THINK_DELAY", "0"))
+TOOL_DELAY = float(os.environ.get("FAKE_PI_TOOL_DELAY", "0"))
 
 SEND_LOCK = threading.Lock()
 STATE_LOCK = threading.Lock()
@@ -137,6 +139,17 @@ def log_prompt(message):
             file.write(json.dumps(message, ensure_ascii=False) + "\n")
 
 
+def finish_aborted(timestamp):
+    answer_message = {
+        "role": "assistant",
+        "content": [],
+        "stopReason": "aborted",
+        "errorMessage": "Request was aborted",
+        "timestamp": timestamp,
+    }
+    finish_turn(answer_message, history_messages_unlocked(), True)
+
+
 def finish_turn(answer_message, history, aborted):
     # Like pi's history extension: an aborted turn settles without writing history.json.
     if not aborted:
@@ -166,12 +179,18 @@ def run_tools(message, timestamp, abort):
     with STATE_LOCK:
         save_session_unlocked(messages)
     send({"type": "agent_start"})
+    if THINK_DELAY and abort.wait(THINK_DELAY):
+        finish_aborted(timestamp)
+        return
     send({"type": "message_update", "assistantMessageEvent":
           {"type": "thinking_delta", "contentIndex": 0, "delta": "Let me look at the file."}})
     send({"type": "message_update", "assistantMessageEvent":
           {"type": "text_delta", "contentIndex": 1, "delta": "Checking now."}})
     send({"type": "tool_execution_start", "toolCallId": "call_1",
           "toolName": "bash", "args": {"command": "ls -la"}})
+    if TOOL_DELAY and abort.wait(TOOL_DELAY):
+        finish_aborted(timestamp)
+        return
     send({"type": "tool_execution_end", "toolCallId": "call_1",
           "toolName": "bash",
           "result": {"content": [{"type": "text", "text": "file.txt"}]},
@@ -209,7 +228,7 @@ def run_compaction_turn(message, timestamp, abort):
     finish_turn(answer_message, history, False)
 
 
-def run_error(message, timestamp):
+def run_error(message, timestamp, abort):
     messages = load_session_unlocked() + [
         {"role": "user", "content": message, "timestamp": timestamp},
         {"role": "assistant", "content": [], "stopReason": "error",
@@ -218,6 +237,9 @@ def run_error(message, timestamp):
     with STATE_LOCK:
         save_session_unlocked(messages)
     send({"type": "agent_start"})
+    if THINK_DELAY and abort.wait(THINK_DELAY):
+        finish_aborted(timestamp)
+        return
     finish_turn(messages[-1], history_messages_unlocked(), False)
 
 
@@ -273,6 +295,8 @@ def run_answer(message, images, timestamp, abort):
         ]
         save_session_unlocked(messages)
     send({"type": "agent_start"})
+    if THINK_DELAY:
+        abort.wait(THINK_DELAY)
     accumulated = ""
     for piece in pieces:
         if abort.is_set():
@@ -332,7 +356,7 @@ def handle_prompt(command):
             elif "[[compact]]" in message:
                 run_compaction_turn(message, timestamp, abort)
             elif "[[error]]" in message:
-                run_error(message, timestamp)
+                run_error(message, timestamp, abort)
             else:
                 run_answer(message, images, timestamp, abort)
         finally:

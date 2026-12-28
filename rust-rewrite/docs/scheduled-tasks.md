@@ -159,11 +159,14 @@ The artifact plugin owns the schedule fields on `artifact` and an `artifact_run`
 - `chat` gets an engine-owned `read_only` boolean, so the read-only rule lives in the engine
   and is enforced by the chat API, not only hidden in the UI.
 
-A periodic plugin job checks due schedules every 15 seconds. A due row is claimed atomically by
-moving `next_run_at` forward, then the run chat is created (hidden and read-only), an
-`artifact_run` row is inserted, and the prompt is run through the engine's `Turns` door as the
-artifact owner. A missed run is caught up once; the next run is computed from the current
-moment. One run per artifact at a time (a `running` row or claimed next time prevents overlap).
+A schedule-driven plugin job asks the host to wake at the earliest `next_run_at` among enabled
+scheduled artifacts instead of polling on a fixed interval. The host reads the next due time at
+startup and after every run, and the plugin wakes it when a schedule is created or changed. A due
+row is claimed atomically by moving `next_run_at` forward, then the run chat is created (hidden
+and read-only), an `artifact_run` row is inserted, and the prompt is run through the engine's
+`Turns` door as the artifact owner. A missed run is caught up once; the next run is computed from
+the current moment. One run per artifact at a time (a `running` row or claimed next time prevents
+overlap).
 
 The prompt assembled for a run chat puts the previous published artifact into
 `/workspace/artifacts/<id>/` and tells the model to read/update it with `update_artifact`; this

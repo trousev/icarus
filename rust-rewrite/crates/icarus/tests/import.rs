@@ -82,6 +82,7 @@ fn build_bundle(dir: &Path) {
                     "externalId": "bob",
                     "displayName": "Bob",
                     "role": "user",
+                    "telegram": "bob_tg",
                     "botLanguage": "ru",
                     "uiLanguage": "ru",
                     "timezone": "Europe/Dublin"
@@ -368,6 +369,51 @@ async fn dry_run_reports_counts_and_unsupported_without_writing(pool: sqlx::PgPo
 }
 
 #[sqlx::test(migrations = false)]
+async fn import_clears_a_stale_telegram_chat_id_when_the_username_changes(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let dir = temp_export("telegram");
+    build_bundle(&dir);
+    let old_id = uuid::Uuid::new_v4();
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            "insert into app_user (id, external_id, display_name, role, telegram, telegram_chat_id)
+             values ('{old_id}', 'alice', 'Old Alice', 'admin', 'old_tg', 999)"
+        ))
+        .await
+        .unwrap();
+
+    let result = run(
+        &fixture.db,
+        &fixture.state.config,
+        &fixture.state.keys,
+        &fixture.state.plugins,
+        &dir,
+        RunOptions { backup: false },
+    )
+    .await
+    .unwrap();
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(
+        count(
+            &fixture.db,
+            "select count(*) as value from app_user where external_id='alice' and telegram='alice_tg' and telegram_chat_id is null"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &fixture.db,
+            "select count(*) as value from app_user where external_id='bob' and telegram='bob_tg' and telegram_chat_id=424242"
+        )
+        .await,
+        1
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[sqlx::test(migrations = false)]
 async fn import_maps_every_entity_and_is_idempotent(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     let dir = temp_export("full");
@@ -505,6 +551,14 @@ async fn import_maps_every_entity_and_is_idempotent(pool: sqlx::PgPool) {
         1
     );
     assert_eq!(count(&fixture.db, "select count(*) as value from channel_place where channel='telegram' and external_chat='424242' and external_user='424242'").await, 1);
+    assert_eq!(
+        count(
+            &fixture.db,
+            "select count(*) as value from app_user where external_id='bob' and telegram_chat_id=424242"
+        )
+        .await,
+        1
+    );
 
     // Messages and the imported attachment file.
     assert_eq!(

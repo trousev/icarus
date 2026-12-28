@@ -96,10 +96,28 @@ machine down with it; the agent sandbox gives pi and all its children 4 GB, so t
 leaves 1 GB for pi. A bare `cargo build` keeps the jobs limit but not the cgroup — wrap it when
 it is a full workspace build: `./script/limit cargo build --release`.
 
-`cargo build` waits on a global OS lock, so build separately from running: run `cargo build`
-first, then `cargo run` / `cargo test` in a separate command. Do not chain build and run in one
-shell invocation with a fixed timeout — startup time is unpredictable and can hit the 60-second
-tool timeout while waiting for the build lock.
+### Global build queue
+
+All Rust builds on this machine share one queue. The `cargo`, `rustc` and `cargo-clippy` commands
+on `PATH` are local wrappers around `/usr/bin/cargo`, `/usr/bin/rustc` and `/usr/bin/cargo-clippy`
+that take one exclusive `flock` on `${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/agent-build.lock`.
+Every build-like cargo subcommand (`build`, `test`, `check`, `clippy`, `bench`, `doc`, `install`,
+`clean`, `rustc`, `package`, `publish`, `update`, `run`) and a direct `rustc` or `cargo-clippy`
+waits for that lock, across every worktree and every agent. Quick read-only commands
+(`--version`, `metadata`, `locate-project`, `fmt`, ...) are not locked.
+
+`cargo run`, `cargo test` and `cargo bench` hold the lock only for the build step and release it
+before running the binary or tests; doc tests (`--doc`) stay fully locked. The wrappers export
+`AGENT_BUILD_LOCK_HELD=1` to their children so nested cargo/rustc calls do not deadlock — never
+set that marker yourself. While the shared sccache server is running, the wrappers also set
+`RUSTC_WRAPPER=sccache` so compiled crates are reused across worktrees.
+
+Waiting is normal. A cold build or several agents ahead in the queue can keep a command blocked
+for minutes without output; it is queued, not hung, and it sleeps in userspace without using CPU
+or disk. Do not kill it, retry it, start a parallel build, or wrap it in a background job with
+polling. Run the build as one foreground command with enough timeout and let it wait its turn.
+Do not chain a build and a run in one shell invocation with a fixed timeout — startup time is
+unpredictable and can hit the tool timeout while waiting for the build lock.
 
 ## Language
 

@@ -483,16 +483,16 @@ docker exec <name> touch /etc/x           # Read-only file system
 
 ### Limits, idle and the watchdog
 
-The settings live in `service_setting`. The pi memory limit is edited by an administrator on
-Settings → Service settings (`GET`/`PATCH /api/settings/service`); the others are changed in the database:
+The settings live in `service_setting` and are edited by an administrator on
+Settings → Service settings (`GET`/`PATCH /api/settings/service`):
 
-| Key | Default | What it is |
-|---|---|---|
-| `pi.max_instances` | 20 | the maximum number of live containers in total |
-| `pi.max_per_user` | 10 | the maximum number of live containers per person |
-| `pi.idle_timeout_seconds` | 3600 | how many seconds a container lives without activity |
-| `pi.watchdog_interval_seconds` | 60 | the period of the background check |
-| `pi.memory_limit_mb` | 1024 | the memory cap of one pi container in MB (`--memory` and `--memory-swap`) |
+| Key | Default | Range | What it is |
+|---|---|---|---|
+| `pi.max_instances` | 20 | 1–1000 | the maximum number of live containers in total |
+| `pi.max_per_user` | 10 | 1–1000 | the maximum number of live containers per person |
+| `pi.idle_timeout_seconds` | 3600 | 1–31536000 | how many seconds a container lives without activity |
+| `pi.watchdog_interval_seconds` | 60 | 1–86400 | the period of the background check |
+| `pi.memory_limit_mb` | 1024 | 128–65536 | the memory cap of one pi container in MB (`--memory` and `--memory-swap`) |
 
 When a new instance starts and on every watchdog tick the limits are checked: when they are exceeded,
 the oldest by `last_active_at` are killed (LRU), and the row gets `stop_reason = 'limit'`.
@@ -510,12 +510,7 @@ The watchdog is a background tokio task in `App::serve`; on every tick it re-rea
 read when a container starts, so it applies to the next started pi. The watchdog does not run on an
 HTTP turn.
 
-To change a setting:
-
-```sh
-docker compose exec postgres psql -U icarus -d icarus \
-  -c "UPDATE service_setting SET value='2', updated_at=now() WHERE key='pi.max_instances'"
-```
+A value outside the range is refused without touching the stored settings.
 
 `stop_reason`: `idle` — the idle timeout, `limit` — pushed out for a limit, `exited` — the container
 died on its own, `restart` — left over from a previous service run.
@@ -831,4 +826,11 @@ it. Two numbers keep a build small: `jobs = 2` in `.cargo/config.toml` and the 3
 gives pi and all its children 4 GB, so the cap leaves 1 GB for pi. A bare `cargo build` gets the
 jobs limit but not the cgroup; when it matters, wrap it:
 `./script/limit cargo build --release`.
+
+The machine also has one global build queue. The `cargo`, `rustc` and `cargo-clippy` wrappers on
+`PATH` take an exclusive `flock` on
+`${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/agent-build.lock` for every build-like command, so only
+one agent compiles at a time across all worktrees. Waiting is expected: a queued build sleeps in
+userspace and is not hung, so do not kill or retry it. `cargo run`, `cargo test` and `cargo bench`
+release the lock after the build and run outside it; doc tests stay locked.
 

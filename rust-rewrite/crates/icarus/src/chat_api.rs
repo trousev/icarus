@@ -96,14 +96,7 @@ pub struct DeleteFolderResponse {
 }
 
 fn clean_folder_name(raw: &str) -> Result<String, ApiError> {
-    let name = raw.trim();
-    if name.is_empty() {
-        return Err(ApiError::bad_request("empty folder name"));
-    }
-    if name.chars().count() > 64 {
-        return Err(ApiError::bad_request("folder name is too long"));
-    }
-    Ok(name.to_owned())
+    repo::clean_folder_name(raw).map_err(ApiError::bad_request)
 }
 
 #[derive(Deserialize)]
@@ -1627,8 +1620,10 @@ pub async fn run_command(
         Some(raw) => {
             let id = Uuid::parse_str(raw).map_err(|_| ApiError::bad_request("invalid chat id"))?;
             let caller = Caller::User(user.id);
-            let read_only_command = commands::parse_command(&request.text)
-                .is_some_and(|command| command.name == "stats");
+            let parsed = commands::parse_command(&request.text);
+            let read_only_command = parsed
+                .as_ref()
+                .is_some_and(|command| matches!(command.name.as_str(), "stats" | "archive"));
             let role = if read_only_command {
                 ObjectRole::Viewer
             } else {
@@ -1656,6 +1651,12 @@ pub async fn run_command(
             format!("command failed: {error:#}"),
         )
     })?;
+    if response.archived
+        && let Some(chat) = chat.as_ref()
+        && chat.owner_id == user.id
+    {
+        topics::spawn_archive(&state.config, &state.keys, &state.db, chat.id).await;
+    }
     Ok(Json(response))
 }
 
