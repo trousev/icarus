@@ -13,7 +13,7 @@ use icarus_panel_kit::{
 };
 use leptos::ev;
 use leptos::prelude::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsValue;
 
 const DATA: &str = "/api/plugins/artifact/data";
@@ -203,10 +203,168 @@ fn history_entry(
     .into_any()
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+enum StorageOp {
+    Set { key: String, value: String },
+    Remove { key: String },
+    Clear,
+}
+
+fn query_param_from(search: &str, name: &str) -> Option<String> {
+    let query = search.strip_prefix('?').unwrap_or(search);
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key == name {
+            return Some(value.to_owned());
+        }
+    }
+    None
+}
+
+fn query_param(name: &str) -> Option<String> {
+    query_param_from(&icarus_panel_kit::js::search(), name)
+}
+
+fn handle_storage_message(
+    event: &web_sys::MessageEvent,
+    frame: &NodeRef<leptos::html::Iframe>,
+    artifact_id: &str,
+    pending: RwSignal<Option<Vec<StorageOp>>>,
+    in_flight: RwSignal<bool>,
+    error: RwSignal<Option<String>>,
+) -> bool {
+    let data = event.data();
+    let kind = js_sys::Reflect::get(&data, &JsValue::from_str("type"))
+        .ok()
+        .and_then(|value| value.as_string());
+    if kind.as_deref() != Some("icarus:artifact-storage") {
+        return false;
+    }
+    let Some(source) = event.source() else {
+        return true;
+    };
+    let Some(window) = frame
+        .get_untracked()
+        .and_then(|frame| frame.content_window())
+    else {
+        return true;
+    };
+    let window_js: JsValue = window.into();
+    if !js_sys::Object::is(&source, &window_js) {
+        return true;
+    }
+    let field = |name: &str| {
+        js_sys::Reflect::get(&data, &JsValue::from_str(name))
+            .ok()
+            .and_then(|value| value.as_string())
+    };
+    let Some(op) = field("op") else {
+        return true;
+    };
+    let op = match op.as_str() {
+        "set" => match (field("key"), field("value")) {
+            (Some(key), Some(value)) => StorageOp::Set { key, value },
+            _ => return true,
+        },
+        "remove" => match field("key") {
+            Some(key) => StorageOp::Remove { key },
+            None => return true,
+        },
+        "clear" => StorageOp::Clear,
+        _ => return true,
+    };
+    pending.update(|queue| {
+        queue.get_or_insert_with(Vec::new).push(op);
+    });
+    if in_flight.get_untracked() {
+        return true;
+    }
+    in_flight.set(true);
+    let url = format!("{DATA}/artifacts/{artifact_id}/storage");
+    leptos::task::spawn_local(async move {
+        loop {
+            TimeoutFuture::new(120).await;
+            let mut batch = Vec::new();
+            pending.update(|queue| {
+                if let Some(ops) = queue.take() {
+                    batch = ops;
+                }
+            });
+            if batch.is_empty() {
+                break;
+            }
+            let body = serde_json::json!({ "ops": batch });
+            let result: Result<serde_json::Value, String> =
+                request_json("PATCH", &url, &body).await;
+            match result {
+                Ok(_) => error.set(None),
+                Err(cause) => {
+                    error.set(Some(cause));
+                    break;
+                }
+            }
+            let more = pending
+                .get_untracked()
+                .as_ref()
+                .is_some_and(|queue| !queue.is_empty());
+            if !more {
+                break;
+            }
+        }
+        in_flight.set(false);
+    });
+    true
+}
+
+fn fullscreen_view(item: PanelItem) -> AnyView {
+    let id = item.id.clone();
+    let title = item.title.clone();
+    let version = query_param("version").filter(|version| !version.is_empty());
+    let src = match version {
+        Some(version) => format!("{DATA}/artifacts/{id}/history/{version}/page"),
+        None => format!("{DATA}/artifacts/{id}/page"),
+    };
+    let frame = NodeRef::<leptos::html::Iframe>::new();
+    let pending = RwSignal::new(None::<Vec<StorageOp>>);
+    let in_flight = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let listener = window_event_listener(ev::message, move |event: web_sys::MessageEvent| {
+        let _ = handle_storage_message(&event, &frame, &id, pending, in_flight, error);
+    });
+    on_cleanup(move || listener.remove());
+    view! {
+        <div class="artifact-fullscreen-host">
+            {move || {
+                error
+                    .get()
+                    .map(|message| {
+                        view! {
+                            <p class="admin-error artifact-fullscreen-error" role="alert">
+                                {message}
+                            </p>
+                        }
+                    })
+            }}
+            <iframe
+                node_ref=frame
+                class="artifact-frame"
+                title=title
+                sandbox="allow-scripts"
+                src=src
+            ></iframe>
+        </div>
+    }
+    .into_any()
+}
+
 /// The artifact screen: the rendered document on the left and the chat that edits it on the
 /// right. The chat is the same [`Conversation`] the main screen mounts; it is hidden from the
 /// sidebar because the artifact plugin created it that way.
 pub fn object(item: PanelItem) -> AnyView {
+    if query_param("fullscreen").as_deref() == Some("1") {
+        return fullscreen_view(item);
+    }
     let id = item.id.clone();
     let panel_item_id = StoredValue::new(item.id.clone());
     let save_id = item.id.clone();
@@ -216,7 +374,6 @@ pub fn object(item: PanelItem) -> AnyView {
     let restore_id = item.id.clone();
     let view_id = item.id.clone();
     let page = format!("{DATA}/artifacts/{id}/page");
-    let fullscreen_page = page.clone();
     let fullscreen_id = item.id.clone();
     let data = RwSignal::new(None::<ArtifactView>);
     let error = RwSignal::new(None::<String>);
@@ -239,6 +396,8 @@ pub fn object(item: PanelItem) -> AnyView {
     let toast = RwSignal::new(None::<String>);
     let toast_seq = RwSignal::new(0u32);
     let frame = NodeRef::<leptos::html::Iframe>::new();
+    let storage_pending = RwSignal::new(None::<Vec<StorageOp>>);
+    let storage_in_flight = RwSignal::new(false);
     let history_ref = NodeRef::<leptos::html::Div>::new();
     let chat_tab_ref = NodeRef::<leptos::html::Button>::new();
     let history_tab_ref = NodeRef::<leptos::html::Button>::new();
@@ -432,6 +591,16 @@ pub fn object(item: PanelItem) -> AnyView {
     });
 
     let message = window_event_listener(ev::message, move |event: web_sys::MessageEvent| {
+        if handle_storage_message(
+            &event,
+            &frame,
+            &save_id,
+            storage_pending,
+            storage_in_flight,
+            error,
+        ) {
+            return;
+        }
         if !can_write.get_untracked()
             || tab.get_untracked() != "chat"
             || viewing.get_untracked().is_some()
@@ -628,11 +797,11 @@ pub fn object(item: PanelItem) -> AnyView {
                             match viewing.get() {
                                 Some(selected) => {
                                     format!(
-                                        "{DATA}/artifacts/{fullscreen_id}/history/{}/page",
+                                        "/objects/{fullscreen_id}?fullscreen=1&version={}",
                                         selected.id
                                     )
                                 }
-                                None => format!("{fullscreen_page}?v={}", version.get()),
+                                None => format!("/objects/{fullscreen_id}?fullscreen=1"),
                             }
                         }
                         target="_blank"
@@ -1005,7 +1174,20 @@ pub fn object(item: PanelItem) -> AnyView {
 
 #[cfg(test)]
 mod tests {
-    use super::artifact_tabs;
+    use super::{artifact_tabs, query_param_from};
+
+    #[test]
+    fn fullscreen_queries_name_the_view_and_version() {
+        assert_eq!(
+            query_param_from("?fullscreen=1&version=v-1", "fullscreen").as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            query_param_from("?fullscreen=1&version=v-1", "version").as_deref(),
+            Some("v-1")
+        );
+        assert_eq!(query_param_from("", "version"), None);
+    }
 
     #[test]
     fn ordinary_artifacts_have_only_chat_and_history_tabs() {

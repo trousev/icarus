@@ -11,7 +11,7 @@ mod schedule;
 mod summary;
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
@@ -34,14 +34,14 @@ use icarus_plugin_api::{
 };
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, Statement,
+    QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::{
-    entity::{artifact, artifact_proposal, artifact_run, artifact_version},
+    entity::{artifact, artifact_proposal, artifact_run, artifact_storage, artifact_version},
     schedule::{ScheduleSpec, first_run, next_run_after, normalize_schedule, timezone},
     summary::{Snapshot, summarize_change},
 };
@@ -152,6 +152,15 @@ create table artifact_schedule_proposal (
 
 /// A run links to the last published version it produced, whose change note titles the run.
 const ARTIFACT_RUN_VERSION: &str = "alter table artifact_run add column version_id uuid references artifact_version(id) on delete set null";
+
+/// Private per-person `localStorage` entries for an artifact page.
+const ARTIFACT_STORAGE: &str = "create table artifact_storage (
+    artifact_id uuid not null references artifact(id) on delete cascade,
+    user_id uuid not null references public.app_user(id) on delete cascade,
+    data jsonb not null default '{}'::jsonb,
+    updated_at timestamptz not null default now(),
+    primary key (artifact_id, user_id)
+);";
 
 const ARTIFACT_ICON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2.5H7a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7.5z"></path><path d="M14 2.5v5h5"></path><path d="M8.5 13h7"></path><path d="M8.5 17h5"></path></svg>"#;
 
@@ -332,7 +341,7 @@ const PAGE_BEFORE_STYLE: &str = r#"</title>
 
 const PAGE_BEFORE_HTML: &str = r#"</style>
 </head>
-<body><div class="artifact-html" data-icarus-wrapper>"#;
+<body>"#;
 
 const PAGE_BEFORE_SCRIPT: &str = r#"</div>
 <script data-icarus-injected="inline">"#;
@@ -422,6 +431,165 @@ const INLINE_SCRIPT: &str = r#"
   });
 })();
 "#;
+
+/// A synchronous `Storage`-shaped `localStorage` for an opaque-origin artifact page. It starts
+/// from the server snapshot embedded in the page, and every mutation asks the parent panel to
+/// persist the snapshot. The artifact never sees the panel origin or its credentials.
+const STORAGE_SHIM: &str = r#"
+  var data = new Map();
+  var initial = (BOOTSTRAP && BOOTSTRAP.entries) || {};
+  Object.keys(initial).forEach(function (key) {
+    data.set(String(key), String(initial[key]));
+  });
+  var persist = !!(BOOTSTRAP && BOOTSTRAP.persist);
+
+  function notify(op, key, value) {
+    if (!persist) return;
+    try {
+      if (window.parent && window.parent !== window) {
+        var message = { type: "icarus:artifact-storage", op: op };
+        if (key !== undefined) message.key = key;
+        if (value !== undefined) message.value = value;
+        window.parent.postMessage(message, "*");
+      }
+    } catch (error) {}
+  }
+
+  var target = {
+    getItem: function (key) {
+      key = String(key);
+      return data.has(key) ? data.get(key) : null;
+    },
+    setItem: function (key, value) {
+      key = String(key);
+      value = String(value);
+      data.set(key, value);
+      notify("set", key, value);
+    },
+    removeItem: function (key) {
+      key = String(key);
+      if (data.delete(key)) notify("remove", key);
+    },
+    clear: function () {
+      if (data.size > 0) {
+        data.clear();
+        notify("clear");
+      }
+    },
+    key: function (index) {
+      var i = Number(index);
+      if (!isFinite(i) || i < 0) return null;
+      i = Math.floor(i);
+      if (i >= data.size) return null;
+      var at = 0;
+      var found = null;
+      data.forEach(function (_value, key) {
+        if (at === i) found = key;
+        at += 1;
+      });
+      return found;
+    }
+  };
+  Object.defineProperty(target, "length", {
+    enumerable: false,
+    get: function () { return data.size; }
+  });
+
+  var storage = target;
+  if (typeof Proxy === "function") {
+    storage = new Proxy(target, {
+      get: function (t, prop, receiver) {
+        if (prop === "length") return data.size;
+        if (typeof prop === "string" && Object.prototype.hasOwnProperty.call(t, prop)) {
+          return t[prop];
+        }
+        if (typeof prop === "string" && data.has(prop)) return data.get(prop);
+        return Reflect.get(t, prop, receiver);
+      },
+      set: function (t, prop, value) {
+        if (prop === "length") return false;
+        if (typeof prop === "string" && !Object.prototype.hasOwnProperty.call(t, prop)) {
+          data.set(prop, String(value));
+          notify("set", prop, String(value));
+          return true;
+        }
+        t[prop] = value;
+        return true;
+      },
+      deleteProperty: function (t, prop) {
+        if (prop === "length") return false;
+        if (typeof prop === "string" && data.delete(prop)) notify("remove", prop);
+        return true;
+      },
+      ownKeys: function (t) {
+        var keys = Object.getOwnPropertyNames(t);
+        data.forEach(function (_value, key) {
+          if (keys.indexOf(key) < 0) keys.push(key);
+        });
+        return keys;
+      },
+      getOwnPropertyDescriptor: function (t, prop) {
+        if (typeof prop === "string" && data.has(prop)) {
+          return {
+            configurable: true,
+            enumerable: true,
+            writable: true,
+            value: data.get(prop)
+          };
+        }
+        return Object.getOwnPropertyDescriptor(t, prop);
+      }
+    });
+  }
+
+  try {
+    if (typeof window.Storage === "function" && window.Storage.prototype) {
+      Object.setPrototypeOf(target, window.Storage.prototype);
+    }
+  } catch (error) {}
+
+  try {
+    Object.defineProperty(window, "localStorage", {
+      configurable: true,
+      enumerable: true,
+      get: function () { return storage; }
+    });
+  } catch (error) {
+    try {
+      var proto = Object.getPrototypeOf(window);
+      if (proto) {
+        Object.defineProperty(proto, "localStorage", {
+          configurable: true,
+          enumerable: true,
+          get: function () { return storage; }
+        });
+      }
+    } catch (ignored) {
+      try { window.localStorage = storage; } catch (alsoIgnored) {}
+    }
+  }
+
+"#;
+
+fn escape_storage_json(value: &Value) -> String {
+    serde_json::to_string(value)
+        .unwrap_or_else(|_| "{\"entries\":{},\"persist\":false}".to_owned())
+        .replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+fn storage_script(entries: &BTreeMap<String, String>, persist: bool) -> String {
+    let payload = escape_storage_json(&json!({
+        "entries": entries,
+        "persist": persist,
+    }));
+    format!(
+        "<script data-icarus-injected=\"storage\">(function () {{ var BOOTSTRAP = {payload};{STORAGE_SHIM}}})();</script>"
+    )
+}
 
 async fn by_chat(call: &Call, chat: Uuid) -> Result<Option<artifact::Model>> {
     Ok(artifact::Entity::find()
@@ -1660,6 +1828,7 @@ impl Plugin for Artifact {
             Migration::new("0005_artifact_history", ARTIFACT_HISTORY),
             Migration::new("0006_artifact_schedule", ARTIFACT_SCHEDULE),
             Migration::new("0007_artifact_run_version", ARTIFACT_RUN_VERSION),
+            Migration::new("0008_artifact_storage", ARTIFACT_STORAGE),
         ]
     }
 
@@ -1731,6 +1900,10 @@ impl Plugin for Artifact {
                 .route("/artifacts", get(list).post(create))
                 .route("/artifacts/{id}", get(detail).patch(update_html))
                 .route("/artifacts/{id}/page", get(page))
+                .route(
+                    "/artifacts/{id}/storage",
+                    get(get_storage).patch(patch_storage),
+                )
                 .route("/artifacts/{id}/history", get(history))
                 .route("/artifacts/{id}/history/restore", post(restore))
                 .route(
@@ -2503,6 +2676,186 @@ async fn restore(
     Ok(Json(view_with_role(&call, &row, role).await))
 }
 
+const STORAGE_MAX_ENTRIES: usize = 256;
+const STORAGE_MAX_KEY: usize = 512;
+const STORAGE_MAX_VALUE: usize = 64 * 1024;
+const STORAGE_MAX_TOTAL: usize = 256 * 1024;
+const STORAGE_MAX_OPS: usize = 4096;
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+enum StorageOp {
+    Set { key: String, value: String },
+    Remove { key: String },
+    Clear,
+}
+
+#[derive(Deserialize)]
+struct StorageBody {
+    #[serde(default)]
+    ops: Vec<StorageOp>,
+}
+
+fn storage_entries_from_value(data: &Value) -> BTreeMap<String, String> {
+    let mut entries = BTreeMap::new();
+    if let Some(object) = data.as_object() {
+        for (key, value) in object {
+            if let Some(value) = value.as_str() {
+                entries.insert(key.clone(), value.to_owned());
+            }
+        }
+    }
+    entries
+}
+
+fn storage_entries(row: &artifact_storage::Model) -> BTreeMap<String, String> {
+    storage_entries_from_value(&row.data)
+}
+
+async fn artifact_storage_entries(
+    call: &Call,
+    artifact_id: Uuid,
+) -> std::result::Result<BTreeMap<String, String>, RouteError> {
+    let Some(user) = call.user.as_ref() else {
+        return Ok(BTreeMap::new());
+    };
+    let row = artifact_storage::Entity::find_by_id((artifact_id, user.id))
+        .one(call.db.conn())
+        .await
+        .map_err(RouteError::from)?;
+    Ok(row.as_ref().map(storage_entries).unwrap_or_default())
+}
+
+fn validate_storage(
+    entries: BTreeMap<String, String>,
+) -> std::result::Result<BTreeMap<String, String>, RouteError> {
+    if entries.len() > STORAGE_MAX_ENTRIES {
+        return Err(RouteError::new(
+            StatusCode::BAD_REQUEST,
+            format!("artifact storage allows at most {STORAGE_MAX_ENTRIES} entries"),
+        ));
+    }
+    let mut total = 0usize;
+    for (key, value) in &entries {
+        if key.contains('\0') || value.contains('\0') {
+            return Err(RouteError::new(
+                StatusCode::BAD_REQUEST,
+                "artifact storage strings cannot contain NUL",
+            ));
+        }
+        if key.len() > STORAGE_MAX_KEY {
+            return Err(RouteError::new(
+                StatusCode::BAD_REQUEST,
+                format!("artifact storage keys allow at most {STORAGE_MAX_KEY} bytes"),
+            ));
+        }
+        if value.len() > STORAGE_MAX_VALUE {
+            return Err(RouteError::new(
+                StatusCode::BAD_REQUEST,
+                format!("artifact storage values allow at most {STORAGE_MAX_VALUE} bytes"),
+            ));
+        }
+        total = total.checked_add(key.len() + value.len()).ok_or_else(|| {
+            RouteError::new(StatusCode::BAD_REQUEST, "artifact storage is too large")
+        })?;
+    }
+    if total > STORAGE_MAX_TOTAL {
+        return Err(RouteError::new(
+            StatusCode::BAD_REQUEST,
+            format!("artifact storage allows at most {STORAGE_MAX_TOTAL} bytes in total"),
+        ));
+    }
+    Ok(entries)
+}
+
+async fn get_storage(
+    State(env): State<RouteHost>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<Uuid>,
+) -> std::result::Result<Json<Value>, RouteError> {
+    let call = env.call_optional("artifact", &headers).await?;
+    let (row, _) = route_artifact(&call, id, ObjectRole::Viewer).await?;
+    let entries = artifact_storage_entries(&call, row.id).await?;
+    Ok(Json(json!({ "entries": entries })))
+}
+
+async fn patch_storage(
+    State(env): State<RouteHost>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(body): Json<StorageBody>,
+) -> std::result::Result<Json<Value>, RouteError> {
+    let call = env.call_optional("artifact", &headers).await?;
+    let (row, _) = route_artifact(&call, id, ObjectRole::Viewer).await?;
+    let user_id = call
+        .user
+        .as_ref()
+        .map(|user| user.id)
+        .ok_or_else(|| RouteError::forbidden("artifact storage needs a signed-in person"))?;
+    if body.ops.len() > STORAGE_MAX_OPS {
+        return Err(RouteError::new(
+            StatusCode::BAD_REQUEST,
+            format!("artifact storage allows at most {STORAGE_MAX_OPS} changes at once"),
+        ));
+    }
+    let txn = call.db.conn().begin().await.map_err(RouteError::from)?;
+    txn.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "insert into plugin_artifact.artifact_storage (artifact_id, user_id, data)
+         values ($1, $2, '{}'::jsonb)
+         on conflict (artifact_id, user_id) do nothing",
+        [row.id.into(), user_id.into()],
+    ))
+    .await
+    .map_err(RouteError::from)?;
+    let current = txn
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "select data::text as data
+             from plugin_artifact.artifact_storage
+             where artifact_id = $1 and user_id = $2
+             for update",
+            [row.id.into(), user_id.into()],
+        ))
+        .await
+        .map_err(RouteError::from)?;
+    let mut entries = match current.and_then(|row| row.try_get::<String>("", "data").ok()) {
+        Some(text) => serde_json::from_str::<Value>(&text)
+            .map(|value| storage_entries_from_value(&value))
+            .unwrap_or_default(),
+        None => BTreeMap::new(),
+    };
+    for op in body.ops {
+        match op {
+            StorageOp::Set { key, value } => {
+                entries.insert(key, value);
+            }
+            StorageOp::Remove { key } => {
+                entries.remove(&key);
+            }
+            StorageOp::Clear => entries.clear(),
+        }
+    }
+    let entries = validate_storage(entries)?;
+    let data = serde_json::to_value(&entries)
+        .map_err(|error| RouteError::new(StatusCode::BAD_REQUEST, error.to_string()))?;
+    txn.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "update plugin_artifact.artifact_storage
+         set data = $3, updated_at = now()
+         where artifact_id = $1 and user_id = $2",
+        [
+            row.id.into(),
+            user_id.into(),
+            sea_orm::Value::Json(Some(Box::new(data))),
+        ],
+    ))
+    .await
+    .map_err(RouteError::from)?;
+    txn.commit().await.map_err(RouteError::from)?;
+    Ok(Json(json!({ "entries": entries })))
+}
+
 /// The published document as a page of its own, mounted in the panel's iframe. Relative file
 /// references resolve against `files/`, where the bundle's other files are served.
 async fn page(
@@ -2513,7 +2866,11 @@ async fn page(
     let call = env.call_optional("artifact", &headers).await?;
     let (row, _) = route_artifact(&call, id, ObjectRole::Viewer).await?;
     let base = format!("/api/plugins/artifact/data/artifacts/{id}/files/");
-    Ok(page_response(page_body(&row.title, &row.html, &base, true)))
+    let entries = artifact_storage_entries(&call, row.id).await?;
+    let storage = storage_script(&entries, call.user.is_some());
+    Ok(page_response(page_body(
+        &row.title, &row.html, &base, true, &storage,
+    )))
 }
 
 /// An older snapshot as a read-only page for the history preview. It never includes inline
@@ -2532,11 +2889,14 @@ async fn version_page(
         .map_err(RouteError::from)?
         .ok_or_else(|| RouteError::new(StatusCode::NOT_FOUND, "version not found"))?;
     let base = format!("/api/plugins/artifact/data/artifacts/{id}/history/{version_id}/files/");
+    let entries = artifact_storage_entries(&call, row.id).await?;
+    let storage = storage_script(&entries, call.user.is_some());
     Ok(page_response(page_body(
         &version.artifact_title,
         &version.html,
         &base,
         false,
+        &storage,
     )))
 }
 
@@ -2555,18 +2915,24 @@ fn page_response(body: String) -> Response {
 /// A complete document is served as it is, with a base for its files; a fragment is wrapped in
 /// the artifact page that styles the document classes. The current page gets the inline editing
 /// script, which the client strips back out before saving; an older version is preview-only.
-fn page_body(title: &str, document: &str, base: &str, editable: bool) -> String {
+fn page_body(title: &str, document: &str, base: &str, editable: bool, storage: &str) -> String {
     let html = document.trim_start();
     let lower = html.to_ascii_lowercase();
     if lower.starts_with("<!doctype") || lower.starts_with("<html") {
         let base_tag = format!("<base data-icarus-injected=\"base\" href=\"{base}\">");
+        let head_tags = format!("{base_tag}{storage}");
         let with_base = if let Some(position) = lower.find("<head")
             && let Some(end) = html[position..].find('>')
         {
             let at = position + end + 1;
-            format!("{}{base_tag}{}", &html[..at], &html[at..])
+            format!("{}{head_tags}{}", &html[..at], &html[at..])
+        } else if let Some(position) = lower.find("<html")
+            && let Some(end) = html[position..].find('>')
+        {
+            let at = position + end + 1;
+            format!("{}{head_tags}{}", &html[..at], &html[at..])
         } else {
-            format!("{base_tag}{html}")
+            format!("{head_tags}{html}")
         };
         if !editable {
             return with_base;
@@ -2581,7 +2947,7 @@ fn page_body(title: &str, document: &str, base: &str, editable: bool) -> String 
         "</div>\n</body>\n</html>".to_owned()
     };
     format!(
-        "{PAGE_START}{base}{PAGE_BEFORE_TITLE}{}{PAGE_BEFORE_STYLE}{PAGE_STYLE}{PAGE_BEFORE_HTML}{html}{tail}",
+        "{PAGE_START}{base}{PAGE_BEFORE_TITLE}{}{PAGE_BEFORE_STYLE}{PAGE_STYLE}{PAGE_BEFORE_HTML}{storage}<div class=\"artifact-html\" data-icarus-wrapper>{html}{tail}",
         escape_html(title),
     )
 }
@@ -2841,7 +3207,8 @@ fn artifact_id(id: &str) -> Result<Uuid> {
 
 #[cfg(test)]
 mod tests {
-    use super::searchable_text;
+    use super::{page_body, searchable_text, storage_script};
+    use std::collections::BTreeMap;
 
     #[test]
     fn searchable_text_keeps_visible_text_and_drops_markup() {
@@ -2855,5 +3222,25 @@ mod tests {
         assert!(!text.contains("alert"), "{text}");
         assert!(text.contains("1 < 2 and 3 > 2"), "{text}");
         assert!(text.contains("shakshuka recipe"), "{text}");
+    }
+    #[test]
+    fn storage_script_escapes_snapshot_and_runs_before_document_scripts() {
+        let mut entries = BTreeMap::new();
+        entries.insert("count".to_owned(), "7".to_owned());
+        entries.insert(
+            "evil".to_owned(),
+            "</script><script>alert(1)</script>".to_owned(),
+        );
+        let storage = storage_script(&entries, true);
+        assert!(storage.contains("\\u003c/script\\u003e"), "{storage}");
+        assert!(!storage.contains("</script><script>alert(1)"), "{storage}");
+        assert!(storage_script(&entries, false).contains("\"persist\":false"));
+
+        let doc = "<!doctype html><html><head><script>window.first = true</script></head><body></body></html>";
+        let page = page_body("Title", doc, "/files/", true, &storage);
+        let storage_at = page.find("icarus:artifact-storage").unwrap();
+        let first_at = page.find("window.first").unwrap();
+        assert!(storage_at < first_at, "storage must run first: {page}");
+        assert!(page.contains("data-icarus-injected=\"storage\""), "{page}");
     }
 }
