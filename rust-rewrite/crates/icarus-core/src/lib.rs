@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 pub const LANGUAGES: [&str; 2] = ["ru", "en"];
 
 /// Slash commands the engine owns. Plugin commands may not take these names.
-pub const CORE_COMMAND_NAMES: [&str; 5] = ["stop", "compact", "clear", "topic", "topics"];
+pub const CORE_COMMAND_NAMES: [&str; 6] =
+    ["stop", "compact", "clear", "archive", "topic", "topics"];
 
 /// Access levels, least privileged first: comparing two levels is the check. The service
 /// enforces them and the panel shows what the level allows; a plugin gets the caller's level
@@ -675,6 +676,9 @@ pub struct CommandResponse {
     pub failed: bool,
     #[serde(default)]
     pub cleared: bool,
+    /// The command archived the current conversation; the caller may clean up channel places.
+    #[serde(default)]
+    pub archived: bool,
 }
 
 /// A file attached to a message. `url` is the address the service serves it at.

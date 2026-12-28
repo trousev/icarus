@@ -444,9 +444,9 @@ async fn owner_layout_migrates_to_personal_state(pool: sqlx::PgPool) {
     assert!(state.archived);
     assert_eq!(state.folder_id, Some(folder.id));
 
-    // Four latest migrations: the message search text, the skill/MCP access migration, then
-    // scheduled items, then layout.
-    icarus::migration::Migrator::down(&db, Some(4))
+    // Five latest migrations: the message search text, leaving shared access, the skill/MCP
+    // access migration, then scheduled items, then layout.
+    icarus::migration::Migrator::down(&db, Some(5))
         .await
         .unwrap();
     assert!(

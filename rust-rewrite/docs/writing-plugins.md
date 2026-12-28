@@ -288,7 +288,7 @@ fn commands(&self) -> Vec<Command> {
 
 The engine owns parsing, access checks, palette rendering and the service chip in the feed; the
 plugin only returns the text and whether it failed. Command names are global and lowercase, and
-the engine reserves `stop`, `compact`, `clear`, `topic` and `topics`. A switched-off plugin's command is neither
+the engine reserves `stop`, `compact`, `clear`, `archive`, `topic` and `topics`. A switched-off plugin's command is neither
 listed nor callable.
 
 ## Settings

@@ -29,6 +29,7 @@ mod m20261220_000020_import_checkpoint;
 mod m20261221_000021_panel_item_user_layout;
 mod m20261221_000022_panel_item_scheduled;
 mod m20261222_000023_unify_skill_mcp_access;
+mod m20261224_000024_access_leave;
 mod m20261226_000024_chat_message_search_text;
 
 pub struct Migrator;
@@ -64,6 +65,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261221_000021_panel_item_user_layout::Migration),
             Box::new(m20261221_000022_panel_item_scheduled::Migration),
             Box::new(m20261222_000023_unify_skill_mcp_access::Migration),
+            Box::new(m20261224_000024_access_leave::Migration),
             Box::new(m20261226_000024_chat_message_search_text::Migration),
         ]
     }

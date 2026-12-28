@@ -1363,10 +1363,60 @@ async fn telegram_commands_use_the_shared_executor(pool: sqlx::PgPool) {
     bot.handle_update(update_json(private_message(4, 700, "alice_tg", "/nope")))
         .await;
     assert!(fake.has_text("I do not know that command."));
+    bot.handle_update(update_json(private_message(5, 700, "alice_tg", "/archive")))
+        .await;
+    assert!(fake.has_text("Archived. The conversation is kept in Archived."));
     assert_eq!(
         fixture.prompts().len(),
         1,
         "commands must not reach pi as messages"
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn archiving_a_telegram_topic_replies_before_deleting_it(pool: sqlx::PgPool) {
+    let fake = FakeBot::start().await;
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.telegram_api_base = fake.base.clone();
+    })
+    .await;
+    fixture.set_telegram_token("test-token").await;
+    person(&fixture, "alice", "alice_tg").await;
+    let bot = TelegramBot::new(
+        fixture.state.clone(),
+        TelegramApi::new(&fake.base, "test-token"),
+    );
+
+    let mut hello = private_message(1, 700, "alice_tg", "hello topic");
+    hello["message_thread_id"] = json!(42);
+    hello["is_topic_message"] = json!(true);
+    bot.handle_update(update_json(hello)).await;
+    let mut archive = private_message(2, 700, "alice_tg", "/archive");
+    archive["message_thread_id"] = json!(42);
+    archive["is_topic_message"] = json!(true);
+    bot.handle_update(update_json(archive)).await;
+
+    wait_for_call(&fake, "deleteForumTopic", |call| {
+        call.body["message_thread_id"] == 42
+    })
+    .await;
+    let calls = fake.calls();
+    let reply = calls
+        .iter()
+        .position(|call| {
+            call.method == "sendMessage"
+                && call.body["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Archived"))
+        })
+        .expect("the archive answer was sent");
+    let delete = calls
+        .iter()
+        .position(|call| call.method == "deleteForumTopic")
+        .expect("the topic was deleted");
+    assert!(
+        reply < delete,
+        "the confirmation must be sent before the topic is deleted"
     );
 }
 
