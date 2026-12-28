@@ -981,36 +981,6 @@ pub fn Composer(
                     >
                         <AttachIcon />
                     </button>
-                    <button
-                        class=move || {
-                            if voice.get() == VoicePhase::Recording {
-                                "voice-btn is-recording"
-                            } else {
-                                "voice-btn"
-                            }
-                        }
-                        type="button"
-                        aria-label=move || voice_label.get()
-                        title=move || voice_label.get()
-                        disabled=move || {
-                            matches!(voice.get(), VoicePhase::Requesting | VoicePhase::Transcribing)
-                                || (disabled.get() && voice.get() != VoicePhase::Recording)
-                        }
-                        on:click=move |_| toggle_voice()
-                    >
-                        {move || match voice.get() {
-                            VoicePhase::Recording => view! { <StopIcon /> }.into_any(),
-                            VoicePhase::Requesting | VoicePhase::Transcribing => {
-                                view! {
-                                    <span class="voice-spin">
-                                        <SpinnerIcon />
-                                    </span>
-                                }
-                                    .into_any()
-                            }
-                            VoicePhase::Idle => view! { <MicIcon /> }.into_any(),
-                        }}
-                    </button>
                     <textarea
                         node_ref=textarea_ref
                         id="prompt"
@@ -1091,6 +1061,36 @@ pub fn Composer(
                             }
                         }
                     ></textarea>
+                    <button
+                        class=move || {
+                            if voice.get() == VoicePhase::Recording {
+                                "voice-btn is-recording"
+                            } else {
+                                "voice-btn"
+                            }
+                        }
+                        type="button"
+                        aria-label=move || voice_label.get()
+                        title=move || voice_label.get()
+                        disabled=move || {
+                            matches!(voice.get(), VoicePhase::Requesting | VoicePhase::Transcribing)
+                                || (disabled.get() && voice.get() != VoicePhase::Recording)
+                        }
+                        on:click=move |_| toggle_voice()
+                    >
+                        {move || match voice.get() {
+                            VoicePhase::Recording => view! { <StopIcon /> }.into_any(),
+                            VoicePhase::Requesting | VoicePhase::Transcribing => {
+                                view! {
+                                    <span class="voice-spin">
+                                        <SpinnerIcon />
+                                    </span>
+                                }
+                                    .into_any()
+                            }
+                            VoicePhase::Idle => view! { <MicIcon /> }.into_any(),
+                        }}
+                    </button>
                     {move || {
                         working
                             .get()
