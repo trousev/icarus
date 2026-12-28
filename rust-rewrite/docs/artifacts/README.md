@@ -11,6 +11,18 @@ the plugin's own table: the document plus any extra files it refers to. The pane
 published page in an iframe, so relative links such as `style.css` work and the document's own
 markup cannot leak into the panel.
 
+Artifact pages still get a working `window.localStorage`, without letting them into the panel's
+origin. The server injects a synchronous `Storage`-shaped shim into the sandboxed page before any
+artifact script runs, with the initial snapshot embedded as JSON. The shim reads and writes an
+in-memory map immediately, and sends a full snapshot to the parent panel through `postMessage`.
+The panel persists it through the plugin route `GET/PATCH
+/api/plugins/artifact/data/artifacts/{item}/storage`; PATCH applies per-key changes atomically, so two open tabs (for example the artifact and its full-screen view) do not overwrite each other's keys. The storage is private to the authenticated
+person and the artifact (`artifact_id`, `user_id`), is capped at 256 entries and 256 KiB total, and
+never creates an artifact version. Anonymous viewers get in-memory storage only. The panel keeps
+the artifact in its `sandbox="allow-scripts"` iframe, so the page still has an opaque origin and
+cannot read the panel DOM, cookies, or API; full screen opens through `/objects/{id}?fullscreen=1`
+so the same bridge is present.
+
 The model still edits artifacts as if they were local files. The difference is the working copy:
 the server copies the published bundle to `/workspace/artifacts/<artifact id>/`, the model changes
 `index.html` with pi's built-in `read`, `edit` and `write`, and the artifact plugin publishes the

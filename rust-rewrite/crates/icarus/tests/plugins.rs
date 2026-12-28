@@ -5203,6 +5203,290 @@ async fn artifact_archives_from_the_sidebar_and_restores(pool: sqlx::PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn artifact_local_storage_is_private_per_person_and_artifact(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("artifact").await;
+
+    let response = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/plugins/artifact/data/artifacts",
+        Some(json!({ "title": "Counter" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body(response).await;
+    let item_id = created["itemId"].as_str().unwrap().to_owned();
+
+    let storage_url = format!("/api/plugins/artifact/data/artifacts/{item_id}/storage");
+    let response = call(fixture.state.clone(), "GET", &storage_url, None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body(response).await["entries"], json!({}));
+
+    let response = call(
+        fixture.state.clone(),
+        "PATCH",
+        &storage_url,
+        Some(json!({"ops": [
+            {"op": "set", "key": "count", "value": "7"},
+            {"op": "set", "key": "payload", "value": "</script><script>alert(1)</script>"}
+        ]})),
+    )
+    .await;
+    let status = response.status();
+    let saved = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["entries"]["count"], "7");
+
+    let page = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/page"),
+        None,
+    )
+    .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let page = String::from_utf8(
+        page.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(page.contains("icarus:artifact-storage"), "{page}");
+    assert!(page.contains("\"count\":\"7\""), "{page}");
+    assert!(page.contains("\"persist\":true"), "{page}");
+    assert!(
+        !page.contains("</script><script>alert(1)"),
+        "the snapshot must not break out of its script tag: {page}"
+    );
+    assert!(page.contains("\\u003c/script\\u003e"), "{page}");
+
+    // Older version pages read the same per-person snapshot and keep the bridge.
+    let history = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/history"),
+        None,
+    )
+    .await;
+    let history = body(history).await;
+    let first_version = history["versions"][0]["id"].as_str().unwrap().to_owned();
+    let version_page = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/history/{first_version}/page"),
+        None,
+    )
+    .await;
+    let version_page = String::from_utf8(
+        version_page
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(version_page.contains("\"count\":\"7\""), "{version_page}");
+    assert!(version_page.contains("\"persist\":true"), "{version_page}");
+    assert!(
+        !version_page.contains("icarus:artifact-editing"),
+        "{version_page}"
+    );
+
+    // Another person with viewer access has their own private bucket.
+    let bob = user_with_role(&fixture, "bob", "user").await;
+    fixture
+        .db
+        .execute_unprepared(&format!(
+            "insert into object_access (object_kind, object_id, subject_kind, subject_id, role)
+             values ('artifact', '{item_id}', 'user', '{bob}', 'viewer')"
+        ))
+        .await
+        .unwrap();
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "GET",
+        &storage_url,
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body(response).await["entries"], json!({}));
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "PATCH",
+        &storage_url,
+        Some(json!({"ops": [{"op": "set", "key": "count", "value": "42"}]})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bob_page = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/page"),
+        None,
+    )
+    .await;
+    let bob_page = String::from_utf8(
+        bob_page
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(bob_page.contains("\"count\":\"42\""), "{bob_page}");
+    assert!(!bob_page.contains("\"count\":\"7\""), "{bob_page}");
+
+    let owner_page = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/page"),
+        None,
+    )
+    .await;
+    let owner_page = String::from_utf8(
+        owner_page
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(owner_page.contains("\"count\":\"7\""), "{owner_page}");
+    assert!(!owner_page.contains("\"count\":\"42\""), "{owner_page}");
+
+    // Removing a key leaves the other keys intact.
+    let response = call(
+        fixture.state.clone(),
+        "PATCH",
+        &storage_url,
+        Some(json!({"ops": [{"op": "remove", "key": "payload"}]})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let stored = body(response).await;
+    assert_eq!(stored["entries"], json!({"count": "7"}));
+
+    // Clear only clears the caller's own bucket.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "PATCH",
+        &storage_url,
+        Some(json!({"ops": [{"op": "clear"}]})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body(response).await["entries"], json!({}));
+    let owner_storage = call(fixture.state.clone(), "GET", &storage_url, None).await;
+    assert_eq!(body(owner_storage).await["entries"], json!({"count": "7"}));
+
+    // NUL and oversized values are clean 400s and leave the stored data untouched.
+    let response = call(
+        fixture.state.clone(),
+        "PATCH",
+        &storage_url,
+        Some(json!({"ops": [{"op": "set", "key": "bad", "value": "a\0b"}]})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = call(
+        fixture.state.clone(),
+        "PATCH",
+        &storage_url,
+        Some(json!({"ops": [{"op": "set", "key": "huge", "value": "x".repeat(70_000)}]})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let owner_storage = call(fixture.state.clone(), "GET", &storage_url, None).await;
+    assert_eq!(body(owner_storage).await["entries"], json!({"count": "7"}));
+
+    // No access and anonymous callers look like a missing artifact; storage never creates versions.
+    let _alice = user_with_role(&fixture, "alice", "user").await;
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "GET",
+        &storage_url,
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "PATCH",
+        &storage_url,
+        Some(json!({"ops": [{"op": "set", "key": "count", "value": "1"}]})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let history = call(
+        fixture.state.clone(),
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/history"),
+        None,
+    )
+    .await;
+    assert_eq!(body(history).await["versions"].as_array().unwrap().len(), 1);
+}
+
+#[sqlx::test(migrations = false)]
+async fn artifact_local_storage_requires_a_signed_in_person(pool: sqlx::PgPool) {
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.panel_dev_user = None;
+        config.panel_dev_role = None;
+    })
+    .await;
+    fixture.enable("artifact").await;
+    let _local = user_with_role(&fixture, "local", "admin").await;
+    let response = call_as(
+        fixture.state.clone(),
+        Some("local"),
+        "POST",
+        "/api/plugins/artifact/data/artifacts",
+        Some(json!({ "title": "Private storage" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let item_id = body(response).await["itemId"].as_str().unwrap().to_owned();
+    let storage_url = format!("/api/plugins/artifact/data/artifacts/{item_id}/storage");
+    let response = call_as(
+        fixture.state.clone(),
+        None,
+        "PATCH",
+        &storage_url,
+        Some(json!({"ops": [{"op": "set", "key": "count", "value": "1"}]})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = call_as(fixture.state.clone(), None, "GET", &storage_url, None).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = call_as(
+        fixture.state.clone(),
+        None,
+        "GET",
+        &format!("/api/plugins/artifact/data/artifacts/{item_id}/page"),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test(migrations = false)]
 async fn artifact_lookup_tools_list_search_and_respect_access(pool: sqlx::PgPool) {
     let fixture = Fixture::with_config(pool, Vec::new(), |config| {
         config.panel_url = Some("https://icarus.example".to_owned());
