@@ -10,6 +10,7 @@ rust-version.workspace = true
 anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 icarus-core = { path = "../icarus-core" }
 schemars = "1"
 sea-orm = { version = "2.0.4", default-features = false, features = ["macros", "runtime-tokio", "sqlx-postgres", "with-chrono", "with-json", "with-uuid"] }

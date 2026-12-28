@@ -13,12 +13,12 @@ mod summary;
 use std::{
     collections::HashMap,
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock, Weak},
 };
 
 use anyhow::Context;
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Path as AxumPath, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
@@ -46,7 +46,39 @@ use crate::{
     summary::{Snapshot, summarize_change},
 };
 
-pub struct Artifact;
+pub struct Artifact {
+    host: Arc<OnceLock<Weak<dyn HostApi>>>,
+}
+
+impl Artifact {
+    pub fn new() -> Self {
+        Self {
+            host: Arc::new(OnceLock::new()),
+        }
+    }
+}
+
+impl Default for Artifact {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Keeps the job runner's wake-up handle beside the plugin's routes and tools.
+#[derive(Clone)]
+struct SchedulerHandle {
+    host: Arc<OnceLock<Weak<dyn HostApi>>>,
+}
+
+impl SchedulerHandle {
+    fn reschedule(&self) {
+        if let Some(host) = self.host.get().and_then(Weak::upgrade)
+            && let Err(error) = host.reschedule_job("artifact", "scheduler")
+        {
+            eprintln!("rescheduling the artifact scheduler: {error:#}");
+        }
+    }
+}
 
 static MANIFEST: Manifest = Manifest {
     id: "artifact",
@@ -1181,6 +1213,25 @@ async fn disable_broken_schedule(call: &Call, id: Uuid, error: &str) -> Result<(
     Ok(())
 }
 
+async fn next_due(call: &Call) -> Result<Option<DateTime<Utc>>> {
+    let rows = artifact::Entity::find()
+        .filter(artifact::Column::SchedulePrompt.is_not_null())
+        .filter(artifact::Column::ScheduleEnabled.eq(true))
+        .filter(artifact::Column::NextRunAt.is_not_null())
+        .order_by_asc(artifact::Column::NextRunAt)
+        .all(call.db.conn())
+        .await?;
+    for row in rows {
+        // A due artifact with a run still in progress cannot start another one. Skipping it
+        // keeps the scheduler from re-running the job in a loop; its finish reschedules us.
+        if has_running_run(call, row.id).await? {
+            continue;
+        }
+        return Ok(row.next_run_at);
+    }
+    Ok(None)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn create_scheduled_artifact(
     call: &Call,
@@ -1510,7 +1561,7 @@ fn row_default_timezone() -> String {
     crate::schedule::environment_timezone().name().to_owned()
 }
 
-async fn confirm(call: &Call, args: ConfirmArgs) -> Result<ToolOut> {
+async fn confirm(call: &Call, args: ConfirmArgs, scheduler: &SchedulerHandle) -> Result<ToolOut> {
     if call.private {
         return Ok(ToolOut::error(
             "This is a private conversation: files and artifact state are read-only, so nothing was changed.",
@@ -1587,6 +1638,7 @@ async fn confirm(call: &Call, args: ConfirmArgs) -> Result<ToolOut> {
         next,
     )
     .await?;
+    scheduler.reschedule();
     let panel = panel_note(call, row.item_id, false);
     Ok(ToolOut::text(format!(
         "Created scheduled artifact `{}` \"{}\". It has its own hidden edit chat and will run its saved prompt on schedule; open it from the left panel.{panel}",
@@ -1601,6 +1653,7 @@ impl Plugin for Artifact {
     }
 
     async fn start(&self, host: Arc<dyn HostApi>) -> Result<()> {
+        let _ = self.host.set(Arc::downgrade(&host));
         let db = host.db();
         let message = "Interrupted by a service restart.";
         db.execute_raw(Statement::from_sql_and_values(
@@ -1711,16 +1764,24 @@ impl Plugin for Artifact {
             )
             .min_access(Access::User)
             .schema(schema_of::<ConfirmArgs>())
-            .handle(|args: ConfirmArgs, call: Call| async move { confirm(&call, args).await }),
+            .handle({
+                let scheduler = SchedulerHandle {
+                    host: self.host.clone(),
+                };
+                move |args: ConfirmArgs, call: Call| {
+                    let scheduler = scheduler.clone();
+                    async move { confirm(&call, args, &scheduler).await }
+                }
+            }),
         ]
     }
 
     fn jobs(&self) -> Vec<Job> {
-        vec![Job::every(
+        vec![Job::scheduled(
             "scheduler",
             "Scheduled artifacts",
             "Run artifact prompts whose schedule is due.",
-            std::time::Duration::from_secs(15),
+            |call: Call| async move { next_due(&call).await },
             |call: Call, log: JobLog| async move { run_due(&call, &log).await },
         )]
     }
@@ -1758,7 +1819,10 @@ impl Plugin for Artifact {
                 .route(
                     "/artifacts/{id}/access/general",
                     axum::routing::put(set_general_access),
-                ),
+                )
+                .layer(Extension(SchedulerHandle {
+                    host: self.host.clone(),
+                })),
         )
     }
 
@@ -2031,6 +2095,7 @@ struct UpdateScheduleBody {
 
 async fn update_schedule(
     State(env): State<RouteHost>,
+    Extension(scheduler): Extension<SchedulerHandle>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<Uuid>,
     Json(body): Json<UpdateScheduleBody>,
@@ -2085,6 +2150,7 @@ async fn update_schedule(
         .update(call.db.conn())
         .await
         .map_err(RouteError::from)?;
+    scheduler.reschedule();
     call.objects
         .touch_item(row.item_id)
         .await
@@ -2155,6 +2221,7 @@ async fn preview_schedule(
 
 async fn run_now(
     State(env): State<RouteHost>,
+    Extension(scheduler): Extension<SchedulerHandle>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<Uuid>,
 ) -> std::result::Result<Json<Value>, RouteError> {
@@ -2178,6 +2245,7 @@ async fn run_now(
             let _ = set_artifact_failure(&call, row.id, &message).await;
             eprintln!("manual scheduled run of {}: {message}", row.id);
         }
+        scheduler.reschedule();
     });
     Ok(Json(json!({ "ok": true })))
 }
