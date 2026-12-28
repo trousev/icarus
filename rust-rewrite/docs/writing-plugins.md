@@ -130,8 +130,10 @@ working. The check covers:
 | anything from `Call.secrets()` | `Secrets` |
 | anything from `Call.file()` | `Files` |
 | `Call.objects` | `Objects` |
+| anything from `Call.delivery()` | `Delivery` |
 | `event()` | `Events` |
 | `local_file()` | `LocalFiles` |
+| `Call.interactions` | `Interactions` |
 
 `Call` already gives you only the doors you declared: an undeclared door is `None`, and a section
 whose part you did not declare is dropped with a warning.
@@ -139,6 +141,31 @@ whose part you did not declare is dropped with a warning.
 At startup the host also refuses duplicate plugin ids, tool names (global namespace — the model
 calls them by name), page ids, job names and extension file names, an `abi` other than `ABI`,
 and a `requires` naming a plugin that is not installed or forming a cycle.
+
+### Prompting the person in their channel
+
+A plugin that has to ask the person for an action while a tool call waits (for example an OAuth
+sign-in) declares `Capability::Interactions` and uses `Call.interactions`:
+
+```rust
+let interactions = call.interactions.as_ref()?;
+if interactions.can_present().await {
+    let prompt = interactions
+        .present_link(LinkRequest { subject: "GitLab".into(), url })
+        .await?
+        .expect("the channel can show it");
+    tokio::select! {
+        _ = prompt.cancelled() => { /* the person pressed Cancel */ }
+        _ = oauth_callback => prompt.finish(LinkState::SignedIn).await,
+        _ = tokio::time::sleep(timeout) => prompt.finish(LinkState::Expired).await,
+    }
+}
+```
+
+The engine owns the channel: today Telegram receives a message with a localised URL button and a
+Cancel callback button, verifies that the callback comes from the person and chat that started the
+prompt, and edits the message when the plugin finishes it. `can_present()` is false for chats with
+no channel that can show a prompt, so the plugin can keep its panel UI as the fallback.
 
 ### Local files in chat
 
@@ -262,7 +289,7 @@ fn commands(&self) -> Vec<Command> {
 
 The engine owns parsing, access checks, palette rendering and the service chip in the feed; the
 plugin only returns the text and whether it failed. Command names are global and lowercase, and
-the engine reserves `stop`, `compact`, `clear`, `topic` and `topics`. A switched-off plugin's command is neither
+the engine reserves `stop`, `compact`, `clear`, `archive`, `topic` and `topics`. A switched-off plugin's command is neither
 listed nor callable.
 
 ## Settings
@@ -327,7 +354,7 @@ let history = call.objects.history(chat.id).await?;        // role + text, panel
 let groups = call.objects.groups().await?;                 // user level and above
 ```
 
-`chats(limit)`, `folders()`, `users()`, `members(group)`, `set_folder`, `set_pinned` are there
+`chats(limit)`, `folders()`, `create_folder`, `users()`, `members(group)`, `set_folder`, `set_item_folder`, `set_pinned` are there
 too. A plugin acting for a person can do exactly what that person can do; an install-wide job has
 `user: None` and `Access::Admin`, and that path is explicit.
 
@@ -452,7 +479,7 @@ providers endpoint emits `model_role.changed` when a role really changes.
 
 ## Jobs
 
-Two forms. A periodic job keeps the old shape:
+Three forms. A periodic job keeps the old shape:
 
 ```rust
 fn jobs(&self) -> Vec<Job> {
@@ -482,9 +509,34 @@ fn jobs(&self) -> Vec<Job> {
 }
 ```
 
+A job driven by its own due times sleeps until the next one instead of polling on a fixed period.
+`next_due` reads the persistent state (for example the plugin table's earliest due timestamp) and
+returns the next instant, or `None` when nothing is scheduled. After a change that could make it
+earlier, call `HostApi::reschedule_job` from the plugin's handler or tool (keep a `Weak<dyn
+HostApi>` from `start`); the host re-reads `next_due` at startup, after every run and on that wake:
+
+```rust
+fn jobs(&self) -> Vec<Job> {
+    vec![Job::scheduled(
+        "scheduler",
+        "Scheduled work",
+        "Run work whose due time has arrived.",
+        |call: Call| async move {
+            // Read the earliest due timestamp from your own table.
+            next_due(&call).await
+        },
+        |call: Call, log: JobLog| async move {
+            log.line("Starting");
+            // Run everything due, then update the stored next timestamp.
+            Ok(())
+        },
+    )]
+}
+```
+
 The host runs one instance of each job at a time, records every run in `job_run` and shows it on
 **AI capabilities → Maintenance**: one row per type, read-only schedule, status and logs. The screen
-can start an on-demand job; a plugin can start one through `HostApi::trigger_job` (memory does it
+can start any job; a plugin can start one through `HostApi::trigger_job` (memory does it
 after `model_role.changed`). A switched-off plugin's jobs are not listed and cannot be started.
 Jobs run as the installation (`user: None`), so an install-wide job must not assume a person and
 usually has to query across all owners.
@@ -592,6 +644,15 @@ waiting until pi settles. `copy_access(chat, source_kind, source_id)` mirrors an
 onto the run chat, so people the object is shared with can read the run too. The panel hides the
 composer for read-only chats and the chat API refuses writes to them. The artifact plugin uses
 this for scheduled artifacts; a job runs as the installation and passes each artifact's owner.
+
+## Direct messages
+
+`Delivery` is the narrow door for sending a message to a person on Telegram:
+`call.delivery()?.recipients()` lists the caller themselves and the people who share at least one
+group with them and have `user` access; `send(to, text)` rechecks the caller's access, the shared
+group rule and the recipient's saved Telegram chat id, then sends through the installation's bot.
+The engine owns Telegram and identity, so a plugin never sees the bot token or an unshared person.
+The messaging plugin uses this for `send_telegram_message`.
 
 ## Files for the harness
 
@@ -726,6 +787,7 @@ labelled dataset in `evals/<id>/dataset.json` (10–20 conversations) and a gree
 | Plugin | Shows |
 |---|---|
 | `crates/plugins/clock` | a per-turn `Context` marker, a Rust tool, a per-user setting and a stable prompt rule |
+| `crates/plugins/folders` | read/write tools over `Objects`: list and create folders and move chats or panel items into them |
 | `crates/plugins/titles` | a tool, an event, `Objects`, the cheap model |
 | `crates/plugins/personas` | a schema, audiences and permissions, the soul and rules, a page and its routes |
 | `crates/plugins/websearch` | provider routing with priorities, vault keys, a schema, tools and a page |

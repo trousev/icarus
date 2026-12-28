@@ -4,6 +4,7 @@ use std::{any::Any, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use axum::Router;
+use chrono::{DateTime, Utc};
 use icarus_core::Access;
 use sea_orm::DatabaseConnection;
 
@@ -43,6 +44,10 @@ pub enum JobSchedule {
     OnDemand,
     /// Started by the host every interval, one instance at a time.
     Every(Duration),
+    /// Started by the host when the job's `next_due` callback reports a time; the callback is
+    /// re-read after every run, at startup and whenever the plugin calls
+    /// [`HostApi::reschedule_job`].
+    Scheduled,
 }
 
 /// Progress lines a running job writes into its run log. The host persists them while the job
@@ -65,6 +70,9 @@ impl JobLog {
 
 type JobRun =
     dyn Fn(Call, JobLog) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync;
+type JobNextDue = dyn Fn(Call) -> Pin<Box<dyn Future<Output = Result<Option<DateTime<Utc>>>> + Send>>
+    + Send
+    + Sync;
 
 /// Background work. The host runs one instance of each at a time and records every run.
 pub struct Job {
@@ -74,6 +82,7 @@ pub struct Job {
     pub description: &'static str,
     pub schedule: JobSchedule,
     run: Arc<JobRun>,
+    next_due: Option<Arc<JobNextDue>>,
 }
 
 impl Job {
@@ -146,6 +155,40 @@ impl Job {
         )
     }
 
+    /// A schedule-driven job: `next_due` reads the next time the job should run (for example
+    /// from the plugin's own table), and the host sleeps until it instead of polling. Call
+    /// [`HostApi::reschedule_job`] after a change that could make the next due time earlier.
+    pub fn scheduled<Next, NextFut, Run, RunFut>(
+        name: &'static str,
+        title: &'static str,
+        description: &'static str,
+        next_due: Next,
+        run: Run,
+    ) -> Self
+    where
+        Next: Fn(Call) -> NextFut + Send + Sync + 'static,
+        NextFut: Future<Output = Result<Option<DateTime<Utc>>>> + Send + 'static,
+        Run: Fn(Call, JobLog) -> RunFut + Send + Sync + 'static,
+        RunFut: Future<Output = Result<()>> + Send + 'static,
+    {
+        let run = Arc::new(run);
+        let next_due = Arc::new(next_due);
+        Self {
+            name,
+            title,
+            description,
+            schedule: JobSchedule::Scheduled,
+            run: Arc::new(move |call, log| {
+                let run = run.clone();
+                Box::pin(async move { run(call, log).await })
+            }),
+            next_due: Some(Arc::new(move |call| {
+                let next_due = next_due.clone();
+                Box::pin(async move { next_due(call).await })
+            })),
+        }
+    }
+
     fn with<F>(
         name: &'static str,
         title: &'static str,
@@ -165,11 +208,20 @@ impl Job {
             description,
             schedule,
             run: Arc::new(run),
+            next_due: None,
         }
     }
 
     pub async fn tick(&self, call: Call, log: JobLog) -> Result<()> {
         (self.run)(call, log).await
+    }
+
+    /// The next instant a schedule-driven job should run, or `None` when nothing is scheduled.
+    pub async fn next_due(&self, call: Call) -> Result<Option<DateTime<Utc>>> {
+        match &self.next_due {
+            Some(next_due) => (next_due)(call).await,
+            None => Ok(None),
+        }
     }
 }
 
@@ -234,6 +286,10 @@ pub trait HostApi: Send + Sync {
     async fn setting(&self, plugin: &str, key: &str) -> Result<serde_json::Value>;
     /// Start one of this plugin's jobs on demand. The host refuses a second concurrent run.
     fn trigger_job(&self, plugin: &'static str, job: &'static str) -> Result<()>;
+    /// Ask the host to re-read a scheduled job's next due time and re-arm its timer. Call it
+    /// after changing the plugin's schedule state; calling it before the job runner starts is
+    /// safe because the runner reads the current due time when it starts.
+    fn reschedule_job(&self, plugin: &'static str, job: &'static str) -> Result<()>;
     fn db(&self) -> &DatabaseConnection;
 }
 

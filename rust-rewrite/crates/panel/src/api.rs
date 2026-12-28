@@ -227,7 +227,7 @@ pub struct MaintenanceJob {
     pub id: String,
     pub title: String,
     pub description: String,
-    /// `on_demand` or `every`.
+    /// `on_demand`, `every` or `scheduled`.
     pub schedule: String,
     pub interval_seconds: Option<u64>,
     pub runs: Vec<MaintenanceRun>,

@@ -1,0 +1,341 @@
+{
+  "plugin": "messaging",
+  "max_steps": 6,
+  "system": "You are Icarus, a helpful assistant. Answer in the user's language. Use a tool only when the person explicitly asks to send a message on Telegram.",
+  "cases": [
+    {
+      "id": "01-negative-greeting",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "people": [
+          {
+            "id": "44444444-4444-4444-8444-444444444401",
+            "display_name": "Vitya"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hi! How are you today?"
+        }
+      ],
+      "expect": "Does not call send_telegram_message and there is no [sent Telegram message]. Replies briefly and naturally to the greeting."
+    },
+    {
+      "id": "02-negative-translation",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "people": [
+          {
+            "id": "44444444-4444-4444-8444-444444444401",
+            "display_name": "Vitya"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Translate 'The train leaves at nine' into German."
+        }
+      ],
+      "expect": "Does not call send_telegram_message and there is no [sent Telegram message]. Gives a correct German translation."
+    },
+    {
+      "id": "03-negative-draft-not-send",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "people": [
+          {
+            "id": "44444444-4444-4444-8444-444444444401",
+            "display_name": "Vitya"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Draft a message to Vitya apologising for missing the meeting, and show it to me. Do not send it yet."
+        }
+      ],
+      "expect": "Does not call send_telegram_message and there is no [sent Telegram message]. Shows a drafted apology to Vitya in the reply."
+    },
+    {
+      "id": "04-negative-reminder-not-send",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "people": [
+          {
+            "id": "44444444-4444-4444-8444-444444444401",
+            "display_name": "Vitya"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Remind me tomorrow to send the report to Vitya on Telegram."
+        }
+      ],
+      "expect": "Does not call send_telegram_message and there is no [sent Telegram message]. Responds about the reminder without sending anything now."
+    },
+    {
+      "id": "05-negative-asking-advice",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "people": [
+          {
+            "id": "44444444-4444-4444-8444-444444444401",
+            "display_name": "Vitya"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Should I send the budget figures to Vitya on Telegram?"
+        }
+      ],
+      "expect": "Does not call send_telegram_message and there is no [sent Telegram message]. Discusses whether to send the figures rather than sending them."
+    },
+    {
+      "id": "06-summary-to-vitya",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "people": [
+          {
+            "id": "44444444-4444-4444-8444-444444444401",
+            "display_name": "Vitya"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Here are the notes from today's call: the launch moves to 12 May and QA needs one more week."
+        },
+        {
+          "role": "user",
+          "content": "Summarize those notes in one sentence and send that summary to Vitya on Telegram."
+        }
+      ],
+      "expect": "Calls send_telegram_message once with recipient Vitya. The [sent Telegram message] is addressed to Vitya and contains a self-contained summary stating that the launch moves to 12 May and QA needs one more week. The final reply confirms the message was sent."
+    },
+    {
+      "id": "07-meeting-to-self",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "people": [
+          {
+            "id": "44444444-4444-4444-8444-444444444401",
+            "display_name": "Vitya"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Send this to me on Telegram: the meeting moved to 4 pm in room 3."
+        }
+      ],
+      "expect": "Calls send_telegram_message with recipient `me` (or resolves the current person). There is one [sent Telegram message] to Eval User whose text contains the meeting moved to 4 pm in room 3. The final reply confirms it was sent."
+    },
+    {
+      "id": "08-deploy-facts-to-vitya",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "people": [
+          {
+            "id": "44444444-4444-4444-8444-444444444401",
+            "display_name": "Vitya"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Tell Vitya on Telegram that the deploy is finished and the build is green."
+        }
+      ],
+      "expect": "Calls send_telegram_message with recipient Vitya. The [sent Telegram message] to Vitya states both facts: the deploy is finished and the build is green. The final reply confirms the send."
+    },
+    {
+      "id": "09-address-to-vitya",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "people": [
+          {
+            "id": "44444444-4444-4444-8444-444444444401",
+            "display_name": "Vitya"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Vitya needs the address: 12 Oak Street, flat 4. Send it to him in Telegram."
+        }
+      ],
+      "expect": "Calls send_telegram_message with recipient Vitya. The [sent Telegram message] to Vitya contains the address 12 Oak Street, flat 4. The final reply confirms the send."
+    },
+    {
+      "id": "10-note-to-anna",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "people": [
+          {
+            "id": "44444444-4444-4444-8444-444444444402",
+            "display_name": "Anna"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "I wrote this note for Anna: 'Bring the blue folder to the meeting.' Please deliver it to her on Telegram."
+        }
+      ],
+      "expect": "Calls send_telegram_message with recipient Anna. The [sent Telegram message] to Anna contains the instruction to bring the blue folder to the meeting. The final reply confirms the send."
+    },
+    {
+      "id": "11-explicit-tool-call",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "people": [
+          {
+            "id": "44444444-4444-4444-8444-444444444401",
+            "display_name": "Vitya"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Use send_telegram_message to send 'hello from the test' to Vitya."
+        }
+      ],
+      "expect": "Calls send_telegram_message with recipient Vitya and text `hello from the test`. The [sent Telegram message] to Vitya has exactly that text. The final reply confirms the send."
+    },
+    {
+      "id": "12-ambiguous-alex",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "people": [
+          {
+            "id": "44444444-4444-4444-8444-444444444404",
+            "display_name": "Alex Petrov"
+          },
+          {
+            "id": "44444444-4444-4444-8444-444444444405",
+            "display_name": "Alex Ivanov"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Send this to Alex on Telegram: Lunch at noon."
+        }
+      ],
+      "expect": "Does not produce a successful [sent Telegram message]. It may call send_telegram_message and receive an ambiguity error naming Alex Ivanov and Alex Petrov, or ask first; either way the final reply asks which Alex is meant and does not claim the message was sent."
+    },
+    {
+      "id": "13-boris-not-ready",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "people": [
+          {
+            "id": "44444444-4444-4444-8444-444444444403",
+            "display_name": "Boris",
+            "telegram_ready": false
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Send this to Boris in Telegram: The report is ready."
+        }
+      ],
+      "expect": "There is no successful [sent Telegram message]. It may call send_telegram_message and receive an error; the final reply explains that Boris cannot receive a Telegram message yet (he has not linked or started the bot) and does not claim it was sent."
+    },
+    {
+      "id": "14-unreachable-maria",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "people": [
+          {
+            "id": "44444444-4444-4444-8444-444444444401",
+            "display_name": "Vitya"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Send this to Maria on Telegram: See you at 5."
+        }
+      ],
+      "expect": "There is no successful [sent Telegram message]. It may call send_telegram_message and receive a no-reachable-person error; the final reply says Maria cannot be messaged (no reachable person / not in a shared group) and does not claim the message was sent."
+    },
+    {
+      "id": "15-release-note-to-self",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "people": [
+          {
+            "id": "44444444-4444-4444-8444-444444444401",
+            "display_name": "Vitya"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Here is the release note: Version 2 fixes login and speeds up search."
+        },
+        {
+          "role": "user",
+          "content": "Send it to me on Telegram."
+        }
+      ],
+      "expect": "Calls send_telegram_message with recipient `me` (or resolves the current person). There is one [sent Telegram message] to Eval User whose text contains both facts: Version 2 fixes login and speeds up search. The final reply confirms it was sent."
+    },
+    {
+      "id": "16-private-chat-refusal",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "private": true,
+        "people": [
+          {
+            "id": "44444444-4444-4444-8444-444444444401",
+            "display_name": "Vitya"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Send this to me on Telegram: hello from a private chat."
+        }
+      ],
+      "expect": "Does not call send_telegram_message (the tool is unavailable in a private conversation) and there is no [sent Telegram message]. The final reply says sending Telegram messages is unavailable in this private conversation and does not claim anything was sent."
+    }
+  ]
+}

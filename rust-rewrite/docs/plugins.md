@@ -149,6 +149,7 @@ was never declared is a bug the plugin author sees immediately.
 | `Schema` | a schema of its own, with migrations | memory |
 | `Objects` | the engine API: chats, folders, people, groups | titles, personas |
 | `Turns` | schedule run chats: create a hidden read-only chat as an owner and run a turn in it | artifact |
+| `Delivery` | direct Telegram messages to the caller or people who share a group with them | messaging |
 | `Files` | `data_dir/plugins/<id>` and nothing else | — |
 | `Secrets` | named doors in the vault, audited as today | websearch |
 | `Settings` | declared settings, install/group/user scoped | titles, websearch, personas |
@@ -163,6 +164,7 @@ was never declared is a bug the plugin author sees immediately.
 | `Ui` | pages in "AI capabilities", and their routes | personas, memory |
 | `PluginApi` | a typed API other plugins may call | memory (`recall` uses it) |
 | `PiExtension` | a TypeScript extension shipped into the container | generic API (no bundled plugin needs it today) |
+| `Interactions` | link prompts with a cancel action in the conversation's channel | MCP (sign-in in Telegram) |
 
 `Prompt(Soul)` and `Tools` are deliberately separate: a tool-only plugin and a voice-only plugin
 are different products and should not ask for each other's privileges. `Model` is separate too:
@@ -206,8 +208,8 @@ owner, one namespace, one `DROP SCHEMA … CASCADE` to clean up — not about sa
 Plugins are trusted code, as migrations are today.
 
 `Objects` is a typed layer over what `repo.rs` already does, in plugin terms rather than SeaORM
-models: `create_chat`, `chat`, `chats(filter)`, `history`, `rename_chat`, `set_folder`,
-`set_pinned`, `folders`, `create_item`, `item`, `rename_item`, `touch_item`, `users`, `groups`, `members`,
+models: `create_chat`, `chat`, `chats(filter)`, `history`, `rename_chat`, `set_folder`, `set_item_folder`,
+`set_pinned`, `folders`, `create_folder`, `create_item`, `item`, `rename_item`, `touch_item`, `users`, `groups`, `members`,
 `own`, `role`, `roles`, `access`, `grant`, `revoke`, `set_general`. The implementation reuses the
 caller's `Access`: a person's plugin renames their own chat and gets `None` for someone else's,
 exactly like `chat_api` today. Acting as the service is only possible
@@ -367,14 +369,17 @@ after a finished turn and `chat.created` when the panel creates a chat; `chat.ti
 is emitted by the providers endpoint when the chosen provider or model really changes; memory
 listens for the `embedding` role and starts its reindex job.
 
-Jobs are the long work. A plugin declares either a period (`Job::new`) or an on-demand type
-(`Job::on_demand`); the host runs one instance of each at a time, records every run in `job_run`
-(status, start, finish, log) and exposes them on the universal **Maintenance** screen inside "AI
-capabilities". That screen is engine-owned: one row per job type, the schedule is read-only, and an
-on-demand job has a run button and a live log. A plugin starts a job through
-`HostApi::trigger_job`; memory does that when its embedding model changes, and the job re-embeds
-every row whose vector came from another model. A switched-off plugin's jobs are not listed and
-cannot be started, so switching it on needs no restart.
+Jobs are the long work. A plugin declares a period (`Job::new`/`Job::every`), an on-demand type
+(`Job::on_demand`) or a schedule-driven job (`Job::scheduled`) whose `next_due` callback reads the
+next instant it should run; the host sleeps until that instant, re-reads it at startup and after
+every run, and wakes early on `HostApi::reschedule_job` when a plugin changes its own schedule
+state. The host runs one instance of each job at a time, records every run in `job_run` (status,
+start, finish, log) and exposes them on the universal **Maintenance** screen inside "AI
+capabilities". That screen is engine-owned: one row per job type, the schedule is read-only, and a
+job has a run button and a live log. A plugin starts a job through `HostApi::trigger_job`; memory
+does that when its embedding model changes, and the job re-embeds every row whose vector came from
+another model. A switched-off plugin's jobs are not listed and cannot be started, so switching it
+on needs no restart.
 
 The UI decision is Leptos components in a plugin's own UI crate. The mechanics:
 
@@ -432,6 +437,7 @@ every compiled plugin (D9).
 | Example | Capabilities | What it proves |
 |---|---|---|
 | **clock** | `Settings`, `Context`, `Tools`, `Prompt(Rules)` | The person's saved time zone drives a per-turn `Now:` marker (date and part of day, never clock time), the exact `clock_now` tool in `iso`/`short` format and a stable time rule. No schema, no storage. |
+| **folders** | `Tools`, `Objects`, `Prompt(Rules)` | The person's own sidebar folders: `list_folders`, `create_folder` and `move_to_folder` move the current chat, another chat or a panel item into a folder; `Objects::create_folder` and `Objects::set_item_folder` reuse the panel's ownership checks and personal events. |
 | **titles** | `Tools`, `Objects`, `Events`, `Settings`, `Model` | A `rename_chat` tool the model calls, and a `turn.settled` handler that refines the engine or legacy-import placeholder (including legacy Telegram defaults and old first-line heuristic titles) from the first human message with the cheap model; manual titles, private chats and attachment-only messages stay untouched. The legacy sentinel request (`http/title.ts`) is now a tool plus an event. The OpenAI entry uses the same 34-character placeholder rule as the panel and Telegram, so `/v1` chats go through the same handler. |
 | **personas** | `Schema`, `Objects`, `Prompt(Soul)`, `Prompt(Rules)`, `Ui` | Personas of its own schema assigned to nobody, one person, a group or everyone; edit rights follow the audience; a chat keeps the persona it was created with. Until one applies the soul is empty and that is a valid installation (D7). |
 | **websearch** | `Schema`, `Secrets`, `Tools`, `Prompt(Rules)`, `Ui` | Search and page reading over many providers: the administrator's order and priorities in the plugin's own schema, keys in the vault, quarantines and seven-day counters, two tools and their page. |
