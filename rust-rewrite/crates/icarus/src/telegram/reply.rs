@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::api::{CAPTION_LIMIT, TelegramApi, TelegramError};
+use super::api::{CAPTION_LIMIT, MESSAGE_LIMIT, TelegramApi, TelegramError};
 use super::format::{html_to_plain, render_html, split_point, strip_local_refs};
 
 pub const SAFE_LIMIT: usize = 3800;
@@ -169,6 +169,83 @@ fn is_markup_rejection(error: &TelegramError) -> bool {
         .any(|needle| text.contains(needle))
 }
 
+const MAX_HTML_LIMIT: usize = MESSAGE_LIMIT - 64;
+
+fn char_boundary(text: &str, chars: usize) -> usize {
+    if chars == 0 {
+        return 0;
+    }
+    text.char_indices()
+        .nth(chars)
+        .map(|(index, _)| index)
+        .unwrap_or(text.len())
+}
+
+/// Split a direct message into chunks whose rendered Telegram HTML also fits the Bot API limit.
+/// Escaping and Markdown links can expand text several times, so a plain-character split is not
+/// enough on its own.
+fn direct_chunks(text: &str) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut rest = text.to_owned();
+    while !rest.trim().is_empty() {
+        let max_chars = rest.chars().count().min(SAFE_LIMIT);
+        let mut cut = split_point(&rest, max_chars);
+        if cut == 0 || cut > rest.len() || !rest.is_char_boundary(cut) {
+            cut = char_boundary(&rest, max_chars);
+        }
+        loop {
+            let chunk = &rest[..cut];
+            if render_html(chunk).chars().count() <= MAX_HTML_LIMIT || cut == 0 {
+                break;
+            }
+            let smaller = (chunk.chars().count() * 3 / 4).max(1);
+            let next = char_boundary(&rest, smaller);
+            if next >= cut {
+                break;
+            }
+            cut = next;
+        }
+        if cut == 0 {
+            cut = char_boundary(&rest, max_chars.max(1));
+        }
+        let chunk = rest[..cut].to_owned();
+        if !chunk.trim().is_empty() {
+            chunks.push(chunk);
+        }
+        rest = rest[cut..].trim_start_matches('\n').to_owned();
+    }
+    chunks
+}
+
+/// Send a standalone message to a private chat, splitting at the safe limit and falling back to
+/// plain text when Telegram rejects our markup. Unlike a turn reply, errors are returned so a
+/// caller that asked to send something can report what failed.
+pub async fn send_direct(api: &TelegramApi, chat_id: i64, text: &str) -> Result<(), TelegramError> {
+    let rest = strip_local_refs(text.trim());
+    if rest.trim().is_empty() {
+        return Err(TelegramError {
+            code: 0,
+            description: "the message is empty after removing local file links".to_owned(),
+            retry_after: None,
+        });
+    }
+    for chunk in direct_chunks(&rest) {
+        let html = render_html(&chunk);
+        match api
+            .send_message(chat_id, &html, None, None, Some("HTML"))
+            .await
+        {
+            Ok(_) => {}
+            Err(error) if is_markup_rejection(&error) => {
+                let plain = html_to_plain(&html);
+                api.send_message(chat_id, &plain, None, None, None).await?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// Sends files referenced by local Markdown links in the answer.
 pub async fn deliver_files(
     api: &TelegramApi,
@@ -232,11 +309,24 @@ pub fn describe_error(error: &TelegramError) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::warning_text;
+    use super::{MAX_HTML_LIMIT, direct_chunks, render_html, warning_text};
 
     #[test]
     fn failure_message_gets_one_warning_sign() {
         assert_eq!(warning_text("the turn failed"), "⚠️ the turn failed");
         assert_eq!(warning_text("⚠️ already warned"), "⚠️ already warned");
+    }
+
+    #[test]
+    fn direct_chunks_bound_the_rendered_html() {
+        let text = "&".repeat(4000);
+        let chunks = direct_chunks(&text);
+        assert!(chunks.len() > 1);
+        assert!(
+            chunks
+                .iter()
+                .all(|chunk| { render_html(chunk).chars().count() <= MAX_HTML_LIMIT })
+        );
+        assert_eq!(chunks.concat(), text);
     }
 }

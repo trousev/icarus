@@ -1260,3 +1260,305 @@ async fn saved_token_starts_the_bot_at_boot(pool: sqlx::PgPool) {
     assert_eq!(value["telegram"]["botUsername"], "test_bot");
     fixture.state.telegram.stop().await;
 }
+
+#[sqlx::test(migrations = false)]
+async fn incoming_message_saves_the_telegram_chat_id(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let alice_id = person(&fixture, "alice", "alice_tg").await;
+    let fake = FakeBot::start().await;
+    let bot = TelegramBot::new(
+        fixture.state.clone(),
+        TelegramApi::new(&fake.base, "test-token"),
+    );
+
+    bot.handle_update(update_json(private_message(
+        50,
+        700,
+        "alice_tg",
+        "remember my chat",
+    )))
+    .await;
+
+    let saved = repo::find_user(&fixture.db, alice_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.telegram_chat_id, Some(900));
+
+    // Saving the same username keeps the link; switching to another account clears it until
+    // the new Telegram account messages the bot.
+    let same = repo::update_user_profile(&fixture.db, alice_id, Some(Some("alice_tg")), Some("en"))
+        .await
+        .unwrap();
+    assert_eq!(same.telegram_chat_id, Some(900));
+    let changed =
+        repo::update_user_profile(&fixture.db, alice_id, Some(Some("alice_other")), Some("en"))
+            .await
+            .unwrap();
+    assert_eq!(changed.telegram_chat_id, None);
+
+    // A group update never reaches identify and cannot set or overwrite the private chat id.
+    repo::update_user_profile(&fixture.db, alice_id, Some(Some("alice_tg")), Some("en"))
+        .await
+        .unwrap();
+    let mut group_message = private_message(51, 701, "alice_tg", "from a group");
+    group_message["chat"] = json!({"id": -100123, "type": "group"});
+    bot.handle_update(update_json(group_message)).await;
+    let still_unset = repo::find_user(&fixture.db, alice_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_unset.telegram_chat_id, None);
+
+    // Capturing with a username that no longer matches the profile is refused, so a stale
+    // incoming message cannot attach the previous account's chat id.
+    let captured = repo::capture_user_telegram_chat_id(&fixture.db, alice_id, 123, "alice_other")
+        .await
+        .unwrap();
+    assert!(captured.is_none());
+    let still_unset = repo::find_user(&fixture.db, alice_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_unset.telegram_chat_id, None);
+}
+
+#[sqlx::test(migrations = false)]
+async fn direct_messages_respect_groups_access_and_telegram_link(pool: sqlx::PgPool) {
+    let fake = FakeBot::start().await;
+    let base = fake.base.clone();
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.telegram_api_base = base;
+    })
+    .await;
+    fixture.set_telegram_token("test-token").await;
+    fixture.enable("messaging").await;
+
+    let alice = repo::find_or_create_user(&fixture.db, "alice", "Alice")
+        .await
+        .unwrap();
+    repo::set_user_role(&fixture.db, alice.id, "user")
+        .await
+        .unwrap();
+    repo::update_user_profile(&fixture.db, alice.id, Some(Some("alice_tg")), Some("en"))
+        .await
+        .unwrap();
+    let alice = repo::set_user_telegram_chat_id(&fixture.db, alice.id, 444)
+        .await
+        .unwrap();
+
+    let vitya = repo::find_or_create_user(&fixture.db, "vitya", "Vitya")
+        .await
+        .unwrap();
+    repo::set_user_role(&fixture.db, vitya.id, "user")
+        .await
+        .unwrap();
+    repo::set_user_telegram_chat_id(&fixture.db, vitya.id, 555)
+        .await
+        .unwrap();
+
+    let outsider = repo::find_or_create_user(&fixture.db, "outsider", "Outsider")
+        .await
+        .unwrap();
+    repo::set_user_role(&fixture.db, outsider.id, "user")
+        .await
+        .unwrap();
+    repo::set_user_telegram_chat_id(&fixture.db, outsider.id, 666)
+        .await
+        .unwrap();
+
+    let boris = repo::find_or_create_user(&fixture.db, "boris", "Boris")
+        .await
+        .unwrap();
+    repo::set_user_role(&fixture.db, boris.id, "user")
+        .await
+        .unwrap();
+    repo::update_user_profile(&fixture.db, boris.id, Some(Some("boris_tg")), Some("en"))
+        .await
+        .unwrap();
+
+    let guest = repo::find_or_create_user(&fixture.db, "guest", "Guest")
+        .await
+        .unwrap();
+    repo::update_user_profile(&fixture.db, guest.id, Some(Some("guest_tg")), Some("en"))
+        .await
+        .unwrap();
+    repo::set_user_telegram_chat_id(&fixture.db, guest.id, 777)
+        .await
+        .unwrap();
+
+    let group = repo::create_group(&fixture.db, "Team").await.unwrap();
+    for member in [alice.id, vitya.id, boris.id, guest.id] {
+        repo::add_group_member(&fixture.db, group.id, member)
+            .await
+            .unwrap();
+    }
+
+    let caller = icarus::plugin_engine::caller(&alice);
+    let args = json!({"recipient": "Vitya", "text": "hello Vitya"});
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "send_telegram_message",
+            args,
+            Some(caller.clone()),
+            icarus_plugin_api::Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("Vitya"));
+    let sent = fake
+        .calls()
+        .into_iter()
+        .find(|call| call.method == "sendMessage")
+        .expect("a Telegram sendMessage call");
+    assert_eq!(sent.body["chat_id"], json!(555));
+    assert_eq!(sent.body["text"], json!("hello Vitya"));
+
+    // Sending to oneself works and uses the saved private chat id.
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "send_telegram_message",
+            json!({"recipient": "me", "text": "note to self"}),
+            Some(caller.clone()),
+            icarus_plugin_api::Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!out.is_error, "{}", out.text);
+    assert!(fake.calls().iter().any(|call| call.method == "sendMessage"
+        && call.body["chat_id"] == json!(444)
+        && call.body["text"] == json!("note to self")));
+
+    // A shared person who has not started the bot is refused with a clear reason.
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "send_telegram_message",
+            json!({"recipient": "Boris", "text": "report is ready"}),
+            Some(caller.clone()),
+            icarus_plugin_api::Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(out.is_error);
+    assert!(out.text.contains("Boris"));
+    assert!(out.text.contains("Telegram"), "{}", out.text);
+
+    // Someone outside every shared group is not offered as a recipient.
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "send_telegram_message",
+            json!({"recipient": "Outsider", "text": "should not send"}),
+            Some(caller.clone()),
+            icarus_plugin_api::Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(out.is_error);
+    assert!(out.text.contains("No reachable person"), "{}", out.text);
+
+    // Even a direct engine call enforces the shared-group rule and target access.
+    let engine = fixture.state.plugins.engine();
+    let error = engine
+        .send_delivery(Some(alice.id), outsider.id, "not allowed")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("share a group"), "{error}");
+    let error = engine
+        .send_delivery(Some(alice.id), guest.id, "not allowed")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("no access"), "{error}");
+    let error = engine
+        .send_delivery(Some(guest.id), guest.id, "not allowed")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("access level"), "{error}");
+    let error = engine
+        .send_delivery(None, vitya.id, "not allowed")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("only a person"), "{error}");
+    let error = engine.delivery_recipients(None).await.unwrap_err();
+    assert!(error.to_string().contains("only a person"), "{error}");
+
+    // A private conversation refuses the write tool server-side and calls no Telegram API.
+    let private_chat = icarus_plugin_api::ChatRef {
+        id: uuid::Uuid::new_v4(),
+        owner_id: alice.id,
+        title: Some("Private".to_owned()),
+        private: true,
+    };
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "send_telegram_message",
+            json!({"recipient": "Vitya", "text": "not here"}),
+            Some(caller.clone()),
+            icarus_plugin_api::Access::User,
+            Some(private_chat),
+        )
+        .await
+        .unwrap();
+    assert!(out.is_error, "{}", out.text);
+    assert_eq!(
+        fake.calls()
+            .iter()
+            .filter(|call| call.method == "sendMessage")
+            .count(),
+        2,
+        "refused sends must not call Telegram"
+    );
+
+    // A Telegram API failure comes back as a tool error the model can relay.
+    fake.fail("sendMessage");
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "send_telegram_message",
+            json!({"recipient": "Vitya", "text": "will fail"}),
+            Some(caller),
+            icarus_plugin_api::Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(out.is_error, "{}", out.text);
+    assert!(out.text.contains("Could not send"), "{}", out.text);
+}
+
+#[sqlx::test(migrations = false)]
+async fn direct_message_needs_a_configured_bot(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let alice = repo::find_or_create_user(&fixture.db, "alice", "Alice")
+        .await
+        .unwrap();
+    repo::set_user_role(&fixture.db, alice.id, "user")
+        .await
+        .unwrap();
+    repo::set_user_telegram_chat_id(&fixture.db, alice.id, 444)
+        .await
+        .unwrap();
+    let error = fixture
+        .state
+        .plugins
+        .engine()
+        .send_delivery(Some(alice.id), alice.id, "hello")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("not configured"), "{error}");
+}

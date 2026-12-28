@@ -130,6 +130,7 @@ working. The check covers:
 | anything from `Call.secrets()` | `Secrets` |
 | anything from `Call.file()` | `Files` |
 | `Call.objects` | `Objects` |
+| anything from `Call.delivery()` | `Delivery` |
 | `event()` | `Events` |
 | `local_file()` | `LocalFiles` |
 
@@ -592,6 +593,15 @@ waiting until pi settles. `copy_access(chat, source_kind, source_id)` mirrors an
 onto the run chat, so people the object is shared with can read the run too. The panel hides the
 composer for read-only chats and the chat API refuses writes to them. The artifact plugin uses
 this for scheduled artifacts; a job runs as the installation and passes each artifact's owner.
+
+## Direct messages
+
+`Delivery` is the narrow door for sending a message to a person on Telegram:
+`call.delivery()?.recipients()` lists the caller themselves and the people who share at least one
+group with them and have `user` access; `send(to, text)` rechecks the caller's access, the shared
+group rule and the recipient's saved Telegram chat id, then sends through the installation's bot.
+The engine owns Telegram and identity, so a plugin never sees the bot token or an unshared person.
+The messaging plugin uses this for `send_telegram_message`.
 
 ## Files for the harness
 

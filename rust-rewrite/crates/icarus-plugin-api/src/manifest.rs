@@ -46,6 +46,8 @@ pub enum Capability {
     /// Files written into the agent directory before pi starts, for the person the session is
     /// for: a harness feature configured through its own file rather than through an extension.
     Session,
+    /// Direct Telegram messages to the caller or people who share a group with them.
+    Delivery,
 }
 
 /// Which part of the system prompt a section is. Soul and tools are deliberately separate: a

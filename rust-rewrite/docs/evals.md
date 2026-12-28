@@ -201,6 +201,13 @@ there.
   `add_memory`, so their vectors are real; the harness then backdates the collection and its
   records by `updated_days_ago`. They are not a generic SQL fixture: a memory row without a vector
   is not a memory the search can find.
+- `people` — the other people the caller may message directly, each with `id`, `display_name`
+  and `telegram_ready` (default `true`). This is a pre-filtered engine fixture for the `Delivery`
+  door: the harness trusts the list and does not recompute shared groups, so the engine's
+  group-filtering rule is verified by integration tests, not by evals. The caller is always added
+  as `Eval User (you)`.
+- `self_telegram_ready` — whether the caller themselves can receive a Telegram message in this
+  case; defaults to `true`.
 
 The harness starts the same embedded PostgreSQL as `--embedded` (pglite, a temporary data
 directory), creates `public.app_user`, `public.chat` and `public.app_group` with just an id for
@@ -210,8 +217,8 @@ the `export_dynamic` linker flag in `build.rs`), because the memory schema needs
 It boots only when a case declares a world, so a database-free plugin pays nothing at run time.
 Keep the output on a terminal or a pipe: the embedded backend adds stdout to its event loop, and a
 regular file there makes it stop at boot. `./script/evals --plugin memory | tee run.log` is fine.
-What the world does not carry, the harness does not fake: a second person, history, folders and
-the vault are not there yet.
+What the world does not carry, the harness does not fake: shared-group filtering for delivery,
+history, folders and the vault are not there yet.
 
 ```bash
 cd rust-rewrite

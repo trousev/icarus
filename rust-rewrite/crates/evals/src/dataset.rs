@@ -80,6 +80,21 @@ pub struct WorldSpec {
     /// Collections with records to seed through the plugin's own tools before the conversation.
     #[serde(default)]
     pub collections: Vec<SeedCollection>,
+    /// Pre-filtered delivery recipients for the fixture; shared groups are not recomputed here.
+    #[serde(default)]
+    pub people: Vec<RecipientSpec>,
+    /// Whether the caller themselves can receive a Telegram direct message.
+    #[serde(default = "default_true")]
+    pub self_telegram_ready: bool,
+}
+
+/// One reachable person in a delivery case; the caller is always included separately.
+#[derive(Debug, Deserialize)]
+pub struct RecipientSpec {
+    pub id: Uuid,
+    pub display_name: String,
+    #[serde(default = "default_true")]
+    pub telegram_ready: bool,
 }
 
 #[derive(Debug, Deserialize)]

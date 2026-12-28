@@ -13,7 +13,7 @@ use axum::http::HeaderMap;
 use icarus_core::Access;
 use icarus_plugin_api::{
     ChatRef, FolderRef, GeneralScope, GroupRef, ItemRef, MessageRef, ModelRequest, ObjectAccess,
-    ObjectRole, Objects, Role, RouteError, SubjectKind, TranscriptionRequest, UserRef,
+    ObjectRole, Objects, Recipient, Role, RouteError, SubjectKind, TranscriptionRequest, UserRef,
 };
 use icarus_plugin_host::engine::Engine;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
@@ -377,6 +377,107 @@ impl Engine for Service {
         source_id: Uuid,
     ) -> anyhow::Result<()> {
         repo::copy_object_access(&self.db, source_kind, source_id, permissions::CHAT, chat).await?;
+        Ok(())
+    }
+
+    async fn delivery_recipients(&self, user: Option<Uuid>) -> anyhow::Result<Vec<Recipient>> {
+        let user_id = user.ok_or_else(|| anyhow::anyhow!("only a person can send a message"))?;
+        let caller = repo::find_user(&self.db, user_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("there is no person {user_id}"))?;
+        if access::level(&caller) < Access::User {
+            anyhow::bail!("this needs the access level `user`");
+        }
+        let mut allowed: std::collections::HashSet<Uuid> = [user_id].into_iter().collect();
+        for group in repo::user_groups(&self.db, user_id).await? {
+            for member in repo::group_members(&self.db, group).await? {
+                allowed.insert(member.id);
+            }
+        }
+        let mut recipients: Vec<Recipient> = repo::list_users(&self.db)
+            .await?
+            .into_iter()
+            .filter(|person| allowed.contains(&person.id) && access::level(person) >= Access::User)
+            .map(|person| Recipient {
+                id: person.id,
+                display_name: person.display_name.clone(),
+                is_self: person.id == user_id,
+                telegram_ready: person.telegram_chat_id.is_some(),
+            })
+            .collect();
+        recipients.sort_by(|left, right| {
+            left.display_name
+                .to_lowercase()
+                .cmp(&right.display_name.to_lowercase())
+                .then(left.id.cmp(&right.id))
+        });
+        Ok(recipients)
+    }
+
+    async fn send_delivery(&self, user: Option<Uuid>, to: Uuid, text: &str) -> anyhow::Result<()> {
+        let user_id = user.ok_or_else(|| anyhow::anyhow!("only a person can send a message"))?;
+        let caller = repo::find_user(&self.db, user_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("there is no person {user_id}"))?;
+        if access::level(&caller) < Access::User {
+            anyhow::bail!("this needs the access level `user`");
+        }
+        let target = repo::find_user(&self.db, to)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("there is no such person"))?;
+        if access::level(&target) < Access::User {
+            anyhow::bail!("{} has no access yet", target.display_name);
+        }
+        if target.id != caller.id {
+            let mine: std::collections::HashSet<Uuid> = repo::user_groups(&self.db, caller.id)
+                .await?
+                .into_iter()
+                .collect();
+            let shared = repo::user_groups(&self.db, target.id)
+                .await?
+                .iter()
+                .any(|group| mine.contains(group));
+            if !shared {
+                anyhow::bail!("you can only message people who share a group with you");
+            }
+        }
+        if text.trim().is_empty() {
+            anyhow::bail!("the message text is empty");
+        }
+        let chat_id = target.telegram_chat_id.ok_or_else(|| {
+            if target.telegram.is_none() {
+                anyhow::anyhow!(
+                    "{} has not linked Telegram in their profile",
+                    target.display_name
+                )
+            } else {
+                anyhow::anyhow!(
+                    "{} has not sent a message to the Icarus Telegram bot yet",
+                    target.display_name
+                )
+            }
+        })?;
+        let token = match self
+            .keys
+            .peek(
+                Actor::Service,
+                Feature::Telegram,
+                crate::telegram::TOKEN_OBJECT,
+                Owner::System,
+            )
+            .await
+        {
+            Ok(token) => token,
+            Err(crate::keys::Error::NotFound) => {
+                anyhow::bail!("the Telegram bot is not configured");
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let api =
+            crate::telegram::api::TelegramApi::new(&self.config.telegram_api_base, token.expose());
+        crate::telegram::reply::send_direct(&api, chat_id, text)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
         Ok(())
     }
 }
