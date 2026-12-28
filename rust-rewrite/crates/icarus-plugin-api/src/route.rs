@@ -29,6 +29,10 @@ pub trait RouteEnv: Send + Sync {
         headers: &HeaderMap,
     ) -> Result<Call, RouteError>;
 
+    /// A call as a known person without a panel request: for example an OAuth callback that
+    /// arrives from a phone browser where the state already names and authenticates the person.
+    async fn call_as(&self, plugin: &'static str, user_id: uuid::Uuid) -> Result<Call, RouteError>;
+
     /// One setting at one scope, for a page that shows what a group resolves to.
     async fn setting_at(
         &self,
