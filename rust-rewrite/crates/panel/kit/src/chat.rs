@@ -444,6 +444,7 @@ fn voice_start_message(error: crate::voice::StartError) -> String {
             tr("Voice input is not supported in this browser.")
         }
         crate::voice::StartError::PermissionDenied => tr("Microphone access was denied."),
+        crate::voice::StartError::NotFound => tr("No microphone was found."),
         crate::voice::StartError::Failed(reason) => trp(
             "Could not start recording: {reason}",
             &[("reason", &reason)],
@@ -582,6 +583,20 @@ pub fn Composer(
                         Ok(_) => {
                             voice.set(VoicePhase::Recording);
                             voice_elapsed.set(0);
+                            let error_alive = alive.clone();
+                            recorder.on_error(move |reason| {
+                                if !error_alive.is_alive()
+                                    || voice.get_untracked() != VoicePhase::Recording
+                                {
+                                    return;
+                                }
+                                voice.set(VoicePhase::Idle);
+                                voice_elapsed.set(0);
+                                voice_notice.set(Some(trp(
+                                    "Could not record audio: {reason}",
+                                    &[("reason", &reason)],
+                                )));
+                            });
                             let alive = alive.clone();
                             leptos::task::spawn_local(async move {
                                 loop {

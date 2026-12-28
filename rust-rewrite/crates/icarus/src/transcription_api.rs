@@ -51,14 +51,26 @@ pub async fn transcribe(
             .trim()
             .to_owned();
         check_audio_mime(&mime)?;
+        if let Some(length) = headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            && length > MAX_AUDIO_BYTES
+        {
+            return Err(too_large());
+        }
         let bytes = axum::body::to_bytes(request.into_body(), MAX_AUDIO_BYTES + 1)
             .await
-            .map_err(|error| ApiError::bad_request(format!("reading the recording: {error}")))?;
+            .map_err(|error| {
+                let message = error.to_string();
+                if too_large_message(&message) {
+                    too_large()
+                } else {
+                    ApiError::bad_request(format!("reading the recording: {message}"))
+                }
+            })?;
         if bytes.len() > MAX_AUDIO_BYTES {
-            return Err(ApiError::new(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "the recording is too long",
-            ));
+            return Err(too_large());
         }
         Audio { bytes, mime }
     };
@@ -103,11 +115,14 @@ async fn read_multipart(request: Request) -> Result<Audio, ApiError> {
     let mut multipart = Multipart::from_request(request, &())
         .await
         .map_err(|error| ApiError::bad_request(format!("multipart: {error}")))?;
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|error| ApiError::bad_request(format!("multipart: {error}")))?
-    {
+    while let Some(field) = multipart.next_field().await.map_err(|error| {
+        let message = error.to_string();
+        if too_large_message(&message) {
+            too_large()
+        } else {
+            ApiError::bad_request(format!("multipart: {message}"))
+        }
+    })? {
         if field.name() != Some("audio") {
             continue;
         }
@@ -121,20 +136,32 @@ async fn read_multipart(request: Request) -> Result<Audio, ApiError> {
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        let bytes = field
-            .bytes()
-            .await
-            .map_err(|error| ApiError::bad_request(format!("reading the recording: {error}")))?;
+        let bytes = field.bytes().await.map_err(|error| {
+            let message = error.to_string();
+            if too_large_message(&message) {
+                too_large()
+            } else {
+                ApiError::bad_request(format!("reading the recording: {message}"))
+            }
+        })?;
         if bytes.len() > MAX_AUDIO_BYTES {
-            return Err(ApiError::new(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "the recording is too long",
-            ));
+            return Err(too_large());
         }
         check_audio_mime(&mime)?;
         return Ok(Audio { bytes, mime });
     }
     Err(ApiError::bad_request("no audio came in"))
+}
+
+fn too_large() -> ApiError {
+    ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "the recording is too long")
+}
+
+fn too_large_message(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("length limit")
+        || message.contains("too large")
+        || message.contains("body limit")
 }
 
 fn check_audio_mime(mime: &str) -> Result<(), ApiError> {

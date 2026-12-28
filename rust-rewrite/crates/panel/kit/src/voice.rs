@@ -31,6 +31,7 @@ const MIME_CANDIDATES: [&str; 5] = [
 pub enum StartError {
     Unsupported,
     PermissionDenied,
+    NotFound,
     Failed(String),
 }
 
@@ -43,6 +44,7 @@ struct Inner {
     chunks: Vec<Blob>,
     cancelled: bool,
     completion: Option<Completion>,
+    error_listener: Option<Box<dyn FnOnce(String)>>,
     // Kept alive while the recorder lives; the closures hold only a Weak reference back.
     _handlers: Option<Handlers>,
 }
@@ -95,6 +97,7 @@ impl VoiceRecorder {
                     chunks: Vec::new(),
                     cancelled: false,
                     completion: None,
+                    error_listener: None,
                     _handlers: None,
                 })),
             );
@@ -146,6 +149,11 @@ impl VoiceRecorder {
             .map_err(|error| classify_media_error(&error))?
             .dyn_into()
             .map_err(|error| StartError::Failed(js_error(&error)))?;
+        // The component may have gone away while the permission prompt was open.
+        if self.slot().is_none() {
+            stop_stream(stream);
+            return Err(StartError::Failed("recording was cancelled".to_owned()));
+        }
 
         let options = MediaRecorderOptions::new();
         options.set_mime_type(mime);
@@ -192,14 +200,16 @@ impl VoiceRecorder {
             let Some(inner) = error_weak.upgrade() else {
                 return;
             };
-            let completion = {
+            let (completion, listener) = {
                 let mut inner = inner.borrow_mut();
                 inner.cancelled = true;
                 inner.stop_media();
-                inner.completion.take()
+                (inner.completion.take(), inner.error_listener.take())
             };
             if let Some(completion) = completion {
                 completion(Err("recording failed".to_owned()));
+            } else if let Some(listener) = listener {
+                listener("recording failed".to_owned());
             }
         });
 
@@ -214,6 +224,7 @@ impl VoiceRecorder {
             inner.chunks.clear();
             inner.cancelled = false;
             inner.completion = None;
+            inner.error_listener = None;
             inner.stream = Some(stream);
             inner.recorder = Some(recorder.clone());
             inner._handlers = Some(Handlers {
@@ -230,6 +241,13 @@ impl VoiceRecorder {
             return Err(StartError::Failed(js_error(&error)));
         }
         Ok(mime.to_owned())
+    }
+
+    /// Called when the recorder fails while nobody has called `stop` yet.
+    pub fn on_error(&self, listener: impl FnOnce(String) + 'static) {
+        if let Some(slot) = self.slot() {
+            slot.borrow_mut().error_listener = Some(Box::new(listener));
+        }
     }
 
     /// Stop and deliver the finished recording to `on_done`.
@@ -273,6 +291,7 @@ fn cancel_inner(slot: &Rc<RefCell<Inner>>) {
     let mut inner = slot.borrow_mut();
     inner.cancelled = true;
     inner.completion = None;
+    inner.error_listener = None;
     inner.chunks.clear();
     if let Some(recorder) = inner.recorder.take() {
         let _ = recorder.stop();
@@ -354,9 +373,7 @@ fn classify_media_error(error: &JsValue) -> StartError {
         Some("NotAllowedError" | "PermissionDeniedError" | "SecurityError") => {
             StartError::PermissionDenied
         }
-        Some("NotFoundError" | "DevicesNotFoundError") => {
-            StartError::Failed("no microphone was found".to_owned())
-        }
+        Some("NotFoundError" | "DevicesNotFoundError") => StartError::NotFound,
         _ => StartError::Failed(js_error(error)),
     }
 }

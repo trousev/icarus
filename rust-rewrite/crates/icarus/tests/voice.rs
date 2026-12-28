@@ -19,6 +19,7 @@ use http_body_util::BodyExt;
 use icarus::{
     http::{AppState, router},
     repo,
+    transcription_api::MAX_AUDIO_BYTES,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -246,6 +247,22 @@ async fn the_endpoint_rejects_bad_input(pool: sqlx::PgPool) {
         .unwrap();
     let response = call(fixture.state.clone(), raw_not_audio).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[sqlx::test(migrations = false)]
+async fn an_oversized_recording_is_rejected(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    set_role(&fixture, "alice", "user").await;
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/transcribe")
+        .header("Remote-User", "alice")
+        .header(header::CONTENT_TYPE, "audio/webm")
+        .header(header::CONTENT_LENGTH, (MAX_AUDIO_BYTES + 1).to_string())
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = call(fixture.state.clone(), request).await;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
 
 #[sqlx::test(migrations = false)]

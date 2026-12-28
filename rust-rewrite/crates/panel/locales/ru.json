@@ -751,5 +751,6 @@
   "Voice input is not available for your access level.": "Голосовой ввод недоступен для вашего уровня доступа.",
   "Voice input is not configured: choose a transcription model in Settings.": "Голосовой ввод не настроен: выберите модель распознавания в настройках.",
   "The recording is too long.": "Запись слишком длинная.",
-  "Could not transcribe the recording: {reason}": "Не удалось распознать запись: {reason}"
+  "Could not transcribe the recording: {reason}": "Не удалось распознать запись: {reason}",
+  "No microphone was found.": "Микрофон не найден."
 }
