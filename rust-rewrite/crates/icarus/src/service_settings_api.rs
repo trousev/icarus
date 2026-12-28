@@ -6,7 +6,10 @@ use axum::{
     http::{HeaderMap, StatusCode},
 };
 use icarus_core::{
-    MAX_PI_MEMORY_MB, MIN_PI_MEMORY_MB, ServiceSettings, ServiceSettingsUpdate, TelegramSettings,
+    MAX_PI_IDLE_TIMEOUT_SECONDS, MAX_PI_MAX_INSTANCES, MAX_PI_MAX_PER_USER, MAX_PI_MEMORY_MB,
+    MAX_PI_WATCHDOG_INTERVAL_SECONDS, MIN_PI_IDLE_TIMEOUT_SECONDS, MIN_PI_MAX_INSTANCES,
+    MIN_PI_MAX_PER_USER, MIN_PI_MEMORY_MB, MIN_PI_WATCHDOG_INTERVAL_SECONDS, ServiceSettings,
+    ServiceSettingsUpdate, TelegramSettings,
 };
 use serde_json::json;
 
@@ -34,12 +37,51 @@ pub async fn update(
 ) -> Result<Json<ServiceSettings>, ApiError> {
     let user = access::admin(&state, &headers).await?;
 
-    if let Some(pi_memory_mb) = request.pi_memory_mb
-        && !(MIN_PI_MEMORY_MB..=MAX_PI_MEMORY_MB).contains(&pi_memory_mb)
-    {
-        return Err(ApiError::bad_request(format!(
-            "memory per pi must be between {MIN_PI_MEMORY_MB} and {MAX_PI_MEMORY_MB} MB"
-        )));
+    let checks = [
+        (
+            request.pi_memory_mb,
+            "memory per pi",
+            MIN_PI_MEMORY_MB,
+            MAX_PI_MEMORY_MB,
+            "MB",
+        ),
+        (
+            request.max_instances,
+            "maximum instances",
+            MIN_PI_MAX_INSTANCES,
+            MAX_PI_MAX_INSTANCES,
+            "",
+        ),
+        (
+            request.max_per_user,
+            "maximum instances per user",
+            MIN_PI_MAX_PER_USER,
+            MAX_PI_MAX_PER_USER,
+            "",
+        ),
+        (
+            request.idle_timeout_seconds,
+            "idle timeout",
+            MIN_PI_IDLE_TIMEOUT_SECONDS,
+            MAX_PI_IDLE_TIMEOUT_SECONDS,
+            " seconds",
+        ),
+        (
+            request.watchdog_interval_seconds,
+            "watchdog interval",
+            MIN_PI_WATCHDOG_INTERVAL_SECONDS,
+            MAX_PI_WATCHDOG_INTERVAL_SECONDS,
+            " seconds",
+        ),
+    ];
+    for (value, name, min, max, unit) in checks {
+        if let Some(value) = value
+            && !(min..=max).contains(&value)
+        {
+            return Err(ApiError::bad_request(format!(
+                "{name} must be between {min} and {max}{unit}"
+            )));
+        }
     }
 
     if request.clear_telegram_token && request.telegram_token.is_some() {
@@ -83,11 +125,35 @@ pub async fn update(
         None => None,
     };
 
-    if let Some(pi_memory_mb) = request.pi_memory_mb {
-        repo::set_setting(&state.db, repo::PI_MEMORY_MB_KEY, json!(pi_memory_mb))
-            .await
-            .map_err(ApiError::db)?;
-    }
+    let stored = [
+        (
+            repo::PI_MEMORY_MB_KEY,
+            request.pi_memory_mb.map(|value| json!(value)),
+        ),
+        (
+            repo::MAX_INSTANCES_KEY,
+            request.max_instances.map(|value| json!(value)),
+        ),
+        (
+            repo::MAX_PER_USER_KEY,
+            request.max_per_user.map(|value| json!(value)),
+        ),
+        (
+            repo::IDLE_TIMEOUT_KEY,
+            request.idle_timeout_seconds.map(|value| json!(value)),
+        ),
+        (
+            repo::WATCHDOG_INTERVAL_KEY,
+            request.watchdog_interval_seconds.map(|value| json!(value)),
+        ),
+    ];
+    let stored: Vec<(&'static str, serde_json::Value)> = stored
+        .into_iter()
+        .filter_map(|(key, value)| value.map(|value| (key, value)))
+        .collect();
+    repo::set_settings(&state.db, stored)
+        .await
+        .map_err(ApiError::db)?;
 
     if let Some(token) = token {
         state
@@ -115,6 +181,10 @@ async fn view(state: &AppState) -> Result<ServiceSettings, ApiError> {
     let status = state.telegram.status().await;
     Ok(ServiceSettings {
         pi_memory_mb: settings.memory_limit_mb.max(0) as u64,
+        max_instances: settings.max_instances.max(0) as u64,
+        max_per_user: settings.max_per_user.max(0) as u64,
+        idle_timeout_seconds: settings.idle_timeout.as_secs(),
+        watchdog_interval_seconds: settings.watchdog_interval.as_secs(),
         telegram: TelegramSettings {
             configured: token_hint.is_some(),
             token_hint,

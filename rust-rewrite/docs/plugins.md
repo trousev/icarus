@@ -149,6 +149,7 @@ was never declared is a bug the plugin author sees immediately.
 | `Schema` | a schema of its own, with migrations | memory |
 | `Objects` | the engine API: chats, folders, people, groups | titles, personas |
 | `Turns` | schedule run chats: create a hidden read-only chat as an owner and run a turn in it | artifact |
+| `Delivery` | direct Telegram messages to the caller or people who share a group with them | messaging |
 | `Files` | `data_dir/plugins/<id>` and nothing else | — |
 | `Secrets` | named doors in the vault, audited as today | websearch |
 | `Settings` | declared settings, install/group/user scoped | titles, websearch, personas |
@@ -163,6 +164,7 @@ was never declared is a bug the plugin author sees immediately.
 | `Ui` | pages in "AI capabilities", and their routes | personas, memory |
 | `PluginApi` | a typed API other plugins may call | memory (`recall` uses it) |
 | `PiExtension` | a TypeScript extension shipped into the container | generic API (no bundled plugin needs it today) |
+| `Interactions` | link prompts with a cancel action in the conversation's channel | MCP (sign-in in Telegram) |
 
 `Prompt(Soul)` and `Tools` are deliberately separate: a tool-only plugin and a voice-only plugin
 are different products and should not ask for each other's privileges. `Model` is separate too:
@@ -367,14 +369,17 @@ after a finished turn and `chat.created` when the panel creates a chat; `chat.ti
 is emitted by the providers endpoint when the chosen provider or model really changes; memory
 listens for the `embedding` role and starts its reindex job.
 
-Jobs are the long work. A plugin declares either a period (`Job::new`) or an on-demand type
-(`Job::on_demand`); the host runs one instance of each at a time, records every run in `job_run`
-(status, start, finish, log) and exposes them on the universal **Maintenance** screen inside "AI
-capabilities". That screen is engine-owned: one row per job type, the schedule is read-only, and an
-on-demand job has a run button and a live log. A plugin starts a job through
-`HostApi::trigger_job`; memory does that when its embedding model changes, and the job re-embeds
-every row whose vector came from another model. A switched-off plugin's jobs are not listed and
-cannot be started, so switching it on needs no restart.
+Jobs are the long work. A plugin declares a period (`Job::new`/`Job::every`), an on-demand type
+(`Job::on_demand`) or a schedule-driven job (`Job::scheduled`) whose `next_due` callback reads the
+next instant it should run; the host sleeps until that instant, re-reads it at startup and after
+every run, and wakes early on `HostApi::reschedule_job` when a plugin changes its own schedule
+state. The host runs one instance of each job at a time, records every run in `job_run` (status,
+start, finish, log) and exposes them on the universal **Maintenance** screen inside "AI
+capabilities". That screen is engine-owned: one row per job type, the schedule is read-only, and a
+job has a run button and a live log. A plugin starts a job through `HostApi::trigger_job`; memory
+does that when its embedding model changes, and the job re-embeds every row whose vector came from
+another model. A switched-off plugin's jobs are not listed and cannot be started, so switching it
+on needs no restart.
 
 The UI decision is Leptos components in a plugin's own UI crate. The mechanics:
 

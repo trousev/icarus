@@ -8,7 +8,7 @@ use crate::{
     dataset::Case,
     provider::Model,
     surface::Surface,
-    world::{PluginCall, World},
+    world::{DeliveryRecord, PluginCall, World},
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -93,6 +93,9 @@ pub struct CaseRun {
     /// The current chat's folder name after the plugin's tools.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chat_folder: Option<String>,
+    /// Successful Telegram direct messages the plugin sent during the case.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deliveries: Vec<DeliveryRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -147,6 +150,7 @@ pub async fn run(
                         plugin_calls: Vec::new(),
                         folders: world.folder_names(),
                         chat_folder: world.chat_folder(),
+                        deliveries: world.deliveries(),
                         error: Some(format!("{error:#}")),
                     };
                 }
@@ -206,6 +210,7 @@ pub async fn run(
         plugin_calls: world.plugin_calls(),
         folders: world.folder_names(),
         chat_folder: world.chat_folder(),
+        deliveries: world.deliveries(),
         error,
     }
 }
@@ -299,6 +304,12 @@ pub fn render(run: &CaseRun) -> String {
     if let Some(title) = &run.title {
         lines.push("[chat title]".to_owned());
         lines.push(title.clone());
+        lines.push(String::new());
+    }
+    for delivery in &run.deliveries {
+        lines.push("[sent Telegram message]".to_owned());
+        lines.push(format!("to: {}", delivery.to));
+        lines.push(delivery.text.clone());
         lines.push(String::new());
     }
     for call in &run.plugin_calls {

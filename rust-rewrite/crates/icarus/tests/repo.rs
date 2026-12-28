@@ -259,6 +259,131 @@ async fn message_search_reads_user_and_assistant_text(pool: sqlx::PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn message_search_text_is_written_and_updated_by_trigger(pool: sqlx::PgPool) {
+    let db = common::migrate(pool).await.unwrap();
+    let alice = user(&db, "alice").await;
+    let chat = repo::create_chat(&db, alice.id, "conv-1", "pi-1", None)
+        .await
+        .unwrap();
+    repo::append_user_message(&db, chat.id, "First \u{0401}")
+        .await
+        .unwrap();
+
+    let search_text = |db: sea_orm::DatabaseConnection, chat_id: Uuid| async move {
+        db.query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "select search_text from chat_message where chat_id = $1 and seq = 0",
+            [chat_id.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<String>("", "search_text")
+        .unwrap()
+    };
+    assert_eq!(search_text(db.clone(), chat.id).await, "first \u{0435}");
+
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        r#"update chat_message
+           set payload = '{"role":"user","content":"Updated MESSAGE [icarus:attachments]\n- secret"}'::jsonb
+           where chat_id = $1 and seq = 0"#,
+        [chat.id.into()],
+    ))
+    .await
+    .unwrap();
+    assert_eq!(search_text(db.clone(), chat.id).await, "updated message");
+    assert_eq!(
+        repo::chat_ids_matching_search(&db, &[chat.id], "MESSAGE")
+            .await
+            .unwrap(),
+        vec![chat.id]
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn message_search_text_backfills_existing_rows(pool: sqlx::PgPool) {
+    let db = common::migrate(pool).await.unwrap();
+    let alice = user(&db, "alice").await;
+    let chat = repo::create_chat(&db, alice.id, "conv-1", "pi-1", None)
+        .await
+        .unwrap();
+
+    icarus::migration::Migrator::down(&db, Some(1))
+        .await
+        .unwrap();
+    let insert_db = db.clone();
+    let insert = move |seq: i32, role: &'static str, payload: serde_json::Value| {
+        let db = insert_db.clone();
+        let payload = payload.to_string();
+        async move {
+            db.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "insert into chat_message (chat_id, seq, role, payload) values ($1, $2, $3, $4::jsonb)",
+                [
+                    chat.id.into(),
+                    seq.into(),
+                    role.to_owned().into(),
+                    payload.into(),
+                ],
+            ))
+            .await
+            .unwrap();
+        }
+    };
+    insert(
+        0,
+        "user",
+        serde_json::json!({
+            "role": "user",
+            "content": "First \u{0401} [icarus:attachments]\n- secret",
+        }),
+    )
+    .await;
+    insert(
+        1,
+        "assistant",
+        serde_json::json!({
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "hidden"},
+                {"type": "text", "text": "Found_Under \u{0401}\u{0416}"},
+            ],
+        }),
+    )
+    .await;
+    icarus::migration::Migrator::up(&db, None).await.unwrap();
+
+    let stored = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "select search_text from chat_message where chat_id = $1 order by seq",
+            [chat.id.into()],
+        ))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.try_get::<String>("", "search_text").unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        stored,
+        vec!["first \u{0435}", "found_under \u{0435}\u{0436}"]
+    );
+    assert_eq!(
+        repo::chat_ids_matching_search(&db, &[chat.id], " \u{0415}\u{0416} ")
+            .await
+            .unwrap(),
+        vec![chat.id]
+    );
+    assert!(
+        repo::chat_ids_matching_search(&db, &[chat.id], "secret")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[sqlx::test(migrations = false)]
 async fn chat_title_and_updated_at_are_updated(pool: sqlx::PgPool) {
     let db = common::migrate(pool).await.unwrap();
     let alice = user(&db, "alice").await;
@@ -283,16 +408,23 @@ async fn owner_layout_migrates_to_personal_state(pool: sqlx::PgPool) {
     icarus::migration::Migrator::up(&db, Some(24))
         .await
         .unwrap();
-    let alice = user(&db, "alice").await;
-    let folder = repo::create_folder(&db, alice.id, "Design").await.unwrap();
-    let chat = repo::create_chat(&db, alice.id, "conv-1", "pi-1", Some("Pinned"))
+    // The entity model already has the later profile columns, so insert the legacy person
+    // directly while this schema is intentionally partial.
+    let alice = Uuid::new_v4();
+    db.execute_unprepared(&format!(
+        "insert into app_user (id, external_id, display_name) values ('{alice}', 'alice', 'Person')"
+    ))
+    .await
+    .unwrap();
+    let folder = repo::create_folder(&db, alice, "Design").await.unwrap();
+    let chat = repo::create_chat(&db, alice, "conv-1", "pi-1", Some("Pinned"))
         .await
         .unwrap();
     // The old schema has no `scheduled` column yet, so insert the legacy row directly.
     db.execute_unprepared(&format!(
         "insert into panel_item (id, owner_id, kind, chat_id)
          values ('{}', '{}', 'chat', '{}')",
-        chat.id, alice.id, chat.id
+        chat.id, alice, chat.id
     ))
     .await
     .unwrap();
@@ -311,7 +443,7 @@ async fn owner_layout_migrates_to_personal_state(pool: sqlx::PgPool) {
             .await
             .unwrap()
     );
-    let state = repo::panel_item_state(&db, item.id, alice.id)
+    let state = repo::panel_item_state(&db, item.id, alice)
         .await
         .unwrap()
         .unwrap();
@@ -319,8 +451,9 @@ async fn owner_layout_migrates_to_personal_state(pool: sqlx::PgPool) {
     assert!(state.archived);
     assert_eq!(state.folder_id, Some(folder.id));
 
-    // Three latest migrations: the skill/MCP access migration, then scheduled items, then layout.
-    icarus::migration::Migrator::down(&db, Some(3))
+    // Six latest migrations: Telegram chat id, message search text, leaving shared access,
+    // the skill/MCP access migration, scheduled items, then layout.
+    icarus::migration::Migrator::down(&db, Some(6))
         .await
         .unwrap();
     assert!(
@@ -343,6 +476,99 @@ async fn owner_layout_migrates_to_personal_state(pool: sqlx::PgPool) {
     assert_eq!(
         row.try_get::<Option<Uuid>>("", "folder_id").unwrap(),
         Some(folder.id)
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn telegram_chat_id_backfill_uses_the_latest_private_place(pool: sqlx::PgPool) {
+    let db = sea_orm::DatabaseConnection::from(pool);
+    // Up to the migration just before the Telegram chat id column.
+    icarus::migration::Migrator::up(&db, Some(29))
+        .await
+        .unwrap();
+    let alice = Uuid::new_v4();
+    let bob = Uuid::new_v4();
+    db.execute_unprepared(&format!(
+        "insert into app_user (id, external_id, display_name, telegram) values
+           ('{alice}', 'alice', 'Alice', 'alice_tg'),
+           ('{bob}', 'bob', 'Bob', null)"
+    ))
+    .await
+    .unwrap();
+    let alice_chat = repo::create_chat(&db, alice, "a-1", "p-1", None)
+        .await
+        .unwrap();
+    let bob_chat = repo::create_chat(&db, bob, "b-1", "p-2", None)
+        .await
+        .unwrap();
+    for (id, external_chat, external_user, chat_id, updated) in [
+        (
+            Uuid::new_v4(),
+            "900",
+            "900",
+            alice_chat.id,
+            "2020-01-01T00:00:00Z",
+        ),
+        (
+            Uuid::new_v4(),
+            "901",
+            "901",
+            alice_chat.id,
+            "2021-01-01T00:00:00Z",
+        ),
+        (
+            Uuid::new_v4(),
+            "-1001",
+            "900",
+            alice_chat.id,
+            "2025-01-01T00:00:00Z",
+        ),
+        (
+            Uuid::new_v4(),
+            "abc",
+            "abc",
+            alice_chat.id,
+            "2025-01-01T00:00:00Z",
+        ),
+        (
+            Uuid::new_v4(),
+            "4242",
+            "4242",
+            bob_chat.id,
+            "2025-01-01T00:00:00Z",
+        ),
+    ] {
+        db.execute_unprepared(&format!(
+            "insert into channel_place
+               (id, channel, external_chat, external_thread, external_user, chat_id, metadata, updated_at)
+             values ('{id}', 'telegram', '{external_chat}', '', '{external_user}', '{}', '{{}}', '{updated}'::timestamptz)",
+            chat_id
+        ))
+        .await
+        .unwrap();
+    }
+
+    icarus::migration::Migrator::up(&db, None).await.unwrap();
+
+    let rows = db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "select external_id, telegram_chat_id from app_user order by external_id".to_owned(),
+        ))
+        .await
+        .unwrap();
+    let values: Vec<(String, Option<i64>)> = rows
+        .into_iter()
+        .map(|row| {
+            (
+                row.try_get("", "external_id").unwrap(),
+                row.try_get("", "telegram_chat_id").unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        values,
+        vec![("alice".to_owned(), Some(901)), ("bob".to_owned(), None),]
     );
 }
 

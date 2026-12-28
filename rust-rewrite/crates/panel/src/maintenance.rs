@@ -223,6 +223,7 @@ fn schedule_label(job: &MaintenanceJob) -> String {
             Some(seconds) => trp("Every {s} s", &[("s", &seconds.to_string())]),
             None => tr("Recurring"),
         },
+        "scheduled" => tr("On schedule"),
         _ => tr("On demand"),
     }
 }

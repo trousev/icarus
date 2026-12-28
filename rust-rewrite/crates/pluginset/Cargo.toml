@@ -21,3 +21,4 @@ icarus-plugin-mcp = { path = "../plugins/mcp" }
 icarus-plugin-skills = { path = "../plugins/skills" }
 icarus-plugin-subagents = { path = "../plugins/subagents" }
 icarus-plugin-folders = { path = "../plugins/folders" }
+icarus-plugin-messaging = { path = "../plugins/messaging" }

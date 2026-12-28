@@ -1620,11 +1620,17 @@ pub async fn run_command(
         Some(raw) => {
             let id = Uuid::parse_str(raw).map_err(|_| ApiError::bad_request("invalid chat id"))?;
             let caller = Caller::User(user.id);
-            let chat = chat_for(&state, id, &caller, ObjectRole::Editor).await?;
-            if chat.read_only {
-                return Err(ApiError::forbidden("this chat is read-only"));
+            let archive = commands::parse_command(&request.text)
+                .is_some_and(|command| command.name == "archive");
+            if archive {
+                Some(chat_for(&state, id, &caller, ObjectRole::Viewer).await?)
+            } else {
+                let chat = chat_for(&state, id, &caller, ObjectRole::Editor).await?;
+                if chat.read_only {
+                    return Err(ApiError::forbidden("this chat is read-only"));
+                }
+                Some(chat)
             }
-            Some(chat)
         }
         None => None,
     };
@@ -1642,6 +1648,12 @@ pub async fn run_command(
             format!("command failed: {error:#}"),
         )
     })?;
+    if response.archived
+        && let Some(chat) = chat.as_ref()
+        && chat.owner_id == user.id
+    {
+        topics::spawn_archive(&state.config, &state.keys, &state.db, chat.id).await;
+    }
     Ok(Json(response))
 }
 

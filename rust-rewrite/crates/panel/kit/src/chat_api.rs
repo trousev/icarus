@@ -12,7 +12,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{Headers, RequestInit};
 
-use crate::http::{error_message, fetch, get, json, post_json, request_json, send};
+use crate::http::{error_message, fetch, get, json, post_json, request_json, send, HttpError};
 
 /// One event of a pi turn; the server serialises it with `type` as the tag.
 #[derive(Clone, Debug, Deserialize)]
@@ -235,6 +235,43 @@ pub async fn get_chat(id: &str) -> Result<ChatDetail, String> {
 
 pub async fn mark_chat_read(id: &str) -> Result<(), String> {
     send("POST", &format!("/api/chats/{id}/read")).await
+}
+
+#[derive(Deserialize)]
+struct TranscriptionResponse {
+    text: String,
+}
+
+/// Send a browser recording to the service's `transcription` role. Keeps the HTTP status so the
+/// composer can tell a missing role from a provider failure.
+pub async fn transcribe(audio: &web_sys::Blob, filename: &str) -> Result<String, HttpError> {
+    let form = web_sys::FormData::new().map_err(|error| HttpError {
+        status: 0,
+        message: format!("{error:?}"),
+    })?;
+    form.append_with_blob_and_filename("audio", audio, filename)
+        .map_err(|error| HttpError {
+            status: 0,
+            message: format!("{error:?}"),
+        })?;
+    let init = RequestInit::new();
+    init.set_method("POST");
+    init.set_body(form.as_ref());
+
+    let response = fetch("/api/transcribe", &init)
+        .await
+        .map_err(|message| HttpError { status: 0, message })?;
+    let status = response.status();
+    if !response.ok() {
+        return Err(HttpError {
+            status,
+            message: error_message(response).await,
+        });
+    }
+    let body: TranscriptionResponse = json(response)
+        .await
+        .map_err(|message| HttpError { status, message })?;
+    Ok(body.text)
 }
 
 pub async fn upload_attachments(

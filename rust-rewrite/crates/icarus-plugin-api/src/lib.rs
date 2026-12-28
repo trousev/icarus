@@ -10,7 +10,9 @@ pub mod call;
 pub mod collection;
 pub mod command;
 pub mod db;
+pub mod delivery;
 pub mod event;
+pub mod interaction;
 pub mod manifest;
 pub mod migration;
 pub mod model;
@@ -37,7 +39,9 @@ pub use collection::{
 };
 pub use command::{Command, CommandOut};
 pub use db::Db;
+pub use delivery::{Delivery, Recipient};
 pub use event::Event;
+pub use interaction::{Interactions, LinkPrompt, LinkRequest, LinkState};
 pub use manifest::{Capability, Manifest, PromptPart};
 pub use migration::Migration;
 pub use model::{Model, ModelRequest, Role, TranscriptionRequest};
@@ -66,6 +70,6 @@ pub struct LocalFile {
 /// The version of this contract. A plugin that declares another one is refused at startup:
 /// a compiled-in crate cannot be linked against a different API, but a stale `abi` in a manifest
 /// is still a mistake worth reporting.
-pub const ABI: u32 = 6;
+pub const ABI: u32 = 7;
 
 pub type Result<T, E = anyhow::Error> = std::result::Result<T, E>;

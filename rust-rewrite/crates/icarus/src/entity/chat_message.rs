@@ -1,4 +1,7 @@
 //! Snapshot of the pi history for a conversation. Written whole after every turn.
+//!
+//! The table also has `search_text`, normalized from `role` and `payload` by a database trigger;
+//! panel search reads it through raw SQL, so the model does not carry the column.
 
 use sea_orm::entity::prelude::*;
 

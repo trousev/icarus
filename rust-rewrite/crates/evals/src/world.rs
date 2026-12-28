@@ -13,9 +13,9 @@ use std::{
 
 use anyhow::Context;
 use icarus_plugin_api::{
-    ChatRef, Db, FolderRef, GeneralScope, GroupRef, ItemRef, MessageRef, Model, ModelRequest,
-    ObjectAccess, ObjectRole, Objects, Plugin, Result, Role, SubjectKind, TranscriptionRequest,
-    UserRef, async_trait,
+    ChatRef, Db, Delivery, FolderRef, GeneralScope, GroupRef, ItemRef, MessageRef, Model,
+    ModelRequest, ObjectAccess, ObjectRole, Objects, Plugin, Recipient, Result, Role, SubjectKind,
+    TranscriptionRequest, UserRef, async_trait,
 };
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection,
@@ -138,6 +138,17 @@ impl Embedded {
             model,
             workspace: fresh_workspace(),
             panel_url: spec.panel_url.clone(),
+            people: spec
+                .people
+                .iter()
+                .map(|person| Recipient {
+                    id: person.id,
+                    display_name: person.display_name.clone(),
+                    is_self: false,
+                    telegram_ready: person.telegram_ready,
+                })
+                .collect(),
+            self_telegram_ready: spec.self_telegram_ready,
         })
     }
 
@@ -224,6 +235,8 @@ pub struct World {
     /// own file tools.
     workspace: PathBuf,
     panel_url: Option<String>,
+    people: Vec<Recipient>,
+    self_telegram_ready: bool,
 }
 
 /// A fresh workspace per case: `/workspace` in the container, this directory in the harness.
@@ -246,6 +259,8 @@ impl World {
             model: None,
             workspace: fresh_workspace(),
             panel_url: default_panel_url(),
+            people: Vec::new(),
+            self_telegram_ready: true,
         }
     }
 
@@ -312,6 +327,28 @@ impl World {
     /// The completions the plugin asked the engine for, in order.
     pub fn plugin_calls(&self) -> Vec<PluginCall> {
         self.state().calls.clone()
+    }
+
+    /// Successful Telegram direct messages recorded during the case.
+    pub fn deliveries(&self) -> Vec<DeliveryRecord> {
+        self.state().deliveries.clone()
+    }
+
+    pub fn delivery(&self) -> Arc<dyn Delivery> {
+        let mut recipients = Vec::new();
+        if let Some(user) = &self.user {
+            recipients.push(Recipient {
+                id: user.id,
+                display_name: user.display_name.clone(),
+                is_self: true,
+                telegram_ready: self.self_telegram_ready,
+            });
+        }
+        recipients.extend(self.people.iter().cloned());
+        Arc::new(DeliveryDoor {
+            recipients,
+            state: Arc::clone(&self.state),
+        })
     }
 
     /// The conversation as the engine would have saved it after the turn; the chat gets the
@@ -466,6 +503,48 @@ struct State {
     folders: Vec<FolderRef>,
     /// Folder assignment of panel items by item id. A chat item's id equals its chat id.
     item_folders: HashMap<Uuid, Uuid>,
+    deliveries: Vec<DeliveryRecord>,
+}
+
+/// One successful direct message a plugin asked the engine to send.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct DeliveryRecord {
+    pub to: String,
+    pub text: String,
+}
+
+struct DeliveryDoor {
+    recipients: Vec<Recipient>,
+    state: Arc<Mutex<State>>,
+}
+
+#[async_trait]
+impl Delivery for DeliveryDoor {
+    async fn recipients(&self) -> Result<Vec<Recipient>> {
+        Ok(self.recipients.clone())
+    }
+
+    async fn send(&self, to: Uuid, text: &str) -> Result<()> {
+        let recipient = self
+            .recipients
+            .iter()
+            .find(|recipient| recipient.id == to)
+            .ok_or_else(|| anyhow::anyhow!("there is no such recipient"))?;
+        if !recipient.telegram_ready {
+            anyhow::bail!(
+                "{} has not sent a message to the Icarus Telegram bot yet",
+                recipient.display_name
+            );
+        }
+        if text.trim().is_empty() {
+            anyhow::bail!("the message text is empty");
+        }
+        self.state.lock().unwrap().deliveries.push(DeliveryRecord {
+            to: recipient.display_name.clone(),
+            text: text.to_owned(),
+        });
+        Ok(())
+    }
 }
 
 /// One completion a plugin asked the engine for: the prompt and what came back.

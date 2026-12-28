@@ -1458,6 +1458,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "chrono",
  "icarus-core",
  "schemars",
  "sea-orm",
@@ -1579,6 +1580,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "icarus-plugin-messaging"
+version = "0.1.0"
+dependencies = [
+ "icarus-plugin-api",
+ "schemars",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "icarus-plugin-personas"
 version = "0.1.0"
 dependencies = [
@@ -1663,6 +1675,7 @@ dependencies = [
  "icarus-plugin-host",
  "icarus-plugin-mcp",
  "icarus-plugin-memory",
+ "icarus-plugin-messaging",
  "icarus-plugin-personas",
  "icarus-plugin-recall",
  "icarus-plugin-skills",

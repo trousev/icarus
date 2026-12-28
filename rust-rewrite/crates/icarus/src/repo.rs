@@ -131,15 +131,20 @@ pub async fn update_profile_fields(
     ui_language: Option<&str>,
     timezone: Option<Option<&str>>,
 ) -> Result<app_user::Model, DbErr> {
-    let mut user: app_user::ActiveModel = app_user::Entity::find_by_id(user_id)
+    let existing = app_user::Entity::find_by_id(user_id)
         .one(db)
         .await?
-        .ok_or_else(|| DbErr::RecordNotFound("app_user".to_owned()))?
-        .into();
+        .ok_or_else(|| DbErr::RecordNotFound("app_user".to_owned()))?;
+    let previous_telegram = existing.telegram.clone();
+    let mut user: app_user::ActiveModel = existing.into();
     if let Some(telegram) = telegram {
         let cleaned = telegram
             .map(|value| value.trim().trim_start_matches('@').to_lowercase())
             .filter(|value| !value.is_empty());
+        if previous_telegram.as_deref() != cleaned.as_deref() {
+            // A different Telegram account must prove itself by messaging the bot again.
+            user.telegram_chat_id = Set(None);
+        }
         user.telegram = Set(cleaned);
     }
     if let Some(language) = bot_language {
@@ -158,6 +163,54 @@ pub async fn update_profile_fields(
             error
         }
     })
+}
+
+/// Remember the numeric Telegram chat id of a private conversation with the person.
+pub async fn set_user_telegram_chat_id(
+    db: &DatabaseConnection,
+    user_id: Uuid,
+    chat_id: i64,
+) -> Result<app_user::Model, DbErr> {
+    let current = app_user::Entity::find_by_id(user_id)
+        .one(db)
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound("app_user".to_owned()))?;
+    if current.telegram_chat_id == Some(chat_id) {
+        return Ok(current);
+    }
+    let mut user: app_user::ActiveModel = current.into();
+    user.telegram_chat_id = Set(Some(chat_id));
+    user.update(db).await
+}
+
+/// Capture the numeric Telegram chat id only while the profile still links the same username.
+/// `None` means the username changed between lookup and capture; the caller must not attach the
+/// message to the old identity.
+pub async fn capture_user_telegram_chat_id(
+    db: &DatabaseConnection,
+    user_id: Uuid,
+    chat_id: i64,
+    expected_telegram: &str,
+) -> Result<Option<app_user::Model>, DbErr> {
+    let updated = db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "update app_user set telegram_chat_id = $1
+             where id = $2 and telegram = $3 and telegram_chat_id is distinct from $1",
+            [
+                chat_id.into(),
+                user_id.into(),
+                expected_telegram.to_owned().into(),
+            ],
+        ))
+        .await?;
+    let user = app_user::Entity::find_by_id(user_id).one(db).await?;
+    if updated.rows_affected() == 0 {
+        // Either the value was already current, or the username no longer matches. The caller
+        // checks the returned row's telegram against `expected_telegram` to tell the two apart.
+        return Ok(user.filter(|row| row.telegram.as_deref() == Some(expected_telegram)));
+    }
+    Ok(user)
 }
 
 /// Compatibility wrapper for callers that only touch Telegram/bot language.
@@ -823,7 +876,8 @@ pub(crate) fn normalize_search(text: &str) -> String {
 /// The given chats with a user or assistant message containing `needle`: case-insensitive,
 /// `yo` treated as `ye`, `%` and `_` literal. `needle` is normalized here, so callers may pass
 /// raw user input. User text stops before the attachment note; array content uses its text
-/// parts, as [`crate::pi::content_text`] does.
+/// parts, as [`crate::pi::content_text`] does. The message text is normalized once on write into
+/// `chat_message.search_text` by a database trigger.
 pub async fn chat_ids_matching_search(
     db: &DatabaseConnection,
     chat_ids: &[Uuid],
@@ -837,56 +891,11 @@ pub async fn chat_ids_matching_search(
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             r#"
-            WITH messages AS (
-                SELECT
-                    chat_id,
-                    role,
-                    CASE jsonb_typeof(payload->'content')
-                        WHEN 'string' THEN payload->>'content'
-                        WHEN 'array' THEN COALESCE((
-                            SELECT string_agg(part->>'text', '' ORDER BY ord)
-                            FROM jsonb_array_elements(payload->'content')
-                                WITH ORDINALITY AS t(part, ord)
-                            WHERE jsonb_typeof(part) = 'object'
-                              AND jsonb_typeof(part->'text') = 'string'
-                        ), '')
-                        ELSE ''
-                    END AS raw
-                FROM chat_message
-                WHERE chat_id = ANY($2)
-                  AND role IN ('user', 'assistant')
-            ),
-            extracted AS (
-                SELECT
-                    chat_id,
-                    CASE role
-                        WHEN 'user' THEN regexp_replace(
-                            split_part(raw, '[icarus:attachments]', 1),
-                            '[[:space:]]+$',
-                            ''
-                        )
-                        ELSE raw
-                    END AS text
-                FROM messages
-            )
             SELECT DISTINCT chat_id
-            FROM extracted
-            WHERE strpos(
-                replace(
-                    translate(
-                        text,
-                        'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
-                            || U&'\0410\0411\0412\0413\0414\0415\0416\0417\0418\0419\041A\041B\041C\041D\041E\041F'
-                            || U&'\0420\0421\0422\0423\0424\0425\0426\0427\0428\0429\042A\042B\042C\042D\042E\042F\0401',
-                        'abcdefghijklmnopqrstuvwxyz'
-                            || U&'\0430\0431\0432\0433\0434\0435\0436\0437\0438\0439\043A\043B\043C\043D\043E\043F'
-                            || U&'\0440\0441\0442\0443\0444\0445\0446\0447\0448\0449\044A\044B\044C\044D\044E\044F\0451'
-                    ),
-                    chr(1105),
-                    chr(1077)
-                ),
-                $1
-            ) > 0
+            FROM chat_message
+            WHERE chat_id = ANY($2)
+              AND role IN ('user', 'assistant')
+              AND strpos(search_text, $1) > 0
             "#,
             [needle.into(), chat_ids.to_vec().into()],
         ))
@@ -1641,7 +1650,7 @@ pub async fn settings(db: &DatabaseConnection) -> Result<Settings, DbErr> {
     })
 }
 
-pub async fn set_setting(db: &DatabaseConnection, key: &str, value: Value) -> Result<(), DbErr> {
+async fn write_setting<C: ConnectionTrait>(db: &C, key: &str, value: Value) -> Result<(), DbErr> {
     let existing = service_setting::Entity::find_by_id(key.to_owned())
         .one(db)
         .await?;
@@ -1662,6 +1671,23 @@ pub async fn set_setting(db: &DatabaseConnection, key: &str, value: Value) -> Re
             .await?;
         }
     }
+    Ok(())
+}
+
+pub async fn set_setting(db: &DatabaseConnection, key: &str, value: Value) -> Result<(), DbErr> {
+    write_setting(db, key, value).await
+}
+
+/// Write several settings in one transaction, so a failure leaves none of them changed.
+pub async fn set_settings(
+    db: &DatabaseConnection,
+    values: Vec<(&'static str, Value)>,
+) -> Result<(), DbErr> {
+    let transaction = db.begin().await?;
+    for (key, value) in values {
+        write_setting(&transaction, key, value).await?;
+    }
+    transaction.commit().await?;
     Ok(())
 }
 
