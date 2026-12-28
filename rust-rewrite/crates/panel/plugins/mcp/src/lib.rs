@@ -42,6 +42,8 @@ struct Server {
     role: String,
     enabled: bool,
     authorized: bool,
+    #[serde(default)]
+    has_grant: bool,
     token_hint: Option<String>,
     tools: Vec<Tool>,
     can_edit: bool,
@@ -71,6 +73,7 @@ struct Draft {
     prefix: String,
     token: String,
     authorized: bool,
+    has_grant: bool,
     token_hint: Option<String>,
 }
 
@@ -89,6 +92,7 @@ impl Draft {
             prefix: "Bearer".to_owned(),
             token: String::new(),
             authorized: false,
+            has_grant: false,
             token_hint: None,
         }
     }
@@ -107,6 +111,7 @@ impl Draft {
             prefix: server.prefix.clone(),
             token: String::new(),
             authorized: server.authorized,
+            has_grant: server.has_grant,
             token_hint: server.token_hint.clone(),
         }
     }
@@ -512,7 +517,13 @@ fn ServerRow(
                         .into_any()
                 } else {
                     view! {
-                        <McpDetails server=server_for_edit.clone() admin=admin on_edit=on_edit />
+                        <McpDetails
+                            server=server_for_edit.clone()
+                            admin=admin
+                            on_edit=on_edit
+                            version=version
+                            error=error
+                        />
                     }
                         .into_any()
                 }
@@ -522,7 +533,13 @@ fn ServerRow(
 }
 
 #[component]
-fn McpDetails(server: Server, admin: bool, on_edit: Callback<Server>) -> impl IntoView {
+fn McpDetails(
+    server: Server,
+    admin: bool,
+    on_edit: Callback<Server>,
+    version: RwSignal<u32>,
+    error: RwSignal<Option<String>>,
+) -> impl IntoView {
     let server_for_edit = server.clone();
     let edit = move |_| on_edit.run(server_for_edit.clone());
     let share_open = RwSignal::new(false);
@@ -531,8 +548,12 @@ fn McpDetails(server: Server, admin: bool, on_edit: Callback<Server>) -> impl In
     let share_subtitle = tr("Invite people or open access for everyone.");
     let share_noun = tr("MCP server");
     let authorized = RwSignal::new(server.authorized);
+    let has_grant = RwSignal::new(server.has_grant);
     let signing = RwSignal::new(false);
+    let signing_out = RwSignal::new(false);
     let server_id = StoredValue::new(server.id.clone());
+    let server_name = server.name.clone();
+    let sign_out_label = StoredValue::new(trp("Sign out of {name}", &[("name", &server_name)]));
     let sign_in = move |_| {
         let id = server_id.get_value();
         leptos::task::spawn_local(async move {
@@ -544,6 +565,26 @@ fn McpDetails(server: Server, admin: bool, on_edit: Callback<Server>) -> impl In
             {
                 let _ = js::window().open_with_url_and_target(&start.url, "_blank");
                 signing.set(true);
+            }
+        });
+    };
+    let sign_out = move |_| {
+        let id = server_id.get_value();
+        signing_out.set(true);
+        leptos::task::spawn_local(async move {
+            match send("DELETE", &format!("{DATA}/servers/{id}/oauth")).await {
+                Ok(()) => {
+                    authorized.set(false);
+                    has_grant.set(false);
+                    signing.set(false);
+                    signing_out.set(false);
+                    error.set(None);
+                    version.update(|value| *value += 1);
+                }
+                Err(cause) => {
+                    signing_out.set(false);
+                    error.set(Some(cause));
+                }
             }
         });
     };
@@ -563,6 +604,7 @@ fn McpDetails(server: Server, admin: bool, on_edit: Callback<Server>) -> impl In
                     .any(|server| server.id == id && server.authorized)
                 {
                     authorized.set(true);
+                    has_grant.set(true);
                     signing.set(false);
                 }
             });
@@ -608,6 +650,8 @@ fn McpDetails(server: Server, admin: bool, on_edit: Callback<Server>) -> impl In
         } else if auth_kind == "oauth" {
             if authorized.get() {
                 tr("Signed in through OAuth.")
+            } else if has_grant.get() {
+                tr("The saved OAuth sign-in has expired. Sign in again or sign out.")
             } else {
                 tr("Sign-in through OAuth is required.")
             }
@@ -660,28 +704,47 @@ fn McpDetails(server: Server, admin: bool, on_edit: Callback<Server>) -> impl In
                     {(server.auth == "oauth")
                         .then(|| {
                             view! {
-                                <button
-                                    class=move || {
-                                        if authorized.get() {
-                                            "btn-ghost mcp-login-btn is-done"
-                                        } else {
-                                            "btn-ghost mcp-login-btn"
+                                <div class="mcp-auth-actions">
+                                    <button
+                                        class=move || {
+                                            if authorized.get() {
+                                                "btn-ghost mcp-login-btn is-done"
+                                            } else {
+                                                "btn-ghost mcp-login-btn"
+                                            }
                                         }
-                                    }
-                                    type="button"
-                                    disabled=move || authorized.get() || signing.get()
-                                    on:click=sign_in
-                                >
+                                        type="button"
+                                        disabled=move || authorized.get() || signing.get()
+                                        on:click=sign_in
+                                    >
+                                        {move || {
+                                            if authorized.get() {
+                                                view! { <CheckIcon /> <span>{tr("Signed in")}</span> }
+                                                    .into_any()
+                                            } else {
+                                                view! { <LockIcon /> <span>{tr("Sign in")}</span> }
+                                                    .into_any()
+                                            }
+                                        }}
+                                    </button>
                                     {move || {
-                                        if authorized.get() {
-                                            view! { <CheckIcon /> <span>{tr("Signed in")}</span> }
-                                                .into_any()
-                                        } else {
-                                            view! { <LockIcon /> <span>{tr("Sign in")}</span> }
-                                                .into_any()
-                                        }
+                                        has_grant
+                                            .get()
+                                            .then(|| {
+                                                view! {
+                                                    <button
+                                                        class="btn-ghost mcp-signout-btn"
+                                                        type="button"
+                                                        aria-label=move || sign_out_label.get_value()
+                                                        disabled=move || signing_out.get()
+                                                        on:click=sign_out
+                                                    >
+                                                        {move || tr("Sign out")}
+                                                    </button>
+                                                }
+                                            })
                                     }}
-                                </button>
+                                </div>
                             }
                         })}
                 </div>
@@ -741,6 +804,7 @@ fn McpEditor(
     let check = RwSignal::new(None::<CheckResult>);
     let checking = RwSignal::new(false);
     let login_waiting = RwSignal::new(false);
+    let signing_out = RwSignal::new(false);
     let server_id = StoredValue::new(server_id);
 
     let valid = Memo::new(move |_| draft.get().map(|draft| draft.valid()).unwrap_or(false));
@@ -851,6 +915,30 @@ fn McpEditor(
         });
     };
 
+    let sign_out = move |_| {
+        let Some(id) = server_id.get_value() else {
+            return;
+        };
+        signing_out.set(true);
+        leptos::task::spawn_local(async move {
+            match send("DELETE", &format!("{DATA}/servers/{id}/oauth")).await {
+                Ok(()) => {
+                    login_waiting.set(false);
+                    signing_out.set(false);
+                    error.set(None);
+                    edit(draft, |draft| {
+                        draft.authorized = false;
+                        draft.has_grant = false;
+                    });
+                }
+                Err(cause) => {
+                    signing_out.set(false);
+                    error.set(Some(cause));
+                }
+            }
+        });
+    };
+
     let remove = move |_| {
         let Some(id) = server_id.get_value() else {
             return;
@@ -882,7 +970,10 @@ fn McpEditor(
                     .iter()
                     .any(|server| server.id == id && server.authorized);
                 if authorized {
-                    edit(draft, |draft| draft.authorized = true);
+                    edit(draft, |draft| {
+                        draft.authorized = true;
+                        draft.has_grant = true;
+                    });
                     login_waiting.set(false);
                 }
             });
@@ -1171,6 +1262,20 @@ fn McpEditor(
                         view! { <LockIcon /> <span>{tr("Sign in")}</span> }.into_any()
                     }
                 }}
+            </button>
+            <button
+                class="btn-ghost mcp-signout-btn"
+                type="button"
+                hidden=move || {
+                    draft
+                        .get()
+                        .map(|draft| draft.auth != "oauth" || !draft.has_grant)
+                        .unwrap_or(true)
+                }
+                disabled=move || signing_out.get()
+                on:click=sign_out
+            >
+                {move || tr("Sign out")}
             </button>
             {(is_edit).then(|| {
                 view! {

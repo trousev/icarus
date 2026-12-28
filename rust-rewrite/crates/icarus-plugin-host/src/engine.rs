@@ -48,6 +48,13 @@ pub trait Engine: Send + Sync {
         value: &str,
     ) -> anyhow::Result<()>;
 
+    async fn delete_secret(
+        &self,
+        plugin: &'static str,
+        name: &str,
+        user: Option<Uuid>,
+    ) -> anyhow::Result<()>;
+
     /// The stored names of a plugin's door and their last four characters. Nothing is decrypted.
     async fn secret_hints(
         &self,
@@ -132,6 +139,12 @@ impl icarus_plugin_api::Secrets for SecretsDoor {
     async fn put(&self, name: &str, value: &str) -> anyhow::Result<()> {
         self.engine
             .put_secret(self.plugin, name, self.user, value)
+            .await
+    }
+
+    async fn remove(&self, name: &str) -> anyhow::Result<()> {
+        self.engine
+            .delete_secret(self.plugin, name, self.user)
             .await
     }
 

@@ -149,6 +149,9 @@ pub trait Secrets: Send + Sync {
 
     async fn put(&self, name: &str, value: &str) -> Result<()>;
 
+    /// Remove a stored value. Removing a name that is not stored is not an error.
+    async fn remove(&self, name: &str) -> Result<()>;
+
     /// The last four characters of every stored name, without decrypting anything: enough for a
     /// page to show which keys are set and which are not.
     async fn hints(&self) -> Result<std::collections::HashMap<String, String>> {

@@ -145,8 +145,8 @@ belongs where a reviewer can read it.
 The harness adds the tool catalog to the system prompt exactly like the host, sends the
 conversation to DeepInfra's OpenAI-compatible endpoint, executes every tool call the model
 makes, and records every step. A case without a `world` gets an empty engine: no chats, no
-people, no vault, no database. A plugin that needs more of the engine than the world carries
-needs the harness extended, not a fake in the dataset.
+people, no database, and an empty vault. A plugin that needs more of the engine than the world
+carries needs the harness extended, not a fake in the dataset.
 
 After the conversation the harness does what the service does after a finished turn: it saves
 the messages as the chat's history (the engine's placeholder title comes from the first prompt)
@@ -201,6 +201,10 @@ there.
   `add_memory`, so their vectors are real; the harness then backdates the collection and its
   records by `updated_days_ago`. They are not a generic SQL fixture: a memory row without a vector
   is not a memory the search can find.
+- `secrets` — string values in the plugin's vault door before the conversation, keyed by vault
+  name. The door is in memory and supports `get`, `put`, `remove` and `hints`, so a plugin that
+  reads or clears secrets gets the same calls it makes in the service; integration tests remain
+  the place to assert the persisted state.
 
 The harness starts the same embedded PostgreSQL as `--embedded` (pglite, a temporary data
 directory), creates `public.app_user`, `public.chat` and `public.app_group` with just an id for
@@ -210,8 +214,8 @@ the `export_dynamic` linker flag in `build.rs`), because the memory schema needs
 It boots only when a case declares a world, so a database-free plugin pays nothing at run time.
 Keep the output on a terminal or a pipe: the embedded backend adds stdout to its event loop, and a
 regular file there makes it stop at boot. `./script/evals --plugin memory | tee run.log` is fine.
-What the world does not carry, the harness does not fake: a second person, history, folders and
-the vault are not there yet.
+What the world does not carry, the harness does not fake: a second person, history and folders
+are not there yet.
 
 ```bash
 cd rust-rewrite
@@ -295,9 +299,10 @@ and keep the extension visible and testable:
 
 - the world's missing engine: other people, history and folders in `world.rs`, and the engine
   tables a migration points a foreign key at;
-- a `Secrets` door for plugins that read the vault (the `Model` door is real: a plugin that
-  declares `Model` gets completions, recorded in the transcript, and embeddings from the same
-  OpenAI-compatible endpoint under `ICARUS_EVAL_EMBEDDING_MODEL`, default `BAAI/bge-m3`);
+- the world's `Objects` rows a migration points at (the vault is already an in-memory `Secrets`
+  door seeded by `world.secrets`; the `Model` door is real: a plugin that declares `Model` gets
+  completions, recorded in the transcript, and embeddings from the same OpenAI-compatible
+  endpoint under `ICARUS_EVAL_EMBEDDING_MODEL`, default `BAAI/bge-m3`);
 - the seeded `memories` in `world.rs` are memory-shaped on purpose: a generic fixture would have
   to write vectors itself, and a row without a vector cannot be tested against the search;
 - files under `target/evals/` for plugins that declare `Files`.

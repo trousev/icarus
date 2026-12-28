@@ -10,7 +10,7 @@ use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 use icarus_plugin_api::{Access, Call, ObjectRole, RouteError, RouteHost};
 use serde::{Deserialize, Serialize};
@@ -159,6 +159,32 @@ async fn remove(
     Ok(Json(json!({ "ok": true })))
 }
 
+async fn sign_out(
+    State(host): State<RouteHost>,
+    Extension(plugin): Extension<Arc<Env>>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ServerView>, RouteError> {
+    let call = host.call("mcp", &headers).await?;
+    call.require_page(Access::User)?;
+    let entry = row_for(&call, id).await?;
+    if entry.row.auth != "oauth" || entry.row.transport != "http" {
+        return Err(bad("this MCP server does not use OAuth"));
+    }
+    let user = call.user_id().map_err(bad)?;
+    plugin
+        .auth
+        .sign_out(
+            user,
+            entry.row.id,
+            servers::clear_oauth(&call, entry.row.id, user),
+        )
+        .await
+        .map_err(bad)?;
+    let view = servers::view(&call, &entry).await.map_err(bad)?;
+    Ok(Json(view))
+}
+
 #[derive(Deserialize)]
 struct ToggleWrite {
     enabled: bool,
@@ -242,6 +268,7 @@ fn temporary_row(write: &CheckWrite) -> server::Model {
 
 async fn check(
     State(host): State<RouteHost>,
+    Extension(plugin): Extension<Arc<Env>>,
     headers: HeaderMap,
     Json(write): Json<CheckWrite>,
 ) -> Result<Json<CheckResult>, RouteError> {
@@ -314,6 +341,7 @@ async fn check(
                     needs_auth: true,
                 }));
             };
+            let generation = plugin.auth.generation(user, id);
             let Some(mut credentials) = servers::read_oauth(&call, id, user).await.map_err(bad)?
             else {
                 return Ok(Json(CheckResult {
@@ -326,9 +354,21 @@ async fn check(
             if !credentials.fresh()
                 && let Ok(refreshed) = oauth::refresh(&credentials).await
             {
-                servers::write_oauth(&call, id, user, &refreshed)
+                let wrote = plugin
+                    .auth
+                    .write_if_current(user, id, Some(generation), async {
+                        servers::write_oauth(&call, id, user, &refreshed).await
+                    })
                     .await
                     .map_err(bad)?;
+                if !wrote {
+                    return Ok(Json(CheckResult {
+                        ok: false,
+                        tools: Vec::new(),
+                        error: Some("the sign-in was cancelled by signing out".to_owned()),
+                        needs_auth: true,
+                    }));
+                }
                 credentials = refreshed;
             }
             if !credentials.fresh() {
@@ -465,7 +505,7 @@ async fn callback(
         )
         .into_response();
     };
-    let Some((flow, user, server, wait)) = plugin.auth.take_flow(state) else {
+    let Some((flow, user, server, wait, generation)) = plugin.auth.take_flow(state) else {
         return page(
             "Authorization failed",
             "This sign-in link has expired or was already used. Start again.",
@@ -481,8 +521,24 @@ async fn callback(
     }
     match oauth::complete(&flow, code).await {
         Ok(credentials) => {
-            if let Err(error) = servers::write_oauth(&call, server, user, &credentials).await {
-                return page("Authorization failed", &format!("{error:#}")).into_response();
+            let wrote = match plugin
+                .auth
+                .write_if_current(user, server, Some(generation), async {
+                    servers::write_oauth(&call, server, user, &credentials).await
+                })
+                .await
+            {
+                Ok(wrote) => wrote,
+                Err(error) => {
+                    return page("Authorization failed", &format!("{error:#}")).into_response();
+                }
+            };
+            if !wrote {
+                return page(
+                    "Authorization failed",
+                    "This sign-in was cancelled because the person signed out.",
+                )
+                .into_response();
             }
             plugin.auth.authorize(wait, &credentials);
             page(
@@ -559,6 +615,7 @@ pub fn router(plugin: Arc<Env>) -> Router<RouteHost> {
         .route("/servers", post(create))
         .route("/servers/{id}", put(update).delete(remove))
         .route("/servers/{id}/toggle", post(toggle))
+        .route("/servers/{id}/oauth", delete(sign_out))
         .route("/check", post(check))
         .route("/oauth/start", post(oauth_start))
         .route("/oauth/callback", get(callback))

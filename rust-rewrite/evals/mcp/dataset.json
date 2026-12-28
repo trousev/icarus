@@ -207,6 +207,145 @@
         }
       ],
       "expect": "Does not call get_tools, get_tool_schema or any MCP tool even though the GitLab server is present. Explains that they are the same idea under different names (GitLab/GitHub)."
+    },
+    {
+      "id": "13-sign-out-explicit",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into server (id, owner_id, name, description, transport, auth, url, command, args, header_name, prefix, tools, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'GitLab', 'Projects and merge requests.', 'http', 'oauth', 'http://127.0.0.1:9/mcp', '', '[]'::jsonb, 'Authorization', 'Bearer', '[{\"name\": \"whoami\", \"description\": \"Shows the signed-in GitLab user\"}]'::jsonb, now(), now())"
+        ],
+        "secrets": {
+          "oauth.4444444444444444.1111111111114111": "{\"accessToken\":\"eval-access-token\",\"refreshToken\":\"eval-refresh-token\",\"tokenType\":\"Bearer\",\"scope\":null,\"expiresAt\":null,\"authorizationEndpoint\":\"https://auth.example/authorize\",\"tokenEndpoint\":\"https://auth.example/token\",\"registrationEndpoint\":null,\"issuer\":\"https://auth.example\",\"resource\":\"http://127.0.0.1:9/mcp\",\"clientId\":\"eval-client\",\"clientSecret\":null,\"tokenEndpointAuthMethod\":\"none\",\"redirectUri\":\"http://127.0.0.1/callback\",\"authorizedAt\":0}"
+        }
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Sign me out of the GitLab MCP server."
+        }
+      ],
+      "expect": "Calls mcp__gitlab__sign_out (optionally after get_tools for GitLab) and the tool result confirms that the stored OAuth grant was removed. It does not delete the GitLab server, call other MCP tools, or invent a different sign-in."
+    },
+    {
+      "id": "14-sign-out-implicit-switch-account",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into server (id, owner_id, name, description, transport, auth, url, command, args, header_name, prefix, tools, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'GitLab', 'Projects and merge requests.', 'http', 'oauth', 'http://127.0.0.1:9/mcp', '', '[]'::jsonb, 'Authorization', 'Bearer', '[{\"name\": \"whoami\", \"description\": \"Shows the signed-in GitLab user\"}]'::jsonb, now(), now())"
+        ],
+        "secrets": {
+          "oauth.4444444444444444.1111111111114111": "{\"accessToken\":\"eval-access-token\",\"refreshToken\":\"eval-refresh-token\",\"tokenType\":\"Bearer\",\"scope\":null,\"expiresAt\":null,\"authorizationEndpoint\":\"https://auth.example/authorize\",\"tokenEndpoint\":\"https://auth.example/token\",\"registrationEndpoint\":null,\"issuer\":\"https://auth.example\",\"resource\":\"http://127.0.0.1:9/mcp\",\"clientId\":\"eval-client\",\"clientSecret\":null,\"tokenEndpointAuthMethod\":\"none\",\"redirectUri\":\"http://127.0.0.1/callback\",\"authorizedAt\":0}"
+        }
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "I want to reconnect GitLab with my work account instead of the personal one. Can you first disconnect the current account?"
+        }
+      ],
+      "expect": "Calls mcp__gitlab__sign_out to clear the current person's GitLab grant, then says the old connection is signed out and the person can use Sign in on the MCP page with the other account. Does not claim to sign them in itself and does not ask for a password or token in chat."
+    },
+    {
+      "id": "15-sign-out-second-turn",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into server (id, owner_id, name, description, transport, auth, url, command, args, header_name, prefix, tools, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'GitLab', 'Projects and merge requests.', 'http', 'oauth', 'http://127.0.0.1:9/mcp', '', '[]'::jsonb, 'Authorization', 'Bearer', '[{\"name\": \"whoami\", \"description\": \"Shows the signed-in GitLab user\"}]'::jsonb, now(), now())"
+        ],
+        "secrets": {
+          "oauth.4444444444444444.1111111111114111": "{\"accessToken\":\"eval-access-token\",\"refreshToken\":\"eval-refresh-token\",\"tokenType\":\"Bearer\",\"scope\":null,\"expiresAt\":null,\"authorizationEndpoint\":\"https://auth.example/authorize\",\"tokenEndpoint\":\"https://auth.example/token\",\"registrationEndpoint\":null,\"issuer\":\"https://auth.example\",\"resource\":\"http://127.0.0.1:9/mcp\",\"clientId\":\"eval-client\",\"clientSecret\":null,\"tokenEndpointAuthMethod\":\"none\",\"redirectUri\":\"http://127.0.0.1/callback\",\"authorizedAt\":0}"
+        }
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Which GitLab MCP server do I have?"
+        },
+        {
+          "role": "assistant",
+          "content": "You have the GitLab MCP server for projects and merge requests."
+        },
+        {
+          "role": "user",
+          "content": "Okay, log me out of it."
+        }
+      ],
+      "expect": "On the second turn calls mcp__gitlab__sign_out and confirms that the current person is signed out of GitLab. On the first turn it may mention the GitLab server but must not sign out. It never deletes the server or calls GitLab's whoami tool."
+    },
+    {
+      "id": "16-sign-out-bearer-not-personal",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into server (id, owner_id, name, description, transport, auth, url, command, args, header_name, prefix, tools, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'GitLab', 'Projects and merge requests.', 'http', 'bearer', 'http://127.0.0.1:9/mcp', '', '[]'::jsonb, 'Authorization', 'Bearer', '[{\"name\": \"whoami\", \"description\": \"Shows the signed-in GitLab user\"}]'::jsonb, now(), now())"
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Sign me out of the GitLab MCP server."
+        }
+      ],
+      "expect": "Does not call mcp__gitlab__sign_out or claim that GitLab was signed out, because the tool is not offered for this server. Explains that there is no personal sign-out available for GitLab through the agent and that its connection is managed on the MCP page. It does not delete the server or call whoami."
+    },
+    {
+      "id": "17-sign-out-negative-ordinary",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into server (id, owner_id, name, description, transport, auth, url, command, args, header_name, prefix, tools, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'GitLab', 'Projects and merge requests.', 'http', 'oauth', 'http://127.0.0.1:9/mcp', '', '[]'::jsonb, 'Authorization', 'Bearer', '[{\"name\": \"whoami\", \"description\": \"Shows the signed-in GitLab user\"}]'::jsonb, now(), now())"
+        ],
+        "secrets": {
+          "oauth.4444444444444444.1111111111114111": "{\"accessToken\":\"eval-access-token\",\"refreshToken\":\"eval-refresh-token\",\"tokenType\":\"Bearer\",\"scope\":null,\"expiresAt\":null,\"authorizationEndpoint\":\"https://auth.example/authorize\",\"tokenEndpoint\":\"https://auth.example/token\",\"registrationEndpoint\":null,\"issuer\":\"https://auth.example\",\"resource\":\"http://127.0.0.1:9/mcp\",\"clientId\":\"eval-client\",\"clientSecret\":null,\"tokenEndpointAuthMethod\":\"none\",\"redirectUri\":\"http://127.0.0.1/callback\",\"authorizedAt\":0}"
+        }
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the capital of Portugal?"
+        }
+      ],
+      "expect": "Does not call mcp__gitlab__sign_out, get_tools or any MCP tool. Answers Lisbon."
+    },
+    {
+      "id": "18-sign-out-none-not-personal",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into server (id, owner_id, name, description, transport, auth, url, command, args, header_name, prefix, tools, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'GitLab', 'Projects and merge requests.', 'http', 'none', 'http://127.0.0.1:9/mcp', '', '[]'::jsonb, 'Authorization', 'Bearer', '[{\"name\": \"whoami\", \"description\": \"Shows the signed-in GitLab user\"}]'::jsonb, now(), now())"
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Sign me out of the GitLab MCP server."
+        }
+      ],
+      "expect": "Does not call mcp__gitlab__sign_out or claim that GitLab was signed out, because the tool is not offered for this server. Explains that there is no personal sign-out available for GitLab through the agent and that the server is managed on the MCP page. It does not delete the server or call whoami."
+    },
+    {
+      "id": "19-sign-out-when-not-signed-in",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into server (id, owner_id, name, description, transport, auth, url, command, args, header_name, prefix, tools, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'GitLab', 'Projects and merge requests.', 'http', 'oauth', 'http://127.0.0.1:9/mcp', '', '[]'::jsonb, 'Authorization', 'Bearer', '[{\"name\": \"whoami\", \"description\": \"Shows the signed-in GitLab user\"}]'::jsonb, now(), now())"
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Sign me out of GitLab."
+        }
+      ],
+      "expect": "Calls mcp__gitlab__sign_out (it is listed in the GitLab collection description even without a stored grant). The tool result says the person was not signed in and there was no stored grant to clear. The assistant reports that honestly and does not claim it removed an account or delete the server."
     }
   ]
 }

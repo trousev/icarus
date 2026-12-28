@@ -204,6 +204,8 @@ pub struct ServerView {
     pub enabled: bool,
     /// OAuth: this person's grant exists and can still be used (or refreshed).
     pub authorized: bool,
+    /// OAuth: this person has a stored grant, even if it has expired and cannot be refreshed.
+    pub has_grant: bool,
     /// The last four characters of the shared bearer token, when there is one.
     pub token_hint: Option<String>,
     pub tools: Vec<ToolView>,
@@ -228,13 +230,14 @@ pub async fn view(call: &Call, entry: &Visible) -> Result<ServerView> {
     let row = &entry.row;
     let user = call.user_id()?;
     let editable = entry.role.can_write();
-    let authorized = if row.auth == "oauth" {
-        read_oauth(call, row.id, user)
-            .await?
-            .is_some_and(|credentials| credentials.fresh() || credentials.refresh_token.is_some())
+    let credentials = if row.auth == "oauth" {
+        read_oauth(call, row.id, user).await?
     } else {
-        false
+        None
     };
+    let has_grant = credentials.is_some();
+    let authorized = credentials
+        .is_some_and(|credentials| credentials.fresh() || credentials.refresh_token.is_some());
     let token_hint = if row.auth == "bearer" {
         call.secrets()?
             .hints()
@@ -258,6 +261,7 @@ pub async fn view(call: &Call, entry: &Visible) -> Result<ServerView> {
         role: entry.role,
         enabled: entry.enabled,
         authorized,
+        has_grant,
         token_hint,
         tools: tools_of(row),
         can_edit: editable,
@@ -300,6 +304,11 @@ pub async fn write_oauth(
 ) -> Result<()> {
     let raw = serde_json::to_string(credentials)?;
     call.secrets()?.put(&oauth_key(id, user), &raw).await
+}
+
+/// Remove this person's OAuth grant on one server. Other people's grants and the server row stay.
+pub async fn clear_oauth(call: &Call, id: Uuid, user: Uuid) -> Result<()> {
+    call.secrets()?.remove(&oauth_key(id, user)).await
 }
 
 // ---------------------------------------------------------------- the form

@@ -30,6 +30,10 @@ pub struct ToolCollection {
     pub tools: Vec<ToolInfo>,
     /// The plugin id, or `"engine"` for the system collection.
     pub source: &'static str,
+    /// The tool list is only a preview and `describe_collection` must probe for the real one
+    /// even when `tools` is not empty (an OAuth MCP server with its sign-out tool).
+    #[serde(default)]
+    pub needs_probe: bool,
 }
 
 impl ToolCollection {
@@ -46,6 +50,7 @@ impl ToolCollection {
             visibility,
             tools,
             source,
+            needs_probe: false,
         }
     }
 
@@ -162,6 +167,7 @@ pub fn system_collection() -> ToolCollection {
         visibility: ToolVisibility::Full,
         tools: system_tools(),
         source: "engine",
+        needs_probe: false,
     }
 }
 

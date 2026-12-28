@@ -14,8 +14,8 @@ use std::{
 use anyhow::Context;
 use icarus_plugin_api::{
     ChatRef, Db, FolderRef, GeneralScope, GroupRef, ItemRef, MessageRef, Model, ModelRequest,
-    ObjectAccess, ObjectRole, Objects, Plugin, Result, Role, SubjectKind, TranscriptionRequest,
-    UserRef, async_trait,
+    ObjectAccess, ObjectRole, Objects, Plugin, Result, Role, Secrets, SubjectKind,
+    TranscriptionRequest, UserRef, async_trait,
 };
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection,
@@ -130,6 +130,7 @@ impl Embedded {
             model,
             workspace: fresh_workspace(),
             panel_url: spec.panel_url.clone(),
+            secrets: Arc::new(Mutex::new(spec.secrets.clone().into_iter().collect())),
         })
     }
 
@@ -216,6 +217,7 @@ pub struct World {
     /// own file tools.
     workspace: PathBuf,
     panel_url: Option<String>,
+    secrets: Arc<Mutex<HashMap<String, String>>>,
 }
 
 /// A fresh workspace per case: `/workspace` in the container, this directory in the harness.
@@ -238,6 +240,7 @@ impl World {
             model: None,
             workspace: fresh_workspace(),
             panel_url: default_panel_url(),
+            secrets: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -313,6 +316,12 @@ impl World {
 
     pub fn workspace(&self) -> &Path {
         &self.workspace
+    }
+
+    pub fn secrets(&self) -> Arc<dyn Secrets> {
+        Arc::new(WorldSecrets {
+            values: Arc::clone(&self.secrets),
+        })
     }
 
     pub fn objects(&self) -> Arc<dyn Objects> {
@@ -441,6 +450,61 @@ pub struct PluginCall {
     pub system: Option<String>,
     pub prompt: String,
     pub answer: String,
+}
+
+/// One case's vault door: an in-memory map seeded by `world.secrets`.
+struct WorldSecrets {
+    values: Arc<Mutex<HashMap<String, String>>>,
+}
+
+#[async_trait]
+impl Secrets for WorldSecrets {
+    async fn get(&self, name: &str) -> Result<Option<String>> {
+        Ok(self
+            .values
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(name)
+            .cloned())
+    }
+
+    async fn put(&self, name: &str, value: &str) -> Result<()> {
+        self.values
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(name.to_owned(), value.to_owned());
+        Ok(())
+    }
+
+    async fn remove(&self, name: &str) -> Result<()> {
+        self.values
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(name);
+        Ok(())
+    }
+
+    async fn hints(&self) -> Result<HashMap<String, String>> {
+        Ok(self
+            .values
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.clone(),
+                    value
+                        .chars()
+                        .rev()
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect(),
+                )
+            })
+            .collect())
+    }
 }
 
 /// The engine's model door: completions by role (recorded so the judge and a failing report can
