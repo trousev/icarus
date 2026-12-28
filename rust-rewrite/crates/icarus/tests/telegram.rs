@@ -46,6 +46,8 @@ struct FakeState {
     failures: Arc<Mutex<HashMap<String, Value>>>,
     /// One-shot failures removed by the first matching call.
     fail_once: Arc<Mutex<HashMap<String, Value>>>,
+    /// Method name -> (calls before the delay starts, artificial delay).
+    delays: Arc<Mutex<HashMap<String, (usize, Duration)>>>,
 }
 
 struct FakeBot {
@@ -60,6 +62,7 @@ impl FakeBot {
             next_message_id: Arc::new(AtomicI64::new(100)),
             failures: Arc::new(Mutex::new(HashMap::new())),
             fail_once: Arc::new(Mutex::new(HashMap::new())),
+            delays: Arc::new(Mutex::new(HashMap::new())),
         };
         let app = Router::new()
             .fallback(any(fake_handler))
@@ -139,6 +142,18 @@ impl FakeBot {
             .filter(|call| call.method == method)
             .count()
     }
+
+    fn delay(&self, method: &str, delay: Duration) {
+        self.delay_from(method, 0, delay);
+    }
+
+    fn delay_from(&self, method: &str, skip: usize, delay: Duration) {
+        self.state
+            .delays
+            .lock()
+            .unwrap()
+            .insert(method.to_owned(), (skip, delay));
+    }
 }
 
 async fn fake_handler(State(state): State<FakeState>, uri: Uri, bytes: Bytes) -> Response {
@@ -160,6 +175,22 @@ async fn fake_handler(State(state): State<FakeState>, uri: Uri, bytes: Bytes) ->
         method: method.clone(),
         body: body.clone(),
     });
+    let call_number = state
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|call| call.method == method)
+        .count();
+    let delay = state
+        .delays
+        .lock()
+        .unwrap()
+        .get(&method)
+        .and_then(|(skip, delay)| (call_number > *skip).then_some(*delay));
+    if let Some(delay) = delay {
+        tokio::time::sleep(delay).await;
+    }
     if let Some(failure) = state.failures.lock().unwrap().get(&method).cloned() {
         return Json(failure).into_response();
     }
@@ -271,6 +302,31 @@ async fn wait_for_call(fake: &FakeBot, method: &str, predicate: impl Fn(&FakeCal
     })
     .await
     .unwrap_or_else(|_| panic!("timed out waiting for {method}"));
+}
+
+async fn wait_for_typing(fake: &FakeBot, expected: usize, within: Duration) {
+    tokio::time::timeout(within, async {
+        while fake.call_count("sendChatAction") < expected {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for {expected} typing refresh(es), got {}",
+            fake.call_count("sendChatAction")
+        )
+    });
+}
+
+async fn wait_for_send_message(fake: &FakeBot, within: Duration) {
+    tokio::time::timeout(within, async {
+        while fake.call_count("sendMessage") == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for sendMessage");
 }
 
 async fn wait_for_count(fake: &FakeBot, method: &str, expected: usize) {
@@ -441,6 +497,199 @@ async fn telegram_answer_waits_and_is_sent_once_without_edits(pool: sqlx::PgPool
             .split_whitespace()
             .collect::<Vec<_>>()
     );
+}
+
+#[sqlx::test(migrations = false)]
+async fn telegram_typing_stays_alive_through_long_thinking_and_stops_on_finish(pool: sqlx::PgPool) {
+    let fixture = Fixture::with_env(
+        pool,
+        vec![("FAKE_PI_THINK_DELAY".to_owned(), "8".to_owned())],
+    )
+    .await;
+    person(&fixture, "alice", "alice_tg").await;
+    let fake = FakeBot::start().await;
+    // A slow final message proves the heartbeat was stopped before sending the answer:
+    // otherwise it would tick again while sendMessage is still in flight.
+    fake.delay("sendMessage", Duration::from_secs(5));
+    let api = TelegramApi::new(&fake.base, "test-token");
+    let bot = Arc::new(TelegramBot::new(fixture.state.clone(), api));
+
+    let running = {
+        let bot = Arc::clone(&bot);
+        tokio::spawn(async move {
+            bot.handle_update(update_json(private_message(
+                14,
+                700,
+                "alice_tg",
+                "slow think",
+            )))
+            .await;
+        })
+    };
+    wait_for_typing(&fake, 2, Duration::from_millis(6500)).await;
+    assert!(
+        fake.messages().is_empty(),
+        "typing must refresh before the answer is sent"
+    );
+    wait_for_send_message(&fake, Duration::from_secs(20)).await;
+    let sending = fake.call_count("sendChatAction");
+    tokio::time::sleep(Duration::from_millis(4500)).await;
+    assert_eq!(
+        fake.call_count("sendChatAction"),
+        sending,
+        "typing must stop when the turn finishes, before the final message"
+    );
+    running.await.unwrap();
+    assert!(fake.has_text("echo: slow think"));
+}
+
+#[sqlx::test(migrations = false)]
+async fn telegram_typing_stays_alive_through_long_tool_execution(pool: sqlx::PgPool) {
+    let fixture = Fixture::with_env(
+        pool,
+        vec![("FAKE_PI_TOOL_DELAY".to_owned(), "8".to_owned())],
+    )
+    .await;
+    person(&fixture, "alice", "alice_tg").await;
+    let fake = FakeBot::start().await;
+    let api = TelegramApi::new(&fake.base, "test-token");
+    let bot = Arc::new(TelegramBot::new(fixture.state.clone(), api));
+
+    let running = {
+        let bot = Arc::clone(&bot);
+        tokio::spawn(async move {
+            bot.handle_update(update_json(private_message(
+                15,
+                700,
+                "alice_tg",
+                "[[tools]] slow tool",
+            )))
+            .await;
+        })
+    };
+    wait_for_typing(&fake, 2, Duration::from_millis(6500)).await;
+    assert!(
+        fake.messages().is_empty(),
+        "typing must refresh while the tool is still running"
+    );
+    running.await.unwrap();
+
+    assert!(fake.has_text("Done: file.txt."));
+}
+
+#[sqlx::test(migrations = false)]
+async fn telegram_typing_stops_on_turn_error(pool: sqlx::PgPool) {
+    let fixture = Fixture::with_env(
+        pool,
+        vec![("FAKE_PI_THINK_DELAY".to_owned(), "8".to_owned())],
+    )
+    .await;
+    person(&fixture, "alice", "alice_tg").await;
+    let fake = FakeBot::start().await;
+    fake.delay("sendMessage", Duration::from_secs(5));
+    let api = TelegramApi::new(&fake.base, "test-token");
+    let bot = Arc::new(TelegramBot::new(fixture.state.clone(), api));
+
+    let running = {
+        let bot = Arc::clone(&bot);
+        tokio::spawn(async move {
+            bot.handle_update(update_json(private_message(
+                16,
+                700,
+                "alice_tg",
+                "[[error]] broken",
+            )))
+            .await;
+        })
+    };
+    wait_for_typing(&fake, 2, Duration::from_millis(6500)).await;
+    wait_for_send_message(&fake, Duration::from_secs(20)).await;
+    let sending = fake.call_count("sendChatAction");
+    tokio::time::sleep(Duration::from_millis(4500)).await;
+    assert_eq!(
+        fake.call_count("sendChatAction"),
+        sending,
+        "typing must stop when the turn fails, before the warning is sent"
+    );
+    running.await.unwrap();
+    assert!(fake.has_text("The turn failed"));
+}
+
+#[sqlx::test(migrations = false)]
+async fn telegram_typing_stops_on_stop(pool: sqlx::PgPool) {
+    let fixture =
+        Fixture::with_env(pool, vec![("FAKE_PI_DELAY".to_owned(), "15".to_owned())]).await;
+    person(&fixture, "alice", "alice_tg").await;
+    let fake = FakeBot::start().await;
+    let api = TelegramApi::new(&fake.base, "test-token");
+    let bot = Arc::new(TelegramBot::new(fixture.state.clone(), api));
+
+    let running = {
+        let bot = Arc::clone(&bot);
+        tokio::spawn(async move {
+            bot.handle_update(update_json(private_message(
+                17,
+                700,
+                "alice_tg",
+                "slow stop",
+            )))
+            .await;
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while fixture.prompts().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the turn did not start");
+    wait_for_typing(&fake, 2, Duration::from_millis(6500)).await;
+
+    bot.handle_update(update_json(private_message(18, 700, "alice_tg", "/stop")))
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("stop must cancel the turn before it finishes naturally")
+        .unwrap();
+
+    let settled = fake.call_count("sendChatAction");
+    tokio::time::sleep(Duration::from_millis(4500)).await;
+    assert_eq!(
+        fake.call_count("sendChatAction"),
+        settled,
+        "typing must stop when the person stops the turn"
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn telegram_typing_stop_does_not_wait_for_an_in_flight_refresh(pool: sqlx::PgPool) {
+    let fixture =
+        Fixture::with_env(pool, vec![("FAKE_PI_DELAY".to_owned(), "4.5".to_owned())]).await;
+    person(&fixture, "alice", "alice_tg").await;
+    let fake = FakeBot::start().await;
+    // Only the heartbeat after the initial action hangs; stopping the turn must not wait 60s.
+    fake.delay_from("sendChatAction", 1, Duration::from_secs(60));
+    let api = TelegramApi::new(&fake.base, "test-token");
+    let bot = Arc::new(TelegramBot::new(fixture.state.clone(), api));
+
+    let running = {
+        let bot = Arc::clone(&bot);
+        tokio::spawn(async move {
+            bot.handle_update(update_json(private_message(
+                19,
+                700,
+                "alice_tg",
+                "slow heartbeat",
+            )))
+            .await;
+        })
+    };
+    wait_for_typing(&fake, 2, Duration::from_millis(6500)).await;
+    tokio::time::timeout(Duration::from_secs(20), running)
+        .await
+        .expect("finishing must not wait for the stalled typing refresh")
+        .unwrap();
+    assert!(fake.has_text("echo: slow heartbeat"));
 }
 
 #[sqlx::test(migrations = false)]

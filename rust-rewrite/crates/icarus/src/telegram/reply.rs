@@ -1,14 +1,16 @@
 //! A Telegram reply: the whole answer is sent once it is ready, split at the limit, with a
-//! plain-text fallback when Telegram rejects our markup. While the turn runs only the chat
-//! action changes; messages are never edited as the answer grows.
+//! plain-text fallback when Telegram rejects our markup. While the turn runs a heartbeat keeps
+//! the chat action alive even through silent thinking and tool execution; messages are never
+//! edited as the answer grows.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::api::{CAPTION_LIMIT, TelegramApi, TelegramError};
 use super::format::{html_to_plain, render_html, split_point, strip_local_refs};
 
 pub const SAFE_LIMIT: usize = 3800;
 const TYPING_REFRESH: Duration = Duration::from_secs(4);
+const TYPING_STOP_GRACE: Duration = Duration::from_secs(1);
 
 pub struct TelegramReply {
     api: TelegramApi,
@@ -16,7 +18,7 @@ pub struct TelegramReply {
     thread_id: Option<i64>,
     anchor: Option<i64>,
     text: String,
-    last_action: Instant,
+    typing: Option<TypingPulse>,
     failed: Option<String>,
 }
 
@@ -33,35 +35,34 @@ impl TelegramReply {
             thread_id,
             anchor,
             text: String::new(),
-            last_action: Instant::now() - TYPING_REFRESH,
+            typing: None,
             failed: None,
         }
     }
 
     pub async fn start(&mut self, action: &str) {
+        if let Some(mut typing) = self.typing.take() {
+            typing.stop().await;
+        }
         let _ = self
             .api
             .send_chat_action(self.chat_id, action, self.thread_id)
             .await;
-        self.last_action = Instant::now();
+        self.typing = Some(TypingPulse::start(
+            self.api.clone(),
+            self.chat_id,
+            self.thread_id,
+            action,
+            TYPING_REFRESH,
+        ));
     }
 
     pub fn push(&mut self, delta: &str) {
         self.text.push_str(delta);
     }
 
-    pub async fn set_action(&mut self, action: &str) {
-        if self.last_action.elapsed() < TYPING_REFRESH {
-            return;
-        }
-        let _ = self
-            .api
-            .send_chat_action(self.chat_id, action, self.thread_id)
-            .await;
-        self.last_action = Instant::now();
-    }
-
     pub async fn finish(&mut self, fallback: &str) {
+        self.stop_typing().await;
         if self.text.trim().is_empty() {
             self.text = fallback.to_owned();
         }
@@ -76,6 +77,7 @@ impl TelegramReply {
     }
 
     pub async fn fail(&mut self, message: &str) {
+        self.stop_typing().await;
         if !self.text.trim().is_empty() {
             self.finish("").await;
         }
@@ -84,6 +86,12 @@ impl TelegramReply {
             .api
             .send_message(self.chat_id, &text, self.thread_id, self.anchor, None)
             .await;
+    }
+
+    async fn stop_typing(&mut self) {
+        if let Some(mut typing) = self.typing.take() {
+            typing.stop().await;
+        }
     }
 
     pub fn full_text(&self) -> &str {
@@ -153,6 +161,62 @@ impl TelegramReply {
             }
             Err(error) => Err(error),
         }
+    }
+}
+
+/// Refreshes the chat action on a timer, independent of turn events, and stops cleanly before
+/// the final message is sent.
+struct TypingPulse {
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl TypingPulse {
+    fn start(
+        api: TelegramApi,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        action: &str,
+        interval: Duration,
+    ) -> Self {
+        let action = action.to_owned();
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stopped => break,
+                    _ = tokio::time::sleep(interval) => {}
+                }
+                let _ = api.send_chat_action(chat_id, &action, thread_id).await;
+            }
+        });
+        Self {
+            stop: Some(stop),
+            task,
+        }
+    }
+
+    async fn stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+            if tokio::time::timeout(TYPING_STOP_GRACE, &mut self.task)
+                .await
+                .is_err()
+            {
+                self.task.abort();
+                let _ = (&mut self.task).await;
+            }
+        }
+    }
+}
+
+impl Drop for TypingPulse {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        self.task.abort();
     }
 }
 

@@ -1266,11 +1266,6 @@ impl ReplySink for TelegramSink {
             LiveEvent::Turn(crate::pi::TurnEvent::Text(delta)) => {
                 let mut reply = self.reply.lock().await;
                 reply.push(&delta);
-                reply.set_action("typing").await;
-            }
-            LiveEvent::Turn(crate::pi::TurnEvent::ToolStart { .. }) => {
-                let mut reply = self.reply.lock().await;
-                reply.set_action("typing").await;
             }
             LiveEvent::Turn(_) => {}
             LiveEvent::Done | LiveEvent::Stopped => {
