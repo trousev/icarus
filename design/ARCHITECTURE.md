@@ -54,8 +54,10 @@ as GitHub issues and fixed, never rewritten into rules.
 - Dev config pins the local profile: `panel.devUser` requires `panel.devRole` (`guest`, `user`,
   `admin`), re-applied on every request.
 - Object sharing (chats, artifacts, future objects) uses the shared `object_access` model with
-  roles `owner` / `editor` / `viewer` and subjects `user` / `group` / `registered` / `anonymous`,
-  plus general access `restricted` / `members` / `public`. Owner grants are created with the
+  roles `owner` / `editor` / `viewer`, subjects `user` / `group` / `registered` / `anonymous`,
+  plus general access `restricted` / `members` / `public`. A user-specific `left` row excludes
+  that person from every grant (including group and general access) until the owner shares the
+  object with them again; `/archive` on someone else's chat records it. Owner grants are created with the
   object; the owner cannot be removed or demoted; anonymous access is explicit public sharing,
   never an implicit fallback.
 - The OpenAI-compatible `/v1` entry is a separate API surface with its own authentication

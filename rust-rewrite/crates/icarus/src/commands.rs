@@ -1,6 +1,6 @@
 //! Slash commands: one parser, one registry, one set of answers for the web panel and Telegram.
 //!
-//! The engine owns the session commands (`stop`, `compact`, `clear`) and the rules for unknown
+//! The engine owns the session commands (`stop`, `compact`, `clear`, `archive`) and the rules for unknown
 //! lines. Enabled plugins may add commands through the `Commands` capability; the host owns
 //! their handlers, while the palette, parsing, access and chips stay here.
 
@@ -13,11 +13,12 @@ use serde_json::json;
 use crate::{
     entity::{app_user, chat},
     http::AppState,
-    plugin_engine, repo,
+    panel_events::{self, ItemChange},
+    permissions, plugin_engine, repo,
 };
 
 /// The engine commands in palette order: name, English description, English argument hint.
-const BUILTINS: [(&str, &str, Option<&str>); 3] = [
+const BUILTINS: [(&str, &str, Option<&str>); 4] = [
     ("stop", "Stop the current answer", None),
     (
         "compact",
@@ -25,6 +26,7 @@ const BUILTINS: [(&str, &str, Option<&str>); 3] = [
         Some("what to keep"),
     ),
     ("clear", "Start with a clean context", None),
+    ("archive", "Archive this conversation", None),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,6 +112,7 @@ fn localized_description(language: &str, name: &str, default: &str) -> String {
         "stop" => "command_stop_description",
         "compact" => "command_compact_description",
         "clear" => "command_clear_description",
+        "archive" => "command_archive_description",
         _ => return default.to_owned(),
     };
     text(language, key, default)
@@ -147,6 +150,7 @@ pub async fn execute(
         "stop" => Ok(handled(stop(state, chat, lang).await)),
         "compact" => Ok(compact(state, user, chat, command.args.trim(), lang).await),
         "clear" => clear(state, chat, lang).await,
+        "archive" => archive(state, user, chat, lang).await,
         _ => plugin_command(state, user, chat, command, lang).await,
     }
 }
@@ -157,6 +161,7 @@ fn handled(text: String) -> CommandResponse {
         text,
         failed: false,
         cleared: false,
+        archived: false,
     }
 }
 
@@ -166,6 +171,7 @@ fn failed(text: String) -> CommandResponse {
         text,
         failed: true,
         cleared: false,
+        archived: false,
     }
 }
 
@@ -175,6 +181,7 @@ fn not_handled() -> CommandResponse {
         text: String::new(),
         failed: false,
         cleared: false,
+        archived: false,
     }
 }
 
@@ -288,6 +295,7 @@ async fn clear(
             ),
             failed: false,
             cleared: true,
+            archived: false,
         }),
         Err(error) if error.downcast_ref::<crate::pi::Busy>().is_some() => Ok(handled(text(
             lang,
@@ -303,6 +311,97 @@ async fn clear(
             &[("reason", &short_error(&error.to_string()))],
         ))),
     }
+}
+
+async fn archive(
+    state: &AppState,
+    user: &app_user::Model,
+    chat: Option<&chat::Model>,
+    lang: &str,
+) -> anyhow::Result<CommandResponse> {
+    let Some(chat) = chat else {
+        return Ok(handled(text(
+            lang,
+            "command_archive_no_chat",
+            "There is nothing to archive yet: the conversation has not started.",
+        )));
+    };
+    if chat.owner_id != user.id {
+        return match permissions::leave(&state.db, permissions::CHAT, chat.id, user.id).await {
+            Ok(()) => {
+                panel_events::emit_resync(&state.panel, user.id);
+                Ok(handled(text(
+                    lang,
+                    "command_left_shared",
+                    "Removed from your chats: your access to the shared conversation is gone.",
+                )))
+            }
+            Err(error) => Ok(failed(fill(
+                &text(
+                    lang,
+                    "command_leave_failed",
+                    "Could not remove your access: {reason}",
+                ),
+                &[("reason", &short_error(&error.to_string()))],
+            ))),
+        };
+    }
+    let Some(item) = repo::panel_item_for_chat(&state.db, chat.id)
+        .await
+        .map_err(|error| anyhow::anyhow!(error))?
+    else {
+        return Ok(handled(text(
+            lang,
+            "command_archive_not_visible",
+            "There is nothing to archive: this conversation is not in your sidebar.",
+        )));
+    };
+    let was_archived = match repo::panel_item_state(&state.db, item.id, user.id).await {
+        Ok(state) => state.is_some_and(|state| state.archived),
+        Err(error) => {
+            return Ok(failed(fill(
+                &text(
+                    lang,
+                    "command_archive_failed",
+                    "Could not archive: {reason}",
+                ),
+                &[("reason", &short_error(&error.to_string()))],
+            )));
+        }
+    };
+    if was_archived {
+        return Ok(handled(text(
+            lang,
+            "command_archive_already",
+            "This conversation is already archived.",
+        )));
+    }
+    if let Err(error) = repo::set_panel_item_archived(&state.db, user.id, item.id, true).await {
+        return Ok(failed(fill(
+            &text(
+                lang,
+                "command_archive_failed",
+                "Could not archive: {reason}",
+            ),
+            &[("reason", &short_error(&error.to_string()))],
+        )));
+    }
+    if let Err(error) =
+        panel_events::emit_item_for_user(state, user.id, item.id, ItemChange::Archived).await
+    {
+        tracing::error!(error = %error, "archive command bulletin");
+    }
+    Ok(CommandResponse {
+        handled: true,
+        text: text(
+            lang,
+            "command_archived",
+            "Archived. The conversation is kept in Archived.",
+        ),
+        failed: false,
+        cleared: false,
+        archived: true,
+    })
 }
 
 async fn plugin_command(
@@ -348,6 +447,7 @@ async fn plugin_command(
             text: out.text,
             failed: out.failed,
             cleared: false,
+            archived: false,
         }),
         Err(error) => Ok(failed(fill(
             &text(lang, "command_failed", "The command failed: {reason}"),

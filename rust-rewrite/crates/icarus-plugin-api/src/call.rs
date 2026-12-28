@@ -6,7 +6,7 @@ use icarus_core::Access;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::{ChatRef, Db, Model, Objects, Result, Secrets, Settings, Turns, UserRef};
+use crate::{ChatRef, Db, Interactions, Model, Objects, Result, Secrets, Settings, Turns, UserRef};
 
 /// What a plugin gets per call: who is asking, what the chat is, and the doors it declared.
 ///
@@ -37,6 +37,8 @@ pub struct Call {
     pub model: Option<Arc<dyn Model>>,
     /// Scheduled-task turns when it declares `Turns`.
     pub turns: Option<Arc<dyn Turns>>,
+    /// Channel prompts when it declares `Interactions`.
+    pub interactions: Option<Arc<dyn Interactions>>,
     /// Inspection prompt assembly: no writes to the database, workspace or plugin files.
     pub read_only: bool,
     /// A private conversation: files and memory are read-only. Plugins must not write on its

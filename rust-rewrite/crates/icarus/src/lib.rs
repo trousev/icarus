@@ -134,6 +134,7 @@ impl App {
             plugins: host,
             telegram: telegram.clone(),
             panel: engine.panel.clone(),
+            interactions: engine.interactions.clone(),
         };
         // A provider saved before its catalog was stored gets one refresh at boot.
         providers_api::spawn_refresh(state.clone());

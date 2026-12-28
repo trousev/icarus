@@ -833,6 +833,7 @@ impl Surface {
                 None
             },
             turns: None,
+            interactions: None,
             read_only: false,
             private,
         }

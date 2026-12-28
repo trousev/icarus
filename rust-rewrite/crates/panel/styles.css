@@ -903,6 +903,7 @@ a { color: inherit; }
 
 .msg {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 7px;
   justify-items: start;
   content-visibility: auto;
@@ -1514,7 +1515,11 @@ a { color: inherit; }
 .tool-call-ic.is-running svg { animation: tool-spin .9s linear infinite; }
 @keyframes tool-spin { to { transform: rotate(360deg); } }
 .tool-call-name {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-family: var(--font-mono);
   font-size: 12px;
   font-weight: 500;
@@ -1522,7 +1527,8 @@ a { color: inherit; }
 }
 .tool-call-arg {
   min-width: 0;
-  flex: 1 1 auto;
+  /* The argument absorbs the shrink first, so a short tool name keeps its letters. */
+  flex: 1 1000 auto;
   font-family: var(--font-mono);
   font-size: 11.5px;
   color: var(--muted);
@@ -1588,6 +1594,15 @@ a { color: inherit; }
   color: var(--muted);
 }
 .tool-call-agent-text.subagent-error { color: var(--ink); }
+@media (max-width: 520px) {
+  .tool-call > summary { gap: 8px; padding: 8px 10px; }
+  .tool-call.is-ok > summary { padding-left: 30px; }
+  .tool-call.is-agent > summary { padding-left: 10px; }
+  .tool-call-body { padding: 9px 12px; }
+  .tool-call-agent-text { padding: 8px 12px; }
+  .subagent-actions-head { padding: 8px 12px 0; }
+  .tool-sub { padding-left: 12px; }
+}
 
 /* ---------- answer markdown ---------- */
 .msg-body.markdown { white-space: normal; }
@@ -2590,7 +2605,7 @@ body.lightbox-open { overflow: hidden; }
 .field-prefix,
 .field-suffix { font-family: var(--font-mono); font-size: 13px; color: var(--muted); }
 .field-suffix { margin-left: auto; flex: none; }
-.service-memory-field { max-width: 180px; }
+.service-limit-field { max-width: 180px; }
 .telegram-token-row {
   display: flex;
   align-items: center;

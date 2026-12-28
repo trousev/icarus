@@ -31,6 +31,7 @@ pub struct AppState {
     pub plugins: Arc<Host>,
     pub telegram: Arc<crate::telegram::Controller>,
     pub panel: Arc<PanelBus>,
+    pub interactions: Arc<crate::telegram::Interactions>,
 }
 
 pub fn router(state: AppState) -> Router {

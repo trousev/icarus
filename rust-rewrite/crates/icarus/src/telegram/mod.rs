@@ -4,6 +4,7 @@
 
 pub mod api;
 pub mod format;
+pub mod interactions;
 pub mod reply;
 pub mod topics;
 
@@ -30,8 +31,10 @@ use crate::{
     repo,
 };
 
-use api::{Message, TelegramApi, TelegramError, TelegramUser, Update};
+use api::{CallbackQuery, Message, TelegramApi, TelegramError, TelegramUser, Update};
 use reply::TelegramReply;
+
+pub use interactions::Interactions;
 
 const POLL_TIMEOUT_SECONDS: u64 = 50;
 const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(3);
@@ -42,6 +45,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("stop", "stop the current answer"),
     ("compact", "summarize the conversation"),
     ("clear", "start with a clean context"),
+    ("archive", "archive this conversation"),
 ];
 
 /// The vault object that holds the installation's Telegram bot token.
@@ -556,8 +560,16 @@ impl TelegramBot {
                 Ok(updates) => {
                     backoff = RETRY_AFTER_FAILURE;
                     self.state.telegram.clear_error().await;
-                    for update in updates {
+                    for mut update in updates {
                         offset = Some(update.update_id + 1);
+                        // A button press must not wait behind the turn it is meant to unblock.
+                        if let Some(query) = update.callback_query.take() {
+                            let bot = Arc::clone(self);
+                            tokio::spawn(async move {
+                                bot.handle_callback(query).await;
+                            });
+                            continue;
+                        }
                         self.enqueue(update).await;
                     }
                 }
@@ -620,11 +632,19 @@ impl TelegramBot {
         }
     }
 
-    pub async fn handle_update(&self, update: Update) {
+    pub async fn handle_update(&self, mut update: Update) {
+        if let Some(query) = update.callback_query.take() {
+            self.handle_callback(query).await;
+            return;
+        }
         let Some(message) = update.message else {
             return;
         };
         let _ = self.handle_message(message).await;
+    }
+
+    async fn handle_callback(&self, query: CallbackQuery) {
+        self.state.interactions.handle_query(&self.api, query).await;
     }
 
     async fn handle_message(&self, message: Message) -> Result<(), TelegramError> {
@@ -700,9 +720,23 @@ impl TelegramBot {
             .await
             {
                 Ok(response) if response.handled => {
-                    return self
+                    let sent = self
                         .say(chat_id, &response.text, thread, Some(message.message_id))
                         .await;
+                    // The answer goes out before a topic is deleted, or the confirmation
+                    // would disappear with the topic.
+                    if response.archived
+                        && let Some(chat) = existing.as_ref()
+                    {
+                        topics::spawn_archive(
+                            &self.state.config,
+                            &self.state.keys,
+                            &self.state.db,
+                            chat.id,
+                        )
+                        .await;
+                    }
+                    return sent;
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -1266,11 +1300,6 @@ impl ReplySink for TelegramSink {
             LiveEvent::Turn(crate::pi::TurnEvent::Text(delta)) => {
                 let mut reply = self.reply.lock().await;
                 reply.push(&delta);
-                reply.set_action("typing").await;
-            }
-            LiveEvent::Turn(crate::pi::TurnEvent::ToolStart { .. }) => {
-                let mut reply = self.reply.lock().await;
-                reply.set_action("typing").await;
             }
             LiveEvent::Turn(_) => {}
             LiveEvent::Done | LiveEvent::Stopped => {

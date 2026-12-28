@@ -143,10 +143,23 @@ pub struct Message {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct CallbackQuery {
+    pub id: String,
+    #[serde(default)]
+    pub from: Option<TelegramUser>,
+    #[serde(default)]
+    pub message: Option<Message>,
+    #[serde(default)]
+    pub data: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct Update {
     pub update_id: i64,
     #[serde(default)]
     pub message: Option<Message>,
+    #[serde(default)]
+    pub callback_query: Option<CallbackQuery>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -288,7 +301,7 @@ impl TelegramApi {
     ) -> Result<Vec<Update>, TelegramError> {
         let mut body = json!({
             "timeout": timeout,
-            "allowed_updates": ["message"],
+            "allowed_updates": ["message", "callback_query"],
         });
         if let Some(offset) = offset {
             body["offset"] = json!(offset);
@@ -305,6 +318,20 @@ impl TelegramApi {
         reply_to: Option<i64>,
         parse_mode: Option<&str>,
     ) -> Result<SentMessage, TelegramError> {
+        self.send_message_with_markup(chat_id, text, thread_id, reply_to, parse_mode, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_message_with_markup(
+        &self,
+        chat_id: i64,
+        text: &str,
+        thread_id: Option<i64>,
+        reply_to: Option<i64>,
+        parse_mode: Option<&str>,
+        reply_markup: Option<&Value>,
+    ) -> Result<SentMessage, TelegramError> {
         let mut body = json!({"chat_id": chat_id, "text": text});
         if let Some(thread) = thread_id {
             body["message_thread_id"] = json!(thread);
@@ -315,8 +342,47 @@ impl TelegramApi {
         if let Some(mode) = parse_mode {
             body["parse_mode"] = json!(mode);
         }
+        if let Some(markup) = reply_markup {
+            body["reply_markup"] = markup.clone();
+        }
         let value = self.call("sendMessage", body).await?;
         serde_json::from_value(value).map_err(parse_error)
+    }
+
+    pub async fn edit_message_text(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        text: &str,
+        parse_mode: Option<&str>,
+        reply_markup: Option<&Value>,
+    ) -> Result<(), TelegramError> {
+        let mut body = json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+        });
+        if let Some(mode) = parse_mode {
+            body["parse_mode"] = json!(mode);
+        }
+        if let Some(markup) = reply_markup {
+            body["reply_markup"] = markup.clone();
+        }
+        self.call("editMessageText", body).await?;
+        Ok(())
+    }
+
+    pub async fn answer_callback_query(
+        &self,
+        callback_query_id: &str,
+        text: Option<&str>,
+    ) -> Result<(), TelegramError> {
+        let mut body = json!({"callback_query_id": callback_query_id});
+        if let Some(text) = text {
+            body["text"] = json!(text);
+        }
+        self.call("answerCallbackQuery", body).await?;
+        Ok(())
     }
 
     pub async fn send_chat_action(

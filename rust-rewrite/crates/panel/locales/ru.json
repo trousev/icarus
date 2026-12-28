@@ -169,7 +169,6 @@
   "Enabled": "Включено",
   "Enabled {on} of {total}": "Включено {on} из {total}",
   "Enter a name, group or email.": "Введите имя, группу или почту.",
-  "Enter a whole number of megabytes.": "Введите целое число мегабайт.",
   "Enter the key": "Введите ключ",
   "Entry": "Запись",
   "Every {s} s": "Каждые {s} с",
@@ -752,5 +751,11 @@
   "Voice input is not configured: choose a transcription model in Settings.": "Голосовой ввод не настроен: выберите модель распознавания в настройках.",
   "The recording is too long.": "Запись слишком длинная.",
   "Could not transcribe the recording: {reason}": "Не удалось распознать запись: {reason}",
-  "No microphone was found.": "Микрофон не найден."
+  "No microphone was found.": "Микрофон не найден.",
+  "Maximum instances": "Максимум инстансов",
+  "Maximum per user": "Максимум на пользователя",
+  "pcs": "шт.",
+  "s": "с",
+  "Enter a whole number.": "Введите целое число.",
+  "{field} must be between {min} and {max} {unit}.": "{field}: значение должно быть от {min} до {max} {unit}"
 }

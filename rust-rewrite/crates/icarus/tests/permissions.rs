@@ -392,6 +392,132 @@ async fn chats_have_owners_editors_viewers_and_general_access(pool: sqlx::PgPool
 }
 
 #[sqlx::test(migrations = false)]
+async fn archive_command_removes_own_access_to_shared_chat(pool: sqlx::PgPool) {
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.panel_dev_user = None;
+        config.panel_dev_role = None;
+    })
+    .await;
+    let state = fixture.state.clone();
+    signed_in(&fixture, "alice", "user").await;
+    let bob = signed_in(&fixture, "bob", "user").await;
+    repo::update_profile_fields(&fixture.db, bob, None, Some("en"), Some("en"), None)
+        .await
+        .unwrap();
+    let id = create_chat(&state, "alice").await;
+    assert_eq!(
+        grant(&state, "chat", id, "alice", "user", Some(bob), "viewer")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let visible = call(
+        state.clone(),
+        "GET",
+        &format!("/api/panel/items/{id}"),
+        Some("bob"),
+        None,
+    )
+    .await;
+    assert_eq!(visible.status(), StatusCode::OK);
+
+    let archived = call(
+        state.clone(),
+        "POST",
+        "/api/commands",
+        Some("bob"),
+        Some(json!({ "chatId": id.to_string(), "text": "/archive" })),
+    )
+    .await;
+    assert_eq!(archived.status(), StatusCode::OK);
+    let archived = body(archived).await;
+    assert_eq!(archived["handled"], true);
+    assert_eq!(archived["failed"], false);
+    assert_eq!(
+        archived["text"],
+        "Removed from your chats: your access to the shared conversation is gone."
+    );
+    assert_eq!(
+        icarus::permissions::role_for(
+            &fixture.db,
+            "chat",
+            id,
+            icarus::permissions::Viewer::User(bob)
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    let gone = call(
+        state.clone(),
+        "GET",
+        &format!("/api/panel/items/{id}"),
+        Some("bob"),
+        None,
+    )
+    .await;
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+    let owner_view = call(
+        state.clone(),
+        "GET",
+        &format!("/api/panel/items/{id}"),
+        Some("alice"),
+        None,
+    )
+    .await;
+    assert_eq!(owner_view.status(), StatusCode::OK);
+
+    // Re-sharing brings the chat back, even after the person left.
+    assert_eq!(
+        grant(&state, "chat", id, "alice", "user", Some(bob), "editor")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let back = call(
+        state.clone(),
+        "GET",
+        &format!("/api/panel/items/{id}"),
+        Some("bob"),
+        None,
+    )
+    .await;
+    assert_eq!(back.status(), StatusCode::OK);
+
+    // Leaving also hides the chat from a general "all members" grant.
+    assert_eq!(
+        call(
+            state.clone(),
+            "PUT",
+            &format!("/api/access/chat/{id}/general"),
+            Some("alice"),
+            Some(json!({ "scope": "members", "role": "viewer" })),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let left = call(
+        state.clone(),
+        "POST",
+        "/api/commands",
+        Some("bob"),
+        Some(json!({ "chatId": id.to_string(), "text": "/archive" })),
+    )
+    .await;
+    assert_eq!(left.status(), StatusCode::OK);
+    let gone = call(
+        state.clone(),
+        "GET",
+        &format!("/api/panel/items/{id}"),
+        Some("bob"),
+        None,
+    )
+    .await;
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test(migrations = false)]
 async fn shared_sidebar_layout_is_per_user(pool: sqlx::PgPool) {
     let fixture = Fixture::with_config(pool, Vec::new(), |config| {
         config.panel_dev_user = None;
