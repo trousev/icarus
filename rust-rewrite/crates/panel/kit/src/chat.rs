@@ -1,5 +1,7 @@
 //! The pieces of the chat screen: the sidebar rows, the composer, the feed and the overlays.
 
+use std::rc::Rc;
+
 use icarus_core::{
     ChatAttachment, ChatFolder, ChatMessage, ChatSummary, ChatTool, CommandInfo, QueuedMessage,
 };
@@ -13,7 +15,8 @@ use crate::i18n::{format_bytes, format_time, tr, trn, trp};
 use crate::icons::{
     AgentIcon, ArchiveIcon, AttachIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon,
     ChevronRightIcon, DotsIcon, DownloadIcon, FileIcon, FolderIcon, FolderMinusIcon, LockIcon,
-    PencilIcon, PinIcon, PlusIcon, ReasonIcon, RestoreIcon, SendIcon, SpinnerIcon, StopIcon, XIcon,
+    MicIcon, PencilIcon, PinIcon, PlusIcon, ReasonIcon, RestoreIcon, SendIcon, SpinnerIcon,
+    StopIcon, XIcon,
 };
 use crate::logo::IcarusMark;
 use crate::markdown;
@@ -416,6 +419,54 @@ fn command_query(value: &str) -> Option<String> {
     Some(rest.to_ascii_lowercase())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VoicePhase {
+    Idle,
+    Requesting,
+    Recording,
+    Transcribing,
+}
+
+fn append_transcript(current: &str, text: &str) -> String {
+    let trimmed = current.trim_end();
+    if trimmed.is_empty() {
+        text.to_owned()
+    } else if trimmed.chars().last().is_some_and(char::is_whitespace) {
+        format!("{trimmed}{text}")
+    } else {
+        format!("{trimmed} {text}")
+    }
+}
+
+fn voice_start_message(error: crate::voice::StartError) -> String {
+    match error {
+        crate::voice::StartError::Unsupported => {
+            tr("Voice input is not supported in this browser.")
+        }
+        crate::voice::StartError::PermissionDenied => tr("Microphone access was denied."),
+        crate::voice::StartError::Failed(reason) => trp(
+            "Could not start recording: {reason}",
+            &[("reason", &reason)],
+        ),
+    }
+}
+
+fn voice_transcribe_message(error: &crate::http::HttpError) -> String {
+    match error.status {
+        403 => tr("Voice input is not available for your access level."),
+        412 => tr("Voice input is not configured: choose a transcription model in Settings."),
+        413 => tr("The recording is too long."),
+        _ => trp(
+            "Could not transcribe the recording: {reason}",
+            &[("reason", &error.message)],
+        ),
+    }
+}
+
+fn format_elapsed(seconds: u32) -> String {
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
 #[component]
 pub fn Composer(
     value: Signal<String>,
@@ -438,6 +489,139 @@ pub fn Composer(
 ) -> impl IntoView {
     let private = private.unwrap_or_else(|| Signal::derive(|| false));
     let file_input = NodeRef::<leptos::html::Input>::new();
+    let recorder = crate::voice::VoiceRecorder::new();
+    let voice = RwSignal::new(VoicePhase::Idle);
+    let voice_elapsed = RwSignal::new(0u32);
+    let voice_notice = RwSignal::new(Option::<String>::None);
+    let alive = Alive::new();
+    let cleanup = recorder.cleanup_token();
+    {
+        let alive = alive.clone();
+        on_cleanup(move || {
+            alive.dispose();
+            cleanup.cancel();
+        });
+    }
+    let finish_recording: Rc<dyn Fn()> = {
+        let alive = alive.clone();
+        Rc::new(move || {
+            if !alive.is_alive() || voice.get_untracked() != VoicePhase::Recording {
+                return;
+            }
+            voice.set(VoicePhase::Transcribing);
+            voice_notice.set(None);
+            let alive = alive.clone();
+            recorder.stop(move |result| {
+                if !alive.is_alive() {
+                    return;
+                }
+                let blob = match result {
+                    Ok(blob) => blob,
+                    Err(reason) => {
+                        voice.set(VoicePhase::Idle);
+                        voice_elapsed.set(0);
+                        voice_notice.set(Some(trp(
+                            "Could not record audio: {reason}",
+                            &[("reason", &reason)],
+                        )));
+                        return;
+                    }
+                };
+                let filename = crate::voice::filename_for(&blob.type_());
+                let alive = alive.clone();
+                leptos::task::spawn_local(async move {
+                    let result = chat_api::transcribe(&blob, &filename).await;
+                    if !alive.is_alive() {
+                        return;
+                    }
+                    voice_elapsed.set(0);
+                    match result {
+                        Ok(text) if text.trim().is_empty() => {
+                            voice.set(VoicePhase::Idle);
+                            voice_notice.set(Some(tr("No speech was recognized. Try again.")));
+                        }
+                        Ok(text) => {
+                            let current = value.get_untracked();
+                            let combined = append_transcript(&current, text.trim());
+                            on_change.run(combined);
+                            voice.set(VoicePhase::Idle);
+                            voice_notice.set(None);
+                            if let Some(textarea) = textarea_ref.get() {
+                                let _ = textarea.focus();
+                            }
+                        }
+                        Err(error) => {
+                            voice.set(VoicePhase::Idle);
+                            voice_notice.set(Some(voice_transcribe_message(&error)));
+                        }
+                    }
+                });
+            });
+        })
+    };
+    let toggle_voice = {
+        let alive = alive.clone();
+        let finish_recording = finish_recording.clone();
+        move || match voice.get_untracked() {
+            VoicePhase::Recording => finish_recording(),
+            VoicePhase::Idle => {
+                voice.set(VoicePhase::Requesting);
+                voice_notice.set(None);
+                voice_elapsed.set(0);
+                let alive = alive.clone();
+                let finish_recording = finish_recording.clone();
+                leptos::task::spawn_local(async move {
+                    let result = recorder.start().await;
+                    if !alive.is_alive() {
+                        if result.is_ok() {
+                            recorder.cancel();
+                        }
+                        return;
+                    }
+                    match result {
+                        Ok(_) => {
+                            voice.set(VoicePhase::Recording);
+                            voice_elapsed.set(0);
+                            let alive = alive.clone();
+                            leptos::task::spawn_local(async move {
+                                loop {
+                                    gloo_timers::future::TimeoutFuture::new(1000).await;
+                                    if !alive.is_alive()
+                                        || voice.get_untracked() != VoicePhase::Recording
+                                    {
+                                        break;
+                                    }
+                                    let next = voice_elapsed.get_untracked() + 1;
+                                    voice_elapsed.set(next);
+                                    if next >= crate::voice::MAX_SECONDS {
+                                        finish_recording();
+                                        break;
+                                    }
+                                }
+                            });
+                        }
+                        Err(error) => {
+                            voice.set(VoicePhase::Idle);
+                            voice_notice.set(Some(voice_start_message(error)));
+                        }
+                    }
+                });
+            }
+            _ => {}
+        }
+    };
+    let cancel_voice = Callback::new(move |_| {
+        recorder.cancel();
+        voice.set(VoicePhase::Idle);
+        voice_elapsed.set(0);
+        voice_notice.set(None);
+    });
+    let voice_label = Signal::derive(move || match voice.get() {
+        VoicePhase::Idle => tr("Voice input"),
+        VoicePhase::Requesting => tr("Starting voice input…"),
+        VoicePhase::Recording => tr("Stop recording"),
+        VoicePhase::Transcribing => tr("Transcribing…"),
+    });
     let class = Signal::derive(move || {
         let mut class = if hero {
             "composer hero".to_owned()
@@ -543,6 +727,53 @@ pub fn Composer(
                                 </div>
                             }
                         })
+                }}
+                {move || {
+                    voice_notice
+                        .get()
+                        .map(|text| {
+                            view! {
+                                <div class="composer-notice is-error" role="status" aria-live="polite">
+                                    {text}
+                                </div>
+                            }
+                        })
+                }}
+                {move || {
+                    let phase = voice.get();
+                    if phase != VoicePhase::Recording && phase != VoicePhase::Transcribing {
+                        return None;
+                    }
+                    Some(view! {
+                        <div class="voice-status" role="status" aria-live="polite">
+                            <span class="voice-dot" aria-hidden="true"></span>
+                            <span class="voice-status-text">
+                                {if phase == VoicePhase::Recording {
+                                    format!(
+                                        "{} {}",
+                                        tr("Recording…"),
+                                        format_elapsed(voice_elapsed.get()),
+                                    )
+                                } else {
+                                    tr("Transcribing…")
+                                }}
+                            </span>
+                            {(phase == VoicePhase::Recording)
+                                .then(|| {
+                                    view! {
+                                        <button
+                                            class="voice-cancel"
+                                            type="button"
+                                            aria-label=move || tr("Cancel recording")
+                                            title=move || tr("Cancel recording")
+                                            on:click=move |_| cancel_voice.run(())
+                                        >
+                                            <XIcon />
+                                        </button>
+                                    }
+                                })}
+                        </div>
+                    })
                 }}
                 {move || {
                     let items = queue.get();
@@ -735,6 +966,36 @@ pub fn Composer(
                     >
                         <AttachIcon />
                     </button>
+                    <button
+                        class=move || {
+                            if voice.get() == VoicePhase::Recording {
+                                "voice-btn is-recording"
+                            } else {
+                                "voice-btn"
+                            }
+                        }
+                        type="button"
+                        aria-label=move || voice_label.get()
+                        title=move || voice_label.get()
+                        disabled=move || {
+                            matches!(voice.get(), VoicePhase::Requesting | VoicePhase::Transcribing)
+                                || (disabled.get() && voice.get() != VoicePhase::Recording)
+                        }
+                        on:click=move |_| toggle_voice()
+                    >
+                        {move || match voice.get() {
+                            VoicePhase::Recording => view! { <StopIcon /> }.into_any(),
+                            VoicePhase::Requesting | VoicePhase::Transcribing => {
+                                view! {
+                                    <span class="voice-spin">
+                                        <SpinnerIcon />
+                                    </span>
+                                }
+                                    .into_any()
+                            }
+                            VoicePhase::Idle => view! { <MicIcon /> }.into_any(),
+                        }}
+                    </button>
                     <textarea
                         node_ref=textarea_ref
                         id="prompt"
@@ -809,7 +1070,9 @@ pub fn Composer(
                             }
                             if key == "Enter" && !event.shift_key() && !event.is_composing() {
                                 event.prevent_default();
-                                on_send.run(());
+                                if voice.get_untracked() == VoicePhase::Idle {
+                                    on_send.run(());
+                                }
                             }
                         }
                     ></textarea>
@@ -854,7 +1117,9 @@ pub fn Composer(
                         type="button"
                         id="sendBtn"
                         aria-label=move || tr("Send message")
-                        disabled=move || disabled.get() || empty.get()
+                        disabled=move || {
+                            disabled.get() || empty.get() || voice.get() != VoicePhase::Idle
+                        }
                         on:click=move |_| on_send.run(())
                     >
                         <SendIcon />
@@ -3622,6 +3887,20 @@ fn suggestions() -> [Suggestion; 3] {
             || tr("Tone, vocabulary and examples"),
         ),
     ]
+}
+
+#[cfg(test)]
+mod voice_tests {
+    use super::append_transcript;
+
+    #[test]
+    fn a_transcript_is_appended_without_losing_the_draft() {
+        assert_eq!(append_transcript("", "hello"), "hello");
+        assert_eq!(append_transcript("  ", "hello"), "hello");
+        assert_eq!(append_transcript("draft", "hello"), "draft hello");
+        assert_eq!(append_transcript("draft ", "hello"), "draft hello");
+        assert_eq!(append_transcript("draft\n", "hello"), "draft hello");
+    }
 }
 
 #[cfg(test)]

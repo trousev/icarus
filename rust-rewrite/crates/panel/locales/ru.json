@@ -736,5 +736,20 @@
     "many": "{count} записей",
     "one": "{count} запись",
     "other": "{count} записи"
-  }
+  },
+  "Voice input": "Голосовой ввод",
+  "Starting voice input…": "Запуск голосового ввода…",
+  "Stop recording": "Остановить запись",
+  "Recording…": "Идёт запись…",
+  "Transcribing…": "Распознавание…",
+  "Cancel recording": "Отменить запись",
+  "No speech was recognized. Try again.": "Речь не распознана. Попробуйте ещё раз.",
+  "Voice input is not supported in this browser.": "Голосовой ввод не поддерживается этим браузером.",
+  "Microphone access was denied.": "Доступ к микрофону запрещён.",
+  "Could not start recording: {reason}": "Не удалось начать запись: {reason}",
+  "Could not record audio: {reason}": "Не удалось записать аудио: {reason}",
+  "Voice input is not available for your access level.": "Голосовой ввод недоступен для вашего уровня доступа.",
+  "Voice input is not configured: choose a transcription model in Settings.": "Голосовой ввод не настроен: выберите модель распознавания в настройках.",
+  "The recording is too long.": "Запись слишком длинная.",
+  "Could not transcribe the recording: {reason}": "Не удалось распознать запись: {reason}"
 }

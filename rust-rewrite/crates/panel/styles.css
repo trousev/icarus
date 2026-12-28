@@ -1782,6 +1782,74 @@ a { color: inherit; }
 .attach-btn:hover { background: var(--hover); color: var(--ink); }
 .attach-btn:active { transform: translateY(1px); }
 .attach-btn .od-icon { --od-icon-size: 18px; }
+.voice-btn {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  flex: none;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background .18s var(--ease), color .18s var(--ease), opacity .18s var(--ease);
+}
+.voice-btn:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
+.voice-btn:active:not(:disabled) { transform: translateY(1px); }
+.voice-btn:disabled { opacity: .45; cursor: default; }
+.voice-btn .od-icon { --od-icon-size: 18px; }
+.voice-btn.is-recording { background: var(--danger); color: var(--bg); }
+.voice-btn.is-recording:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 88%, var(--ink));
+  color: var(--bg);
+}
+.voice-spin { display: grid; place-items: center; animation: spin .9s linear infinite; }
+.voice-spin svg { width: 18px; height: 18px; }
+.composer-notice.is-error { color: var(--danger); }
+.voice-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 4px 8px;
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 500;
+}
+.voice-status-text { font-variant-numeric: tabular-nums; }
+.voice-dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--danger);
+  animation: voice-pulse 1.2s ease-in-out infinite;
+}
+.voice-cancel {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  margin-left: 2px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background .15s var(--ease), color .15s var(--ease);
+}
+.voice-cancel:hover { background: var(--hover); color: var(--ink); }
+.voice-cancel svg { width: 12px; height: 12px; }
+@keyframes voice-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: .3; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .voice-dot { animation: none; }
+  .voice-spin { animation: none; }
+}
 
 .chat-col { position: relative; }
 .drop-overlay {
