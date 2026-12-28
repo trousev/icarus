@@ -9078,6 +9078,140 @@ async fn memory_private_chat_is_read_only_and_skips_background_extraction(pool: 
 }
 
 #[sqlx::test(migrations = false)]
+async fn titles_refine_legacy_placeholders_but_keep_manual_titles(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let mock = mock_model("Japanese evenings").await;
+    mock_provider(&fixture, &mock).await;
+    fixture.enable("titles").await;
+    let admin = caller(&fixture, "local").await;
+
+    let legacy_telegram =
+        "\u{0420}\u{0430}\u{0437}\u{0433}\u{043e}\u{0432}\u{043e}\u{0440} \u{0432} Telegram";
+    let cases = [
+        (
+            legacy_telegram,
+            "I started learning Japanese every evening after work.",
+            true,
+        ),
+        (
+            "Media",
+            "I started learning Japanese every evening after work.",
+            true,
+        ),
+        (
+            "Help me figure out how to",
+            "Hello, Icarus! Help me figure out how to set up memory.",
+            true,
+        ),
+        (
+            "Q3 roadmap",
+            "Q3 roadmap review and priorities for the quarter.",
+            false,
+        ),
+    ];
+    let mut renamed_chat = None;
+    for (index, (title, message, should_rename)) in cases.into_iter().enumerate() {
+        let chat = repo::create_chat(
+            &fixture.db,
+            admin.id,
+            &format!("title-case-{index}"),
+            &format!("title-session-{index}"),
+            Some(title),
+        )
+        .await
+        .unwrap();
+        history(
+            &fixture,
+            &chat,
+            vec![json!({"role": "user", "content": message})],
+        )
+        .await;
+        let before = chat_completions(&mock).len();
+        fixture
+            .state
+            .plugins
+            .emit(
+                &Event::TurnSettled { chat: chat.id },
+                Some(admin.clone()),
+                Access::User,
+                Some(chat_ref(&chat)),
+            )
+            .await
+            .unwrap();
+        let after = repo::find_chat(&fixture.db, chat.id)
+            .await
+            .unwrap()
+            .unwrap();
+        if should_rename {
+            assert_eq!(after.title.as_deref(), Some("Japanese evenings"), "{title}");
+            assert_eq!(chat_completions(&mock).len(), before + 1, "{title}");
+            renamed_chat = Some((chat, admin.clone()));
+        } else {
+            assert_eq!(
+                after.title.as_deref(),
+                Some(title),
+                "manual title preserved"
+            );
+            assert_eq!(chat_completions(&mock).len(), before, "no model call");
+        }
+    }
+
+    // A settled AI title is not a placeholder any more: the next turn spends no completion on it.
+    let (chat, admin) = renamed_chat.expect("at least one chat was renamed");
+    let before = chat_completions(&mock).len();
+    fixture
+        .state
+        .plugins
+        .emit(
+            &Event::TurnSettled { chat: chat.id },
+            Some(admin.clone()),
+            Access::User,
+            Some(chat_ref(&chat)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat_completions(&mock).len(), before);
+
+    // An attachment-only message has no human text to name the chat from; its filename stays.
+    let file_chat = repo::create_chat(
+        &fixture.db,
+        admin.id,
+        "title-case-file",
+        "title-session-file",
+        Some("telegram-900-1.jpg"),
+    )
+    .await
+    .unwrap();
+    history(
+        &fixture,
+        &file_chat,
+        vec![json!({
+            "role": "user",
+            "content": "[icarus:attachments]\n- /sessions/uploads/id \u{2014} telegram-900-1.jpg"
+        })],
+    )
+    .await;
+    let before = chat_completions(&mock).len();
+    fixture
+        .state
+        .plugins
+        .emit(
+            &Event::TurnSettled { chat: file_chat.id },
+            Some(admin.clone()),
+            Access::User,
+            Some(chat_ref(&file_chat)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat_completions(&mock).len(), before);
+    let after = repo::find_chat(&fixture.db, file_chat.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.title.as_deref(), Some("telegram-900-1.jpg"));
+}
+
+#[sqlx::test(migrations = false)]
 async fn titles_skip_private_chats_and_still_name_normal_ones(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     let mock = mock_model("Japanese evenings").await;

@@ -266,6 +266,26 @@ async fn empty_chat_title_is_filled_from_last_user_message(pool: sqlx::PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn long_prompt_title_uses_the_shared_title_rule(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let prompt = "We moved our service from sqlx to sea-orm last month, and now the connection pool behaves differently under load: requests queue for seconds and the health check starts failing.";
+    let response = send(
+        fixture.state.clone(),
+        post(
+            Some("conv-long-title"),
+            completion(false, only_user(prompt)),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let chat = chat_by_conversation(&fixture, "conv-long-title").await;
+    assert_eq!(
+        chat.title.as_deref(),
+        Some(icarus_core::title_of(prompt).as_str())
+    );
+}
+
+#[sqlx::test(migrations = false)]
 async fn second_request_while_answer_is_running_is_409(pool: sqlx::PgPool) {
     let fixture = Fixture::with_env(pool, vec![("FAKE_PI_DELAY".to_owned(), "1".to_owned())]).await;
 
