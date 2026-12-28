@@ -259,6 +259,131 @@ async fn message_search_reads_user_and_assistant_text(pool: sqlx::PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn message_search_text_is_written_and_updated_by_trigger(pool: sqlx::PgPool) {
+    let db = common::migrate(pool).await.unwrap();
+    let alice = user(&db, "alice").await;
+    let chat = repo::create_chat(&db, alice.id, "conv-1", "pi-1", None)
+        .await
+        .unwrap();
+    repo::append_user_message(&db, chat.id, "First \u{0401}")
+        .await
+        .unwrap();
+
+    let search_text = |db: sea_orm::DatabaseConnection, chat_id: Uuid| async move {
+        db.query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "select search_text from chat_message where chat_id = $1 and seq = 0",
+            [chat_id.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<String>("", "search_text")
+        .unwrap()
+    };
+    assert_eq!(search_text(db.clone(), chat.id).await, "first \u{0435}");
+
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        r#"update chat_message
+           set payload = '{"role":"user","content":"Updated MESSAGE [icarus:attachments]\n- secret"}'::jsonb
+           where chat_id = $1 and seq = 0"#,
+        [chat.id.into()],
+    ))
+    .await
+    .unwrap();
+    assert_eq!(search_text(db.clone(), chat.id).await, "updated message");
+    assert_eq!(
+        repo::chat_ids_matching_search(&db, &[chat.id], "MESSAGE")
+            .await
+            .unwrap(),
+        vec![chat.id]
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn message_search_text_backfills_existing_rows(pool: sqlx::PgPool) {
+    let db = common::migrate(pool).await.unwrap();
+    let alice = user(&db, "alice").await;
+    let chat = repo::create_chat(&db, alice.id, "conv-1", "pi-1", None)
+        .await
+        .unwrap();
+
+    icarus::migration::Migrator::down(&db, Some(1))
+        .await
+        .unwrap();
+    let insert_db = db.clone();
+    let insert = move |seq: i32, role: &'static str, payload: serde_json::Value| {
+        let db = insert_db.clone();
+        let payload = payload.to_string();
+        async move {
+            db.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "insert into chat_message (chat_id, seq, role, payload) values ($1, $2, $3, $4::jsonb)",
+                [
+                    chat.id.into(),
+                    seq.into(),
+                    role.to_owned().into(),
+                    payload.into(),
+                ],
+            ))
+            .await
+            .unwrap();
+        }
+    };
+    insert(
+        0,
+        "user",
+        serde_json::json!({
+            "role": "user",
+            "content": "First \u{0401} [icarus:attachments]\n- secret",
+        }),
+    )
+    .await;
+    insert(
+        1,
+        "assistant",
+        serde_json::json!({
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "hidden"},
+                {"type": "text", "text": "Found_Under \u{0401}\u{0416}"},
+            ],
+        }),
+    )
+    .await;
+    icarus::migration::Migrator::up(&db, None).await.unwrap();
+
+    let stored = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "select search_text from chat_message where chat_id = $1 order by seq",
+            [chat.id.into()],
+        ))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.try_get::<String>("", "search_text").unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        stored,
+        vec!["first \u{0435}", "found_under \u{0435}\u{0436}"]
+    );
+    assert_eq!(
+        repo::chat_ids_matching_search(&db, &[chat.id], " \u{0415}\u{0416} ")
+            .await
+            .unwrap(),
+        vec![chat.id]
+    );
+    assert!(
+        repo::chat_ids_matching_search(&db, &[chat.id], "secret")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[sqlx::test(migrations = false)]
 async fn chat_title_and_updated_at_are_updated(pool: sqlx::PgPool) {
     let db = common::migrate(pool).await.unwrap();
     let alice = user(&db, "alice").await;
