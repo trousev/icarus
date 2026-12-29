@@ -47,7 +47,6 @@ jobs:
           components: clippy, rustfmt
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-        with:
       # pglite-rs unpacks the PostgreSQL runtime here and records the path in the cached build
       # script output: a warm target with a missing directory cannot rebuild, only re-download.
       - uses: actions/cache@v4
@@ -114,7 +113,6 @@ jobs:
       # the debug bundle can exceed it while wasm-bindgen runs.
       - run: ./script/panel --release
       - uses: Swatinem/rust-cache@v2
-        with:
       # pglite-rs unpacks the PostgreSQL runtime here and records the path in the cached build
       # script output: a warm target with a missing directory cannot rebuild, only re-download.
       - uses: actions/cache@v4
