@@ -8409,8 +8409,8 @@ async fn skills_history_records_changes_and_restores_versions(pool: sqlx::PgPool
 #[sqlx::test(migrations = false)]
 async fn legacy_skill_and_mcp_access_migrate_to_object_access(pool: sqlx::PgPool) {
     let db = sea_orm::DatabaseConnection::from(pool);
-    // Engine schema before the access unification migration (25th in the migrator list).
-    icarus::migration::Migrator::up(&db, Some(25))
+    // Engine schema before the access unification migration.
+    icarus::migration::Migrator::up(&db, Some(26))
         .await
         .unwrap();
     // Users and the group are inserted directly because the entity model already has the
