@@ -1,0 +1,7 @@
+# Both image builds use the repository root as their context. Build output, wasm
+# build products and local data are produced inside the images, not copied from the tree.
+target
+crates/panel/target
+crates/panel/dist
+data
+.git

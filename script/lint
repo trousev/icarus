@@ -1,52 +1,84 @@
 #!/usr/bin/env bash
-# Icarus checks: types, linter and bash scripts. There is no build — the code runs as is.
+# Checks without tests: formatting, clippy and translations for the service and the panel.
 #
-#   ./script/lint          everything listed (what CI runs too)
-#   ./script/lint tsc      types only
-#   ./script/lint eslint   linter only
-#   ./script/lint shell    shellcheck over script/* only
+#   ./script/lint
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-if [ ! -x node_modules/.bin/tsc ] || [ ! -x node_modules/.bin/eslint ]; then
-  echo '[x] нет инструментов проверки — сначала ./script/update' >&2
-  exit 1
-fi
+say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
+die() { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 
-what="${1:-all}"
-case "$what" in
-all | tsc | typecheck | eslint | shell) ;;
-*)
-  echo "не понимаю «$what»: ожидаю tsc, eslint, shell или пусто" >&2
-  exit 2
-  ;;
-esac
+command -v cargo >/dev/null 2>&1 || die 'cargo not found: ./script/update'
+command -v python3 >/dev/null 2>&1 || die 'python3 not found'
 
-if [ "$what" = all ] || [ "$what" = tsc ] || [ "$what" = typecheck ]; then
-  echo '==> tsc --noEmit'
-  node_modules/.bin/tsc -p tsconfig.json
-fi
+say 'English only'
+# Translation content may be in other languages: the catalogs and the persona.
+# Everything else — code, comments, docs, scripts — is English.
+python3 - <<'PY' || die 'Cyrillic outside the locale files'
+import pathlib
+import re
+import sys
 
-if [ "$what" = all ] || [ "$what" = eslint ]; then
-  echo '==> eslint'
-  node_modules/.bin/eslint . --max-warnings=0
-fi
+SKIP = {'target', 'dist', 'node_modules', '.git', 'data'}
+CYRILLIC = re.compile('[\u0400-\u04FF]')
 
-if [ "$what" = all ] || [ "$what" = shell ]; then
-  # bash in the project is code too: script/* builds compose, installs dependencies and edits
-  # configs. We take severity=warning: shellcheck's style/info are too noisy for our
-  # deliberate tricks (${arr[@]+"${arr[@]}"} and single quotes with node -e).
-  if command -v shellcheck >/dev/null 2>&1; then
-    echo '==> shellcheck'
-    shellcheck --severity=warning script/*
-  elif [ -n "${CI:-}" ]; then
-    # On the GitHub ubuntu image shellcheck is present out of the box, so in CI this is not "no
-    # tool" but a broken runner: silently skipping the check is not allowed.
-    echo '[x] в CI нет shellcheck — проверка script/* обязательна' >&2
-    exit 1
-  else
-    echo '[!] нет shellcheck — bash-скрипты не проверены (apt install shellcheck)' >&2
-  fi
-fi
+offenders = []
+for path in sorted(pathlib.Path('.').rglob('*')):
+    if not path.is_file() or SKIP.intersection(path.parts):
+        continue
+    if 'locales' in path.parts or path.name == 'icarus.md':
+        continue
+    try:
+        text = path.read_text(encoding='utf-8')
+    except (OSError, UnicodeDecodeError):
+        continue
+    for number, line in enumerate(text.splitlines(), 1):
+        if CYRILLIC.search(line):
+            offenders.append(f'{path}:{number}: {line.strip()}')
+if offenders:
+    print('\n'.join(offenders))
+    sys.exit(1)
+PY
+
+say 'pi lockfile'
+python3 - <<'PY' || die 'the pi lockfile is out of sync with pi.version'
+import json
+import pathlib
+import sys
+
+pkg = json.loads(pathlib.Path('docker/pi/package.json').read_text())
+lock = json.loads(pathlib.Path('docker/pi/package-lock.json').read_text())
+version = pathlib.Path('pi.version').read_text().strip()
+name = '@earendil-works/pi-coding-agent'
+problems = []
+if pkg.get('dependencies', {}).get(name) != version:
+    problems.append(f'docker/pi/package.json: {name} is {pkg.get("dependencies", {}).get(name, "missing")}, pi.version is {version}')
+root = lock.get('packages', {}).get('', {}).get('dependencies', {}).get(name)
+if root != version:
+    problems.append(f'docker/pi/package-lock.json: the root pins {root or "missing"}, pi.version is {version}')
+locked = lock.get('packages', {}).get(f'node_modules/{name}', {}).get('version')
+if locked != version:
+    problems.append(f'docker/pi/package-lock.json: {name} is {locked or "missing"}, pi.version is {version}')
+if problems:
+    print('\n'.join(problems), file=sys.stderr)
+    sys.exit(1)
+PY
+
+say 'cargo fmt --check'
+cargo fmt --all --check
+
+say 'panel fmt --check'
+( cd crates/panel && cargo fmt --check )
+
+say 'cargo clippy'
+./script/limit cargo clippy --workspace --all-targets -- -D warnings
+
+say 'panel clippy'
+( cd crates/panel && "$ROOT/script/limit" cargo clippy --target wasm32-unknown-unknown -- -D warnings )
+
+say 'translations'
+./script/translate --check
+
+say 'clean'

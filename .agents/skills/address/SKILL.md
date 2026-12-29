@@ -94,16 +94,16 @@ without a PR.
 
 Before opening the PR, load and follow `.agents/skills/check/SKILL.md`:
 
-- `cd rust-rewrite && ./script/lint` and `./script/test` (plus targeted tests/builds);
+- `./script/lint` and `./script/test` (plus targeted tests/builds);
 - evals for AI surfaces with stable/reported results, or the explicit non-AI exemption;
 - independent live end-to-end verification on a free worktree port with browser checks and
   screenshots for UI (or concrete live evidence for backend/Telegram; screenshots of the
   Telegram stand when visual formatting/images matter);
 - **Screenshots are required for every UI change and must appear in the PR.** Capture them
   from the live instance (desktop and 375 px where layout matters), save under
-  `rust-rewrite/docs/screenshots/<feature>/`, commit and push them with the branch, then embed
+  `docs/screenshots/<feature>/`, commit and push them with the branch, then embed
   them in the PR body as rendered Markdown images using
-  `https://raw.githubusercontent.com/<owner>/<repo>/<branch>/rust-rewrite/docs/screenshots/...`
+  `https://raw.githubusercontent.com/<owner>/<repo>/<branch>/docs/screenshots/...`
   (or `gh pr create` with the images already on the pushed branch). A PR body that only links
   the branch or describes screenshots is not enough — the images must render in the PR.
 - commit and push all changes; create the PR with `gh pr create`, body containing

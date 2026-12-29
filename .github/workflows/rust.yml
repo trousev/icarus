@@ -1,7 +1,6 @@
 name: Rust
 
-# Checks of the Rust rewrite in rust-rewrite/. The old TypeScript CI lives separately,
-# while packages/* are still around.
+# Checks of every pull request and push to main.
 on:
   pull_request:
   push:
@@ -14,10 +13,6 @@ concurrency:
 
 permissions:
   contents: read
-
-defaults:
-  run:
-    working-directory: rust-rewrite
 
 jobs:
   # A release tag must equal v<./script/version>: the patch is the commit count, not a choice.
@@ -52,8 +47,6 @@ jobs:
           components: clippy, rustfmt
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust-rewrite
       # pglite-rs unpacks the PostgreSQL runtime here and records the path in the cached build
       # script output: a warm target with a missing directory cannot rebuild, only re-download.
       - uses: actions/cache@v4
@@ -79,7 +72,7 @@ jobs:
           tool: trunk
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: rust-rewrite/crates/panel
+          workspaces: crates/panel
       - name: Tests
         run: cd crates/panel && cargo test
       - name: Build
@@ -120,8 +113,6 @@ jobs:
       # the debug bundle can exceed it while wasm-bindgen runs.
       - run: ./script/panel --release
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust-rewrite
       # pglite-rs unpacks the PostgreSQL runtime here and records the path in the cached build
       # script output: a warm target with a missing directory cannot rebuild, only re-download.
       - uses: actions/cache@v4

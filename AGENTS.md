@@ -2,13 +2,13 @@
 
 ## Scope
 
-The project is being rewritten in Rust. Unless a request says otherwise, it is about the
-Rust rewrite (`rust-rewrite/`), not the legacy TypeScript implementation.
+The project is the Rust service in this repository (`icarus`): service, panel, plugins, evals,
+tooling and docs. `AGENTS.md`, `design/` and `docs/` are the sources of truth.
 
 ## Access levels
 
 Every panel endpoint and screen has an access level. The level is stored in `app_user.role` and
-enforced in `rust-rewrite/crates/icarus/src/access.rs`:
+enforced in `crates/icarus/src/access.rs`:
 
 - `guest` — no access: the panel shows the refusal screen, and chat and admin endpoints answer
   403. Only reading the profile (and `/api/health`) stays open, so the panel can read the level
@@ -37,19 +37,19 @@ the panel is not a permission.
 
 AI behaviour is a plugin, not a special case in the service: a Rust crate with a manifest, a
 `Plugin` implementation and declared capabilities, compiled into the installation through
-`rust-rewrite/crates/pluginset`. The host owns the prompt, the tool bridge, model roles, events,
+`crates/pluginset`. The host owns the prompt, the tool bridge, model roles, events,
 jobs, migrations and the panel routes. The engine keeps identity, transport, chats, people, groups,
 providers and the panel shell.
 
-- Writing one: `rust-rewrite/docs/writing-plugins.md` — crate skeleton, capabilities, each API,
+- Writing one: `docs/writing-plugins.md` — crate skeleton, capabilities, each API,
   pages, pi extensions, testing, checklist.
-- **No plugin without evals**: `rust-rewrite/docs/evals.md` — a labelled dataset in
-  `rust-rewrite/evals/<id>/` (10–20 conversations) and a green
+- **No plugin without evals**: `docs/evals.md` — a labelled dataset in
+  `evals/<id>/` (10–20 conversations) and a green
   `./script/evals --plugin <id>`. Evals are local, not CI; a plugin is not ready until they pass.
   Non-AI read-only inspector plugins (no prompt, tools, extension, model or settings; e.g.
   `context`) are exempt and verified by exact-fidelity integration tests instead.
-- The design and its decisions (D1–D17): `rust-rewrite/docs/plugins.md`.
-- The examples: `rust-rewrite/crates/plugins/*` (clock, titles, personas, websearch, memory, recall,
+- The design and its decisions (D1–D17): `docs/plugins.md`.
+- The examples: `crates/plugins/*` (clock, titles, personas, websearch, memory, recall,
   artifact, context).
 
 Tests that must stay green when the host or a plugin changes: `cargo test -p icarus --test plugins`
@@ -58,11 +58,11 @@ pi_bridge` after `./script/pi-image` for the real pi container.
 
 ## Working on the panel
 
-"The new design" always means `~/src/icarus/design/index.html`: the single static page that is the
-reference for how the panel should look and read. It lives outside this repository and is edited by
-hand, so read it before changing anything visual.
+The visual rules are `design/DESIGN_SYSTEM.md`, `design/VISUALS.md` and
+`design/ARCHITECTURE.md`; read them before changing anything visual. There is no external
+prototype.
 
-The panel is a wasm bundle (`rust-rewrite/crates/panel`), built into `crates/panel/dist` and
+The panel is a wasm bundle (`crates/panel`), built into `crates/panel/dist` and
 embedded into the service binary at compile time. There is no hot reload of its own, so pick the
 build that matches the question:
 
@@ -89,7 +89,7 @@ build that matches the question:
 
 ## Builds
 
-Every Rust build is capped: `jobs = 2` in `rust-rewrite/.cargo/config.toml` and the 3 GB cgroup
+Every Rust build is capped: `jobs = 2` in `.cargo/config.toml` and the 3 GB cgroup
 `./script/limit` adds, which `./script/lint`, `./script/test`, `./script/panel`, `./script/server`
 and `./script/bundle` use. Parallel worktrees build at once, and an uncapped build takes the
 machine down with it; the agent sandbox gives pi and all its children 4 GB, so the build cap
@@ -125,9 +125,8 @@ The project language is English: code, identifiers, comments, doc comments, test
 documentation, and commit messages are written in English, even when the conversation with
 the user is in Russian or another language.
 
-Russian is allowed only in localization content and product text: locale files, the RU half
-of the bilingual UI dictionary (`packages/service/src/control/strings.ts`), and the persona
-with its embedded prompts (`icarus.md`).
+Russian is allowed only in localization content and product text: locale files and the
+persona with its embedded prompts (`crates/plugins/personas/src/icarus.md`).
 
 Do not add Russian comments, identifiers, or test names anywhere else. If you edit a file
 that still has Russian comments, translate the ones in the lines you touch; do not start a

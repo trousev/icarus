@@ -1,12 +1,11 @@
 # Icarus design system
 
-This is the target design system distilled from the Icarus design prototype
-(`~/src/icarus/design/index.html`, snapshot of 2026-12-18). The external prototype is the
-designer's reference and is not required or referenced by the development workflow: this file,
-[`VISUALS.md`](VISUALS.md) and the existing panel components are the working sources of truth.
+This is the Icarus design system. This file, [`VISUALS.md`](VISUALS.md),
+[`ARCHITECTURE.md`](ARCHITECTURE.md) and the existing panel components are the working sources
+of truth.
 Where the current panel deviates from this system, that is a bug to fix (tracked as an issue),
-not a new design rule. Do not copy the prototype HTML; reuse the tokens, patterns and components
-already present in `rust-rewrite/crates/panel/`.
+not a new design rule. Reuse the tokens, patterns and components already present in
+`crates/panel/`.
 
 ## 1. Visual identity
 
@@ -218,9 +217,9 @@ Rules:
 
 ## 5. Panel implementation map
 
-- Tokens/styles live in `rust-rewrite/crates/panel/styles.css`; the panel kit is
-  `rust-rewrite/crates/panel/kit` (`tr/trp/trn`, parts, icons, transport, chat conversation).
-- Plugin pages are crates in `rust-rewrite/crates/panel/plugins/<name>` and use only the kit and
+- Tokens/styles live in `crates/panel/styles.css`; the panel kit is
+  `crates/panel/kit` (`tr/trp/trn`, parts, icons, transport, chat conversation).
+- Plugin pages are crates in `crates/panel/plugins/<name>` and use only the kit and
   existing styles; add a page style block next to similar plugin styles rather than a new design
   language.
 - Shared controls/patterns already exist for: settings rows, comboboxes, member/admin rows,

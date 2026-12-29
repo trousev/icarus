@@ -15,10 +15,6 @@ permissions:
   contents: read
   packages: write
 
-defaults:
-  run:
-    working-directory: rust-rewrite
-
 jobs:
   release:
     name: images
@@ -53,8 +49,8 @@ jobs:
       - name: Service image
         uses: docker/build-push-action@v6
         with:
-          context: rust-rewrite
-          file: rust-rewrite/docker/service/Dockerfile
+          context: .
+          file: docker/service/Dockerfile
           platforms: linux/amd64
           build-args: ICARUS_VERSION=${{ steps.version.outputs.version }}
           push: true
@@ -65,8 +61,8 @@ jobs:
       - name: pi image
         uses: docker/build-push-action@v6
         with:
-          context: rust-rewrite
-          file: rust-rewrite/docker/pi/Dockerfile
+          context: .
+          file: docker/pi/Dockerfile
           platforms: linux/amd64
           build-args: |
             PI_VERSION=${{ steps.pi.outputs.version }}

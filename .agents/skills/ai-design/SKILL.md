@@ -16,9 +16,9 @@ service special case.
 
 - `AGENTS.md` and `design/ARCHITECTURE.md` — plugin boundary, capabilities, access, model roles,
   prompt rules, eval rules.
-- `rust-rewrite/docs/plugins.md` (decisions D1–D19), `rust-rewrite/docs/writing-plugins.md` and
-  `rust-rewrite/docs/evals.md`.
-- The existing plugin(s) and `rust-rewrite/evals/<id>/dataset.json` closest to the change.
+- `docs/plugins.md` (decisions D1–D19), `docs/writing-plugins.md` and
+  `docs/evals.md`.
+- The existing plugin(s) and `evals/<id>/dataset.json` closest to the change.
 
 ## Steps
 
@@ -43,7 +43,7 @@ service special case.
    - Model role changes (main/cheap/embedding/transcription) and providers must be respected; a
      plugin never sees a provider URL/key.
 4. **Plan evals before implementation.**
-   - Dataset path `rust-rewrite/evals/<plugin>/dataset.json`, 10–20 labelled conversations
+   - Dataset path `evals/<plugin>/dataset.json`, 10–20 labelled conversations
      (unless the plugin legitimately needs a broader surface, then stay readable, up to ~40).
    - Cover three bands: negative (plugin stays out of the way), implicit (useful without naming the
      capability), explicit (user demands it); include multi-turn, a non-default setting, and the
@@ -52,7 +52,7 @@ service special case.
      not appear, or the state change. Never write "answers well".
    - English in dataset/conversations/labels; no wall-clock timestamps in the file; one behaviour
      per case. For post-turn behaviour use `cases[].tools: false` and/or `world` as documented.
-   - Define the stability protocol: run `rust-rewrite/script/evals --plugin <id>`; rerun any
+   - Define the stability protocol: run `script/evals --plugin <id>`; rerun any
      failure, report exact counts and whether a failure is deterministic or flaky. Do not hide a
      flaky failure behind one rerun.
 5. **Plan tests and verification.** Integration/unit tests for wiring, permissions, read-only

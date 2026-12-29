@@ -1,15 +1,14 @@
 # Icarus architecture: the rules a request must respect
 
 This is the short architecture brief for feasibility, design and review. The full sources are
-`AGENTS.md`, `rust-rewrite/docs/plugins.md` (decisions D1–D19), `rust-rewrite/docs/writing-plugins.md`
-and `rust-rewrite/docs/evals.md`. If a request contradicts this file, the request is changed, not
+`AGENTS.md`, `docs/plugins.md` (decisions D1–D19), `docs/writing-plugins.md`
+and `docs/evals.md`. If a request contradicts this file, the request is changed, not
 the architecture. This file states the target architecture: known implementation gaps are tracked
 as GitHub issues and fixed, never rewritten into rules.
 
 ## Scope
 
-- The project is the Rust rewrite under `rust-rewrite/`. Legacy TypeScript is not the default target
-  unless the request explicitly says so.
+- The project is the Rust service in this repository.
 - The product is a self-hosted assistant service (`icarus`): chats, people/groups, providers,
   plugins, panel, pi containers, Telegram and the OpenAI-compatible `/v1` entry.
 
@@ -23,7 +22,7 @@ as GitHub issues and fixed, never rewritten into rules.
   engine. Everything else AI-shaped is a plugin.
 - One plugin = one Rust crate with a `Manifest` (`id`, name, description, version, `abi`,
   `requires`, `capabilities`) and a `Plugin` implementation. It is compiled in through
-  `rust-rewrite/crates/pluginset`; there are no dynamic libraries, no hot reload of Rust plugins, no
+  `crates/pluginset`; there are no dynamic libraries, no hot reload of Rust plugins, no
   marketplace and no sandbox for trusted plugin code.
 - **Capabilities are permissions.** Every returned item is checked against declared capabilities at
   startup; the host refuses a mismatch. Doors on `Call` exist only for declared capabilities.
@@ -42,7 +41,7 @@ as GitHub issues and fixed, never rewritten into rules.
   from the sidebar and rendered by a plugin; an item can be a plugin object (`artifact.html`) with
   its own kind, icon and host plugin.
 - Every panel endpoint and screen has an access level stored in `app_user.role` and enforced on the
-  server in `rust-rewrite/crates/icarus/src/access.rs`: `guest` (no access; profile and
+  server in `crates/icarus/src/access.rs`: `guest` (no access; profile and
   `/api/health` only), `user` (own chats; lists of people/groups), `admin` (everything, including
   groups, membership and other people's levels).
 - Enforce with `access::member` / `access::admin` (or an explicit `Access` comparison) in the
@@ -97,9 +96,9 @@ as GitHub issues and fixed, never rewritten into rules.
 
 - **No plugin ships without evals** (a new plugin, or a change to an existing plugin's prompt,
   tools, extension, settings or other AI surface): a labelled dataset in
-  `rust-rewrite/evals/<plugin>/dataset.json` (10–20 conversations, three bands: negative, implicit,
+  `evals/<plugin>/dataset.json` (10–20 conversations, three bands: negative, implicit,
   explicit; multi-turn; behaviour-changing settings; checkable labels) and a green
-  `rust-rewrite/script/evals --plugin <id>`.
+  `script/evals --plugin <id>`.
 - Evals are local, real-model and non-deterministic; they are not CI. The local agent runs them and
   records the result. Flaky failures must be rerun and reported honestly, not hidden.
 - **Exemption:** non-AI, read-only inspector plugins with no prompt, tools, extension, model or
@@ -113,13 +112,12 @@ as GitHub issues and fixed, never rewritten into rules.
 
 ## Testing, builds and repository rules
 
-- Every Rust build is capped: `jobs = 2` in `rust-rewrite/.cargo/config.toml` and the 3 GB cgroup
-  from `rust-rewrite/script/limit`, used by `script/lint`, `script/test`, `script/panel`,
+- Every Rust build is capped: `jobs = 2` in `.cargo/config.toml` and the 3 GB cgroup
+  from `script/limit`, used by `script/lint`, `script/test`, `script/panel`,
   `script/server` and `script/bundle`. The agent sandbox gives pi and all its children 4 GB, so
   the cap leaves 1 GB for pi. A bare workspace build belongs under `./script/limit`.
-- Run Rust commands from `rust-rewrite/` unless a command explicitly names the root. Root `script/`
-  is the legacy TypeScript tooling; `rust-rewrite/script/` is the rewrite.
-- Panel logic is pure Rust tests (`cd rust-rewrite/crates/panel && cargo test`); panel bundle is
+- Run commands from the repository root; `script/` is the single tooling directory.
+- Panel logic is pure Rust tests (`cd crates/panel && cargo test`); panel bundle is
   embedded into the service at compile time, so a panel change needs
   `./script/panel --release` (or the next `./script/server`) before the service serves it.
 - On a worktree, always run the service on its own port: `./script/server --port <port>`. Port 8080
