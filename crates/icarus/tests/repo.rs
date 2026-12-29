@@ -72,7 +72,7 @@ async fn an_old_models_array_becomes_rows(pool: sqlx::PgPool) {
 async fn chat_usage_backfills_existing_assistant_messages(pool: sqlx::PgPool) {
     let db = sea_orm::DatabaseConnection::from(pool);
     // Everything before chat usage, including the other 000024 migrations.
-    icarus::migration::Migrator::up(&db, Some(30))
+    icarus::migration::Migrator::up(&db, Some(29))
         .await
         .unwrap();
     let alice = user(&db, "alice").await;
@@ -506,7 +506,7 @@ async fn chat_title_and_updated_at_are_updated(pool: sqlx::PgPool) {
 async fn owner_layout_migrates_to_personal_state(pool: sqlx::PgPool) {
     let db = sea_orm::DatabaseConnection::from(pool);
     // Up to the migration before per-person layout: the panel item still has the old columns.
-    icarus::migration::Migrator::up(&db, Some(24))
+    icarus::migration::Migrator::up(&db, Some(23))
         .await
         .unwrap();
     // The entity model already has the later profile columns, so insert the legacy person
@@ -584,7 +584,7 @@ async fn owner_layout_migrates_to_personal_state(pool: sqlx::PgPool) {
 async fn telegram_chat_id_backfill_uses_the_latest_private_place(pool: sqlx::PgPool) {
     let db = sea_orm::DatabaseConnection::from(pool);
     // Up to the migration just before the Telegram chat id column.
-    icarus::migration::Migrator::up(&db, Some(29))
+    icarus::migration::Migrator::up(&db, Some(28))
         .await
         .unwrap();
     let alice = Uuid::new_v4();
