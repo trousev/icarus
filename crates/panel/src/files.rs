@@ -1,7 +1,7 @@
 //! The workspace files panel in a chat: the lazy file tree on top and the file preview below.
 //!
 //! The only chrome is the open button over the chat and the close button in the panel header.
-//! Each row has a hover menu to rename or delete the file or folder (a folder goes with all its
+//! Each row has a hover menu to download, rename or delete it (a folder goes with all its
 //! contents). The tree remembers expanded folders and the selected file while the panel is
 //! closed; opening it or a finished turn refreshes the loaded folders.
 
@@ -12,7 +12,8 @@ use icarus_core::{WorkspaceEntry, WorkspaceListing, WorkspacePreview};
 use icarus_panel_kit::alive::Alive;
 use icarus_panel_kit::chat::Markdown;
 use icarus_panel_kit::icons::{
-    ChevronRightIcon, DotsIcon, FileIcon, FilesIcon, FolderIcon, PencilIcon, TrashIcon, XIcon,
+    ChevronRightIcon, DotsIcon, DownloadIcon, FileIcon, FilesIcon, FolderIcon, PencilIcon,
+    TrashIcon, XIcon,
 };
 use icarus_panel_kit::markdown::percent_encode;
 use leptos::prelude::*;
@@ -63,6 +64,14 @@ fn menu_anchor(event: &web_sys::MouseEvent) -> (f64, f64, f64) {
         }
         None => (8.0, 0.0, 0.0),
     }
+}
+
+/// The attachment URL for a workspace file.
+fn download_url(path: &str) -> String {
+    format!(
+        "/api/workspace/download?path={}",
+        percent_encode(path.as_bytes())
+    )
 }
 
 /// Map a path inside a renamed entry to its new prefix.
@@ -837,6 +846,8 @@ fn FileMenu(
     let name = RwSignal::new(target.name.clone());
     let target_name = target.name.clone();
     let is_dir = target.dir;
+    let download_href = (!is_dir).then(|| download_url(&target.path));
+    let download_name = target.name.clone();
     let rename_input = NodeRef::<leptos::html::Input>::new();
     let anchor = if above {
         format!("right: {right}px; bottom: {bottom}px;")
@@ -961,6 +972,24 @@ fn FileMenu(
                         .into_any()
                 }
                 _ => view! {
+                    {download_href
+                        .clone()
+                        .map(|href| {
+                            view! {
+                                <a
+                                    class="chat-menu-item"
+                                    href=href
+                                    download=download_name.clone()
+                                    role="menuitem"
+                                    on:click=move |_| {
+                                        crate::js::request_animation_frame(move || on_close.run(()))
+                                    }
+                                >
+                                    <DownloadIcon />
+                                    <span class="chat-menu-label">{move || tr("Download")}</span>
+                                </a>
+                            }
+                        })}
                     <button
                         class="chat-menu-item"
                         type="button"
@@ -1093,6 +1122,14 @@ mod tests {
             entries,
             truncated: false,
         }
+    }
+
+    #[test]
+    fn download_url_encodes_the_workspace_path() {
+        assert_eq!(
+            download_url("docs/my notes.md"),
+            "/api/workspace/download?path=docs%2Fmy%20notes.md"
+        );
     }
 
     #[test]

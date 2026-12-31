@@ -122,6 +122,7 @@ fn api(state: AppState) -> Router {
                 .patch(workspace_files::rename)
                 .delete(workspace_files::remove),
         )
+        .route("/api/workspace/download", get(workspace_files::download))
         .route("/api/workspace/image", get(workspace_files::image))
         .route("/api/chat/image", get(local_files::image))
         .route("/api/chat/file", get(local_files::file))

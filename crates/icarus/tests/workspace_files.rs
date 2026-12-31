@@ -189,6 +189,81 @@ async fn workspace_tree_is_lazy_safe_and_private(pool: sqlx::PgPool) {
     let bytes = image.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&bytes[..], b"artifacts-png");
 
+    // Download returns the bytes as an attachment, including files under artifacts/.
+    let download = call(
+        state.clone(),
+        "GET",
+        &format!("/api/workspace/download?path={}", encode("my notes.md")),
+        Some("alice"),
+    )
+    .await;
+    assert_eq!(download.status(), StatusCode::OK);
+    assert_eq!(
+        download.headers()["content-type"],
+        "application/octet-stream"
+    );
+    assert_eq!(
+        download.headers()["content-disposition"],
+        "attachment; filename=\"my notes.md\"; filename*=UTF-8''my%20notes.md"
+    );
+    assert_eq!(download.headers()["x-content-type-options"], "nosniff");
+    let bytes = download.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&bytes[..], b"# Spaced");
+    let artifacts = call(
+        state.clone(),
+        "GET",
+        &format!(
+            "/api/workspace/download?path={}",
+            encode("artifacts/pic.png")
+        ),
+        Some("alice"),
+    )
+    .await;
+    assert_eq!(artifacts.status(), StatusCode::OK);
+    let bytes = artifacts.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&bytes[..], b"artifacts-png");
+    for path in [
+        "",
+        "docs",
+        ".git/config",
+        "escape.txt",
+        "missing.txt",
+        "../outside-secret.txt",
+        "docs/../notes.md",
+        "/etc/passwd",
+    ] {
+        let response = call(
+            state.clone(),
+            "GET",
+            &format!("/api/workspace/download?path={}", encode(path)),
+            Some("alice"),
+        )
+        .await;
+        assert!(
+            matches!(
+                response.status(),
+                StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND
+            ),
+            "{path}"
+        );
+    }
+    let guest_download = call(
+        state.clone(),
+        "GET",
+        &format!("/api/workspace/download?path={}", encode("my notes.md")),
+        Some("guest"),
+    )
+    .await;
+    assert_eq!(guest_download.status(), StatusCode::FORBIDDEN);
+    let bob_download = call(
+        state.clone(),
+        "GET",
+        &format!("/api/workspace/download?path={}", encode("my notes.md")),
+        Some("bob"),
+    )
+    .await;
+    assert_eq!(bob_download.status(), StatusCode::NOT_FOUND);
+
     // Access: guests get 403; another person has their own empty workspace.
     let response = call(state.clone(), "GET", &files_uri(""), Some("guest")).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
