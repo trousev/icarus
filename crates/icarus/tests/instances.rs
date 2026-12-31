@@ -918,6 +918,17 @@ async fn service_settings_api_is_admin_only_and_validates(pool: sqlx::PgPool) {
         .status(),
         StatusCode::FORBIDDEN
     );
+    assert_eq!(
+        service_settings_call(
+            &fixture,
+            Some("member"),
+            "PATCH",
+            Some(json!({"mounts": [{"hostPath": "/host/tools", "containerPath": "/tools", "readOnly": true}]})),
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
 
     // Out of range values are refused without touching the stored value.
     for body in [
@@ -1020,4 +1031,128 @@ async fn service_settings_api_is_admin_only_and_validates(pool: sqlx::PgPool) {
     assert_eq!(settings.max_per_user, 2);
     assert_eq!(settings.idle_timeout, Duration::from_secs(120));
     assert_eq!(settings.watchdog_interval, Duration::from_secs(15));
+}
+
+#[sqlx::test(migrations = false)]
+async fn service_settings_mounts_are_validated_and_saved(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+
+    let response = service_settings_call(&fixture, Some("local"), "GET", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["mounts"], json!([]));
+
+    for body in [
+        json!({"mounts": [{"hostPath": "relative/tools", "containerPath": "/tools", "readOnly": true}]}),
+        json!({"mounts": [{"hostPath": "/host/tools", "containerPath": "tools", "readOnly": true}]}),
+        json!({"mounts": [{"hostPath": "", "containerPath": "/tools", "readOnly": true}]}),
+        json!({"mounts": [{"hostPath": "/host/a:b", "containerPath": "/tools", "readOnly": true}]}),
+        json!({"mounts": [{"hostPath": "/host/tools", "containerPath": "/workspace/tools", "readOnly": true}]}),
+        json!({"mounts": [{"hostPath": "/host/tools", "containerPath": "/opt/icarus", "readOnly": true}]}),
+        json!({"mounts": [{"hostPath": "/host/tools", "containerPath": "/", "readOnly": true}]}),
+        json!({"mounts": [{"hostPath": "/host/tools", "containerPath": "/workspace/..", "readOnly": true}]}),
+        json!({"mounts": [{"hostPath": "/host/tools", "containerPath": "//workspace", "readOnly": true}]}),
+        json!({"mounts": [{"hostPath": "/host/tools", "containerPath": "/opt/x/../icarus", "readOnly": true}]}),
+        json!({"mounts": [{"hostPath": "/../host", "containerPath": "/tools", "readOnly": true}]}),
+        json!({"mounts": [
+            {"hostPath": "/host/a", "containerPath": "/tools", "readOnly": true},
+            {"hostPath": "/host/b", "containerPath": "/tools/", "readOnly": true}
+        ]}),
+        json!({"mounts": [
+            {"hostPath": "/host/a", "containerPath": "/tools", "readOnly": true},
+            {"hostPath": "/host/b", "containerPath": "/tools", "readOnly": true}
+        ]}),
+    ] {
+        assert_eq!(
+            service_settings_call(&fixture, Some("local"), "PATCH", Some(body.clone()))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "{body}"
+        );
+    }
+    assert!(repo::settings(&fixture.db).await.unwrap().mounts.is_empty());
+
+    let response = service_settings_call(
+        &fixture,
+        Some("local"),
+        "PATCH",
+        Some(json!({"mounts": [
+            {"hostPath": " /host/./tools/ ", "containerPath": " /tools/ ", "readOnly": true},
+            {"hostPath": "/host/cache", "containerPath": "/cache", "readOnly": false}
+        ]})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        value["mounts"],
+        json!([
+            {"hostPath": "/host/tools", "containerPath": "/tools", "readOnly": true},
+            {"hostPath": "/host/cache", "containerPath": "/cache", "readOnly": false}
+        ])
+    );
+    let settings = repo::settings(&fixture.db).await.unwrap();
+    assert_eq!(settings.mounts.len(), 2);
+    assert_eq!(settings.mounts[0].host_path, "/host/tools");
+    assert!(settings.mounts[0].read_only);
+    assert_eq!(settings.mounts[1].container_path, "/cache");
+    assert!(!settings.mounts[1].read_only);
+
+    // Editing a limit keeps the mounts.
+    let response = service_settings_call(
+        &fixture,
+        Some("local"),
+        "PATCH",
+        Some(json!({"piMemoryMb": 2048})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let settings = repo::settings(&fixture.db).await.unwrap();
+    assert_eq!(settings.mounts.len(), 2);
+
+    // An empty list removes every mount.
+    let response = service_settings_call(
+        &fixture,
+        Some("local"),
+        "PATCH",
+        Some(json!({"mounts": []})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(repo::settings(&fixture.db).await.unwrap().mounts.is_empty());
+}
+
+#[sqlx::test(migrations = false)]
+async fn admin_mounts_reach_every_pi_container(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    repo::set_setting(
+        &fixture.db,
+        repo::MOUNTS_KEY,
+        json!([
+            {"hostPath": "/srv/tools", "containerPath": "/opt/tools", "readOnly": true},
+            {"hostPath": "/srv/cache", "containerPath": "/cache", "readOnly": false}
+        ]),
+    )
+    .await
+    .unwrap();
+
+    let response = ask(&fixture, "conv-mounts", Some("alice"), "hello").await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let spec = &fixture.runtime.specs()[0];
+    assert_eq!(spec.mounts.len(), 2);
+    let args = spec.docker_args();
+    assert!(
+        args.windows(2)
+            .any(|pair| pair == ["-v", "/srv/tools:/opt/tools:ro"]),
+        "{args:?}"
+    );
+    assert!(
+        args.windows(2)
+            .any(|pair| pair == ["-v", "/srv/cache:/cache:rw"]),
+        "{args:?}"
+    );
 }

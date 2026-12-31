@@ -8,6 +8,7 @@ use std::{path::PathBuf, process::Stdio};
 
 use anyhow::{Context, bail};
 use async_trait::async_trait;
+use icarus_core::BindMount;
 use tokio::process::{Child, Command};
 
 /// Container name prefix. The installation's tag follows it, so that a cleanup can narrow itself
@@ -50,6 +51,8 @@ pub struct ContainerSpec {
     pub gid: u32,
     /// Memory cap for this container, in megabytes; `0` leaves it unlimited.
     pub memory_limit_mb: i64,
+    /// Extra host directories the administrator mounted into every pi container.
+    pub mounts: Vec<BindMount>,
 }
 
 impl ContainerSpec {
@@ -97,6 +100,15 @@ impl ContainerSpec {
         args.push(format!("{}:/sessions", self.sessions.display()));
         args.push("-v".to_owned());
         args.push(format!("{}:/agent", self.agent.display()));
+        for mount in &self.mounts {
+            args.push("-v".to_owned());
+            args.push(format!(
+                "{}:{}:{}",
+                mount.host_path,
+                mount.container_path,
+                if mount.read_only { "ro" } else { "rw" }
+            ));
+        }
         if let Some(socket) = &self.bridge_socket {
             args.push("-v".to_owned());
             args.push(format!("{}:{BRIDGE_SOCKET_PATH}", socket.display()));

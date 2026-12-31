@@ -58,6 +58,7 @@ async fn build(state: &AppState) -> Result<ServiceStatus, ApiError> {
             idle_timeout: std::time::Duration::ZERO,
             watchdog_interval: std::time::Duration::ZERO,
             memory_limit_mb: 0,
+            mounts: Vec::new(),
         }
     };
     let (open, users) = if db_ok {

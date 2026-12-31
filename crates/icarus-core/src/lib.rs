@@ -266,6 +266,49 @@ pub const MIN_PI_WATCHDOG_INTERVAL_SECONDS: u64 = 1;
 /// The largest watchdog interval the service settings accept, in seconds (one day).
 pub const MAX_PI_WATCHDOG_INTERVAL_SECONDS: u64 = 86_400;
 
+/// A host path bind-mounted into every pi container. Read-only is the safe default; a
+/// read-write mount lets pi change the host files under it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BindMount {
+    /// Absolute path on the Docker host.
+    pub host_path: String,
+    /// Absolute path inside the pi container.
+    pub container_path: String,
+    /// `true` mounts the path read-only (`ro`), `false` read-write (`rw`).
+    #[serde(default = "default_read_only")]
+    pub read_only: bool,
+}
+
+fn default_read_only() -> bool {
+    true
+}
+
+/// Normalize an absolute POSIX mount path: trim whitespace, collapse repeated slashes,
+/// drop a trailing slash and resolve `.`/`..` segments. `None` means not absolute, contains
+/// characters that would break Docker's `-v` syntax, or `..` climbs above `/`.
+pub fn normalize_mount_path(raw: &str) -> Option<String> {
+    let path = raw.trim();
+    if !path.starts_with('/') || path.contains([':', '\0', '\n', '\r']) {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        Some("/".to_owned())
+    } else {
+        Some(format!("/{}", parts.join("/")))
+    }
+}
+
 /// The installation-wide settings an administrator edits on the service settings screen.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -280,6 +323,8 @@ pub struct ServiceSettings {
     pub idle_timeout_seconds: u64,
     /// Seconds between background watchdog checks.
     pub watchdog_interval_seconds: u64,
+    /// Host directories bind-mounted into every pi container.
+    pub mounts: Vec<BindMount>,
     /// The Telegram channel as the service sees it now.
     pub telegram: TelegramSettings,
 }
@@ -310,6 +355,9 @@ pub struct ServiceSettingsUpdate {
     pub idle_timeout_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watchdog_interval_seconds: Option<u64>,
+    /// Replace the list of host directories mounted into every pi container.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mounts: Option<Vec<BindMount>>,
     /// A new Telegram bot token, validated with Telegram before it is stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telegram_token: Option<String>,

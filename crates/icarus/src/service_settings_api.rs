@@ -6,10 +6,10 @@ use axum::{
     http::{HeaderMap, StatusCode},
 };
 use icarus_core::{
-    MAX_PI_IDLE_TIMEOUT_SECONDS, MAX_PI_MAX_INSTANCES, MAX_PI_MAX_PER_USER, MAX_PI_MEMORY_MB,
-    MAX_PI_WATCHDOG_INTERVAL_SECONDS, MIN_PI_IDLE_TIMEOUT_SECONDS, MIN_PI_MAX_INSTANCES,
-    MIN_PI_MAX_PER_USER, MIN_PI_MEMORY_MB, MIN_PI_WATCHDOG_INTERVAL_SECONDS, ServiceSettings,
-    ServiceSettingsUpdate, TelegramSettings,
+    BindMount, MAX_PI_IDLE_TIMEOUT_SECONDS, MAX_PI_MAX_INSTANCES, MAX_PI_MAX_PER_USER,
+    MAX_PI_MEMORY_MB, MAX_PI_WATCHDOG_INTERVAL_SECONDS, MIN_PI_IDLE_TIMEOUT_SECONDS,
+    MIN_PI_MAX_INSTANCES, MIN_PI_MAX_PER_USER, MIN_PI_MEMORY_MB, MIN_PI_WATCHDOG_INTERVAL_SECONDS,
+    ServiceSettings, ServiceSettingsUpdate, TelegramSettings, normalize_mount_path,
 };
 use serde_json::json;
 
@@ -84,6 +84,11 @@ pub async fn update(
         }
     }
 
+    let mounts = match request.mounts {
+        Some(mounts) => Some(validate_mounts(mounts)?),
+        None => None,
+    };
+
     if request.clear_telegram_token && request.telegram_token.is_some() {
         return Err(ApiError::bad_request(
             "choose either a new Telegram token or removing the saved one",
@@ -146,6 +151,7 @@ pub async fn update(
             repo::WATCHDOG_INTERVAL_KEY,
             request.watchdog_interval_seconds.map(|value| json!(value)),
         ),
+        (repo::MOUNTS_KEY, mounts.map(|mounts| json!(mounts))),
     ];
     let stored: Vec<(&'static str, serde_json::Value)> = stored
         .into_iter()
@@ -185,6 +191,7 @@ async fn view(state: &AppState) -> Result<ServiceSettings, ApiError> {
         max_per_user: settings.max_per_user.max(0) as u64,
         idle_timeout_seconds: settings.idle_timeout.as_secs(),
         watchdog_interval_seconds: settings.watchdog_interval.as_secs(),
+        mounts: settings.mounts,
         telegram: TelegramSettings {
             configured: token_hint.is_some(),
             token_hint,
@@ -192,5 +199,71 @@ async fn view(state: &AppState) -> Result<ServiceSettings, ApiError> {
             bot_username: status.bot_username,
             error: status.error,
         },
+    })
+}
+
+/// Check every mount before storing any of them: the list is replaced as a whole.
+fn validate_mounts(mounts: Vec<BindMount>) -> Result<Vec<BindMount>, ApiError> {
+    let mut checked = Vec::new();
+    let mut container_paths = std::collections::HashSet::new();
+    for (index, mount) in mounts.into_iter().enumerate() {
+        let number = index + 1;
+        let host_path = check_mount_path("host", number, &mount.host_path)?;
+        let container_path = check_mount_path("container", number, &mount.container_path)?;
+        if container_path == "/" {
+            return Err(ApiError::bad_request(format!(
+                "mount {number}: the container path cannot be the root directory"
+            )));
+        }
+        const RESERVED: [&str; 6] = [
+            "/workspace",
+            "/sessions",
+            "/agent",
+            "/tmp",
+            "/home/node",
+            "/opt/icarus",
+        ];
+        if let Some(reserved) = RESERVED.iter().find(|reserved| {
+            container_path == **reserved || container_path.starts_with(&format!("{reserved}/"))
+        }) {
+            return Err(ApiError::bad_request(format!(
+                "mount {number}: {reserved} is reserved by the service"
+            )));
+        }
+        if !container_paths.insert(container_path.clone()) {
+            return Err(ApiError::bad_request(format!(
+                "mount {number}: container path {container_path} is used twice"
+            )));
+        }
+        checked.push(BindMount {
+            host_path,
+            container_path,
+            read_only: mount.read_only,
+        });
+    }
+    Ok(checked)
+}
+
+fn check_mount_path(kind: &str, number: usize, raw: &str) -> Result<String, ApiError> {
+    let path = raw.trim();
+    if path.is_empty() {
+        return Err(ApiError::bad_request(format!(
+            "mount {number}: the {kind} path is empty"
+        )));
+    }
+    if !path.starts_with('/') {
+        return Err(ApiError::bad_request(format!(
+            "mount {number}: the {kind} path must be absolute, not {path}"
+        )));
+    }
+    if path.contains([':', '\0', '\n', '\r']) {
+        return Err(ApiError::bad_request(format!(
+            "mount {number}: the {kind} path contains unsupported characters"
+        )));
+    }
+    normalize_mount_path(path).ok_or_else(|| {
+        ApiError::bad_request(format!(
+            "mount {number}: the {kind} path climbs above the root"
+        ))
     })
 }
