@@ -15,6 +15,7 @@ use axum::{
 use icarus_core::{WorkspaceEntry, WorkspaceListing, WorkspacePreview};
 use serde::Deserialize;
 use tokio::io::AsyncReadExt;
+use tokio_util::io::ReaderStream;
 
 use crate::{access, api_error::ApiError, entity::app_user, http::AppState, local_files};
 
@@ -439,6 +440,71 @@ pub async fn remove(
     };
     removed.map_err(|_| ApiError::bad_request("could not delete the file"))?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /api/workspace/download?path=...`: one workspace file as an attachment download.
+pub async fn download(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<FilesQuery>,
+) -> Result<Response, ApiError> {
+    let user = access::member(&state, &headers).await?;
+    let relative = clean_relative(&query.path)
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| ApiError::bad_request("invalid file path"))?;
+    if hidden_path(&relative) {
+        return Err(ApiError::not_found("file not found"));
+    }
+    let root = canonical_root(&state, &user, false)
+        .await
+        .ok_or_else(|| ApiError::not_found("file not found"))?;
+    let target = resolve_inside(&root, &relative)
+        .await
+        .ok_or_else(|| ApiError::not_found("file not found"))?;
+    let metadata = tokio::fs::metadata(&target)
+        .await
+        .map_err(|_| ApiError::not_found("file not found"))?;
+    if !metadata.is_file() {
+        return Err(ApiError::not_found("file not found"));
+    }
+    let name = Path::new(&relative)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    let disposition = HeaderValue::from_str(&local_files::content_disposition(name))
+        .unwrap_or_else(|_| HeaderValue::from_static("attachment"));
+    let file = open_nofollow(&target)
+        .await
+        .map_err(|_| ApiError::not_found("file not found"))?;
+    let body = axum::body::Body::from_stream(ReaderStream::new(file));
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            ),
+            (header::CONTENT_DISPOSITION, disposition),
+            (
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(&metadata.len().to_string())
+                    .unwrap_or_else(|_| HeaderValue::from_static("0")),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=60"),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static("default-src 'none'; sandbox"),
+            ),
+        ],
+        body,
+    )
+        .into_response())
 }
 
 /// `GET /api/workspace/image?path=...`: raster image from the caller's workspace, inline with

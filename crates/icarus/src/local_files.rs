@@ -392,7 +392,7 @@ pub async fn meta(
 }
 
 /// Safe download filename: an ASCII fallback plus RFC 5987 UTF-8 encoding for the real name.
-fn content_disposition(name: &str) -> String {
+pub(crate) fn content_disposition(name: &str) -> String {
     let base = name.rsplit('/').next().unwrap_or(name).trim();
     let base = if base.is_empty() || base == "." || base == ".." {
         "file"
