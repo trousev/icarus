@@ -15,6 +15,7 @@ pub mod logo;
 pub mod markdown;
 pub mod mcp_auth;
 pub mod parts;
+pub mod resize;
 pub mod share;
 pub mod voice;
 

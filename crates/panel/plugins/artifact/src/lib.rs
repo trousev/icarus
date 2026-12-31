@@ -6,6 +6,7 @@ use gloo_timers::future::TimeoutFuture;
 use icarus_core::{ObjectRole, PanelItem};
 use icarus_panel_kit::alive::Alive;
 use icarus_panel_kit::chat::Conversation;
+use icarus_panel_kit::resize::{PanelResizer, PanelSide};
 use icarus_panel_kit::{
     http::{get, post_json, request_json},
     i18n::{current as current_language, format_time, tr, trn},
@@ -837,7 +838,18 @@ pub fn object(item: PanelItem) -> AnyView {
                     .then(|| {
                         let chat = Signal::derive(move || data.get().map(|data| data.chat_id));
                         view! {
-                            <aside class="discuss" aria-label=move || tr("Artifact chat")>
+                            <PanelResizer
+                                apply_to="discussPanel"
+                                property="--panel-w"
+                                side=PanelSide::Right
+                                storage_key="discuss"
+                                min=260.0
+                                max=720.0
+                                default_width=420.0
+                                label=Signal::derive(move || tr("Resize artifact chat"))
+                                class="is-discuss"
+                            />
+                            <aside class="discuss" id="discussPanel" aria-label=move || tr("Artifact chat")>
                                 <div class="discuss-head">
                                     <div class="discuss-tools">
                                         <div

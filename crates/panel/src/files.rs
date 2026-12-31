@@ -16,6 +16,7 @@ use icarus_panel_kit::icons::{
     TrashIcon, XIcon,
 };
 use icarus_panel_kit::markdown::percent_encode;
+use icarus_panel_kit::resize::{PanelResizer, PanelSide};
 use leptos::prelude::*;
 use wasm_bindgen::{JsCast, JsValue};
 
@@ -500,6 +501,17 @@ pub fn WorkspaceFiles(
                 })
         }}
         <Show when=move || open.get()>
+            <PanelResizer
+                apply_to="filesPanel"
+                property="--panel-w"
+                side=PanelSide::Right
+                storage_key="files"
+                min=260.0
+                max=720.0
+                default_width=400.0
+                label=Signal::derive(move || tr("Resize files panel"))
+                class="is-files"
+            />
             <aside class="files-panel" id="filesPanel" aria-label=move || tr("Workspace files")>
                 <button
                     class="icon-btn files-close"
