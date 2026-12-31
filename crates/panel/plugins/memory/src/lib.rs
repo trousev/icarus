@@ -948,7 +948,6 @@ pub fn page() -> impl IntoView {
                     side=PanelSide::Right
                     storage_key="memory-history"
                     min=240.0
-                    max=520.0
                     default_width=340.0
                     label=Signal::derive(move || tr("Resize history"))
                     class="is-history"
