@@ -1357,6 +1357,22 @@ pub async fn set_panel_item_folder(
         .ok_or_else(|| DbErr::RecordNotFound("panel_item_state".to_owned()))
 }
 
+/// PostgreSQL `jsonb` cannot store NUL (`\u0000`) in strings: a tool result that echoed binary
+/// data would make the whole history transaction fail. Replace NUL bytes with U+FFFD everywhere
+/// in the payload before it reaches the database.
+pub(crate) fn sanitize_pg_json(value: Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(text.replace('\0', "\u{FFFD}")),
+        Value::Array(items) => Value::Array(items.into_iter().map(sanitize_pg_json).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, value)| (key.replace('\0', "\u{FFFD}"), sanitize_pg_json(value)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 /// Record the user message before pi answers. A panel that reloads mid-turn still sees what it
 /// asked; the finished turn replaces the whole snapshot in [`save_history`].
 pub async fn append_user_message(
@@ -1380,11 +1396,11 @@ pub async fn append_user_message(
         chat_id: Set(chat_id),
         seq: Set(seq),
         role: Set("user".to_owned()),
-        payload: Set(serde_json::json!({
+        payload: Set(sanitize_pg_json(serde_json::json!({
             "role": "user",
             "content": text,
             "timestamp": Utc::now().timestamp_millis(),
-        })),
+        }))),
         session_id: Set(Some(session_id)),
         ..Default::default()
     }
@@ -1428,23 +1444,23 @@ pub async fn append_failed_turn(
             chat_id: Set(chat_id),
             seq: Set(seq),
             role: Set("user".to_owned()),
-            payload: Set(serde_json::json!({
+            payload: Set(sanitize_pg_json(serde_json::json!({
                 "role": "user",
                 "content": user_text,
                 "timestamp": now,
-            })),
+            }))),
             ..Default::default()
         },
         chat_message::ActiveModel {
             chat_id: Set(chat_id),
             seq: Set(seq + 1),
             role: Set("assistant".to_owned()),
-            payload: Set(serde_json::json!({
+            payload: Set(sanitize_pg_json(serde_json::json!({
                 "role": "assistant",
                 "content": [],
                 "errorMessage": error,
                 "timestamp": now,
-            })),
+            }))),
             ..Default::default()
         },
     ];
@@ -1459,13 +1475,14 @@ pub async fn save_history(
     chat_id: Uuid,
     messages: &[Value],
 ) -> Result<(), DbErr> {
+    let payloads: Vec<Value> = messages.iter().cloned().map(sanitize_pg_json).collect();
     let txn = db.begin().await?;
     chat_message::Entity::delete_many()
         .filter(chat_message::Column::ChatId.eq(chat_id))
         .exec(&txn)
         .await?;
 
-    let rows: Vec<chat_message::ActiveModel> = messages
+    let rows: Vec<chat_message::ActiveModel> = payloads
         .iter()
         .enumerate()
         .map(|(seq, payload)| chat_message::ActiveModel {
@@ -1484,7 +1501,7 @@ pub async fn save_history(
         .one(&txn)
         .await?
         .ok_or_else(|| DbErr::RecordNotFound("chat".to_owned()))?;
-    record_usage(&txn, chat_id, &chat.pi_session_id, messages).await?;
+    record_usage(&txn, chat_id, &chat.pi_session_id, &payloads).await?;
     let mut chat: chat::ActiveModel = chat.into();
     chat.updated_at = Set(Utc::now());
     chat.unread = Set(true);
@@ -1699,6 +1716,7 @@ pub async fn save_history_session(
         payloads.insert(position, payload);
     }
 
+    let payloads: Vec<Value> = payloads.into_iter().map(sanitize_pg_json).collect();
     let start_seq = retained.last().map(|row| row.seq + 1).unwrap_or(0);
     let rows: Vec<chat_message::ActiveModel> = payloads
         .iter()
@@ -2204,7 +2222,7 @@ pub async fn stop_running(db: &DatabaseConnection, reason: &str) -> Result<u64, 
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_search;
+    use super::{normalize_search, sanitize_pg_json};
 
     #[test]
     fn search_normalization_folds_only_ascii_and_russian_cyrillic() {
@@ -2212,5 +2230,17 @@ mod tests {
             normalize_search("  AZ az \u{0410}\u{042F}\u{0401}\u{0451} \u{0406}\u{00C9}  "),
             "az az \u{0430}\u{044F}\u{0435}\u{0435} \u{0406}\u{00C9}"
         );
+    }
+
+    #[test]
+    fn postgres_json_replaces_nul_in_strings_arrays_and_object_keys() {
+        let value = serde_json::json!({
+            "content": [{"type": "text", "text": "PK\u{0000}\u{0004}data"}],
+            "nul\u{0000}key": "a\u{0000}b"
+        });
+        let clean = sanitize_pg_json(value);
+        assert_eq!(clean["content"][0]["text"], "PK\u{FFFD}\u{0004}data");
+        assert_eq!(clean["nul\u{FFFD}key"], "a\u{FFFD}b");
+        assert!(!clean.to_string().contains("\0"));
     }
 }

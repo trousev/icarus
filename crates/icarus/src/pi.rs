@@ -292,9 +292,42 @@ fn message_text(message: &Value) -> String {
     }
 }
 
+/// Text as it is stored in PostgreSQL after NUL sanitization, for comparisons with snapshots
+/// that still carry the raw pi strings.
+fn stored_text(text: &str) -> String {
+    text.replace('\0', "\u{FFFD}")
+}
+
 /// Whether two messages have the same role and content, regardless of their timestamps.
+/// pi stores user text as an array of content parts while the optimistic database row has a
+/// plain string; those are the same message and must not look like lost history. Both sides are
+/// normalized the same way as the database payload so a NUL in a tool result cannot look lost.
 fn same_history_content(left: &Value, right: &Value) -> bool {
-    left["role"] == right["role"] && left["content"] == right["content"]
+    if left["role"] != right["role"] {
+        return false;
+    }
+    let left_content = crate::repo::sanitize_pg_json(left["content"].clone());
+    let right_content = crate::repo::sanitize_pg_json(right["content"].clone());
+    if left_content == right_content {
+        return true;
+    }
+    if left["role"] != "user" {
+        return false;
+    }
+    let one_is_string =
+        matches!(left_content, Value::String(_)) != matches!(right_content, Value::String(_));
+    let all_text = |content: &Value| match content {
+        Value::String(_) => true,
+        Value::Array(parts) => parts
+            .iter()
+            .all(|part| part["type"].as_str() == Some("text") && part["text"].is_string()),
+        _ => false,
+    };
+    if all_text(&left_content) && all_text(&right_content) || one_is_string {
+        content_text(&left_content) == content_text(&right_content)
+    } else {
+        false
+    }
 }
 
 /// Whether two message snapshots describe the same conversation turn. Timestamps are compared
@@ -1759,10 +1792,9 @@ impl PiSession {
             .collect();
         // The optimistic user row for the current turn is appended before pi receives it and
         // is not expected to match pi's snapshot byte-for-byte.
-        if existing
-            .last()
-            .is_some_and(|message| message["role"] == "user" && message_text(message) == prompt)
-        {
+        if existing.last().is_some_and(|message| {
+            message["role"] == "user" && stored_text(&message_text(message)) == stored_text(prompt)
+        }) {
             existing.pop();
         }
         let lost: Vec<&Value> = existing
@@ -1821,9 +1853,9 @@ impl PiSession {
             .map(normalized_stored_message)
             .filter(|message| !matches!(message["role"].as_str(), Some("system" | "divider" | "")))
             .collect();
-        let db_prompt_present = messages
-            .last()
-            .is_some_and(|message| message["role"] == "user" && message_text(message) == prompt);
+        let db_prompt_present = messages.last().is_some_and(|message| {
+            message["role"] == "user" && stored_text(&message_text(message)) == stored_text(prompt)
+        });
         let partial = self.partial_history().await;
         let mut messages = merge_salvaged_history(&messages, partial);
         // A repeated prompt from an earlier completed turn is not this turn: require the
@@ -1832,7 +1864,7 @@ impl PiSession {
         let prompt_present = db_prompt_present
             || messages.iter().rev().any(|message| {
                 message["role"] == "user"
-                    && message_text(message) == prompt
+                    && stored_text(&message_text(message)) == stored_text(prompt)
                     && message_timestamp(message).is_some_and(|timestamp| timestamp >= turn_started)
             });
         if !prompt_present {
@@ -2426,6 +2458,54 @@ mod tests {
         let messages = parse_session_messages(Path::new("s.jsonl"), raw);
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[1]["role"], "assistant");
+    }
+
+    #[test]
+    fn stored_sanitized_output_matches_raw_pi_snapshot() {
+        let stored = json!({
+            "role": "toolResult",
+            "content": [{"type": "text", "text": "PK\u{FFFD}\u{0004}data"}],
+            "timestamp": 1000
+        });
+        let incoming = json!({
+            "role": "toolResult",
+            "content": [{"type": "text", "text": "PK\u{0000}\u{0004}data"}],
+            "timestamp": 1000
+        });
+        assert!(same_history_content(&stored, &incoming));
+        assert!(same_history_message(&stored, &incoming));
+        assert_eq!(stored_text("a\0b"), "a\u{FFFD}b");
+    }
+
+    #[test]
+    fn optimistic_user_text_matches_pi_text_parts() {
+        let stored = json!({
+            "role": "user",
+            "content": "Find me Clean Architecture",
+            "timestamp": 1000
+        });
+        let incoming = json!({
+            "role": "user",
+            "content": [{"type": "text", "text": "Find me Clean Architecture"}],
+            "timestamp": 1000
+        });
+        assert!(same_history_content(&stored, &incoming));
+        assert!(same_history_message(&stored, &incoming));
+        let with_image = json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Find me Clean Architecture"},
+                {"type": "image", "data": "abc", "mimeType": "image/png"}
+            ],
+            "timestamp": 1000
+        });
+        assert!(same_history_content(&stored, &with_image));
+        let different = json!({
+            "role": "user",
+            "content": [{"type": "text", "text": "another question"}],
+            "timestamp": 1000
+        });
+        assert!(!same_history_content(&stored, &different));
     }
 
     #[test]

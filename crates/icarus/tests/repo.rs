@@ -169,6 +169,37 @@ async fn timestamp_less_usage_messages_keep_stable_identity_across_saves(pool: s
 }
 
 #[sqlx::test(migrations = false)]
+async fn saving_history_replaces_nul_bytes_before_inserting_jsonb(pool: sqlx::PgPool) {
+    let db = common::migrate(pool).await.unwrap();
+    let alice = user(&db, "alice").await;
+    let chat = repo::create_chat(&db, alice.id, "conv-1", "pi-1", None)
+        .await
+        .unwrap();
+    let messages = vec![
+        serde_json::json!({
+            "role": "user",
+            "content": "show the binary dump",
+            "timestamp": 1000
+        }),
+        serde_json::json!({
+            "role": "toolResult",
+            "toolCallId": "call-1",
+            "content": [{"type": "text", "text": "PK\u{0000}\u{0004}data"}],
+            "timestamp": 2000
+        }),
+    ];
+    repo::save_history_session(&db, chat.id, "pi-1", &messages, false, false)
+        .await
+        .unwrap();
+    let rows = repo::chat_history(&db, chat.id).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[1].payload["content"][0]["text"],
+        "PK\u{FFFD}\u{0004}data"
+    );
+}
+
+#[sqlx::test(migrations = false)]
 async fn user_is_created_and_found_by_external_id(pool: sqlx::PgPool) {
     let db = common::migrate(pool).await.unwrap();
 
