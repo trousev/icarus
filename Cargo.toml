@@ -11,3 +11,19 @@ rust-version = "1.94"
 [profile.release]
 lto = "thin"
 strip = true
+
+# Dev and test builds share one shape: our crates keep line tables for readable
+# backtraces, while dependencies carry no debuginfo. Without this, every test
+# binary links full DWARF for the whole dependency stack (hundreds of MB of
+# output and ~1.5 GB per rust-lld process).
+[profile.dev]
+debug = 1
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.test]
+debug = 1
+
+[profile.test.package."*"]
+debug = 0
