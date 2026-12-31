@@ -3,10 +3,10 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use icarus_core::{
-    Profile, ServiceSettings, ServiceSettingsUpdate, MAX_PI_IDLE_TIMEOUT_SECONDS,
-    MAX_PI_MAX_INSTANCES, MAX_PI_MAX_PER_USER, MAX_PI_MEMORY_MB, MAX_PI_WATCHDOG_INTERVAL_SECONDS,
-    MIN_PI_IDLE_TIMEOUT_SECONDS, MIN_PI_MAX_INSTANCES, MIN_PI_MAX_PER_USER, MIN_PI_MEMORY_MB,
-    MIN_PI_WATCHDOG_INTERVAL_SECONDS,
+    normalize_mount_path, BindMount, Profile, ServiceSettings, ServiceSettingsUpdate,
+    MAX_PI_IDLE_TIMEOUT_SECONDS, MAX_PI_MAX_INSTANCES, MAX_PI_MAX_PER_USER, MAX_PI_MEMORY_MB,
+    MAX_PI_WATCHDOG_INTERVAL_SECONDS, MIN_PI_IDLE_TIMEOUT_SECONDS, MIN_PI_MAX_INSTANCES,
+    MIN_PI_MAX_PER_USER, MIN_PI_MEMORY_MB, MIN_PI_WATCHDOG_INTERVAL_SECONDS,
 };
 use leptos::prelude::*;
 use leptos::{ev, html};
@@ -434,9 +434,12 @@ fn ServiceSettingsPanel() -> impl IntoView {
     let idle_timeout_seconds = RwSignal::new(String::new());
     let watchdog_interval_seconds = RwSignal::new(String::new());
     let telegram_input = RwSignal::new(String::new());
+    let mount_rows = RwSignal::new(Vec::<BindMount>::new());
+    let rw_warning = RwSignal::new(None::<usize>);
     let error = RwSignal::new(None::<String>);
     let saving = RwSignal::new(false);
     let saving_telegram = RwSignal::new(false);
+    let saving_mounts = RwSignal::new(false);
 
     Effect::new(move |_| {
         leptos::task::spawn_local(async move {
@@ -450,6 +453,7 @@ fn ServiceSettingsPanel() -> impl IntoView {
                         idle_timeout_seconds,
                         watchdog_interval_seconds,
                     );
+                    mount_rows.set(settings.mounts.clone());
                     saved.set(Some(settings));
                     error.set(None);
                 }
@@ -562,9 +566,68 @@ fn ServiceSettingsPanel() -> impl IntoView {
         });
     };
 
+    let save_mounts = move || {
+        if saving.get_untracked()
+            || saving_telegram.get_untracked()
+            || saving_mounts.get_untracked()
+        {
+            return;
+        }
+        let rows = mount_rows.get_untracked();
+        let mounts = match validate_mount_rows(&rows) {
+            Ok(mounts) => mounts,
+            Err(message) => {
+                error.set(Some(message));
+                return;
+            }
+        };
+        if mounts
+            == saved
+                .get_untracked()
+                .map(|settings| settings.mounts)
+                .unwrap_or_default()
+        {
+            mount_rows.set(mounts);
+            error.set(None);
+            return;
+        }
+        saving_mounts.set(true);
+        leptos::task::spawn_local(async move {
+            let changes = ServiceSettingsUpdate {
+                mounts: Some(mounts),
+                ..Default::default()
+            };
+            match crate::api::update_service_settings(&changes).await {
+                Ok(updated) => {
+                    mount_rows.set(updated.mounts.clone());
+                    saved.update(|slot| {
+                        if let Some(settings) = slot {
+                            settings.mounts = updated.mounts;
+                        }
+                    });
+                    error.set(None);
+                }
+                Err(message) => error.set(Some(message)),
+            }
+            saving_mounts.set(false);
+        });
+    };
+
+    let mount_indices = move || (0..mount_rows.get().len()).collect::<Vec<_>>();
     let on_change = Callback::new(move |()| save());
-    let disabled =
-        Signal::derive(move || saving.get() || saving_telegram.get() || saved.get().is_none());
+    let disabled = Signal::derive(move || {
+        saving.get() || saving_telegram.get() || saving_mounts.get() || saved.get().is_none()
+    });
+    let mounts_disabled = Signal::derive(move || {
+        saving.get() || saving_telegram.get() || saving_mounts.get() || saved.get().is_none()
+    });
+    let mounts_dirty = move || {
+        let current = mount_rows.get();
+        saved
+            .get()
+            .map(|settings| settings.mounts != current)
+            .unwrap_or(false)
+    };
 
     view! {
         <p class="admin-kicker">{move || tr("Service settings")}</p>
@@ -725,7 +788,249 @@ fn ServiceSettingsPanel() -> impl IntoView {
                     </Show>
                 </div>
             </div>
+            <div class="settings-row">
+                <div class="settings-row-head">
+                    <div class="settings-row-title">{move || tr("Docker mounts")}</div>
+                </div>
+                <Show when=move || !mount_rows.get().is_empty()>
+                    <div class="docker-mounts-wrap">
+                        <table class="docker-mounts">
+                            <thead>
+                                <tr>
+                                    <th>{move || tr("Host path")}</th>
+                                    <th>{move || tr("Container path")}</th>
+                                    <th>{move || tr("Mode")}</th>
+                                    <th>
+                                        <span class="sr-only">{move || tr("Actions")}</span>
+                                    </th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <For
+                                    each=mount_indices
+                                    key=|index| *index
+                                    children=move |index| {
+                                        view! {
+                                            <MountRow
+                                                index=index
+                                                rows=mount_rows
+                                                warning=rw_warning
+                                                disabled=mounts_disabled
+                                            />
+                                        }
+                                    }
+                                />
+                            </tbody>
+                        </table>
+                    </div>
+                </Show>
+                <div class="docker-mounts-actions">
+                    <button
+                        class="btn-ghost"
+                        type="button"
+                        disabled=move || mounts_disabled.get()
+                        on:click=move |_| {
+                            mount_rows.update(|rows| {
+                                rows.push(BindMount {
+                                    host_path: String::new(),
+                                    container_path: String::new(),
+                                    read_only: true,
+                                });
+                            });
+                        }
+                    >
+                        {move || tr("Add mount")}
+                    </button>
+                    <button
+                        class="btn-primary"
+                        type="button"
+                        disabled=move || mounts_disabled.get() || !mounts_dirty()
+                        on:click=move |_| save_mounts()
+                    >
+                        {move || tr("Save")}
+                    </button>
+                </div>
+            </div>
         </div>
+        {move || {
+            rw_warning.get().map(|_| {
+                view! {
+                    <div
+                        class="share-overlay"
+                        role="presentation"
+                        on:click=move |_| rw_warning.set(None)
+                        on:keydown=move |event: web_sys::KeyboardEvent| {
+                            if event.key() == "Escape" {
+                                event.prevent_default();
+                                rw_warning.set(None);
+                            }
+                        }
+                    >
+                        <div
+                            class="share-dialog docker-warning"
+                            role="alertdialog"
+                            aria-modal="true"
+                            aria-labelledby="docker-rw-warning-title"
+                            on:click=move |event: web_sys::MouseEvent| event.stop_propagation()
+                        >
+                            <div class="docker-warning-title" id="docker-rw-warning-title">
+                                {move || tr("Read-write mount: danger")}
+                            </div>
+                            <p class="docker-warning-text">
+                                {move || tr("Read-write access lets pi change and delete files on the host. One mistake can take down the service or the whole machine. You do this entirely at your own risk.")}
+                            </p>
+                            <p class="docker-warning-text is-strong">
+                                {move || tr("Seriously: only fools mount host folders read-write. Use read-only unless you truly know what you are doing.")}
+                            </p>
+                            <div class="docker-mounts-actions">
+                                <button
+                                    class="btn-ghost"
+                                    type="button"
+                                    autofocus="true"
+                                    on:click=move |_| rw_warning.set(None)
+                                >
+                                    {move || tr("Cancel")}
+                                </button>
+                                <button
+                                    class="btn-danger"
+                                    type="button"
+                                    on:click=move |_| {
+                                        if let Some(index) = rw_warning.get_untracked() {
+                                            mount_rows.update(|rows| {
+                                                if let Some(row) = rows.get_mut(index) {
+                                                    row.read_only = false;
+                                                }
+                                            });
+                                        }
+                                        rw_warning.set(None);
+                                    }
+                                >
+                                    {move || tr("I understand, use rw")}
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                }
+            })
+        }}
+    }
+}
+
+#[component]
+fn MountRow(
+    index: usize,
+    rows: RwSignal<Vec<BindMount>>,
+    warning: RwSignal<Option<usize>>,
+    disabled: Signal<bool>,
+) -> impl IntoView {
+    let path_value = move |field: fn(&BindMount) -> &str| {
+        rows.with(|items| {
+            items
+                .get(index)
+                .map(|row| field(row).to_owned())
+                .unwrap_or_default()
+        })
+    };
+    let is_read_only = move || rows.with(|items| items.get(index).is_some_and(|row| row.read_only));
+    let edit_path = move |field: fn(&mut BindMount, String)| {
+        move |event: web_sys::Event| {
+            let value = event_target_value(&event);
+            rows.update(|items| {
+                if let Some(row) = items.get_mut(index) {
+                    field(row, value);
+                }
+            });
+        }
+    };
+    let set_read_only = move |read_only: bool| {
+        rows.update(|items| {
+            if let Some(row) = items.get_mut(index) {
+                row.read_only = read_only;
+            }
+        });
+    };
+    view! {
+        <tr>
+            <td>
+                <input
+                    class="docker-mount-input"
+                    type="text"
+                    autocomplete="off"
+                    spellcheck="false"
+                    placeholder="/host/path"
+                    aria-label=move || tr("Host path")
+                    prop:value=move || path_value(|row| row.host_path.as_str())
+                    disabled=move || disabled.get()
+                    on:input=edit_path(|row, value| row.host_path = value)
+                />
+            </td>
+            <td>
+                <input
+                    class="docker-mount-input"
+                    type="text"
+                    autocomplete="off"
+                    spellcheck="false"
+                    placeholder="/container/path"
+                    aria-label=move || tr("Container path")
+                    prop:value=move || path_value(|row| row.container_path.as_str())
+                    disabled=move || disabled.get()
+                    on:input=edit_path(|row, value| row.container_path = value)
+                />
+            </td>
+            <td>
+                <div class="segmented docker-mount-mode" role="group" aria-label=move || tr("Mode")>
+                    <button
+                        class=move || {
+                            if is_read_only() { "segmented-btn is-on" } else { "segmented-btn" }
+                        }
+                        type="button"
+                        aria-pressed=move || is_read_only().to_string()
+                        disabled=move || disabled.get()
+                        on:click=move |_| set_read_only(true)
+                    >
+                        "ro"
+                    </button>
+                    <button
+                        class=move || {
+                            if is_read_only() { "segmented-btn" } else { "segmented-btn is-on" }
+                        }
+                        type="button"
+                        aria-pressed=move || (!is_read_only()).to_string()
+                        disabled=move || disabled.get()
+                        on:click=move |_| {
+                            if is_read_only() {
+                                warning.set(Some(index));
+                            } else {
+                                set_read_only(false);
+                            }
+                        }
+                    >
+                        "rw"
+                    </button>
+                </div>
+            </td>
+            <td>
+                <button
+                    class="btn-danger docker-mount-remove"
+                    type="button"
+                    disabled=move || disabled.get()
+                    on:click=move |_| {
+                        rows.update(|items| {
+                            if index < items.len() {
+                                items.remove(index);
+                            }
+                        });
+                        warning.update(|current| match current {
+                            Some(value) if *value == index => *current = None,
+                            Some(value) if *value > index => *value -= 1,
+                            _ => {}
+                        });
+                    }
+                >
+                    {move || tr("Remove")}
+                </button>
+            </td>
+        </tr>
     }
 }
 
@@ -820,6 +1125,71 @@ fn fill_limit_fields(
     max_per_user.set(settings.max_per_user.to_string());
     idle_timeout_seconds.set(settings.idle_timeout_seconds.to_string());
     watchdog_interval_seconds.set(settings.watchdog_interval_seconds.to_string());
+}
+
+fn validate_mount_rows(rows: &[BindMount]) -> Result<Vec<BindMount>, String> {
+    const RESERVED: [&str; 6] = [
+        "/workspace",
+        "/sessions",
+        "/agent",
+        "/tmp",
+        "/home/node",
+        "/opt/icarus",
+    ];
+    let mut checked = Vec::with_capacity(rows.len());
+    let mut container_paths = std::collections::HashSet::new();
+    for row in rows {
+        let host_path = row.host_path.trim().to_owned();
+        let container_path = row.container_path.trim().to_owned();
+        if host_path.is_empty() || container_path.is_empty() {
+            return Err(tr("Fill in both paths."));
+        }
+        if !host_path.starts_with('/') {
+            return Err(trp(
+                "The host path must be absolute: {path}",
+                &[("path", &host_path)],
+            ));
+        }
+        if !container_path.starts_with('/') {
+            return Err(trp(
+                "The container path must be absolute: {path}",
+                &[("path", &container_path)],
+            ));
+        }
+        if [&host_path, &container_path]
+            .iter()
+            .any(|path| path.contains([':', '\0', '\n', '\r']))
+        {
+            return Err(tr("A mount path contains unsupported characters."));
+        }
+        let host_path = normalize_mount_path(&host_path)
+            .ok_or_else(|| tr("A mount path climbs above the root."))?;
+        let container_path = normalize_mount_path(&container_path)
+            .ok_or_else(|| tr("A mount path climbs above the root."))?;
+        if container_path == "/" {
+            return Err(tr("The container path cannot be the root directory."));
+        }
+        if RESERVED.iter().any(|reserved| {
+            container_path == *reserved || container_path.starts_with(&format!("{reserved}/"))
+        }) {
+            return Err(trp(
+                "The container path is reserved by the service: {path}",
+                &[("path", &container_path)],
+            ));
+        }
+        if !container_paths.insert(container_path.clone()) {
+            return Err(trp(
+                "The container path is used twice: {path}",
+                &[("path", &container_path)],
+            ));
+        }
+        checked.push(BindMount {
+            host_path,
+            container_path,
+            read_only: row.read_only,
+        });
+    }
+    Ok(checked)
 }
 
 fn save_telegram_token(
@@ -1427,7 +1797,8 @@ fn clean_telegram(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{limit_value, LimitError};
+    use super::{limit_value, validate_mount_rows, LimitError};
+    use icarus_core::BindMount;
 
     #[test]
     fn an_unchanged_limit_skips_range_checks() {
@@ -1452,5 +1823,33 @@ mod tests {
             limit_value("abc", 20, 1, 1000),
             Err(LimitError::NotWholeNumber)
         );
+    }
+
+    fn mount(host_path: &str, container_path: &str) -> BindMount {
+        BindMount {
+            host_path: host_path.to_owned(),
+            container_path: container_path.to_owned(),
+            read_only: true,
+        }
+    }
+
+    #[test]
+    fn mount_rows_are_normalized_before_saving() {
+        let rows = validate_mount_rows(&[mount(" /host/./tools/ ", " /srv//tools/ ")]).unwrap();
+        assert_eq!(rows[0].host_path, "/host/tools");
+        assert_eq!(rows[0].container_path, "/srv/tools");
+    }
+
+    #[test]
+    fn mount_rows_reject_reserved_and_duplicate_paths_after_normalization() {
+        for rows in [
+            vec![mount("/host/tools", "/workspace/..")],
+            vec![mount("/host/tools", "//workspace")],
+            vec![mount("/host/tools", "/opt/x/../icarus")],
+            vec![mount("/../host", "/tools")],
+            vec![mount("/host/a", "/tools"), mount("/host/b", "/tools/")],
+        ] {
+            assert!(validate_mount_rows(&rows).is_err(), "{rows:?}");
+        }
     }
 }

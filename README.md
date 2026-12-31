@@ -453,6 +453,11 @@ The pi container (`crates/icarus/src/container.rs`) is started like this:
 - `-v <host data>/users/<user_id>/workspace:/workspace:rw` — the person's working folder, shared by their chats;
 - `-v <host data>/chats/<chat_id>/sessions:/sessions` — pi sessions and `history.json`;
 - `-v <host data>/chats/<chat_id>/agent:/agent` — `models.json` of the custom provider and pi settings;
+- `-v <host path>:<container path>:ro|rw` — optional administrator bind mounts from Settings → Service
+  settings, added to every pi container; `/workspace`, `/sessions`, `/agent`, `/tmp`, `/home/node`
+  and `/opt/icarus` are reserved and cannot be mounted over. Read-only prevents file writes, not
+  reading secrets or using control sockets (such as the Docker socket), and every mount is visible
+  to every user's chats;
 - `ICARUS_HISTORY_PATH=/sessions/history.json`, `PI_CODING_AGENT_DIR=/agent`; the provider key goes
   into the variable from `ICARUS_PI_API_KEY_ENV`;
 - `~/.pi` from the host is not mounted: host keys, MCP and settings do not reach the container.
@@ -481,6 +486,7 @@ Settings → Service settings (`GET`/`PATCH /api/settings/service`):
 | `pi.idle_timeout_seconds` | 3600 | 1–31536000 | how many seconds a container lives without activity |
 | `pi.watchdog_interval_seconds` | 60 | 1–86400 | the period of the background check |
 | `pi.memory_limit_mb` | 1024 | 128–65536 | the memory cap of one pi container in MB (`--memory` and `--memory-swap`) |
+| `pi.mounts` | `[]` | list | host directories bind-mounted into every pi container: `hostPath`, `containerPath`, `readOnly`; read-write needs an explicit warning in the panel |
 
 When a new instance starts and on every watchdog tick the limits are checked: when they are exceeded,
 the oldest by `last_active_at` are killed (LRU), and the row gets `stop_reason = 'limit'`.

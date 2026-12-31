@@ -2678,6 +2678,93 @@ body.lightbox-open { overflow: hidden; }
   font-size: 13px;
   color: var(--danger);
 }
+.docker-mounts-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.docker-mounts {
+  width: 100%;
+  min-width: 620px;
+  border-collapse: collapse;
+}
+.docker-mounts th {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: .07em;
+  text-transform: uppercase;
+  color: var(--muted);
+  text-align: left;
+  white-space: nowrap;
+}
+.docker-mounts td {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+.docker-mounts tbody tr:last-child td { border-bottom: 0; }
+.docker-mount-input {
+  width: 100%;
+  min-width: 170px;
+  height: 44px;
+  padding: 0 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  outline: none;
+  transition: border-color .16s var(--ease);
+}
+.docker-mount-input:focus { border-color: var(--ink); }
+.docker-mount-input::placeholder { color: var(--muted); opacity: 1; }
+.docker-mount-input:disabled { opacity: .55; }
+.docker-mount-mode {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: 104px;
+  margin-top: 0;
+}
+.docker-mount-mode .segmented-btn { padding: 8px 4px; }
+.docker-mount-remove {
+  height: 36px;
+  padding: 0 14px;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+.docker-mounts-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.docker-warning {
+  width: min(480px, 100%);
+  max-height: calc(100dvh - 32px);
+  display: grid;
+  gap: 14px;
+  padding: 26px;
+  overflow-y: auto;
+}
+.docker-warning-title {
+  font-family: var(--font-display);
+  font-weight: 500;
+  font-size: 24px;
+  line-height: 1.15;
+  letter-spacing: -.01em;
+  color: var(--danger);
+}
+.docker-warning-text {
+  margin: 0;
+  font-family: var(--font-body);
+  font-size: 14.5px;
+  line-height: 1.55;
+  color: var(--ink);
+}
+.docker-warning-text.is-strong { font-weight: 600; }
 @media (max-width: 560px) {
   .telegram-token-field { flex-basis: 100%; max-width: none; }
   .telegram-token-row .btn-primary,

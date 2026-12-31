@@ -1375,6 +1375,7 @@ impl Pi {
             session.as_ref(),
             token.as_ref().map(BridgeToken::as_str),
             limits.memory_limit_mb,
+            limits.mounts,
         );
         let child = match self.runtime.run(&spec).await {
             Ok(child) => child,
@@ -1417,6 +1418,7 @@ impl Pi {
         session: Option<&icarus_plugin_host::Session>,
         token: Option<&str>,
         memory_limit_mb: i64,
+        mounts: Vec<icarus_core::BindMount>,
     ) -> ContainerSpec {
         let mut env = vec![
             (
@@ -1521,6 +1523,7 @@ impl Pi {
             uid: self.uid,
             gid: self.gid,
             memory_limit_mb,
+            mounts,
         }
     }
 }
