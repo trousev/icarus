@@ -166,9 +166,9 @@ impl Plugin for Titles {
             .collect();
         let title = match call.model() {
             Ok(model) => {
-                let request = ModelRequest::new(&prompt)
-                    .system(title_prompt())
-                    .max_tokens(64);
+                // Reasoning models count hidden thinking against max_tokens; a tiny cap leaves
+                // no room for the title. The prompt and clean() already bound the answer.
+                let request = ModelRequest::new(&prompt).system(title_prompt());
                 match model.complete(Role::Cheap, request).await {
                     Ok(answer) => clean(&answer),
                     Err(_) => title_of(&prompt),

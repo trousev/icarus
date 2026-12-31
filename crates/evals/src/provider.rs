@@ -28,6 +28,9 @@ pub struct Model {
     embedding_model: String,
     temperature: f64,
     max_tokens: u32,
+    /// The thinking effort a plugin one-shot completion gets, like the service's `cheap` role.
+    /// `None` means no `reasoning_effort` is sent, which is what the service does for `off`.
+    one_shot_effort: Option<String>,
 }
 
 impl Model {
@@ -61,6 +64,15 @@ impl Model {
             .unwrap_or(1024);
         let embedding_model = std::env::var("ICARUS_EVAL_EMBEDDING_MODEL")
             .unwrap_or_else(|_| DEFAULT_EMBEDDING_MODEL.to_owned());
+        // The service sends the `cheap` role's effort on plugin one-shot calls. Rehearse the
+        // default thinking setup so reasoning models consume the answer budget in evals too.
+        let one_shot_effort = match std::env::var("ICARUS_EVAL_CHEAP_EFFORT")
+            .unwrap_or_else(|_| "low".to_owned())
+            .as_str()
+        {
+            "" | "off" => None,
+            effort => Some(effort.to_owned()),
+        };
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(120))
@@ -74,6 +86,7 @@ impl Model {
             embedding_model,
             temperature,
             max_tokens,
+            one_shot_effort,
         })
     }
 
@@ -83,7 +96,8 @@ impl Model {
 
     /// One completion. Returns the message object: `content` and `tool_calls` when they exist.
     pub async fn chat(&self, messages: &[Value], tools: &[Value]) -> anyhow::Result<Value> {
-        self.request(messages, tools, self.max_tokens, None).await
+        self.request(messages, tools, self.max_tokens, None, None)
+            .await
     }
 
     /// One plain completion the way a plugin asks for it: a prompt, an optional system message
@@ -99,13 +113,20 @@ impl Model {
         messages.push(json!({"role": "user", "content": request.prompt}));
         let max_tokens = request.max_tokens.unwrap_or(self.max_tokens);
         let answer = self
-            .request(&messages, &[], max_tokens, request.schema.as_ref())
+            .request(
+                &messages,
+                &[],
+                max_tokens,
+                request.schema.as_ref(),
+                self.one_shot_effort.as_deref(),
+            )
             .await?;
-        Ok(answer["content"]
+        answer["content"]
             .as_str()
-            .unwrap_or_default()
-            .trim()
-            .to_owned())
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("the provider returned no content"))
     }
 
     async fn request(
@@ -114,6 +135,7 @@ impl Model {
         tools: &[Value],
         max_tokens: u32,
         schema: Option<&Value>,
+        effort: Option<&str>,
     ) -> anyhow::Result<Value> {
         let mut body = json!({
             "model": self.name,
@@ -121,6 +143,9 @@ impl Model {
             "temperature": self.temperature,
             "max_tokens": max_tokens,
         });
+        if let Some(effort) = effort {
+            body["reasoning_effort"] = json!(effort);
+        }
         if !tools.is_empty() {
             body["tools"] = json!(tools);
             body["tool_choice"] = json!("auto");

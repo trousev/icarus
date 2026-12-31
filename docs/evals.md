@@ -272,7 +272,9 @@ An already exported variable always wins over the files.
 Overrides: `ICARUS_EVAL_MODEL` (default `deepseek-ai/DeepSeek-V4.1-Flash`),
 `ICARUS_EVAL_JUDGE_MODEL` (defaults to the subject model), `ICARUS_EVAL_BASE_URL`,
 `ICARUS_EVAL_API_KEY`, `ICARUS_EVAL_TEMPERATURE` (default 0), `ICARUS_EVAL_MAX_TOKENS`,
-`ICARUS_EVALS_DIR`.
+`ICARUS_EVAL_CHEAP_EFFORT` (default `low`, `off` omits `reasoning_effort`), `ICARUS_EVALS_DIR`.
+Plugin one-shot completions send `ICARUS_EVAL_CHEAP_EFFORT`, like the service's `cheap` role,
+so a reasoning model spends from the plugin's `max_tokens` budget in the eval as it does live.
 
 Why not CI: a run needs a paid key, network access to a third-party model and several minutes,
 and it is non-deterministic. A red CI on a stochastic judge teaches people to ignore CI. The

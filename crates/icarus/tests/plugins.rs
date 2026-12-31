@@ -107,8 +107,18 @@ async fn mock_model(answer: &'static str) -> MockModel {
                 let seen = seen.clone();
                 let response = response.clone();
                 async move {
+                    // A reasoning model spends thinking tokens from the same max_tokens budget:
+                    // a tiny cap with thinking on leaves the visible content empty.
+                    let starved = request.get("reasoning_effort").is_some()
+                        && request["max_tokens"]
+                            .as_u64()
+                            .is_some_and(|max_tokens| max_tokens <= 128);
+                    let content = if starved {
+                        String::new()
+                    } else {
+                        response.lock().unwrap().clone()
+                    };
                     seen.lock().unwrap().push(request);
-                    let content = response.lock().unwrap().clone();
                     Json(json!({
                         "choices": [{"message": {"role": "assistant", "content": content}}]
                     }))
