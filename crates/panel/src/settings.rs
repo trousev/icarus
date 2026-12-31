@@ -880,7 +880,7 @@ fn ServiceSettingsPanel() -> impl IntoView {
                                 {move || tr("Read-write access lets pi change and delete files on the host. One mistake can take down the service or the whole machine. You do this entirely at your own risk.")}
                             </p>
                             <p class="docker-warning-text is-strong">
-                                {move || tr("Seriously: only fools mount host folders read-write. Use read-only unless you truly know what you are doing.")}
+                                {move || tr("Do not take this lightly: read-write mounts are extremely unsafe. Choose read-only unless you fully understand the consequences.")}
                             </p>
                             <div class="docker-mounts-actions">
                                 <button
@@ -1136,7 +1136,7 @@ fn validate_mount_rows(rows: &[BindMount]) -> Result<Vec<BindMount>, String> {
         "/home/node",
         "/opt/icarus",
     ];
-    let mut checked = Vec::with_capacity(rows.len());
+    let mut checked = Vec::new();
     let mut container_paths = std::collections::HashSet::new();
     for row in rows {
         let host_path = row.host_path.trim().to_owned();

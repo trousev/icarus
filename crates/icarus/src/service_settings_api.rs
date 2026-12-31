@@ -204,7 +204,7 @@ async fn view(state: &AppState) -> Result<ServiceSettings, ApiError> {
 
 /// Check every mount before storing any of them: the list is replaced as a whole.
 fn validate_mounts(mounts: Vec<BindMount>) -> Result<Vec<BindMount>, ApiError> {
-    let mut checked = Vec::with_capacity(mounts.len());
+    let mut checked = Vec::new();
     let mut container_paths = std::collections::HashSet::new();
     for (index, mount) in mounts.into_iter().enumerate() {
         let number = index + 1;
