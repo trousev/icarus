@@ -3103,6 +3103,12 @@ body.lightbox-open { overflow: hidden; }
   line-height: 1.4;
   color: var(--muted);
 }
+.role-warning {
+  font-family: var(--font-body);
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--warn);
+}
 .model-picker { display: grid; gap: 10px; max-width: 640px; }
 .model-search {
   display: flex;

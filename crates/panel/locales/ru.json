@@ -385,6 +385,7 @@
   "Recall": "Воспоминания",
   "Recent": "Недавние",
   "Recommended embedding models": "Рекомендуемые модели эмбеддингов",
+  "Recommended: Off. Reasoning tokens share the answer limit and can leave one-shot replies empty.": "Рекомендуется: Выключено. Токены размышлений тратятся из лимита ответа, и короткий одноразовый ответ может прийти пустым.",
   "Recurring": "По расписанию",
   "Refresh": "Обновить",
   "Reindex Knowledge": "Переиндексировать знания",

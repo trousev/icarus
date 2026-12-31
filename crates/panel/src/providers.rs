@@ -76,6 +76,9 @@ struct RoleDef {
     description: fn() -> String,
     /// A vector or voice model does not think, so its row has no effort to choose.
     thinking: bool,
+    /// One-shot calls answer under a small token cap, where hidden reasoning can leave the
+    /// visible answer empty. The effort stays editable, with a warning when it is not `off`.
+    one_shot: bool,
 }
 
 const ROLES: [RoleDef; 4] = [
@@ -84,6 +87,7 @@ const ROLES: [RoleDef; 4] = [
         title: || tr("Default model"),
         description: || tr("The main model that answers in a chat."),
         thinking: true,
+        one_shot: false,
     },
     RoleDef {
         key: "cheap",
@@ -92,18 +96,21 @@ const ROLES: [RoleDef; 4] = [
             tr("A fast model for one-shot service tasks like titles, extraction and classification.")
         },
         thinking: true,
+        one_shot: true,
     },
     RoleDef {
         key: "embedding",
         title: || tr("Embedding model"),
         description: || tr("The model that turns text into vectors for memory and search."),
         thinking: false,
+        one_shot: false,
     },
     RoleDef {
         key: "transcription",
         title: || tr("Transcription model"),
         description: || tr("The model that turns voice messages into text."),
         thinking: false,
+        one_shot: false,
     },
 ];
 
@@ -1148,6 +1155,20 @@ fn RoleRow(
                         }
                     })}
             </div>
+            {move || {
+                (def.one_shot && current.get().effort != "off")
+                    .then(|| {
+                        view! {
+                            <div class="role-warning" role="status">
+                                {move || {
+                                    tr(
+                                        "Recommended: Off. Reasoning tokens share the answer limit and can leave one-shot replies empty.",
+                                    )
+                                }}
+                            </div>
+                        }
+                    })
+            }}
         </div>
     }
 }
