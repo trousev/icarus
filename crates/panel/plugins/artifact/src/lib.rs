@@ -844,7 +844,6 @@ pub fn object(item: PanelItem) -> AnyView {
                                 side=PanelSide::Right
                                 storage_key="discuss"
                                 min=260.0
-                                max=720.0
                                 default_width=420.0
                                 label=Signal::derive(move || tr("Resize artifact chat"))
                                 class="is-discuss"
