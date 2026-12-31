@@ -9,6 +9,7 @@ use icarus_panel_kit::{
     http::{get, post_json, request_json, send},
     i18n::{current as current_language, format_time, tr, trn, trp},
     icons::{HistoryIcon, ShareIcon, XIcon},
+    resize::{PanelResizer, PanelSide},
     ShareDialog,
 };
 use leptos::prelude::*;
@@ -516,8 +517,22 @@ pub fn page() -> impl IntoView {
                     }}
                 </div>
             </div>
+            <Show when=move || history_open.get()>
+                <PanelResizer
+                    apply_to="skillsHistoryPanel"
+                    property="--panel-w"
+                    side=PanelSide::Right
+                    storage_key="skills-history"
+                    min=240.0
+                    max=520.0
+                    default_width=340.0
+                    label=Signal::derive(move || tr("Resize history"))
+                    class="is-history"
+                />
+            </Show>
             <aside
                 class="memory-history"
+                id="skillsHistoryPanel"
                 hidden=move || !history_open.get()
                 aria-label=move || tr("History")
             >

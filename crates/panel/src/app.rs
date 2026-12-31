@@ -9,6 +9,7 @@ use std::{
 use gloo_timers::future::TimeoutFuture;
 use icarus_core::{Access, ChatFolder, ChatSummary, Profile};
 use icarus_panel_kit::chat::{ChatMenu, ChatRow, Conversation};
+use icarus_panel_kit::resize::{PanelResizer, PanelSide};
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -2309,6 +2310,18 @@ pub fn App() -> impl IntoView {
                                     }}
                                 </div>
                             </aside>
+                            <PanelResizer
+                                apply_to="app"
+                                measure="sidebar"
+                                property="--sidebar-w"
+                                side=PanelSide::Left
+                                storage_key="sidebar"
+                                min=200.0
+                                max=480.0
+                                default_width=288.0
+                                label=Signal::derive(move || tr("Resize sidebar"))
+                                class="is-sidebar"
+                            />
 
                             <main class="main" id="main">
                                 <button

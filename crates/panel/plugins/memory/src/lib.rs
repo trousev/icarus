@@ -13,6 +13,7 @@ use icarus_panel_kit::{
     http::{get, post_json},
     i18n::{tr, trn, trp},
     icons::{CheckIcon, ChevronDownIcon, HistoryIcon, InfoIcon, SearchIcon, TrashIcon, XIcon},
+    resize::{PanelResizer, PanelSide},
 };
 use leptos::prelude::*;
 use leptos::{ev, html};
@@ -940,7 +941,24 @@ pub fn page() -> impl IntoView {
                 </div>
             </div>
 
-            <aside class="memory-history" hidden=move || !history_open.get()>
+            <Show when=move || history_open.get()>
+                <PanelResizer
+                    apply_to="memoryHistoryPanel"
+                    property="--panel-w"
+                    side=PanelSide::Right
+                    storage_key="memory-history"
+                    min=240.0
+                    max=520.0
+                    default_width=340.0
+                    label=Signal::derive(move || tr("Resize history"))
+                    class="is-history"
+                />
+            </Show>
+            <aside
+                class="memory-history"
+                id="memoryHistoryPanel"
+                hidden=move || !history_open.get()
+            >
                 <header class="memory-history-head">
                     <h2 class="memory-history-title">{move || tr("History")}</h2>
                     <button

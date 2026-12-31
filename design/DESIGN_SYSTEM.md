@@ -95,6 +95,10 @@ Rules:
 - Sidebar: surface background, 1 px right border, flex column. Header has the brand mark + name and
   a 34x34 round icon button. "New chat" is a full-width accent pill (radius 24). Chat/resource list
   scrolls in the middle; account/profile is anchored at the bottom.
+- Resizable side panels: the sidebar, workspace files panel, artifact chat/history panel and
+  history panels have a thin invisible drag handle on their edge (visible on hover/focus/drag,
+  keyboard arrows, double-click/Home resets) and remember their width per panel in
+  `localStorage`. Handles are hidden where a panel becomes a mobile drawer or stacked column.
 - Main: flex column, `--bg`; the thread scrolls, composer is fixed at the bottom. Thread and
   composer inner containers are `max-width: var(--content-w); margin: 0 auto`.
 - Thread padding: `clamp(20px, 4vw, 40px) 20px 28px`; composer padding `14px 20px 18px`.
