@@ -33,6 +33,7 @@ use crate::{
     api_error::ApiError,
     channel::{self, ATTACHMENT_NOTE},
     commands,
+    config::Config,
     entity::{
         app_user, chat, chat_attachment, chat_folder, chat_message, panel_item, panel_item_state,
     },
@@ -1688,7 +1689,17 @@ pub(crate) fn attachment_dir(state: &AppState, chat_id: Uuid) -> PathBuf {
 }
 
 pub(crate) fn attachment_path(state: &AppState, chat_id: Uuid, id: Uuid) -> PathBuf {
-    attachment_dir(state, chat_id).join(id.to_string())
+    attachment_path_for(&state.config, chat_id, id)
+}
+
+pub(crate) fn attachment_path_for(config: &Config, chat_id: Uuid, id: Uuid) -> PathBuf {
+    config
+        .data_dir
+        .join("chats")
+        .join(chat_id.to_string())
+        .join("sessions")
+        .join("uploads")
+        .join(id.to_string())
 }
 
 /// SVG and other active content does not go into `image`: it is served as a file.

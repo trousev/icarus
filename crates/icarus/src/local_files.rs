@@ -14,6 +14,8 @@ use axum::{
     http::{HeaderMap, HeaderValue, header},
     response::{IntoResponse, Response},
 };
+use icarus_plugin_host::Host;
+use sea_orm::DatabaseConnection;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -21,6 +23,7 @@ use crate::{
     access,
     api_error::ApiError,
     chat_api,
+    config::Config,
     entity::app_user,
     http::AppState,
     permissions::{self, Viewer},
@@ -197,6 +200,13 @@ fn hex(byte: u8) -> Option<u8> {
     }
 }
 
+/// Why a local file could not be resolved for sending or serving.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileResolveError {
+    NotFound,
+    TooLarge,
+}
+
 /// Resolve a local file for one signed-in person. `None` means missing, forbidden, or not one
 /// of the allowed roots — callers answer the same way for all three.
 pub async fn resolve_for_user(
@@ -204,22 +214,59 @@ pub async fn resolve_for_user(
     user: &app_user::Model,
     raw: &str,
 ) -> Option<LocalFile> {
-    let target = parse_target(raw)?;
+    resolve_for_user_limited(
+        state.db.clone(),
+        &state.config,
+        Some(&state.plugins),
+        user,
+        raw,
+        u64::MAX,
+    )
+    .await
+    .ok()
+}
+
+/// Resolve a local file with an explicit byte limit, distinguishing rejection reasons for
+/// delivery while sharing the same access rules as the panel. The file is checked against the
+/// limit before its bytes are read where the storage allows it.
+pub async fn resolve_for_user_limited(
+    db: DatabaseConnection,
+    config: &Config,
+    plugins: Option<&Host>,
+    user: &app_user::Model,
+    raw: &str,
+    max_bytes: u64,
+) -> Result<LocalFile, FileResolveError> {
+    let target = parse_target(raw).ok_or(FileResolveError::NotFound)?;
     match target {
         Target::Workspace(relative) => {
-            let root = state
-                .config
+            let root = config
                 .data_dir
                 .join("users")
                 .join(user.id.to_string())
                 .join("workspace");
-            let root = tokio::fs::canonicalize(&root).await.ok()?;
+            let root = tokio::fs::canonicalize(&root)
+                .await
+                .map_err(|_| FileResolveError::NotFound)?;
             let target = root.join(&relative);
-            let canonical = tokio::fs::canonicalize(&target).await.ok()?;
+            let canonical = tokio::fs::canonicalize(&target)
+                .await
+                .map_err(|_| FileResolveError::NotFound)?;
             if !canonical.starts_with(&root) || !canonical.is_file() {
-                return None;
+                return Err(FileResolveError::NotFound);
             }
-            let bytes = tokio::fs::read(&canonical).await.ok()?;
+            let metadata = tokio::fs::metadata(&canonical)
+                .await
+                .map_err(|_| FileResolveError::NotFound)?;
+            if metadata.len() > max_bytes {
+                return Err(FileResolveError::TooLarge);
+            }
+            let bytes = tokio::fs::read(&canonical)
+                .await
+                .map_err(|_| FileResolveError::NotFound)?;
+            if bytes.len() as u64 > max_bytes {
+                return Err(FileResolveError::TooLarge);
+            }
             let name = canonical
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -228,36 +275,56 @@ pub async fn resolve_for_user(
             let mime = mime_guess::from_path(&canonical)
                 .first_or_octet_stream()
                 .to_string();
-            Some(LocalFile { name, mime, bytes })
+            Ok(LocalFile { name, mime, bytes })
         }
         Target::Attachment(id) => {
-            let attachment = repo::find_attachment(&state.db, id).await.ok()??;
-            let role = permissions::role_for(
-                &state.db,
+            let attachment = repo::find_attachment(&db, id)
+                .await
+                .ok()
+                .flatten()
+                .ok_or(FileResolveError::NotFound)?;
+            let _role = permissions::role_for(
+                &db,
                 permissions::CHAT,
                 attachment.chat_id,
                 Viewer::User(user.id),
             )
             .await
-            .ok()??;
-            let _ = role;
-            let path = chat_api::attachment_path(state, attachment.chat_id, attachment.id);
-            let bytes = tokio::fs::read(path).await.ok()?;
-            Some(LocalFile {
+            .ok()
+            .flatten()
+            .ok_or(FileResolveError::NotFound)?;
+            let path = chat_api::attachment_path_for(config, attachment.chat_id, attachment.id);
+            let metadata = tokio::fs::metadata(&path)
+                .await
+                .map_err(|_| FileResolveError::NotFound)?;
+            if metadata.len() > max_bytes {
+                return Err(FileResolveError::TooLarge);
+            }
+            let bytes = tokio::fs::read(&path)
+                .await
+                .map_err(|_| FileResolveError::NotFound)?;
+            if bytes.len() as u64 > max_bytes {
+                return Err(FileResolveError::TooLarge);
+            }
+            Ok(LocalFile {
                 name: attachment.name,
                 mime: attachment.mime,
                 bytes,
             })
         }
         Target::Artifact(relative) => {
+            let plugins = plugins.ok_or(FileResolveError::NotFound)?;
             let caller = plugin_engine::caller(user);
-            let file = state
-                .plugins
+            let file = plugins
                 .resolve_local_file(Some(caller), access::level(user), &relative)
                 .await
                 .ok()
-                .flatten()?;
-            Some(LocalFile {
+                .flatten()
+                .ok_or(FileResolveError::NotFound)?;
+            if file.bytes.len() as u64 > max_bytes {
+                return Err(FileResolveError::TooLarge);
+            }
+            Ok(LocalFile {
                 name: file.name,
                 mime: file.mime,
                 bytes: file.bytes,

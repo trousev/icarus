@@ -309,7 +309,15 @@ pub fn render(run: &CaseRun) -> String {
     for delivery in &run.deliveries {
         lines.push("[sent Telegram message]".to_owned());
         lines.push(format!("to: {}", delivery.to));
-        lines.push(delivery.text.clone());
+        if !delivery.text.is_empty() {
+            lines.push(delivery.text.clone());
+        }
+        for file in &delivery.files {
+            lines.push(format!("file: {}", file.path));
+            if let Some(caption) = &file.caption {
+                lines.push(format!("caption: {caption}"));
+            }
+        }
         lines.push(String::new());
     }
     for call in &run.plugin_calls {

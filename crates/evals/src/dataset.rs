@@ -89,9 +89,19 @@ pub struct WorldSpec {
     /// Pre-filtered delivery recipients for the fixture; shared groups are not recomputed here.
     #[serde(default)]
     pub people: Vec<RecipientSpec>,
+    /// Files seeded into the case's workspace for delivery cases.
+    #[serde(default)]
+    pub files: Vec<WorldFile>,
     /// Whether the caller themselves can receive a Telegram direct message.
     #[serde(default = "default_true")]
     pub self_telegram_ready: bool,
+}
+
+/// One workspace file seeded for the case, at an absolute `/workspace/...` path.
+#[derive(Debug, Deserialize)]
+pub struct WorldFile {
+    pub path: String,
+    pub content: String,
 }
 
 /// One reachable person in a delivery case; the caller is always included separately.

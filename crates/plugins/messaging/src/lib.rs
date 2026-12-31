@@ -1,11 +1,12 @@
-//! Send a message to a person in Telegram: the explicit "send this to me / to Vitya" request.
+//! Send a message or local files to a person in Telegram: the explicit "send this to me / to
+//! Vitya" request.
 //!
-//! The engine owns Telegram, identity and the shared-group privacy rule. This plugin only gives
-//! the model one write tool and a stable rule explaining when to use it.
+//! The engine owns Telegram, identity, local-file access and the shared-group privacy rule. This
+//! plugin only gives the model one write tool and a stable rule explaining when to use it.
 
 use icarus_plugin_api::{
-    ABI, Access, Call, Capability, JsonSchema, Manifest, Plugin, PromptPart, Recipient, Result,
-    Section, Tool, ToolOut, schema_of,
+    ABI, Access, Call, Capability, DeliveryFile, DeliveryOutcome, JsonSchema, Manifest, Plugin,
+    PromptPart, Recipient, Result, Section, Tool, ToolOut, schema_of,
 };
 
 pub struct Messaging;
@@ -14,7 +15,7 @@ static MANIFEST: Manifest = Manifest {
     id: "messaging",
     name: "Messaging",
     version: "0.1.0",
-    description: "Send a direct message to a person on Telegram.",
+    description: "Send a direct message or files to a person on Telegram.",
     abi: ABI,
     requires: &[],
     capabilities: &[
@@ -26,11 +27,26 @@ static MANIFEST: Manifest = Manifest {
 };
 
 #[derive(JsonSchema, serde::Deserialize)]
+struct SendFileArgs {
+    /// Local file path exactly as the assistant sees it, for example `/workspace/books/book.epub`
+    /// or `/workspace/chart.png`. Only workspace files, chat attachments and readable artifacts
+    /// are allowed.
+    path: String,
+    /// A short caption to show with this file; omit when no caption is needed.
+    #[serde(default)]
+    caption: Option<String>,
+}
+
+#[derive(JsonSchema, serde::Deserialize)]
 struct SendArgs {
     /// The recipient's exact display name (or a unique word from it), or "me" for the current person.
     recipient: String,
-    /// The complete text to send.
+    /// The complete text to send. Leave empty or omit when sending only files.
+    #[serde(default)]
     text: String,
+    /// Local files or images to send as attachments. Omit for a text-only message.
+    #[serde(default)]
+    files: Vec<SendFileArgs>,
 }
 
 fn is_self_name(name: &str) -> bool {
@@ -125,16 +141,70 @@ fn resolve<'a>(recipients: &'a [Recipient], name: &str) -> Result<&'a Recipient,
     }
 }
 
+fn file_paths(outcome: &DeliveryOutcome) -> String {
+    match &outcome.files_sent[..] {
+        [] => String::new(),
+        [one] => one.path.clone(),
+        many => many
+            .iter()
+            .map(|file| file.path.clone())
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
+}
+
+fn file_failures(outcome: &DeliveryOutcome) -> String {
+    outcome
+        .file_errors
+        .iter()
+        .map(|failure| format!("`{}`: {}", failure.path, failure.reason))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn sent_summary(outcome: &DeliveryOutcome) -> String {
+    let mut parts = Vec::new();
+    if outcome.text_sent {
+        if outcome.text_error.is_some() {
+            parts.push("part of the message".to_owned());
+        } else {
+            parts.push("the message".to_owned());
+        }
+    }
+    if !outcome.files_sent.is_empty() {
+        let count = outcome.files_sent.len();
+        let noun = if count == 1 { "file" } else { "files" };
+        parts.push(format!("{count} {noun} ({})", file_paths(outcome)));
+    }
+    parts.join(" and ")
+}
+
 async fn send_message(args: SendArgs, call: Call) -> Result<ToolOut> {
     if call.private {
         return Ok(ToolOut::error(
-            "Sending messages is not allowed in a private conversation.",
+            "Sending messages or files is not allowed in a private conversation.",
         ));
     }
     let text = args.text.trim();
-    if text.is_empty() {
+    let mut files = Vec::new();
+    for file in args.files {
+        let path = file.path.trim();
+        if path.is_empty() {
+            return Ok(ToolOut::error(
+                "A file entry has an empty path. Pass the local path of each file to send.",
+            ));
+        }
+        files.push(DeliveryFile {
+            path: path.to_owned(),
+            caption: file
+                .caption
+                .map(|caption| caption.trim().to_owned())
+                .filter(|caption| !caption.is_empty()),
+        });
+    }
+    if text.is_empty() && files.is_empty() {
         return Ok(ToolOut::error(
-            "The message text is empty. Pass the complete text to send.",
+            "Nothing to send: pass message text, files, or both.",
         ));
     }
     let delivery = call.delivery()?;
@@ -143,13 +213,45 @@ async fn send_message(args: SendArgs, call: Call) -> Result<ToolOut> {
         Ok(recipient) => recipient,
         Err(reason) => return Ok(ToolOut::error(reason)),
     };
-    match delivery.send(recipient.id, text).await {
-        Ok(()) => Ok(ToolOut::text(format!(
-            "Sent the message to {} on Telegram.",
-            recipient.display_name
-        ))),
+    match delivery.send(recipient.id, text, &files).await {
+        Ok(outcome) => {
+            let sent = sent_summary(&outcome);
+            let mut failure_parts = Vec::new();
+            if let Some(error) = &outcome.text_error {
+                failure_parts.push(format!("the rest of the message: {error}"));
+            }
+            let files_failed = file_failures(&outcome);
+            if !files_failed.is_empty() {
+                failure_parts.push(files_failed);
+            }
+            let failures = failure_parts.join("; ");
+            if sent.is_empty() {
+                return Ok(ToolOut::error(format!(
+                    "Could not send files to {} on Telegram: {}",
+                    recipient.display_name, failures
+                )));
+            }
+            if failures.is_empty() {
+                if outcome.text_sent && outcome.files_sent.is_empty() {
+                    Ok(ToolOut::text(format!(
+                        "Sent the message to {} on Telegram.",
+                        recipient.display_name
+                    )))
+                } else {
+                    Ok(ToolOut::text(format!(
+                        "Sent {sent} to {} on Telegram.",
+                        recipient.display_name
+                    )))
+                }
+            } else {
+                Ok(ToolOut::text(format!(
+                    "Sent {sent} to {} on Telegram, but could not send: {failures}.",
+                    recipient.display_name
+                )))
+            }
+        }
         Err(error) => Ok(ToolOut::error(format!(
-            "Could not send a Telegram message to {}: {error}",
+            "Could not send to {} on Telegram: {error}",
             recipient.display_name
         ))),
     }
@@ -165,7 +267,7 @@ impl Plugin for Messaging {
         vec![
             Tool::write(
                 "send_telegram_message",
-                "Send a Telegram direct message to the current person or to a person who shares a group with them. Use only when the person actually asks to send, tell or deliver something, or explicitly instructs you to use this tool; questions, drafts, reminders and hypothetical mentions are not requests. Pass `recipient` as `me` for the current person or as the person's display name, and `text` as the complete message.",
+                "Send a Telegram direct message and/or local files to the current person or to a person who shares a group with them. Pass `recipient` as `me` for the current person or as the person's display name; put message text in `text`, and exact local file paths with optional short captions in `files`. Use only when the person explicitly asks to send something — not for questions, drafts, reminders or hypothetical mentions. Send only the exact files the person named or referred to; never put local paths in `text`. If the result reports partial failure, say exactly what succeeded and what failed.",
             )
             .min_access(Access::User)
             .schema(schema_of::<SendArgs>())
@@ -192,12 +294,12 @@ impl Plugin for Messaging {
         if call.private {
             return vec![Section::rules(
                 "Telegram direct messages",
-                "This is a private conversation: sending Telegram messages is unavailable here. Do not call `send_telegram_message` or claim that anything was sent.",
+                "This is a private conversation: sending Telegram messages and files is unavailable here. Do not call `send_telegram_message` or claim that anything was sent.",
             )];
         }
         vec![Section::rules(
             "Telegram direct messages",
-            "Use `send_telegram_message` only when the person actually asks to send, tell or deliver a message or text to someone (including themselves), for example \"send this to me on Telegram\" or \"send this to Vitya\". Questions about whether to send, drafts, reminders for later, and hypothetical or test mentions without an explicit instruction to send are not requests: do not send in those cases. When the person explicitly instructs you to use `send_telegram_message` with a recipient and text, do it. Telegram is the only delivery channel offered here; if the person asks for another channel, say that only Telegram is available. Resolve \"this\" to a complete, self-contained message from the conversation and put the full text in `text`; do not send a bare pointer like \"see above\". For the current person pass `recipient: \"me\"`; otherwise pass the person's exact display name (or a unique word from it). If the request is ambiguous or more than one person matches, ask before sending. Report a send only after the tool succeeds; if the tool returns an error, tell the person what failed and do not claim it was sent.",
+            "Use `send_telegram_message` only when the person actually asks to send, tell or deliver a message, text, file or image to someone (including themselves), for example \"send this to me on Telegram\", \"send this to Vitya\" or \"send the book to Vitya\". Questions about whether to send, drafts, reminders for later, and hypothetical or test mentions without an explicit instruction to send are not requests: do not send in those cases. When the person explicitly instructs you to use `send_telegram_message` with a recipient and content, do it. Telegram is the only delivery channel offered here; if the person asks for another channel, say that only Telegram is available. Resolve \"this\" to a complete, self-contained message or to the exact local file path the person named or clearly referred to: put message text in `text`, put file or image paths in `files` (never a local path in `text`), and add a short `caption` only when it helps. Send only the exact files the person named or referred to; never pick other workspace files on your own, and never send files in bulk unless the person named those exact files — if they ask for something vague like \"all my files\", ask which files they mean. Do not claim a file was sent if you have not seen its path in the conversation or workspace; if the path is missing, ask which file or tell them it was not found. For the current person pass `recipient: \"me\"`; otherwise pass the person's exact display name (or a unique word from it). If the request is ambiguous or more than one person matches, ask before sending. Report a send only after the tool succeeds; if the tool returns an error, nothing was sent: tell the person what failed and do not claim it was sent. If the tool result says some items failed, say exactly what succeeded and what failed.",
         )]
     }
 }
