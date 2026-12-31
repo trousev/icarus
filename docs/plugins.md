@@ -149,7 +149,7 @@ was never declared is a bug the plugin author sees immediately.
 | `Schema` | a schema of its own, with migrations | memory |
 | `Objects` | the engine API: chats, folders, people, groups | titles, personas |
 | `Turns` | schedule run chats: create a hidden read-only chat as an owner and run a turn in it | artifact |
-| `Delivery` | direct Telegram messages to the caller or people who share a group with them | messaging |
+| `Delivery` | direct Telegram messages and local files to the caller or people who share a group with them | messaging |
 | `Files` | `data_dir/plugins/<id>` and nothing else | — |
 | `Secrets` | named doors in the vault, audited as today | websearch |
 | `Settings` | declared settings, install/group/user scoped | titles, websearch, personas |
@@ -438,6 +438,7 @@ every compiled plugin (D9).
 |---|---|---|
 | **clock** | `Settings`, `Context`, `Tools`, `Prompt(Rules)` | The person's saved time zone drives a per-turn `Now:` marker (date and part of day, never clock time), the exact `clock_now` tool in `iso`/`short` format and a stable time rule. No schema, no storage. |
 | **folders** | `Tools`, `Objects`, `Prompt(Rules)` | The person's own sidebar folders: `list_folders`, `create_folder` and `move_to_folder` move the current chat, another chat or a panel item into a folder; `Objects::create_folder` and `Objects::set_item_folder` reuse the panel's ownership checks and personal events. |
+| **messaging** | `Tools`, `Context`, `Prompt(Rules)`, `Delivery` | Explicit "send this to me / to Vitya" requests on Telegram: one `send_telegram_message` tool sends self-contained text and/or local files/images (workspace, readable attachment, artifact) to the caller or a person sharing an Icarus group. The engine enforces access, shared groups, saved Telegram chat id, local-file access, 10 files / 50 MB each / 100 MB per call limits, escaped captions and partial-upload reporting; evals cover negatives, explicit sends, multi-turn, missing files and private-chat refusal. |
 | **titles** | `Tools`, `Objects`, `Events`, `Settings`, `Model` | A `rename_chat` tool the model calls, and a `turn.settled` handler that refines the engine or legacy-import placeholder (including legacy Telegram defaults and old first-line heuristic titles) from the first human message with the cheap model; manual titles, private chats and attachment-only messages stay untouched. The legacy sentinel request (`http/title.ts`) is now a tool plus an event. The OpenAI entry uses the same 34-character placeholder rule as the panel and Telegram, so `/v1` chats go through the same handler. |
 | **personas** | `Schema`, `Objects`, `Prompt(Soul)`, `Prompt(Rules)`, `Ui` | Personas of its own schema assigned to nobody, one person, a group or everyone; edit rights follow the audience; a chat keeps the persona it was created with. Until one applies the soul is empty and that is a valid installation (D7). |
 | **websearch** | `Schema`, `Secrets`, `Tools`, `Prompt(Rules)`, `Ui` | Search and page reading over many providers: the administrator's order and priorities in the plugin's own schema, keys in the vault, quarantines and seven-day counters, two tools and their page. |

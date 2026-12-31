@@ -12,9 +12,10 @@ use std::{
 use axum::http::HeaderMap;
 use icarus_core::{Access, ChatFolder};
 use icarus_plugin_api::{
-    ChatRef, FolderRef, GeneralScope, GroupRef, Interactions, ItemRef, LinkPrompt, LinkRequest,
-    MessageRef, ModelRequest, ObjectAccess, ObjectRole, Objects, Recipient, Role, RouteError,
-    SubjectKind, TranscriptionRequest, UserRef,
+    ChatRef, DeliveryFailure, DeliveryFile, DeliveryOutcome, FolderRef, GeneralScope, GroupRef,
+    Interactions, ItemRef, LinkPrompt, LinkRequest, MessageRef, ModelRequest, ObjectAccess,
+    ObjectRole, Objects, Recipient, Role, RouteError, SentDeliveryFile, SubjectKind,
+    TranscriptionRequest, UserRef,
 };
 use icarus_plugin_host::engine::Engine;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
@@ -27,6 +28,7 @@ use crate::{
     entity::{app_user, chat, panel_item},
     http::AppState,
     keys::{Actor, Feature, Module, Owner, Vault},
+    local_files::{self, FileResolveError},
     model_client::ModelClient,
     panel_events::{self, ItemChange, PanelBus},
     permissions::{self, PermissionError},
@@ -458,7 +460,15 @@ impl Engine for Service {
         Ok(recipients)
     }
 
-    async fn send_delivery(&self, user: Option<Uuid>, to: Uuid, text: &str) -> anyhow::Result<()> {
+    async fn send_delivery(
+        &self,
+        user: Option<Uuid>,
+        to: Uuid,
+        text: &str,
+        files: &[DeliveryFile],
+    ) -> anyhow::Result<DeliveryOutcome> {
+        const MAX_FILES: usize = 10;
+        const MAX_TOTAL_BYTES: u64 = 100 * 1024 * 1024;
         let user_id = user.ok_or_else(|| anyhow::anyhow!("only a person can send a message"))?;
         let caller = repo::find_user(&self.db, user_id)
             .await?
@@ -485,8 +495,11 @@ impl Engine for Service {
                 anyhow::bail!("you can only message people who share a group with you");
             }
         }
-        if text.trim().is_empty() {
-            anyhow::bail!("the message text is empty");
+        if text.trim().is_empty() && files.is_empty() {
+            anyhow::bail!("the message text and files are empty");
+        }
+        if files.len() > MAX_FILES {
+            anyhow::bail!("at most {MAX_FILES} files can be sent at once");
         }
         let chat_id = target.telegram_chat_id.ok_or_else(|| {
             if target.telegram.is_none() {
@@ -519,10 +532,82 @@ impl Engine for Service {
         };
         let api =
             crate::telegram::api::TelegramApi::new(&self.config.telegram_api_base, token.expose());
-        crate::telegram::reply::send_direct(&api, chat_id, text)
+        let host = self
+            .runtime
+            .get()
+            .and_then(|runtime| runtime.host.upgrade());
+        let mut remaining = MAX_TOTAL_BYTES;
+        let mut resolved = Vec::with_capacity(files.len());
+        for file in files {
+            let limit = remaining.min(crate::telegram::api::UPLOAD_LIMIT);
+            match local_files::resolve_for_user_limited(
+                self.db.clone(),
+                &self.config,
+                host.as_deref(),
+                &caller,
+                &file.path,
+                limit,
+            )
             .await
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
-        Ok(())
+            {
+                Ok(local) => {
+                    if local.bytes.is_empty() {
+                        anyhow::bail!("file `{}` is empty", file.path);
+                    }
+                    remaining = remaining.saturating_sub(local.bytes.len() as u64);
+                    resolved.push((file.clone(), local));
+                }
+                Err(FileResolveError::NotFound) => {
+                    anyhow::bail!("file `{}` was not found or is unavailable", file.path);
+                }
+                Err(FileResolveError::TooLarge) => {
+                    if remaining < crate::telegram::api::UPLOAD_LIMIT {
+                        anyhow::bail!(
+                            "the files together are larger than {} MB",
+                            MAX_TOTAL_BYTES / (1024 * 1024)
+                        );
+                    }
+                    anyhow::bail!("file `{}` is larger than 50 MB", file.path);
+                }
+            }
+        }
+        let mut outcome = DeliveryOutcome::default();
+        if !text.trim().is_empty() {
+            let (sent, result) = crate::telegram::reply::send_direct(&api, chat_id, text).await;
+            if sent > 0 {
+                outcome.text_sent = true;
+            }
+            match result {
+                Ok(()) => {}
+                Err(error) if outcome.text_sent => outcome.text_error = Some(error.to_string()),
+                Err(error) => return Err(anyhow::anyhow!("{error}")),
+            }
+        }
+        for (file, local) in resolved {
+            let caption = file.caption.as_deref().unwrap_or("");
+            let name = local.name;
+            match crate::telegram::reply::upload_file(
+                &api,
+                chat_id,
+                None,
+                caption,
+                &name,
+                &local.mime,
+                local.bytes,
+            )
+            .await
+            {
+                Ok(()) => outcome.files_sent.push(SentDeliveryFile {
+                    path: file.path,
+                    name,
+                }),
+                Err(reason) => outcome.file_errors.push(DeliveryFailure {
+                    path: file.path,
+                    reason,
+                }),
+            }
+        }
+        Ok(outcome)
     }
 }
 

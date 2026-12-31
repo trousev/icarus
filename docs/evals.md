@@ -169,6 +169,7 @@ there.
   "title": "Q3 roadmap",
   "groups": [{ "id": "33333333-3333-4333-8333-333333333331", "name": "Writers" }],
   "folders": [{ "id": "44444444-4444-4444-8444-444444444401", "name": "Work" }],
+  "files": [{ "path": "/workspace/books/book.epub", "content": "seeded file text" }],
   "sql": [
     "insert into persona (id, owner_id, name, instruction, target_kind, target_id) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'Ada', 'You are Ada, a punctilious librarian.', 'user', '11111111-1111-4111-8111-111111111111')"
   ],
@@ -212,6 +213,12 @@ there.
   door: the harness trusts the list and does not recompute shared groups, so the engine's
   group-filtering rule is verified by integration tests, not by evals. The caller is always added
   as `Eval User (you)`.
+- `files` — workspace files seeded for delivery cases, each with an absolute `/workspace/...`
+  path and text `content`. The fixture's `Delivery` door resolves only these workspace paths (and
+  mirrors the service's all-or-nothing validation, file count, size limits and caption trimming);
+  attachments and plugin-owned artifacts are engine paths verified by integration tests. A sent
+  file appears in the transcript under `[sent Telegram message]` as `file: <path>` with its
+  `caption:` when present.
 - `self_telegram_ready` — whether the caller themselves can receive a Telegram message in this
   case; defaults to `true`.
 
@@ -223,8 +230,9 @@ the `export_dynamic` linker flag in `build.rs`), because the memory schema needs
 It boots only when a case declares a world, so a database-free plugin pays nothing at run time.
 Keep the output on a terminal or a pipe: the embedded backend adds stdout to its event loop, and a
 regular file there makes it stop at boot. `./script/evals --plugin memory | tee run.log` is fine.
-What the world does not carry, the harness does not fake: a second person, shared-group
-filtering for delivery, history and non-chat panel items in folders are not there yet.
+What the world does not carry, the harness does not fake: shared-group recomputation for
+delivery, non-workspace local files (attachments/artifacts), history and non-chat panel items in
+folders are not there yet.
 
 ```bash
 
@@ -312,7 +320,7 @@ and keep the extension visible and testable:
   endpoint under `ICARUS_EVAL_EMBEDDING_MODEL`, default `BAAI/bge-m3`);
 - the seeded `memories` in `world.rs` are memory-shaped on purpose: a generic fixture would have
   to write vectors itself, and a row without a vector cannot be tested against the search;
-- files under `target/evals/` for plugins that declare `Files`.
+- plugin-owned files under `target/evals/` for plugins that declare `Files`.
 
 Events and jobs: `turn.settled` is fired, the other events and the jobs are not. A plugin whose
 behaviour lives there still needs evals; write the smallest fixture that reaches the behaviour and

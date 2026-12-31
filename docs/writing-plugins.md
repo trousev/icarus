@@ -648,12 +648,19 @@ this for scheduled artifacts; a job runs as the installation and passes each art
 
 ## Direct messages
 
-`Delivery` is the narrow door for sending a message to a person on Telegram:
+`Delivery` is the narrow door for sending a message and/or local files to a person on Telegram:
 `call.delivery()?.recipients()` lists the caller themselves and the people who share at least one
-group with them and have `user` access; `send(to, text)` rechecks the caller's access, the shared
-group rule and the recipient's saved Telegram chat id, then sends through the installation's bot.
-The engine owns Telegram and identity, so a plugin never sees the bot token or an unshared person.
-The messaging plugin uses this for `send_telegram_message`.
+group with them and have `user` access; `send(to, text, files)` rechecks the caller's access, the
+shared group rule and the recipient's saved Telegram chat id, requires text or files, then sends
+through the installation's bot. Every file is a `DeliveryFile { path, caption }`; the engine
+resolves all paths as the caller through the same local-file resolver the panel and Telegram use
+(workspace, readable chat attachments and artifacts, never arbitrary host paths), rejects
+missing, empty, oversized or over-limit lists before sending anything, sends images as photos
+within the photo limit and other files as documents, and returns a `DeliveryOutcome` with the text-sent flag, any
+`text_error` from a split long message whose later chunk failed, and the per-file successes and
+upload failures. The engine owns Telegram, identity and
+file access, so a plugin never sees the bot token or an unshared person. The messaging plugin uses
+this for `send_telegram_message`.
 
 ## Files for the harness
 

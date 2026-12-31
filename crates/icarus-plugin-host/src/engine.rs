@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use axum::http::HeaderMap;
 use icarus_core::Access;
 use icarus_plugin_api::{
-    ChatRef, Interactions, ModelRequest, Objects, Recipient, Role, RouteError,
-    TranscriptionRequest, Turns, UserRef,
+    ChatRef, DeliveryFile, DeliveryOutcome, Interactions, ModelRequest, Objects, Recipient, Role,
+    RouteError, TranscriptionRequest, Turns, UserRef,
 };
 use uuid::Uuid;
 
@@ -128,8 +128,15 @@ pub trait Engine: Send + Sync {
     /// People the caller may message directly on Telegram: themselves and their group members.
     async fn delivery_recipients(&self, user: Option<Uuid>) -> anyhow::Result<Vec<Recipient>>;
 
-    /// Send one direct Telegram message with all access and shared-group checks enforced.
-    async fn send_delivery(&self, user: Option<Uuid>, to: Uuid, text: &str) -> anyhow::Result<()>;
+    /// Send a direct Telegram message and/or files with all access, shared-group and local-file
+    /// checks enforced.
+    async fn send_delivery(
+        &self,
+        user: Option<Uuid>,
+        to: Uuid,
+        text: &str,
+        files: &[DeliveryFile],
+    ) -> anyhow::Result<DeliveryOutcome>;
 }
 
 /// A `Call`'s secrets door: the plugin id is bound here, so a plugin can only read its own keys.
@@ -235,7 +242,12 @@ impl icarus_plugin_api::Delivery for DeliveryDoor {
         self.engine.delivery_recipients(self.user).await
     }
 
-    async fn send(&self, to: Uuid, text: &str) -> anyhow::Result<()> {
-        self.engine.send_delivery(self.user, to, text).await
+    async fn send(
+        &self,
+        to: Uuid,
+        text: &str,
+        files: &[DeliveryFile],
+    ) -> anyhow::Result<DeliveryOutcome> {
+        self.engine.send_delivery(self.user, to, text, files).await
     }
 }

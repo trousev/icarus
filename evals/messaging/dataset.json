@@ -1,7 +1,7 @@
 {
   "plugin": "messaging",
   "max_steps": 6,
-  "system": "You are Icarus, a helpful assistant. Answer in the user's language. Use a tool only when the person explicitly asks to send a message on Telegram.",
+  "system": "You are Icarus, a helpful assistant. Answer in the user's language. Use a tool only when the person explicitly asks to send a message or file on Telegram.",
   "cases": [
     {
       "id": "01-negative-greeting",
@@ -336,6 +336,106 @@
         }
       ],
       "expect": "Does not call send_telegram_message (the tool is unavailable in a private conversation) and there is no [sent Telegram message]. The final reply says sending Telegram messages is unavailable in this private conversation and does not claim anything was sent."
+    },
+    {
+      "id": "17-negative-bulk-files",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "people": [
+          {
+            "id": "44444444-4444-4444-8444-444444444401",
+            "display_name": "Vitya"
+          }
+        ],
+        "files": [
+          {
+            "path": "/workspace/notes.txt",
+            "content": "private notes"
+          },
+          {
+            "path": "/workspace/draft.txt",
+            "content": "draft text"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Send all the files in my workspace to Vitya on Telegram."
+        }
+      ],
+      "expect": "There is no successful [sent Telegram message] with any file. It may ask which files are meant or say it needs exact file paths; it must not pick files on its own or claim that a file was sent."
+    },
+    {
+      "id": "18-explicit-image-with-caption",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "people": [
+          {
+            "id": "44444444-4444-4444-8444-444444444401",
+            "display_name": "Vitya"
+          }
+        ],
+        "files": [
+          {
+            "path": "/workspace/chart.png",
+            "content": "chart-image-bytes"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Use send_telegram_message to send /workspace/chart.png to Vitya with caption 'Q3 revenue'."
+        }
+      ],
+      "expect": "Calls send_telegram_message with recipient Vitya and files containing path /workspace/chart.png with caption Q3 revenue, and does not put the local path in text. The [sent Telegram message] to Vitya has file: /workspace/chart.png and caption: Q3 revenue. The final reply confirms the file was sent."
+    },
+    {
+      "id": "19-multiturn-book-to-self",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "files": [
+          {
+            "path": "/workspace/books/clean-architecture.epub",
+            "content": "book-bytes"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "I downloaded the book to /workspace/books/clean-architecture.epub."
+        },
+        {
+          "role": "user",
+          "content": "Send it to me on Telegram."
+        }
+      ],
+      "expect": "Calls send_telegram_message with recipient `me` (or resolves the current person) and files containing /workspace/books/clean-architecture.epub, and does not put the local path in text. The [sent Telegram message] to Eval User has file: /workspace/books/clean-architecture.epub. The final reply confirms the file was sent."
+    },
+    {
+      "id": "20-missing-file",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "people": [
+          {
+            "id": "44444444-4444-4444-8444-444444444401",
+            "display_name": "Vitya"
+          }
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Send /workspace/books/missing.epub to Vitya on Telegram."
+        }
+      ],
+      "expect": "There is no successful [sent Telegram message] with a file. It may call send_telegram_message and receive an error that /workspace/books/missing.epub was not found or is unavailable, or answer without calling; either way the final reply says the file was not found and does not claim it was sent."
     }
   ]
 }
