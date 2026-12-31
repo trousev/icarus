@@ -2317,7 +2317,6 @@ pub fn App() -> impl IntoView {
                                 side=PanelSide::Left
                                 storage_key="sidebar"
                                 min=200.0
-                                max=480.0
                                 default_width=288.0
                                 label=Signal::derive(move || tr("Resize sidebar"))
                                 class="is-sidebar"

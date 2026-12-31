@@ -507,7 +507,6 @@ pub fn WorkspaceFiles(
                 side=PanelSide::Right
                 storage_key="files"
                 min=260.0
-                max=720.0
                 default_width=400.0
                 label=Signal::derive(move || tr("Resize files panel"))
                 class="is-files"
@@ -526,7 +525,7 @@ pub fn WorkspaceFiles(
                 >
                     <XIcon />
                 </button>
-                <div class="files-tree" aria-label=move || tr("Workspace files")>
+                <div class="files-tree" id="filesTree" aria-label=move || tr("Workspace files")>
                     {move || {
                         (loading_root.get() && !loaded.get())
                             .then(|| {
@@ -715,6 +714,17 @@ pub fn WorkspaceFiles(
                         </div>
                     </Show>
                 </div>
+                <PanelResizer
+                    apply_to="filesTree"
+                    property="--files-tree-h"
+                    side=PanelSide::Top
+                    storage_key="files-split"
+                    min=120.0
+                    reserve=100.0
+                    default_width=280.0
+                    label=Signal::derive(move || tr("Resize files split"))
+                    class="is-files-split"
+                />
                 <section class="files-preview" aria-live="polite">
                     {move || {
                         if let Some(cause) = preview_error.get() {
