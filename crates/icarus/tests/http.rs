@@ -64,3 +64,41 @@ async fn unknown_path_serves_panel(pool: sqlx::PgPool) {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[header::CONTENT_TYPE], "text/html");
 }
+
+#[sqlx::test(migrations = false)]
+async fn json_api_is_compressed_when_accepted(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let request = Request::builder()
+        .uri("/api/health")
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .body(Body::empty())
+        .unwrap();
+    let response = router(fixture.state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..2], &[0x1f, 0x8b], "gzip magic");
+}
+
+#[sqlx::test(migrations = false)]
+async fn event_stream_is_not_compressed(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    let request = Request::builder()
+        .uri("/api/panel/events")
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .body(Body::empty())
+        .unwrap();
+    let response = router(fixture.state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/event-stream"
+    );
+    assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+}

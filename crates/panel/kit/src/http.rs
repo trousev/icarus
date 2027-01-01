@@ -111,14 +111,11 @@ pub async fn fetch(url: &str, init: &RequestInit) -> Result<Response, String> {
 }
 
 pub async fn json<T: DeserializeOwned>(response: Response) -> Result<T, String> {
-    let promise = response.json().map_err(|error| format!("{error:?}"))?;
+    let promise = response.text().map_err(|error| format!("{error:?}"))?;
     let value = JsFuture::from(promise)
         .await
         .map_err(|error| format!("{error:?}"))?;
-    let text = js_sys::JSON::stringify(&value)
-        .ok()
-        .and_then(|text| text.as_string())
-        .unwrap_or_default();
+    let text = value.as_string().unwrap_or_default();
     serde_json::from_str(&text).map_err(|error| format!("{error}"))
 }
 
