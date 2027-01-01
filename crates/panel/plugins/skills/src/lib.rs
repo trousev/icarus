@@ -170,6 +170,7 @@ fn valid_file_path(raw: &str) -> bool {
             && segment != "."
             && segment != ".."
             && !segment.eq_ignore_ascii_case("SKILL.md")
+            && segment != ".icarus-skill-base"
             && segment
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
@@ -1436,7 +1437,14 @@ mod tests {
             content: "print('hi')".to_owned(),
         });
         assert!(with_file.valid());
-        for bad in ["/abs.py", "../escape.py", "SKILL.md", "a b.py", "a\\b.py"] {
+        for bad in [
+            "/abs.py",
+            "../escape.py",
+            "SKILL.md",
+            ".icarus-skill-base",
+            "a b.py",
+            "a\\b.py",
+        ] {
             let mut invalid = with_file.clone();
             invalid.files[0].path = bad.to_owned();
             assert!(!invalid.valid(), "{bad}");

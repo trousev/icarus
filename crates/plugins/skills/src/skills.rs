@@ -31,6 +31,8 @@ pub const FILE_LIMIT: usize = 32;
 pub const FILE_PATH_LIMIT: usize = 200;
 pub const FILE_BYTES_LIMIT: usize = 256 * 1024;
 pub const FILES_BYTES_LIMIT: usize = 1024 * 1024;
+/// Internal marker written into the workspace working copy with its base version.
+pub const BASE_FILE: &str = ".icarus-skill-base";
 
 /// One supporting file as the panel and the skill tool send it.
 #[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
@@ -146,6 +148,9 @@ pub fn validate_file_path(raw: &str) -> Result<String> {
         }
         if segment.eq_ignore_ascii_case("SKILL.md") {
             anyhow::bail!("`SKILL.md` is reserved for the skill instructions");
+        }
+        if segment == BASE_FILE {
+            anyhow::bail!("`{BASE_FILE}` is reserved for the working-copy marker");
         }
         if !segment
             .chars()
@@ -440,17 +445,70 @@ pub async fn insert(call: &Call, normalized: Normalized) -> Result<skill::Model>
     Ok(row)
 }
 
+/// The highest stored version number, or zero when a legacy row has no versions.
+pub async fn latest_version<C: ConnectionTrait>(conn: &C, skill_id: Uuid) -> Result<i64> {
+    let row = skill_version::Entity::find()
+        .filter(skill_version::Column::SkillId.eq(skill_id))
+        .order_by_desc(skill_version::Column::Version)
+        .one(conn)
+        .await?;
+    Ok(row.map_or(0, |version| i64::from(version.version)))
+}
+
+/// One skill row and its current version read under the same row lock, so a workspace copy can
+/// be written with matching content and base-version marker.
+pub async fn snapshot_for_draft(call: &Call, id: Uuid) -> Result<(skill::Model, i64)> {
+    let txn = call.db.conn().begin().await?;
+    let row = Entity::find_by_id(id)
+        .lock_exclusive()
+        .one(&txn)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("there is no such skill"))?;
+    let version = latest_version(&txn, id).await?;
+    txn.commit().await?;
+    Ok((row, version))
+}
+
 pub async fn update(
     call: &Call,
     row: &skill::Model,
     normalized: Normalized,
 ) -> Result<skill::Model> {
+    Ok(update_with_base(call, row, normalized, None).await?.0)
+}
+
+/// Update a skill from a workspace draft, refusing when another change landed since it was
+/// fetched. The version check shares the row lock with the write, so it is atomic. Returns the
+/// updated row and the version that row corresponds to.
+pub async fn update_from_draft(
+    call: &Call,
+    row: &skill::Model,
+    normalized: Normalized,
+    base_version: i64,
+) -> Result<(skill::Model, i64)> {
+    update_with_base(call, row, normalized, Some(base_version)).await
+}
+
+async fn update_with_base(
+    call: &Call,
+    row: &skill::Model,
+    normalized: Normalized,
+    base_version: Option<i64>,
+) -> Result<(skill::Model, i64)> {
     let txn = call.db.conn().begin().await?;
     let current = Entity::find_by_id(row.id)
         .lock_exclusive()
         .one(&txn)
         .await?
         .ok_or_else(|| anyhow::anyhow!("there is no such skill"))?;
+    let latest = latest_version(&txn, current.id).await?;
+    if let Some(base) = base_version
+        && latest != base
+    {
+        anyhow::bail!(
+            "the skill changed since this working copy was fetched (working copy version {base}, current version {latest}); call `fetch_skill` again and redo the edits"
+        );
+    }
     let files = match normalized.files.clone() {
         Some(files) => files,
         None => current.files.clone(),
@@ -459,7 +517,7 @@ pub async fn update(
     let after = Snapshot::of_normalized(&normalized, files.clone());
     if before == after {
         txn.commit().await?;
-        return Ok(current);
+        return Ok((current, latest));
     }
     let mut active: skill::ActiveModel = current.into();
     active.name = Set(normalized.name.clone());
@@ -473,9 +531,10 @@ pub async fn update(
             unique_error(&error).unwrap_or_else(|| error.to_string())
         )
     })?;
-    record_version(&txn, row.id, "update", &after, Some(call.user_id()?)).await?;
+    let version = record_version(&txn, row.id, "update", &after, Some(call.user_id()?)).await?;
+    let version = i64::from(version.version);
     txn.commit().await?;
-    Ok(row)
+    Ok((row, version))
 }
 
 /// Store this person's personal switch. It never touches the sharing grants.
@@ -557,14 +616,9 @@ pub async fn remove(call: &Call, id: Uuid) -> Result<()> {
 /// `SKILL.md` for one row, with a frontmatter pi parses: JSON strings are valid YAML double
 /// quoted scalars, so a colon or quote in the trigger reaches the model unchanged.
 pub fn skill_markdown(row: &skill::Model) -> String {
-    let description = row
-        .description
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
     let name = serde_json::to_string(&row.name).unwrap_or_else(|_| format!("\"{}\"", row.name));
-    let description =
-        serde_json::to_string(&description).unwrap_or_else(|_| format!("\"{}\"", description));
+    let description = serde_json::to_string(&row.description)
+        .unwrap_or_else(|_| format!("\"{}\"", row.description));
     format!(
         "---\nname: {name}\ndescription: {description}\n---\n\n{}\n",
         row.body.trim()

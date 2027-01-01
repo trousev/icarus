@@ -275,6 +275,8 @@ async fn private_chat_hides_write_tools_and_refuses_them_server_side(pool: sqlx:
         "confirm_scheduled_task",
         "subagent",
         "skill_writer",
+        "fetch_skill",
+        "update_skill",
         "rename_chat",
     ] {
         assert!(
@@ -331,6 +333,11 @@ async fn private_chat_hides_write_tools_and_refuses_them_server_side(pool: sqlx:
         (
             "skill_writer",
             json!({"name": "nope", "description": "Nope", "body": "Nope"}),
+        ),
+        ("fetch_skill", json!({"skill": "nope"})),
+        (
+            "update_skill",
+            json!({"skill_id": "44444444-4444-4444-8444-444444444444"}),
         ),
         ("rename_chat", json!({"title": "Nope"})),
         ("mcp__echo__ping", json!({})),
