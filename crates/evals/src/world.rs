@@ -13,9 +13,10 @@ use std::{
 
 use anyhow::Context;
 use icarus_plugin_api::{
-    ChatRef, Db, Delivery, FolderRef, GeneralScope, GroupRef, ItemRef, MessageRef, Model,
-    ModelRequest, ObjectAccess, ObjectRole, Objects, Plugin, Recipient, Result, Role, Secrets,
-    SubjectKind, TranscriptionRequest, UserRef, async_trait,
+    ChatRef, Db, Delivery, DeliveryFile, DeliveryOutcome, FolderRef, GeneralScope, GroupRef,
+    ItemRef, MessageRef, Model, ModelRequest, ObjectAccess, ObjectRole, Objects, Plugin, Recipient,
+    Result, Role, Secrets, SentDeliveryFile, SubjectKind, TranscriptionRequest, UserRef,
+    async_trait,
 };
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection,
@@ -112,6 +113,25 @@ impl Embedded {
             title: spec.title.clone(),
             private: spec.private,
         });
+        let workspace = fresh_workspace();
+        for file in &spec.files {
+            let relative = file.path.strip_prefix("/workspace/").ok_or_else(|| {
+                anyhow::anyhow!("world file `{}` must live under /workspace/", file.path)
+            })?;
+            if relative.is_empty()
+                || relative.split('/').any(|part| {
+                    part.is_empty() || part == "." || part == ".." || part.contains('\\')
+                })
+            {
+                anyhow::bail!("world file `{}` is not a safe workspace path", file.path);
+            }
+            let target = workspace.join(relative);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&target, &file.content)
+                .with_context(|| format!("seeding world file {}", file.path))?;
+        }
         Ok(World {
             user,
             groups: spec
@@ -136,7 +156,7 @@ impl Embedded {
                 ..State::default()
             })),
             model,
-            workspace: fresh_workspace(),
+            workspace,
             panel_url: spec.panel_url.clone(),
             secrets: Arc::new(Mutex::new(spec.secrets.clone().into_iter().collect())),
             people: spec
@@ -351,6 +371,7 @@ impl World {
         Arc::new(DeliveryDoor {
             recipients,
             state: Arc::clone(&self.state),
+            workspace: self.workspace.clone(),
         })
     }
 
@@ -520,11 +541,72 @@ struct State {
 pub struct DeliveryRecord {
     pub to: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<RecordedFile>,
+}
+
+/// One file sent in a delivery, recorded for the transcript and judge.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct RecordedFile {
+    pub path: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
 }
 
 struct DeliveryDoor {
     recipients: Vec<Recipient>,
     state: Arc<Mutex<State>>,
+    workspace: PathBuf,
+}
+
+impl DeliveryDoor {
+    fn resolve_file(&self, path: &str, remaining: u64) -> Result<(RecordedFile, u64), String> {
+        let raw = path.trim();
+        let relative = raw
+            .strip_prefix("/workspace/")
+            .or_else(|| raw.strip_prefix("workspace/"))
+            .ok_or_else(|| format!("file `{raw}` was not found or is unavailable"))?;
+        if relative.is_empty()
+            || relative
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == ".." || part.contains('\\'))
+        {
+            return Err(format!("file `{raw}` was not found or is unavailable"));
+        }
+        let root = std::fs::canonicalize(&self.workspace)
+            .map_err(|_| format!("file `{raw}` was not found or is unavailable"))?;
+        let canonical = std::fs::canonicalize(root.join(relative))
+            .map_err(|_| format!("file `{raw}` was not found or is unavailable"))?;
+        if !canonical.starts_with(&root) || !canonical.is_file() {
+            return Err(format!("file `{raw}` was not found or is unavailable"));
+        }
+        let metadata = std::fs::metadata(&canonical)
+            .map_err(|_| format!("file `{raw}` was not found or is unavailable"))?;
+        if metadata.len() == 0 {
+            return Err(format!("file `{raw}` is empty"));
+        }
+        let limit = remaining.min(50 * 1024 * 1024);
+        if metadata.len() > limit {
+            if remaining < 50 * 1024 * 1024 {
+                return Err("the files together are larger than 100 MB".to_owned());
+            }
+            return Err(format!("file `{raw}` is larger than 50 MB"));
+        }
+        let name = canonical
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("file")
+            .to_owned();
+        Ok((
+            RecordedFile {
+                path: raw.to_owned(),
+                name,
+                caption: None,
+            },
+            metadata.len(),
+        ))
+    }
 }
 
 #[async_trait]
@@ -533,7 +615,7 @@ impl Delivery for DeliveryDoor {
         Ok(self.recipients.clone())
     }
 
-    async fn send(&self, to: Uuid, text: &str) -> Result<()> {
+    async fn send(&self, to: Uuid, text: &str, files: &[DeliveryFile]) -> Result<DeliveryOutcome> {
         let recipient = self
             .recipients
             .iter()
@@ -545,14 +627,46 @@ impl Delivery for DeliveryDoor {
                 recipient.display_name
             );
         }
-        if text.trim().is_empty() {
-            anyhow::bail!("the message text is empty");
+        if text.trim().is_empty() && files.is_empty() {
+            anyhow::bail!("the message text and files are empty");
         }
+        if files.len() > 10 {
+            anyhow::bail!("at most 10 files can be sent at once");
+        }
+        let mut remaining = 100 * 1024 * 1024u64;
+        let mut recorded = Vec::with_capacity(files.len());
+        for file in files {
+            let (mut entry, size) = self
+                .resolve_file(&file.path, remaining)
+                .map_err(|reason| anyhow::anyhow!("{reason}"))?;
+            entry.caption = file
+                .caption
+                .as_deref()
+                .map(str::trim)
+                .filter(|caption| !caption.is_empty())
+                .map(str::to_owned);
+            remaining -= size;
+            recorded.push(entry);
+        }
+        let text_sent = !text.trim().is_empty();
+        let files_sent = recorded
+            .iter()
+            .map(|file| SentDeliveryFile {
+                path: file.path.clone(),
+                name: file.name.clone(),
+            })
+            .collect();
         self.state.lock().unwrap().deliveries.push(DeliveryRecord {
             to: recipient.display_name.clone(),
             text: text.to_owned(),
+            files: recorded,
         });
-        Ok(())
+        Ok(DeliveryOutcome {
+            text_sent,
+            text_error: None,
+            files_sent,
+            file_errors: Vec::new(),
+        })
     }
 }
 

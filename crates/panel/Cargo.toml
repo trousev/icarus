@@ -89,3 +89,25 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 panic = "abort"
+
+# Same shape as the service workspace: line tables for our crates, no debuginfo
+# for dependencies, in both dev and test builds.
+[profile.dev]
+debug = 1
+
+[profile.dev.package."*"]
+debug = 0
+
+# icarus-core is a path dependency outside this workspace, so the wildcard does
+# not count it as a workspace member; keep line tables for our own code.
+[profile.dev.package.icarus-core]
+debug = 1
+
+[profile.test]
+debug = 1
+
+[profile.test.package."*"]
+debug = 0
+
+[profile.test.package.icarus-core]
+debug = 1

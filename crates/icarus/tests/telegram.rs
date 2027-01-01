@@ -46,6 +46,8 @@ struct FakeState {
     failures: Arc<Mutex<HashMap<String, Value>>>,
     /// One-shot failures removed by the first matching call.
     fail_once: Arc<Mutex<HashMap<String, Value>>>,
+    /// Method name -> (call number, Bot API error payload) for a single failing call.
+    fail_at: Arc<Mutex<HashMap<String, (usize, Value)>>>,
     /// Method name -> (calls before the delay starts, artificial delay).
     delays: Arc<Mutex<HashMap<String, (usize, Duration)>>>,
 }
@@ -62,6 +64,7 @@ impl FakeBot {
             next_message_id: Arc::new(AtomicI64::new(100)),
             failures: Arc::new(Mutex::new(HashMap::new())),
             fail_once: Arc::new(Mutex::new(HashMap::new())),
+            fail_at: Arc::new(Mutex::new(HashMap::new())),
             delays: Arc::new(Mutex::new(HashMap::new())),
         };
         let app = Router::new()
@@ -120,6 +123,20 @@ impl FakeBot {
         );
     }
 
+    fn fail_on_call(&self, method: &str, call_number: usize) {
+        self.state.fail_at.lock().unwrap().insert(
+            method.to_owned(),
+            (
+                call_number,
+                json!({
+                    "ok": false,
+                    "error_code": 500,
+                    "description": format!("{method} failed on call {call_number}")
+                }),
+            ),
+        );
+    }
+
     fn fail_with(&self, method: &str, code: u16, retry_after: Option<u64>) {
         let mut body = json!({
             "ok": false,
@@ -156,6 +173,85 @@ impl FakeBot {
     }
 }
 
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn multipart_quoted(line: &str, key: &str) -> Option<String> {
+    let marker = format!(" {key}=\"");
+    let start = line.find(&marker)? + marker.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_owned())
+}
+
+fn parse_multipart_body(bytes: &[u8]) -> Option<Value> {
+    if !bytes.starts_with(b"--") {
+        return None;
+    }
+    let first_line_end = find_bytes(bytes, b"\r\n")?;
+    let boundary = &bytes[2..first_line_end];
+    let mut separator = b"\r\n--".to_vec();
+    separator.extend_from_slice(boundary);
+    let mut fields = serde_json::Map::new();
+    let mut files = Vec::new();
+    let mut rest = &bytes[first_line_end + 2..];
+    loop {
+        if rest.starts_with(b"--") {
+            break;
+        }
+        let header_end = find_bytes(rest, b"\r\n\r\n")?;
+        let headers = String::from_utf8_lossy(&rest[..header_end]);
+        let after_headers = &rest[header_end + 4..];
+        let next = find_bytes(after_headers, &separator);
+        let content = match next {
+            Some(index) => &after_headers[..index],
+            None => after_headers,
+        };
+        let mut name = None;
+        let mut filename = None;
+        let mut content_type = None;
+        for line in headers.lines() {
+            let lower = line.to_ascii_lowercase();
+            if lower.starts_with("content-disposition:") {
+                name = multipart_quoted(line, "name");
+                filename = multipart_quoted(line, "filename");
+            } else if lower.starts_with("content-type:") {
+                content_type = Some(
+                    line.split_once(':')
+                        .map(|(_, value)| value.trim().to_owned())
+                        .unwrap_or_default(),
+                );
+            }
+        }
+        let name = name?;
+        if let Some(filename) = filename {
+            files.push(json!({
+                "field": name,
+                "filename": filename,
+                "content_type": content_type,
+                "content": String::from_utf8_lossy(content),
+            }));
+        } else {
+            fields.insert(name, json!(String::from_utf8_lossy(content)));
+        }
+        let Some(index) = next else {
+            break;
+        };
+        let tail = &after_headers[index + separator.len()..];
+        if tail.starts_with(b"--") {
+            break;
+        }
+        if !tail.starts_with(b"\r\n") {
+            break;
+        }
+        rest = &tail[2..];
+    }
+    Some(json!({"fields": fields, "files": files}))
+}
+
 async fn fake_handler(State(state): State<FakeState>, uri: Uri, bytes: Bytes) -> Response {
     let path = uri.path().to_owned();
     if path.starts_with("/file/") {
@@ -169,8 +265,11 @@ async fn fake_handler(State(state): State<FakeState>, uri: Uri, bytes: Bytes) ->
         return Json(json!({"text": "hello voice"})).into_response();
     }
     let method = path.rsplit('/').next().unwrap_or("").to_owned();
-    let body: Value =
-        serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({"raw": bytes.len()}));
+    let body: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+        parse_multipart_body(&bytes)
+            .map(|form| json!({"multipart": form}))
+            .unwrap_or_else(|| json!({"raw": bytes.len()}))
+    });
     state.calls.lock().unwrap().push(FakeCall {
         method: method.clone(),
         body: body.clone(),
@@ -195,6 +294,16 @@ async fn fake_handler(State(state): State<FakeState>, uri: Uri, bytes: Bytes) ->
         return Json(failure).into_response();
     }
     if let Some(failure) = state.fail_once.lock().unwrap().remove(&method) {
+        return Json(failure).into_response();
+    }
+    if let Some(failure) = state
+        .fail_at
+        .lock()
+        .unwrap()
+        .get(&method)
+        .filter(|(at, _)| *at == call_number)
+        .map(|(_, failure)| failure.clone())
+    {
         return Json(failure).into_response();
     }
     match method.as_str() {
@@ -1775,22 +1884,22 @@ async fn direct_messages_respect_groups_access_and_telegram_link(pool: sqlx::PgP
     // Even a direct engine call enforces the shared-group rule and target access.
     let engine = fixture.state.plugins.engine();
     let error = engine
-        .send_delivery(Some(alice.id), outsider.id, "not allowed")
+        .send_delivery(Some(alice.id), outsider.id, "not allowed", &[])
         .await
         .unwrap_err();
     assert!(error.to_string().contains("share a group"), "{error}");
     let error = engine
-        .send_delivery(Some(alice.id), guest.id, "not allowed")
+        .send_delivery(Some(alice.id), guest.id, "not allowed", &[])
         .await
         .unwrap_err();
     assert!(error.to_string().contains("no access"), "{error}");
     let error = engine
-        .send_delivery(Some(guest.id), guest.id, "not allowed")
+        .send_delivery(Some(guest.id), guest.id, "not allowed", &[])
         .await
         .unwrap_err();
     assert!(error.to_string().contains("access level"), "{error}");
     let error = engine
-        .send_delivery(None, vitya.id, "not allowed")
+        .send_delivery(None, vitya.id, "not allowed", &[])
         .await
         .unwrap_err();
     assert!(error.to_string().contains("only a person"), "{error}");
@@ -1845,6 +1954,310 @@ async fn direct_messages_respect_groups_access_and_telegram_link(pool: sqlx::PgP
 }
 
 #[sqlx::test(migrations = false)]
+async fn direct_messages_send_files_with_access_checks_and_limits(pool: sqlx::PgPool) {
+    let fake = FakeBot::start().await;
+    let base = fake.base.clone();
+    let fixture = Fixture::with_config(pool, Vec::new(), |config| {
+        config.telegram_api_base = base;
+    })
+    .await;
+    fixture.set_telegram_token("test-token").await;
+    fixture.enable("messaging").await;
+
+    let alice = repo::find_or_create_user(&fixture.db, "alice", "Alice")
+        .await
+        .unwrap();
+    repo::set_user_role(&fixture.db, alice.id, "user")
+        .await
+        .unwrap();
+    let alice = repo::set_user_telegram_chat_id(&fixture.db, alice.id, 444)
+        .await
+        .unwrap();
+    let vitya = repo::find_or_create_user(&fixture.db, "vitya", "Vitya")
+        .await
+        .unwrap();
+    repo::set_user_role(&fixture.db, vitya.id, "user")
+        .await
+        .unwrap();
+    repo::set_user_telegram_chat_id(&fixture.db, vitya.id, 555)
+        .await
+        .unwrap();
+    let group = repo::create_group(&fixture.db, "Team").await.unwrap();
+    repo::add_group_member(&fixture.db, group.id, alice.id)
+        .await
+        .unwrap();
+    repo::add_group_member(&fixture.db, group.id, vitya.id)
+        .await
+        .unwrap();
+
+    let workspace = fixture.user_workspace(alice.id);
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("report.txt"), b"quarterly report").unwrap();
+    std::fs::write(workspace.join("notes.txt"), b"meeting notes").unwrap();
+    std::fs::write(workspace.join("chart.png"), b"png-bytes").unwrap();
+    std::fs::write(workspace.join("empty.txt"), b"").unwrap();
+    let big = std::fs::File::create(workspace.join("big.bin")).unwrap();
+    big.set_len(50 * 1024 * 1024 + 1).unwrap();
+
+    let caller = icarus::plugin_engine::caller(&alice);
+    let send = |args: Value| {
+        let state = fixture.state.clone();
+        let caller = caller.clone();
+        async move {
+            state
+                .plugins
+                .call_tool(
+                    "send_telegram_message",
+                    args,
+                    Some(caller),
+                    icarus_plugin_api::Access::User,
+                    None,
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    // Text plus a document and a photo: captions are escaped plain text, local paths never
+    // appear in the message text.
+    let out = send(json!({
+        "recipient": "Vitya",
+        "text": "Here it is",
+        "files": [
+            {"path": "/workspace/report.txt", "caption": "<Q3 & final>"},
+            {"path": "/workspace/chart.png", "caption": "<chart>"}
+        ]
+    }))
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        out.text.contains("Sent the message and 2 files"),
+        "{}",
+        out.text
+    );
+    assert!(out.text.contains("/workspace/report.txt"), "{}", out.text);
+    let calls = fake.calls();
+    let text_message = calls
+        .iter()
+        .find(|call| call.method == "sendMessage")
+        .expect("a text message");
+    assert_eq!(text_message.body["chat_id"], json!(555));
+    assert_eq!(text_message.body["text"], json!("Here it is"));
+    assert!(
+        !text_message.body["text"]
+            .as_str()
+            .unwrap()
+            .contains("/workspace/")
+    );
+    let document = calls
+        .iter()
+        .find(|call| call.method == "sendDocument")
+        .expect("a document upload");
+    let form = &document.body["multipart"];
+    assert_eq!(form["fields"]["chat_id"], json!("555"));
+    assert_eq!(form["fields"]["caption"], json!("&lt;Q3 &amp; final&gt;"));
+    assert_eq!(form["files"][0]["field"], json!("document"));
+    assert_eq!(form["files"][0]["filename"], json!("report.txt"));
+    assert_eq!(form["files"][0]["content"], json!("quarterly report"));
+    let photo = calls
+        .iter()
+        .find(|call| call.method == "sendPhoto")
+        .expect("a photo upload");
+    let form = &photo.body["multipart"];
+    assert_eq!(form["fields"]["chat_id"], json!("555"));
+    assert_eq!(form["fields"]["caption"], json!("&lt;chart&gt;"));
+    assert_eq!(form["files"][0]["field"], json!("photo"));
+    assert_eq!(form["files"][0]["filename"], json!("chart.png"));
+    assert_eq!(form["files"][0]["content"], json!("png-bytes"));
+
+    // Files can be sent to oneself.
+    let out = send(json!({
+        "recipient": "me",
+        "files": [{"path": "/workspace/report.txt"}]
+    }))
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("Sent 1 file"), "{}", out.text);
+    let self_document = fake
+        .calls()
+        .into_iter()
+        .rfind(|call| call.method == "sendDocument")
+        .unwrap();
+    assert_eq!(
+        self_document.body["multipart"]["fields"]["chat_id"],
+        json!("444")
+    );
+
+    // Missing, outside-workspace, empty and oversized files are refused before any upload.
+    let uploads_before = fake.call_count("sendDocument") + fake.call_count("sendPhoto");
+    for (args, needle) in [
+        (
+            json!({"recipient": "Vitya", "files": [{"path": "/workspace/missing.epub"}]}),
+            "was not found or is unavailable",
+        ),
+        (
+            json!({"recipient": "Vitya", "files": [{"path": "/etc/passwd"}]}),
+            "was not found or is unavailable",
+        ),
+        (
+            json!({"recipient": "Vitya", "files": [{"path": "/workspace/../secret.txt"}]}),
+            "was not found or is unavailable",
+        ),
+        (
+            json!({"recipient": "Vitya", "files": [{"path": "/workspace/empty.txt"}]}),
+            "is empty",
+        ),
+        (
+            json!({"recipient": "Vitya", "files": [{"path": "/workspace/big.bin"}]}),
+            "larger than 50 MB",
+        ),
+        (json!({"recipient": "Vitya"}), "Nothing to send"),
+    ] {
+        let out = send(args).await;
+        assert!(out.is_error, "{}", out.text);
+        if !needle.is_empty() {
+            assert!(out.text.contains(needle), "{}", out.text);
+        }
+    }
+    assert_eq!(
+        fake.call_count("sendDocument") + fake.call_count("sendPhoto"),
+        uploads_before,
+        "refused sends must not upload anything"
+    );
+
+    // All files are validated before any text is sent: a later missing file stops the whole call.
+    let messages_before = fake.call_count("sendMessage");
+    let out = send(json!({
+        "recipient": "Vitya",
+        "text": "must not be sent",
+        "files": [
+            {"path": "/workspace/report.txt"},
+            {"path": "/workspace/missing.epub"}
+        ]
+    }))
+    .await;
+    assert!(out.is_error, "{}", out.text);
+    assert!(out.text.contains("/workspace/missing.epub"), "{}", out.text);
+    assert_eq!(fake.call_count("sendMessage"), messages_before);
+    assert_eq!(
+        fake.call_count("sendDocument") + fake.call_count("sendPhoto"),
+        uploads_before,
+        "pre-validation failure must not upload anything"
+    );
+
+    // Three 40 MB files exceed the 100 MB total cap and are rejected before anything is sent.
+    for name in ["total1.bin", "total2.bin", "total3.bin"] {
+        let file = std::fs::File::create(workspace.join(name)).unwrap();
+        file.set_len(40 * 1024 * 1024).unwrap();
+    }
+    let messages_before = fake.call_count("sendMessage");
+    let out = send(json!({
+        "recipient": "Vitya",
+        "text": "too big in total",
+        "files": [
+            {"path": "/workspace/total1.bin"},
+            {"path": "/workspace/total2.bin"},
+            {"path": "/workspace/total3.bin"}
+        ]
+    }))
+    .await;
+    assert!(out.is_error, "{}", out.text);
+    assert!(
+        out.text.contains("together are larger than 100 MB"),
+        "{}",
+        out.text
+    );
+    assert_eq!(fake.call_count("sendMessage"), messages_before);
+    assert_eq!(
+        fake.call_count("sendDocument") + fake.call_count("sendPhoto"),
+        uploads_before,
+        "total-limit failure must not upload anything"
+    );
+
+    // At most ten files per call, and the direct engine call enforces the same limit.
+    let too_many: Vec<_> = (0..11)
+        .map(|_| icarus_plugin_api::DeliveryFile {
+            path: "/workspace/report.txt".to_owned(),
+            caption: None,
+        })
+        .collect();
+    let error = fixture
+        .state
+        .plugins
+        .engine()
+        .send_delivery(Some(alice.id), vitya.id, "", &too_many)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("at most 10 files"), "{error}");
+
+    // Partial upload failure: the text and the other file are sent, and the tool reports both
+    // sides without pretending nothing happened.
+    let docs_before = fake.call_count("sendDocument");
+    fake.fail_on_call("sendDocument", docs_before + 1);
+    let out = send(json!({
+        "recipient": "Vitya",
+        "text": "Partial delivery",
+        "files": [
+            {"path": "/workspace/report.txt"},
+            {"path": "/workspace/notes.txt"}
+        ]
+    }))
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        out.text.contains("Sent the message and 1 file"),
+        "{}",
+        out.text
+    );
+    assert!(out.text.contains("could not send"), "{}", out.text);
+    assert!(out.text.contains("/workspace/report.txt"), "{}", out.text);
+    assert_eq!(fake.call_count("sendDocument"), docs_before + 2);
+
+    // A long text split into chunks where the second chunk fails reports a partial send.
+    let messages_before = fake.call_count("sendMessage");
+    fake.fail_on_call("sendMessage", messages_before + 2);
+    let out = send(json!({
+        "recipient": "Vitya",
+        "text": "a".repeat(5000)
+    }))
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("part of the message"), "{}", out.text);
+    assert!(out.text.contains("could not send"), "{}", out.text);
+    assert_eq!(fake.call_count("sendMessage"), messages_before + 2);
+
+    // A failed text send does not upload any of the files.
+    let uploads_before = fake.call_count("sendDocument") + fake.call_count("sendPhoto");
+    fake.fail_once("sendMessage");
+    let out = send(json!({
+        "recipient": "Vitya",
+        "text": "This message fails",
+        "files": [{"path": "/workspace/report.txt"}]
+    }))
+    .await;
+    assert!(out.is_error, "{}", out.text);
+    assert!(out.text.contains("Could not send"), "{}", out.text);
+    assert_eq!(
+        fake.call_count("sendDocument") + fake.call_count("sendPhoto"),
+        uploads_before,
+        "a failed text send must not upload files"
+    );
+
+    // Every file failing leaves nothing sent, so the tool returns an error.
+    let docs_before = fake.call_count("sendDocument");
+    fake.fail_once("sendDocument");
+    let out = send(json!({
+        "recipient": "Vitya",
+        "files": [{"path": "/workspace/report.txt"}]
+    }))
+    .await;
+    assert!(out.is_error, "{}", out.text);
+    assert!(out.text.contains("Could not send files"), "{}", out.text);
+    assert!(out.text.contains("/workspace/report.txt"), "{}", out.text);
+    assert_eq!(fake.call_count("sendDocument"), docs_before + 1);
+}
+
+#[sqlx::test(migrations = false)]
 async fn direct_message_needs_a_configured_bot(pool: sqlx::PgPool) {
     let fixture = Fixture::new(pool).await;
     let alice = repo::find_or_create_user(&fixture.db, "alice", "Alice")
@@ -1860,7 +2273,7 @@ async fn direct_message_needs_a_configured_bot(pool: sqlx::PgPool) {
         .state
         .plugins
         .engine()
-        .send_delivery(Some(alice.id), alice.id, "hello")
+        .send_delivery(Some(alice.id), alice.id, "hello", &[])
         .await
         .unwrap_err();
     assert!(error.to_string().contains("not configured"), "{error}");

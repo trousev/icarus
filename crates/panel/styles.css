@@ -14,6 +14,7 @@
   --radius: 24px;
   --content-w: 780px;
   --sidebar-w: 288px;
+  --panel-reserve: 400px;
   --font-display: "Fraunces", ui-serif, Georgia, "Times New Roman", serif;
   --font-body: "Source Serif 4", ui-serif, Georgia, "Times New Roman", serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -122,12 +123,13 @@ a { color: inherit; }
   height: 100vh;
   height: 100dvh;
   display: grid;
-  grid-template-columns: min(var(--sidebar-w, 288px), calc(100vw - 360px)) minmax(0, 1fr);
+  grid-template-columns: min(var(--sidebar-w, 288px), calc(100vw - var(--panel-reserve))) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   overflow: hidden;
   transition: grid-template-columns .24s var(--ease);
 }
 body.panel-resizing { cursor: col-resize; user-select: none; }
+body.panel-resizing.panel-resizing-row { cursor: row-resize; }
 body.panel-resizing iframe { pointer-events: none; }
 body.panel-resizing .app { transition: none; }
 .panel-resizer {
@@ -159,6 +161,21 @@ body.panel-resizing .app { transition: none; }
 .panel-resizer:focus-visible::before,
 .panel-resizer.is-dragging::before {
   background: color-mix(in srgb, var(--accent) 70%, var(--border));
+}
+.panel-resizer.is-horizontal {
+  width: auto;
+  height: 9px;
+  margin: -4px 0;
+  cursor: row-resize;
+}
+.panel-resizer.is-horizontal::before {
+  top: 50%;
+  right: 0;
+  bottom: auto;
+  left: 0;
+  width: auto;
+  height: 2px;
+  transform: translateY(-50%);
 }
 .panel-resizer.is-sidebar {
   position: absolute;
@@ -1224,7 +1241,7 @@ body.panel-resizing .app { transition: none; }
   position: relative;
   flex: none;
   width: var(--panel-w, clamp(300px, 33vw, 720px));
-  max-width: max(260px, calc(100% - 360px));
+  max-width: max(260px, calc(100% - var(--panel-reserve)));
   min-width: 0;
   min-height: 0;
   display: flex;
@@ -1255,8 +1272,9 @@ body.panel-resizing .app { transition: none; }
 }
 .files-close svg { width: 16px; height: 16px; }
 .files-tree {
-  flex: 1 1 55%;
-  min-height: 0;
+  flex: 0 0 var(--files-tree-h, 55%);
+  min-height: 120px;
+  max-height: max(120px, calc(100% - 100px));
   overflow-y: auto;
   overflow-x: hidden;
   padding: 44px 8px 12px;
@@ -1356,7 +1374,7 @@ body.panel-resizing .app { transition: none; }
 }
 .files-error { color: var(--danger); }
 .files-preview {
-  flex: 1 1 45%;
+  flex: 1 1 0;
   min-height: 0;
   overflow-y: auto;
   padding: 12px 16px 24px;
@@ -2678,6 +2696,93 @@ body.lightbox-open { overflow: hidden; }
   font-size: 13px;
   color: var(--danger);
 }
+.docker-mounts-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.docker-mounts {
+  width: 100%;
+  min-width: 620px;
+  border-collapse: collapse;
+}
+.docker-mounts th {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: .07em;
+  text-transform: uppercase;
+  color: var(--muted);
+  text-align: left;
+  white-space: nowrap;
+}
+.docker-mounts td {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+.docker-mounts tbody tr:last-child td { border-bottom: 0; }
+.docker-mount-input {
+  width: 100%;
+  min-width: 170px;
+  height: 44px;
+  padding: 0 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  outline: none;
+  transition: border-color .16s var(--ease);
+}
+.docker-mount-input:focus { border-color: var(--ink); }
+.docker-mount-input::placeholder { color: var(--muted); opacity: 1; }
+.docker-mount-input:disabled { opacity: .55; }
+.docker-mount-mode {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: 104px;
+  margin-top: 0;
+}
+.docker-mount-mode .segmented-btn { padding: 8px 4px; }
+.docker-mount-remove {
+  height: 36px;
+  padding: 0 14px;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+.docker-mounts-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.docker-warning {
+  width: min(480px, 100%);
+  max-height: calc(100dvh - 32px);
+  display: grid;
+  gap: 14px;
+  padding: 26px;
+  overflow-y: auto;
+}
+.docker-warning-title {
+  font-family: var(--font-display);
+  font-weight: 500;
+  font-size: 24px;
+  line-height: 1.15;
+  letter-spacing: -.01em;
+  color: var(--danger);
+}
+.docker-warning-text {
+  margin: 0;
+  font-family: var(--font-body);
+  font-size: 14.5px;
+  line-height: 1.55;
+  color: var(--ink);
+}
+.docker-warning-text.is-strong { font-weight: 600; }
 @media (max-width: 560px) {
   .telegram-token-field { flex-basis: 100%; max-width: none; }
   .telegram-token-row .btn-primary,
@@ -4289,7 +4394,7 @@ body.lightbox-open { overflow: hidden; }
 .memory-history {
   flex: none;
   width: var(--panel-w, clamp(290px, 30vw, 440px));
-  max-width: max(240px, calc(100% - 360px));
+  max-width: max(240px, calc(100% - var(--panel-reserve)));
   align-self: stretch;
   border-left: 1px solid var(--border);
   background: var(--surface);
@@ -4887,7 +4992,7 @@ body.mcp-auth-open { overflow: hidden; }
 .discuss {
   flex: none;
   width: var(--panel-w, clamp(300px, 33vw, 720px));
-  max-width: max(260px, calc(100% - 360px));
+  max-width: max(260px, calc(100% - var(--panel-reserve)));
   min-width: 0;
   display: flex;
   flex-direction: column;

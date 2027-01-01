@@ -94,6 +94,7 @@ async fn workspace_images_and_files_are_served_safely(pool: sqlx::PgPool) {
     std::fs::create_dir_all(&workspace).unwrap();
     std::fs::write(workspace.join("chart.png"), b"png-bytes").unwrap();
     std::fs::write(workspace.join("report.txt"), b"quarterly report").unwrap();
+    std::fs::write(workspace.join("empty.txt"), b"").unwrap();
     std::fs::write(workspace.join("logo.svg"), b"<svg onload=alert(1)></svg>").unwrap();
     std::fs::write(workspace.join("page.html"), b"<script>alert(1)</script>").unwrap();
     let secret = fixture.data_dir.join("outside-secret.txt");
@@ -161,6 +162,28 @@ async fn workspace_images_and_files_are_served_safely(pool: sqlx::PgPool) {
             .starts_with("attachment; filename=\"report.txt\"")
     );
     assert_eq!(bytes(response).await, b"quarterly report");
+
+    // A zero-byte workspace file is still a valid, downloadable file.
+    let response = call(
+        state.clone(),
+        "GET",
+        &uri("/api/chat/file", "/workspace/empty.txt"),
+        Some("alice"),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(bytes(response).await.is_empty());
+    let meta = call(
+        state.clone(),
+        "GET",
+        &uri("/api/chat/file/meta", "/workspace/empty.txt"),
+        Some("alice"),
+        None,
+    )
+    .await;
+    assert_eq!(meta.status(), StatusCode::OK);
+    assert_eq!(json_body(meta).await["size"], 0);
 
     // Metadata for the panel chip.
     let meta = call(

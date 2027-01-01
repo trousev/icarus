@@ -5,8 +5,10 @@
 
 use std::time::Duration;
 
-use super::api::{CAPTION_LIMIT, MESSAGE_LIMIT, TelegramApi, TelegramError};
-use super::format::{html_to_plain, render_html, split_point, strip_local_refs};
+use super::api::{
+    CAPTION_LIMIT, MESSAGE_LIMIT, PHOTO_LIMIT, TelegramApi, TelegramError, UPLOAD_LIMIT,
+};
+use super::format::{escape_html, html_to_plain, render_html, split_point, strip_local_refs};
 
 pub const SAFE_LIMIT: usize = 3800;
 const TYPING_REFRESH: Duration = Duration::from_secs(4);
@@ -282,32 +284,109 @@ fn direct_chunks(text: &str) -> Vec<String> {
 }
 
 /// Send a standalone message to a private chat, splitting at the safe limit and falling back to
-/// plain text when Telegram rejects our markup. Unlike a turn reply, errors are returned so a
-/// caller that asked to send something can report what failed.
-pub async fn send_direct(api: &TelegramApi, chat_id: i64, text: &str) -> Result<(), TelegramError> {
+/// plain text when Telegram rejects our markup. Returns how many chunks were sent and the final
+/// error, if any: a partial long message is distinguishable from nothing sent.
+pub async fn send_direct(
+    api: &TelegramApi,
+    chat_id: i64,
+    text: &str,
+) -> (usize, Result<(), TelegramError>) {
     let rest = strip_local_refs(text.trim());
     if rest.trim().is_empty() {
-        return Err(TelegramError {
-            code: 0,
-            description: "the message is empty after removing local file links".to_owned(),
-            retry_after: None,
-        });
+        return (
+            0,
+            Err(TelegramError {
+                code: 0,
+                description: "the message is empty after removing local file links".to_owned(),
+                retry_after: None,
+            }),
+        );
     }
+    let mut sent = 0usize;
     for chunk in direct_chunks(&rest) {
         let html = render_html(&chunk);
         match api
             .send_message(chat_id, &html, None, None, Some("HTML"))
             .await
         {
-            Ok(_) => {}
+            Ok(_) => sent += 1,
             Err(error) if is_markup_rejection(&error) => {
                 let plain = html_to_plain(&html);
-                api.send_message(chat_id, &plain, None, None, None).await?;
+                match api.send_message(chat_id, &plain, None, None, None).await {
+                    Ok(_) => sent += 1,
+                    Err(error) => return (sent, Err(error)),
+                }
             }
-            Err(error) => return Err(error),
+            Err(error) => return (sent, Err(error)),
         }
     }
-    Ok(())
+    (sent, Ok(()))
+}
+
+/// A plain-text caption, HTML-escaped and bounded so the rendered caption fits the Bot API
+/// limit without cutting an entity or Markdown tag in half.
+pub fn caption_html(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = 0usize;
+    for ch in raw.chars() {
+        let escaped = escape_html(&ch.to_string());
+        let added = escaped.chars().count();
+        if chars + added > CAPTION_LIMIT {
+            break;
+        }
+        out.push_str(&escaped);
+        chars += added;
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn normalize_mime(mime: &str) -> String {
+    mime.split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn photo_mime(mime: &str) -> bool {
+    matches!(
+        normalize_mime(mime).as_str(),
+        "image/png" | "image/jpeg" | "image/webp"
+    )
+}
+
+/// Upload one resolved file to a Telegram chat. The caller has already checked access and wraps
+/// any failure with the file's label. The caption is plain text rendered as HTML.
+pub async fn upload_file(
+    api: &TelegramApi,
+    chat_id: i64,
+    thread_id: Option<i64>,
+    caption: &str,
+    name: &str,
+    mime: &str,
+    bytes: Vec<u8>,
+) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("the file is empty".to_owned());
+    }
+    if bytes.len() as u64 > UPLOAD_LIMIT {
+        return Err("the file is larger than 50 MB".to_owned());
+    }
+    let caption = caption_html(caption);
+    let mime = normalize_mime(mime);
+    let photo = photo_mime(&mime);
+    let result = if photo && bytes.len() as u64 <= PHOTO_LIMIT {
+        api.send_photo(chat_id, bytes, name, &mime, caption.as_deref(), thread_id)
+            .await
+    } else {
+        api.send_document(chat_id, bytes, name, &mime, caption.as_deref(), thread_id)
+            .await
+    };
+    result.map(|_| ()).map_err(|error| error.to_string())
 }
 
 /// Sends files referenced by local Markdown links in the answer.
@@ -326,28 +405,9 @@ pub async fn deliver_files(
             ));
             continue;
         };
-        if bytes.is_empty() {
-            errors.push(format!("«{label}»: the file is empty"));
-            continue;
-        }
-        if bytes.len() as u64 > super::api::UPLOAD_LIMIT {
-            errors.push(format!("«{label}»: the file is larger than 50 MB"));
-            continue;
-        }
-        let caption = (!label.is_empty()).then(|| {
-            let short: String = label.chars().take(CAPTION_LIMIT).collect();
-            render_html(&short)
-        });
-        let photo = mime == "image/png" || mime == "image/jpeg" || mime == "image/webp";
-        let result = if photo && bytes.len() as u64 <= super::api::PHOTO_LIMIT {
-            api.send_photo(chat_id, bytes, &name, &mime, caption.as_deref(), thread_id)
-                .await
-        } else {
-            api.send_document(chat_id, bytes, &name, &mime, caption.as_deref(), thread_id)
-                .await
-        };
-        if let Err(error) = result {
-            errors.push(format!("«{label}»: {error}"));
+        if let Err(reason) = upload_file(api, chat_id, thread_id, label, &name, &mime, bytes).await
+        {
+            errors.push(format!("«{label}»: {reason}"));
         }
     }
     errors
@@ -373,12 +433,37 @@ pub fn describe_error(error: &TelegramError) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_HTML_LIMIT, direct_chunks, render_html, warning_text};
+    use super::{MAX_HTML_LIMIT, caption_html, direct_chunks, render_html, warning_text};
+    use crate::telegram::api::CAPTION_LIMIT;
 
     #[test]
     fn failure_message_gets_one_warning_sign() {
         assert_eq!(warning_text("the turn failed"), "⚠️ the turn failed");
         assert_eq!(warning_text("⚠️ already warned"), "⚠️ already warned");
+    }
+
+    #[test]
+    fn captions_escape_markup_and_fit_the_limit() {
+        assert_eq!(
+            caption_html("a < b & c > d").as_deref(),
+            Some("a &lt; b &amp; c &gt; d")
+        );
+        assert_eq!(caption_html("   "), None);
+        let long = "<".repeat(CAPTION_LIMIT);
+        let capped = caption_html(&long).unwrap();
+        assert!(capped.chars().count() <= CAPTION_LIMIT);
+        assert!(capped.ends_with("&lt;"));
+        assert!(!capped.contains('<'));
+    }
+
+    #[test]
+    fn photo_types_match_case_insensitively() {
+        assert!(super::photo_mime("image/jpeg"));
+        assert!(super::photo_mime("IMAGE/JPEG; charset=binary"));
+        assert!(super::photo_mime("Image/PNG;foo=bar"));
+        assert!(super::photo_mime("image/webp"));
+        assert!(!super::photo_mime("image/gif"));
+        assert!(!super::photo_mime("application/pdf"));
     }
 
     #[test]
