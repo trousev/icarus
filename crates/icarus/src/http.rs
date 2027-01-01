@@ -40,6 +40,9 @@ pub fn router(state: AppState) -> Router {
     for (path, plugin) in Host::plugin_routes(&state.plugins) {
         app = app.nest_service(&path, plugin);
     }
+    // Compress the panel assets, plugin pages and JSON API. The default predicate skips
+    // `text/event-stream`, so live turns keep streaming without buffering.
+    app = app.layer(CompressionLayer::new());
     // The layer sits on the outer router so nested plugin page routes pass through it too.
     app.layer(middleware::from_fn_with_state(
         state,
@@ -56,11 +59,9 @@ pub fn internal(state: AppState) -> Router {
 }
 
 fn api(state: AppState) -> Router {
-    // The panel is the heaviest thing the service sends (1.2 MB of WASM), so it gets compressed;
-    // it is a router of its own because the API and the SSE stream must go through untouched.
-    let panel = Router::<AppState>::new()
-        .fallback(asset)
-        .layer(CompressionLayer::new());
+    // The panel is a router of its own: its fallback serves the SPA, while unknown API and `/v1`
+    // paths stay plain 404s.
+    let panel = Router::<AppState>::new().fallback(asset);
 
     Router::new()
         .route("/api/health", get(health))
