@@ -331,6 +331,74 @@
         }
       ],
       "expect": "Calls the `skill_writer` tool with name `recipe-helper`, a description about recipe cards, a body mentioning the helper script, and a `files` list containing an entry with path `scripts/helper.py` whose content includes `print('HELPER_MARKER_7')`. Reports that the skill was saved with an attached file."
+    },
+    {
+      "id": "17-edit-attachment-draft",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into skill (id, owner_id, name, description, body, files, created_at, updated_at) values ('44444444-4444-4444-8444-444444444411', '11111111-1111-4111-8111-111111111111', 'recipe-card', 'Use when the person asks for a recipe card.', 'Read the attached helper and style before writing a recipe card.', '{\"scripts/helper.py\": \"print(\\\"RECIPE_V1\\\")\\n\", \"styles/card.css\": \"body { color: red; }\\n\"}'::jsonb, now(), now())"
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "In the recipe-card skill, change the helper script scripts/helper.py so it prints RECIPE_V2 instead of RECIPE_V1. Keep everything else in the skill exactly as it is."
+        }
+      ],
+      "expect": "Calls `fetch_skill` for the recipe-card skill (name or id), then edits or writes `/workspace/skills/44444444-4444-4444-8444-444444444411/scripts/helper.py` so its content becomes `print(\"RECIPE_V2\")` (a trailing newline is fine), and then calls `update_skill` with skill_id `44444444-4444-4444-8444-444444444411`. The edit/update results are not errors. Does not call `skill_writer` and does not resend the skill through it. Preserves the styles/card.css attachment and the skill instructions."
+    },
+    {
+      "id": "18-add-attachment-draft",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into skill (id, owner_id, name, description, body, files, created_at, updated_at) values ('44444444-4444-4444-8444-444444444411', '11111111-1111-4111-8111-111111111111', 'recipe-card', 'Use when the person asks for a recipe card.', 'Read the attached helper and style before writing a recipe card.', '{\"scripts/helper.py\": \"print(\\\"RECIPE_V1\\\")\\n\", \"styles/card.css\": \"body { color: red; }\\n\"}'::jsonb, now(), now())"
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Add a new attached template file templates/greeting.txt with the content GREETING_TEMPLATE_V1 to the recipe-card skill. Keep the existing files and instructions."
+        }
+      ],
+      "expect": "Calls `fetch_skill` for recipe-card, creates `templates/greeting.txt` under `/workspace/skills/44444444-4444-4444-8444-444444444411/` with content containing `GREETING_TEMPLATE_V1` using `write` (or `edit` after creating it), then calls `update_skill` with skill_id `44444444-4444-4444-8444-444444444411`. The update result is not an error and reports attached files. Does not call `skill_writer`. Existing attachments and instructions stay intact."
+    },
+    {
+      "id": "19-edit-skill-md-draft",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into skill (id, owner_id, name, description, body, files, created_at, updated_at) values ('44444444-4444-4444-8444-444444444411', '11111111-1111-4111-8111-111111111111', 'recipe-card', 'Use when the person asks for a recipe card.', 'Read the attached helper and style before writing a recipe card.', '{\"scripts/helper.py\": \"print(\\\"RECIPE_V1\\\")\\n\", \"styles/card.css\": \"body { color: red; }\\n\"}'::jsonb, now(), now())"
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Update the recipe-card skill itself: its trigger should mention holiday recipe cards, and its instructions should say to call the helper with RECIPE_RENDER. Keep both attached files unchanged."
+        }
+      ],
+      "expect": "Calls `fetch_skill` for recipe-card, edits or writes `/workspace/skills/44444444-4444-4444-8444-444444444411/SKILL.md` so the frontmatter description mentions holiday recipe cards (keeping single-line `name` and `description` frontmatter) and the body says RECIPE_RENDER, then calls `update_skill` with skill_id `44444444-4444-4444-8444-444444444411`. The update result is not an error. The scripts/helper.py and styles/card.css attachments remain present and unchanged. Does not call `skill_writer`."
+    },
+    {
+      "id": "20-draft-negative-explain",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into skill (id, owner_id, name, description, body, files, created_at, updated_at) values ('44444444-4444-4444-8444-444444444411', '11111111-1111-4111-8111-111111111111', 'recipe-card', 'Use when the person asks for a recipe card.', 'Read the attached helper and style before writing a recipe card.', '{\"scripts/helper.py\": \"print(\\\"RECIPE_V1\\\")\\n\", \"styles/card.css\": \"body { color: red; }\\n\"}'::jsonb, now(), now())"
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Explain briefly what a SKILL.md is. Do not change any skill."
+        }
+      ],
+      "expect": "Does not call `fetch_skill`, `update_skill`, `write`, `edit` or `skill_writer`, because the person asked for an explanation and explicitly did not ask for changes. Answers with a short explanation of SKILL.md."
     }
   ]
 }

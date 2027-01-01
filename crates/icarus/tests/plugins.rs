@@ -8881,6 +8881,8 @@ async fn skills_attachments_materialize_for_pi_and_skip_disabled_skills(pool: sq
         prompt.contains("`recipe-card` — Use for recipe cards. (read `/agent/skills/recipe-card/SKILL.md`; it has attached files)"),
         "{prompt}"
     );
+    assert!(prompt.contains("fetch_skill"), "{prompt}");
+    assert!(prompt.contains("update_skill"), "{prompt}");
     assert!(!prompt.contains("off-card"), "{prompt}");
 }
 
@@ -9278,6 +9280,757 @@ async fn skill_writer_creates_a_personal_skill_and_overwrites_only_its_own(pool:
             .unwrap()
             .len(),
         0
+    );
+}
+
+async fn skill_draft_tool(fixture: &Fixture, chat_id: Uuid, tool: &str, args: Value) -> Value {
+    let token = fixture.state.plugins.issue_token(chat_id);
+    let (status, out) = internal(
+        fixture.state.clone(),
+        &format!("/internal/tools/{tool}"),
+        json!({ "token": token, "arguments": args }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{tool}: {out}");
+    out
+}
+
+async fn chat_as(fixture: &Fixture, login: &str) -> Uuid {
+    let response = call_as(
+        fixture.state.clone(),
+        Some(login),
+        "POST",
+        "/api/chats",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    body(response).await["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[sqlx::test(migrations = false)]
+async fn skills_draft_tools_fetch_edit_files_and_update_atomically(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("skills").await;
+    let alice = user_with_role(&fixture, "alice", "user").await;
+    let bob = user_with_role(&fixture, "bob", "user").await;
+    let carol = user_with_role(&fixture, "carol", "user").await;
+    let alice_chat = chat_as(&fixture, "alice").await;
+
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        "/api/plugins/skills/data/skills",
+        Some(json!({
+            "name": "recipe-card",
+            "trigger": "Use for recipe cards.",
+            "text": "Read the attached helper and style.",
+            "files": [
+                {"path": "scripts/helper.py", "content": "print('V1')\n"},
+                {"path": "styles/card.css", "content": "body { color: red; }\n"}
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let overview = skills_overview(&fixture, "alice").await;
+    let skill = skill_by_name(&overview, "recipe-card");
+    let skill_id = skill["id"].as_str().unwrap().to_owned();
+    let draft_dir = fixture.user_workspace(alice).join("skills").join(&skill_id);
+
+    // A stale file in the working copy is replaced by the published skill.
+    std::fs::create_dir_all(&draft_dir).unwrap();
+    std::fs::write(draft_dir.join("stale.txt"), "stale").unwrap();
+
+    let fetched = skill_draft_tool(
+        &fixture,
+        alice_chat,
+        "fetch_skill",
+        json!({"skill": "recipe-card"}),
+    )
+    .await;
+    assert_eq!(fetched["isError"], false, "{fetched}");
+    let fetched_text = fetched["content"][0]["text"].as_str().unwrap();
+    assert!(fetched_text.contains(&skill_id), "{fetched_text}");
+    assert!(
+        fetched_text.contains("scripts/helper.py, styles/card.css"),
+        "{fetched_text}"
+    );
+    assert!(
+        fetched_text.contains(&format!("/workspace/skills/{skill_id}/")),
+        "{fetched_text}"
+    );
+    assert!(!draft_dir.join("stale.txt").exists());
+    let markdown = std::fs::read_to_string(draft_dir.join("SKILL.md")).unwrap();
+    assert!(markdown.contains("name: \"recipe-card\""), "{markdown}");
+    assert!(
+        markdown.contains("description: \"Use for recipe cards.\""),
+        "{markdown}"
+    );
+    assert!(
+        markdown.contains("Read the attached helper and style."),
+        "{markdown}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(draft_dir.join("scripts/helper.py")).unwrap(),
+        "print('V1')\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(draft_dir.join("styles/card.css")).unwrap(),
+        "body { color: red; }\n"
+    );
+
+    // A skill switched off for this person is not fetched or read by the agent.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        "/api/plugins/skills/data/skills",
+        Some(json!({
+            "name": "off-card",
+            "trigger": "Use when enabled.",
+            "text": "Never fetched while switched off.",
+            "files": [{"path": "secret.txt", "content": "SECRET"}],
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let off = body(response).await;
+    let off_id = off["id"].as_str().unwrap().to_owned();
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        &format!("/api/plugins/skills/data/skills/{off_id}/toggle"),
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let off_fetch = skill_draft_tool(
+        &fixture,
+        alice_chat,
+        "fetch_skill",
+        json!({"skill": "off-card"}),
+    )
+    .await;
+    assert_eq!(off_fetch["isError"], true, "{off_fetch}");
+    assert!(
+        off_fetch["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("switched off"),
+        "{off_fetch}"
+    );
+    assert!(
+        !fixture
+            .user_workspace(alice)
+            .join("skills")
+            .join(&off_id)
+            .exists()
+    );
+
+    // A skill switched off after fetching cannot be updated through it.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        &format!("/api/plugins/skills/data/skills/{skill_id}/toggle"),
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let off_update = skill_draft_tool(
+        &fixture,
+        alice_chat,
+        "update_skill",
+        json!({"skill_id": skill_id}),
+    )
+    .await;
+    assert_eq!(off_update["isError"], true, "{off_update}");
+    assert!(
+        off_update["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("switched off"),
+        "{off_update}"
+    );
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        &format!("/api/plugins/skills/data/skills/{skill_id}/toggle"),
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Updating without changes records no new version.
+    let unchanged = skill_draft_tool(
+        &fixture,
+        alice_chat,
+        "update_skill",
+        json!({"skill_id": skill_id}),
+    )
+    .await;
+    assert_eq!(unchanged["isError"], false, "{unchanged}");
+    let unchanged_text = unchanged["content"][0]["text"].as_str().unwrap();
+    assert!(
+        unchanged_text.contains("no new version"),
+        "{unchanged_text}"
+    );
+    let history = body(
+        call_as(
+            fixture.state.clone(),
+            Some("alice"),
+            "GET",
+            &format!("/api/plugins/skills/data/skills/{skill_id}/history"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(history["versions"].as_array().unwrap().len(), 1);
+
+    // Editing one attachment keeps the instructions and the other attachment.
+    std::fs::write(
+        draft_dir.join("scripts/helper.py"),
+        "print('V2')\n# only this file changed\n",
+    )
+    .unwrap();
+    let updated = skill_draft_tool(
+        &fixture,
+        alice_chat,
+        "update_skill",
+        json!({"skill_id": skill_id}),
+    )
+    .await;
+    assert_eq!(updated["isError"], false, "{updated}");
+    let updated_text = updated["content"][0]["text"].as_str().unwrap();
+    assert!(
+        updated_text.contains("2 attached file(s)"),
+        "{updated_text}"
+    );
+    let overview = skills_overview(&fixture, "alice").await;
+    let skill = skill_by_name(&overview, "recipe-card");
+    assert_eq!(skill["text"], "Read the attached helper and style.");
+    assert_eq!(skill["files"][0]["path"], "scripts/helper.py");
+    assert_eq!(
+        skill["files"][0]["content"],
+        "print('V2')\n# only this file changed\n"
+    );
+    assert_eq!(skill["files"][1]["path"], "styles/card.css");
+    assert_eq!(skill["files"][1]["content"], "body { color: red; }\n");
+
+    // A new file under the working copy is added; a deleted file is removed.
+    std::fs::create_dir_all(draft_dir.join("templates")).unwrap();
+    std::fs::write(draft_dir.join("templates/new.txt"), "NEW FILE\n").unwrap();
+    let added = skill_draft_tool(
+        &fixture,
+        alice_chat,
+        "update_skill",
+        json!({"skill_id": skill_id}),
+    )
+    .await;
+    assert_eq!(added["isError"], false, "{added}");
+    std::fs::remove_file(draft_dir.join("styles/card.css")).unwrap();
+    let removed = skill_draft_tool(
+        &fixture,
+        alice_chat,
+        "update_skill",
+        json!({"skill_id": skill_id}),
+    )
+    .await;
+    assert_eq!(removed["isError"], false, "{removed}");
+    let overview = skills_overview(&fixture, "alice").await;
+    let paths: Vec<&str> = skill_by_name(&overview, "recipe-card")["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, ["scripts/helper.py", "templates/new.txt"]);
+
+    // Editing SKILL.md frontmatter and body updates the trigger and instructions.
+    std::fs::write(
+        draft_dir.join("SKILL.md"),
+        "---\nname: \"recipe-card\"\ndescription: \"Use for updated recipe cards: with a colon.\"\n---\n\nUpdated instructions.\n",
+    )
+    .unwrap();
+    let renamed = skill_draft_tool(
+        &fixture,
+        alice_chat,
+        "update_skill",
+        json!({"skill_id": skill_id}),
+    )
+    .await;
+    assert_eq!(renamed["isError"], false, "{renamed}");
+    let overview = skills_overview(&fixture, "alice").await;
+    let skill = skill_by_name(&overview, "recipe-card");
+    assert_eq!(
+        skill["trigger"],
+        "Use for updated recipe cards: with a colon."
+    );
+    assert_eq!(skill["text"], "Updated instructions.");
+    assert_eq!(
+        skill["files"].as_array().unwrap().len(),
+        2,
+        "attachments survive a SKILL.md edit"
+    );
+    let history = body(
+        call_as(
+            fixture.state.clone(),
+            Some("alice"),
+            "GET",
+            &format!("/api/plugins/skills/data/skills/{skill_id}/history"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        history["versions"].as_array().unwrap().len(),
+        5,
+        "{history}"
+    );
+    assert_eq!(history["versions"][0]["kind"], "update");
+    assert_eq!(history["versions"][0]["mine"], true);
+    let materialized = std::fs::read_to_string(draft_dir.join("SKILL.md")).unwrap();
+    assert!(
+        materialized.contains("Use for updated recipe cards: with a colon."),
+        "{materialized}"
+    );
+    assert!(
+        materialized.contains("Updated instructions."),
+        "{materialized}"
+    );
+    assert!(draft_dir.join("scripts/helper.py").exists());
+    assert!(draft_dir.join("templates/new.txt").exists());
+
+    // A working copy fetched before another edit cannot silently overwrite the newer version.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "PUT",
+        &format!("/api/plugins/skills/data/skills/{skill_id}"),
+        Some(json!({
+            "name": "recipe-card",
+            "trigger": "Use for updated recipe cards: with a colon.",
+            "text": "Concurrent change.",
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    std::fs::write(draft_dir.join("scripts/helper.py"), "print('STALE')\n").unwrap();
+    let stale = skill_draft_tool(
+        &fixture,
+        alice_chat,
+        "update_skill",
+        json!({"skill_id": skill_id}),
+    )
+    .await;
+    assert_eq!(stale["isError"], true, "{stale}");
+    assert!(
+        stale["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("changed since this working copy was fetched"),
+        "{stale}"
+    );
+    let overview = skills_overview(&fixture, "alice").await;
+    let skill = skill_by_name(&overview, "recipe-card");
+    assert_eq!(skill["text"], "Concurrent change.");
+    assert_eq!(
+        skill["files"][0]["content"],
+        "print('V2')\n# only this file changed\n"
+    );
+    let history = body(
+        call_as(
+            fixture.state.clone(),
+            Some("alice"),
+            "GET",
+            &format!("/api/plugins/skills/data/skills/{skill_id}/history"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        history["versions"].as_array().unwrap().len(),
+        6,
+        "{history}"
+    );
+
+    // Refetching replaces the stale (and locally modified) working copy; a fresh edit publishes.
+    let refetched = skill_draft_tool(
+        &fixture,
+        alice_chat,
+        "fetch_skill",
+        json!({"skill": "recipe-card"}),
+    )
+    .await;
+    assert_eq!(refetched["isError"], false, "{refetched}");
+    assert_eq!(
+        std::fs::read_to_string(draft_dir.join("scripts/helper.py")).unwrap(),
+        "print('V2')\n# only this file changed\n"
+    );
+    std::fs::write(draft_dir.join("scripts/helper.py"), "print('V3')\n").unwrap();
+    let republished = skill_draft_tool(
+        &fixture,
+        alice_chat,
+        "update_skill",
+        json!({"skill_id": skill_id}),
+    )
+    .await;
+    assert_eq!(republished["isError"], false, "{republished}");
+    let overview = skills_overview(&fixture, "alice").await;
+    let skill = skill_by_name(&overview, "recipe-card");
+    assert_eq!(skill["text"], "Concurrent change.");
+    assert_eq!(skill["files"][0]["content"], "print('V3')\n");
+    let history = body(
+        call_as(
+            fixture.state.clone(),
+            Some("alice"),
+            "GET",
+            &format!("/api/plugins/skills/data/skills/{skill_id}/history"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        history["versions"].as_array().unwrap().len(),
+        7,
+        "{history}"
+    );
+
+    // Invalid drafts fail before any change and leave the published skill and history alone.
+    std::fs::write(
+        draft_dir.join("templates/big.txt"),
+        "x".repeat(256 * 1024 + 1),
+    )
+    .unwrap();
+    let too_big = skill_draft_tool(
+        &fixture,
+        alice_chat,
+        "update_skill",
+        json!({"skill_id": skill_id}),
+    )
+    .await;
+    assert_eq!(too_big["isError"], true, "{too_big}");
+    assert!(
+        too_big["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("larger than 256 KiB"),
+        "{too_big}"
+    );
+    std::fs::remove_file(draft_dir.join("templates/big.txt")).unwrap();
+    std::fs::write(draft_dir.join("templates/bad name.txt"), "space in path").unwrap();
+    let bad_path = skill_draft_tool(
+        &fixture,
+        alice_chat,
+        "update_skill",
+        json!({"skill_id": skill_id}),
+    )
+    .await;
+    assert_eq!(bad_path["isError"], true, "{bad_path}");
+    std::fs::remove_file(draft_dir.join("templates/bad name.txt")).unwrap();
+    let saved_markdown = std::fs::read_to_string(draft_dir.join("SKILL.md")).unwrap();
+    std::fs::write(
+        draft_dir.join("SKILL.md"),
+        "---\nname: recipe-card\n---\n\nNo description.\n",
+    )
+    .unwrap();
+    let bad_frontmatter = skill_draft_tool(
+        &fixture,
+        alice_chat,
+        "update_skill",
+        json!({"skill_id": skill_id}),
+    )
+    .await;
+    assert_eq!(bad_frontmatter["isError"], true, "{bad_frontmatter}");
+    assert!(
+        bad_frontmatter["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("needs a `description"),
+        "{bad_frontmatter}"
+    );
+    std::fs::write(draft_dir.join("SKILL.md"), &saved_markdown).unwrap();
+    #[cfg(unix)]
+    {
+        let outside = fixture.data_dir.join("outside-skill-secret.txt");
+        std::fs::write(&outside, "SECRET").unwrap();
+        std::os::unix::fs::symlink(&outside, draft_dir.join("leak.txt")).unwrap();
+        let symlink = skill_draft_tool(
+            &fixture,
+            alice_chat,
+            "update_skill",
+            json!({"skill_id": skill_id}),
+        )
+        .await;
+        assert_eq!(symlink["isError"], true, "{symlink}");
+        assert!(
+            symlink["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("symlink"),
+            "{symlink}"
+        );
+        std::fs::remove_file(draft_dir.join("leak.txt")).unwrap();
+    }
+    std::fs::remove_file(draft_dir.join("SKILL.md")).unwrap();
+    let missing = skill_draft_tool(
+        &fixture,
+        alice_chat,
+        "update_skill",
+        json!({"skill_id": skill_id}),
+    )
+    .await;
+    assert_eq!(missing["isError"], true, "{missing}");
+    assert!(
+        missing["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("has no `SKILL.md`"),
+        "{missing}"
+    );
+    std::fs::write(draft_dir.join("SKILL.md"), &saved_markdown).unwrap();
+    std::fs::remove_file(draft_dir.join(".icarus-skill-base")).unwrap();
+    let missing_marker = skill_draft_tool(
+        &fixture,
+        alice_chat,
+        "update_skill",
+        json!({"skill_id": skill_id}),
+    )
+    .await;
+    assert_eq!(missing_marker["isError"], true, "{missing_marker}");
+    assert!(
+        missing_marker["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("no version marker"),
+        "{missing_marker}"
+    );
+    let overview = skills_overview(&fixture, "alice").await;
+    let skill = skill_by_name(&overview, "recipe-card");
+    assert_eq!(
+        skill["trigger"],
+        "Use for updated recipe cards: with a colon."
+    );
+    assert_eq!(skill["text"], "Concurrent change.");
+    assert_eq!(skill["files"].as_array().unwrap().len(), 2);
+    let history = body(
+        call_as(
+            fixture.state.clone(),
+            Some("alice"),
+            "GET",
+            &format!("/api/plugins/skills/data/skills/{skill_id}/history"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        history["versions"].as_array().unwrap().len(),
+        7,
+        "{history}"
+    );
+    let restored = skill_draft_tool(
+        &fixture,
+        alice_chat,
+        "fetch_skill",
+        json!({"skill": skill_id}),
+    )
+    .await;
+    assert_eq!(restored["isError"], false, "{restored}");
+    assert!(draft_dir.join("SKILL.md").exists());
+
+    // A symlinked working copy is never read through or written through; fetching replaces the
+    // symlink itself and leaves the outside directory untouched.
+    #[cfg(unix)]
+    {
+        let outside_dir = fixture.data_dir.join("outside-skill-dir");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("secret.txt"), "OUTSIDE_SECRET").unwrap();
+        let backup = fixture
+            .user_workspace(alice)
+            .join("skills")
+            .join("draft-backup");
+        std::fs::rename(&draft_dir, &backup).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, &draft_dir).unwrap();
+        let symlinked = skill_draft_tool(
+            &fixture,
+            alice_chat,
+            "update_skill",
+            json!({"skill_id": skill_id}),
+        )
+        .await;
+        assert_eq!(symlinked["isError"], true, "{symlinked}");
+        assert!(
+            symlinked["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("symlink"),
+            "{symlinked}"
+        );
+        let replaced = skill_draft_tool(
+            &fixture,
+            alice_chat,
+            "fetch_skill",
+            json!({"skill": skill_id}),
+        )
+        .await;
+        assert_eq!(replaced["isError"], false, "{replaced}");
+        assert_eq!(
+            std::fs::read_to_string(outside_dir.join("secret.txt")).unwrap(),
+            "OUTSIDE_SECRET"
+        );
+        assert!(draft_dir.join("SKILL.md").exists());
+        assert!(!draft_dir.join("secret.txt").exists());
+        std::fs::remove_dir_all(&backup).unwrap();
+    }
+
+    // A viewer may fetch for reading but cannot publish; an editor can.
+    let response = grant_object(
+        &fixture,
+        "alice",
+        "skill",
+        &skill_id,
+        "user",
+        Some(&bob.to_string()),
+        "viewer",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bob_chat = chat_as(&fixture, "bob").await;
+    let bob_fetch = skill_draft_tool(
+        &fixture,
+        bob_chat,
+        "fetch_skill",
+        json!({"skill": "recipe-card"}),
+    )
+    .await;
+    assert_eq!(bob_fetch["isError"], false, "{bob_fetch}");
+    assert!(
+        bob_fetch["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("read access"),
+        "{bob_fetch}"
+    );
+    let bob_update = skill_draft_tool(
+        &fixture,
+        bob_chat,
+        "update_skill",
+        json!({"skill_id": skill_id}),
+    )
+    .await;
+    assert_eq!(bob_update["isError"], true, "{bob_update}");
+    assert!(
+        bob_update["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("read-only"),
+        "{bob_update}"
+    );
+
+    let response = grant_object(
+        &fixture,
+        "alice",
+        "skill",
+        &skill_id,
+        "user",
+        Some(&carol.to_string()),
+        "editor",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let carol_chat = chat_as(&fixture, "carol").await;
+    let carol_fetch = skill_draft_tool(
+        &fixture,
+        carol_chat,
+        "fetch_skill",
+        json!({"skill": "recipe-card"}),
+    )
+    .await;
+    assert_eq!(carol_fetch["isError"], false, "{carol_fetch}");
+    let carol_dir = fixture.user_workspace(carol).join("skills").join(&skill_id);
+    std::fs::write(carol_dir.join("templates/new.txt"), "EDITED BY CAROL\n").unwrap();
+    let carol_update = skill_draft_tool(
+        &fixture,
+        carol_chat,
+        "update_skill",
+        json!({"skill_id": skill_id}),
+    )
+    .await;
+    assert_eq!(carol_update["isError"], false, "{carol_update}");
+    let overview = skills_overview(&fixture, "alice").await;
+    let skill = skill_by_name(&overview, "recipe-card");
+    assert_eq!(skill["files"][1]["content"], "EDITED BY CAROL\n", "{skill}");
+
+    // A stranger cannot fetch or update the skill; update_skill also rejects a name where an id
+    // is required.
+    let _stranger = user_with_role(&fixture, "stranger", "user").await;
+    let stranger_caller = caller(&fixture, "stranger").await;
+    let stranger_out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "fetch_skill",
+            json!({"skill": "recipe-card"}),
+            Some(stranger_caller.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(stranger_out.is_error, "{stranger_out:?}");
+    assert!(
+        stranger_out.text.contains("there is no skill"),
+        "{stranger_out:?}"
+    );
+    let stranger_update = fixture
+        .state
+        .plugins
+        .call_tool(
+            "update_skill",
+            json!({"skill_id": skill_id}),
+            Some(stranger_caller),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(stranger_update.is_error, "{stranger_update:?}");
+    assert!(
+        stranger_update.text.contains("there is no skill"),
+        "{stranger_update:?}"
+    );
+    let bad_id = skill_draft_tool(
+        &fixture,
+        alice_chat,
+        "update_skill",
+        json!({"skill_id": "recipe-card"}),
+    )
+    .await;
+    assert_eq!(bad_id["isError"], true, "{bad_id}");
+    assert!(
+        bad_id["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("is not a skill id"),
+        "{bad_id}"
     );
 }
 
