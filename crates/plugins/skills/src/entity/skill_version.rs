@@ -15,6 +15,8 @@ pub struct Model {
     pub name: String,
     pub description: String,
     pub body: String,
+    /// Supporting text files in this snapshot: relative path to UTF-8 content.
+    pub files: Json,
     /// `None` when the author account has been deleted.
     pub author_id: Option<Uuid>,
     pub created_at: DateTimeUtc,

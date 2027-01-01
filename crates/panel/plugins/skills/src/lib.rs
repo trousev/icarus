@@ -25,12 +25,20 @@ struct Skill {
     name: String,
     trigger: String,
     text: String,
+    #[serde(default)]
+    files: Vec<SkillFile>,
     role: String,
     enabled: bool,
     can_edit: bool,
     can_delete: bool,
     #[serde(default)]
     can_share: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct SkillFile {
+    path: String,
+    content: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -56,6 +64,8 @@ struct Version {
     name: String,
     trigger: String,
     text: String,
+    #[serde(default)]
+    files: Vec<SkillFile>,
     author: Option<String>,
     created_at: i64,
     current: bool,
@@ -136,6 +146,68 @@ struct Draft {
     name: String,
     trigger: String,
     text: String,
+    files: Vec<SkillFile>,
+}
+
+const FILE_LIMIT: usize = 32;
+const FILE_PATH_LIMIT: usize = 200;
+const FILE_BYTES_LIMIT: usize = 256 * 1024;
+const FILES_BYTES_LIMIT: usize = 1024 * 1024;
+
+fn valid_file_path(raw: &str) -> bool {
+    let value = raw.trim();
+    if value.is_empty()
+        || value.len() > FILE_PATH_LIMIT
+        || value.starts_with('/')
+        || value.ends_with('/')
+        || value.contains('\\')
+        || value.contains('\0')
+    {
+        return false;
+    }
+    value.split('/').all(|segment| {
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && !segment.eq_ignore_ascii_case("SKILL.md")
+            && segment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    })
+}
+
+fn valid_files(files: &[SkillFile]) -> bool {
+    if files.len() > FILE_LIMIT {
+        return false;
+    }
+    let mut total = 0usize;
+    let paths: Vec<String> = files
+        .iter()
+        .map(|file| file.path.trim().to_owned())
+        .collect();
+    for (index, file) in files.iter().enumerate() {
+        let path = &paths[index];
+        if !valid_file_path(path) {
+            return false;
+        }
+        let bytes = file.content.len();
+        if bytes > FILE_BYTES_LIMIT {
+            return false;
+        }
+        total += bytes;
+        if total > FILES_BYTES_LIMIT {
+            return false;
+        }
+        for other in paths.iter().skip(index + 1) {
+            if other == path
+                || other.starts_with(&format!("{path}/"))
+                || path.starts_with(&format!("{other}/"))
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 impl Draft {
@@ -144,6 +216,7 @@ impl Draft {
             name: String::new(),
             trigger: String::new(),
             text: String::new(),
+            files: Vec::new(),
         }
     }
 
@@ -152,6 +225,7 @@ impl Draft {
             name: skill.name.clone(),
             trigger: skill.trigger.clone(),
             text: skill.text.clone(),
+            files: skill.files.clone(),
         }
     }
 
@@ -172,7 +246,7 @@ impl Draft {
         if self.trigger.trim().is_empty() || self.trigger.chars().count() > 1024 {
             return false;
         }
-        !self.text.trim().is_empty()
+        !self.text.trim().is_empty() && valid_files(&self.files)
     }
 }
 
@@ -181,6 +255,7 @@ struct SkillWrite {
     name: String,
     trigger: String,
     text: String,
+    files: Vec<SkillFile>,
 }
 
 fn edit(draft: RwSignal<Option<Draft>>, change: impl FnOnce(&mut Draft)) {
@@ -701,6 +776,7 @@ fn VersionPreview(
     let entry_id = StoredValue::new(version.id.clone());
     let restore_id = version.id.clone();
     let confirm_id = version.id.clone();
+    let files = version.files.clone();
     view! {
         <div class="artifact-preview-bar">
             <div class="artifact-preview-row">
@@ -820,6 +896,42 @@ fn VersionPreview(
                     prop:value=version.text.clone()
                 />
             </div>
+            {(!files.is_empty())
+                .then(|| {
+                    view! {
+                        <div class="settings-row">
+                            <div class="settings-row-head">
+                                <div class="settings-row-title">
+                                    {move || tr("Attached files")}
+                                </div>
+                            </div>
+                            <div class="skill-files-list">
+                                {files
+                                    .iter()
+                                    .map(|file| {
+                                        view! {
+                                            <div class="skill-file-row">
+                                                <label class="field">
+                                                    <input
+                                                        type="text"
+                                                        disabled=true
+                                                        prop:value=file.path.clone()
+                                                    />
+                                                </label>
+                                                <textarea
+                                                    class="persona-textarea skill-textarea--file"
+                                                    rows="6"
+                                                    disabled=true
+                                                    prop:value=file.content.clone()
+                                                />
+                                            </div>
+                                        }
+                                    })
+                                    .collect_view()}
+                            </div>
+                        </div>
+                    }
+                })}
         </div>
     }
 }
@@ -992,6 +1104,14 @@ fn SkillEditor(
             name: current.name.trim().to_owned(),
             trigger: current.trigger.trim().to_owned(),
             text: current.text.trim().to_owned(),
+            files: current
+                .files
+                .into_iter()
+                .map(|file| SkillFile {
+                    path: file.path.trim().to_owned(),
+                    content: file.content,
+                })
+                .collect(),
         };
         let id = skill_id.get_value();
         leptos::task::spawn_local(async move {
@@ -1019,6 +1139,15 @@ fn SkillEditor(
                 Ok(()) => on_saved.run(()),
                 Err(cause) => error.set(Some(cause)),
             }
+        });
+    };
+
+    let add_file = move |_| {
+        edit(draft, |draft| {
+            draft.files.push(SkillFile {
+                path: String::new(),
+                content: String::new(),
+            });
         });
     };
 
@@ -1104,6 +1233,98 @@ fn SkillEditor(
                     })
                 />
             </div>
+            <div class="settings-row">
+                <div class="settings-row-head">
+                    <div class="settings-row-title">{move || tr("Attached files")}</div>
+                </div>
+                <div class="skill-files-list">
+                    <For
+                        each=move || {
+                            (0..draft.get().map(|draft| draft.files.len()).unwrap_or(0))
+                                .collect::<Vec<_>>()
+                        }
+                        key=|index| *index
+                        children=move |index| {
+                            let path_value = move || {
+                                draft
+                                    .get()
+                                    .and_then(|draft| draft.files.get(index).map(|file| file.path.clone()))
+                                    .unwrap_or_default()
+                            };
+                            let content_value = move || {
+                                draft
+                                    .get()
+                                    .and_then(|draft| {
+                                        draft.files.get(index).map(|file| file.content.clone())
+                                    })
+                                    .unwrap_or_default()
+                            };
+                            view! {
+                                <div class="skill-file-row">
+                                    <div class="skill-file-head">
+                                        <label class="field">
+                                            <input
+                                                type="text"
+                                                placeholder="scripts/helper.py"
+                                                autocomplete="off"
+                                                spellcheck="false"
+                                                disabled=!can_edit
+                                                prop:value=path_value
+                                                on:input=move |event| edit(draft, |draft| {
+                                                    if let Some(file) = draft.files.get_mut(index) {
+                                                        file.path = event_target_value(&event);
+                                                    }
+                                                })
+                                            />
+                                        </label>
+                                        {can_edit
+                                            .then(|| {
+                                                view! {
+                                                    <button
+                                                        class="btn-ghost skill-file-remove"
+                                                        type="button"
+                                                        aria-label=move || tr("Remove file")
+                                                        on:click=move |_| edit(draft, |draft| {
+                                                            if index < draft.files.len() {
+                                                                draft.files.remove(index);
+                                                            }
+                                                        })
+                                                    >
+                                                        {move || tr("Remove")}
+                                                    </button>
+                                                }
+                                            })}
+                                    </div>
+                                    <textarea
+                                        class="persona-textarea skill-textarea--file"
+                                        rows="6"
+                                        placeholder=move || tr("File contents")
+                                        disabled=!can_edit
+                                        prop:value=content_value
+                                        on:input=move |event| edit(draft, |draft| {
+                                            if let Some(file) = draft.files.get_mut(index) {
+                                                file.content = event_target_value(&event);
+                                            }
+                                        })
+                                    />
+                                </div>
+                            }
+                        }
+                    />
+                </div>
+                {can_edit
+                    .then(|| {
+                        view! {
+                            <button
+                                class="btn-ghost skill-file-add"
+                                type="button"
+                                on:click=add_file
+                            >
+                                {move || tr("Add file")}
+                            </button>
+                        }
+                    })}
+            </div>
             {can_edit
                 .then(|| {
                     view! {
@@ -1188,6 +1409,7 @@ mod tests {
             name: "standup-format".to_owned(),
             trigger: "Use when I ask for a daily standup summary.".to_owned(),
             text: "List yesterday, today and blockers.".to_owned(),
+            files: Vec::new(),
         }
     }
 
@@ -1205,6 +1427,33 @@ mod tests {
         let mut missing_text = draft();
         missing_text.text = "".to_owned();
         assert!(!missing_text.valid());
+    }
+
+    #[test]
+    fn draft_validates_attached_file_paths_and_collisions() {
+        let mut with_file = draft();
+        with_file.files.push(super::SkillFile {
+            path: "scripts/helper.py".to_owned(),
+            content: "print('hi')".to_owned(),
+        });
+        assert!(with_file.valid());
+        for bad in ["/abs.py", "../escape.py", "SKILL.md", "a b.py", "a\\b.py"] {
+            let mut invalid = with_file.clone();
+            invalid.files[0].path = bad.to_owned();
+            assert!(!invalid.valid(), "{bad}");
+        }
+        let mut duplicate = with_file.clone();
+        duplicate.files.push(super::SkillFile {
+            path: "scripts/helper.py".to_owned(),
+            content: "other".to_owned(),
+        });
+        assert!(!duplicate.valid());
+        let mut collision = with_file.clone();
+        collision.files.push(super::SkillFile {
+            path: "scripts/helper.py/nested.js".to_owned(),
+            content: "x".to_owned(),
+        });
+        assert!(!collision.valid());
     }
 
     #[test]

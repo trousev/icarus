@@ -8407,6 +8407,484 @@ async fn skills_history_records_changes_and_restores_versions(pool: sqlx::PgPool
 }
 
 #[sqlx::test(migrations = false)]
+async fn skills_attachments_validate_store_serve_and_restore(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("skills").await;
+    let _alice = user_with_role(&fixture, "alice", "user").await;
+    let _bob = user_with_role(&fixture, "bob", "user").await;
+    let carol = user_with_role(&fixture, "carol", "user").await;
+
+    // Invalid paths, duplicate paths, prefix collisions and oversized files are refused before
+    // anything is stored.
+    for files in [
+        json!([{"path": "/abs.py", "content": "x"}]),
+        json!([{"path": "../escape.py", "content": "x"}]),
+        json!([{"path": "SKILL.md", "content": "x"}]),
+        json!([{"path": "scripts/a.py", "content": "x"}, {"path": "scripts/a.py", "content": "y"}]),
+        json!([{"path": "scripts", "content": "x"}, {"path": "scripts/a.py", "content": "y"}]),
+        json!([{"path": "big.txt", "content": "x".repeat(256 * 1024 + 1)}]),
+    ] {
+        let response = call_as(
+            fixture.state.clone(),
+            Some("alice"),
+            "POST",
+            "/api/plugins/skills/data/skills",
+            Some(json!({
+                "name": "recipe-lib",
+                "trigger": "Use when the person asks for a recipe card.",
+                "text": "Use the attached library.",
+                "files": files,
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{files}");
+    }
+    assert!(skill_names(&skills_overview(&fixture, "alice").await).is_empty());
+
+    let initial_files = json!([
+        {"path": "scripts/helper.py", "content": "print('RECIPE_OK')\n"},
+        {"path": "styles/card.css", "content": "body { color: red; }\n"},
+        {"path": "lib/recipe.js", "content": "window.Recipe = 1;\n"},
+        {"path": "guide.html", "content": "<h1>Recipe</h1>"}
+    ]);
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        "/api/plugins/skills/data/skills",
+        Some(json!({
+            "name": "recipe-lib",
+            "trigger": "Use when the person asks for a recipe card.",
+            "text": "Use the attached library.",
+            "files": initial_files,
+        })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let created = body(
+        call_as(
+            fixture.state.clone(),
+            Some("alice"),
+            "GET",
+            "/api/plugins/skills/data/overview",
+            None,
+        )
+        .await,
+    )
+    .await;
+    let skill = skill_by_name(&created, "recipe-lib");
+    let skill_id = skill["id"].as_str().unwrap().to_owned();
+    let paths: Vec<&str> = skill["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "guide.html",
+            "lib/recipe.js",
+            "scripts/helper.py",
+            "styles/card.css"
+        ]
+    );
+
+    let static_url = "/api/plugins/skills/data/skills/recipe-lib/files/lib/recipe.js";
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "GET",
+        static_url,
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .contains("javascript"),
+        "{:?}",
+        response.headers()[header::CONTENT_TYPE]
+    );
+    assert_eq!(
+        response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+        "nosniff"
+    );
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "private, no-store"
+    );
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&bytes[..], b"window.Recipe = 1;\n");
+
+    let css = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "GET",
+        "/api/plugins/skills/data/skills/recipe-lib/files/styles/card.css",
+        None,
+    )
+    .await;
+    assert_eq!(css.status(), StatusCode::OK);
+    assert_eq!(
+        css.headers()[header::CONTENT_TYPE],
+        "text/css; charset=utf-8"
+    );
+
+    let active = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "GET",
+        "/api/plugins/skills/data/skills/recipe-lib/files/guide.html",
+        None,
+    )
+    .await;
+    assert_eq!(active.status(), StatusCode::OK);
+    assert_eq!(
+        active.headers()[header::CONTENT_SECURITY_POLICY],
+        "default-src 'none'; sandbox"
+    );
+
+    // Missing files, encoded traversal, guests and people without a grant see nothing.
+    for (user, path) in [
+        (
+            Some("alice"),
+            "/api/plugins/skills/data/skills/recipe-lib/files/missing.txt",
+        ),
+        (
+            Some("alice"),
+            "/api/plugins/skills/data/skills/recipe-lib/files/..%2Fsecret.txt",
+        ),
+        (
+            Some("alice"),
+            "/api/plugins/skills/data/skills/missing-skill/files/lib/recipe.js",
+        ),
+        (Some("bob"), static_url),
+        (None, static_url),
+    ] {
+        let response = call_as(fixture.state.clone(), user, "GET", path, None).await;
+        assert_ne!(response.status(), StatusCode::OK, "{user:?} {path}");
+    }
+
+    // A shared viewer can read the static asset; switching the skill off personally does not
+    // change the ACL.
+    let response = grant_object(
+        &fixture,
+        "alice",
+        "skill",
+        &skill_id,
+        "user",
+        Some(&carol.to_string()),
+        "viewer",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = call_as(
+        fixture.state.clone(),
+        Some("carol"),
+        "GET",
+        static_url,
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        &format!("/api/plugins/skills/data/skills/{skill_id}/toggle"),
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "GET",
+        static_url,
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        &format!("/api/plugins/skills/data/skills/{skill_id}/toggle"),
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // An invalid update is atomic: no row change and no new version.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "PUT",
+        &format!("/api/plugins/skills/data/skills/{skill_id}"),
+        Some(json!({
+            "name": "recipe-lib",
+            "trigger": "Use when the person asks for a recipe card.",
+            "text": "Changed body.",
+            "files": [{"path": "../bad.py", "content": "x"}],
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let history = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "GET",
+        &format!("/api/plugins/skills/data/skills/{skill_id}/history"),
+        None,
+    )
+    .await;
+    let history = body(history).await;
+    assert_eq!(history["versions"].as_array().unwrap().len(), 1);
+    let original_version = history["versions"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(history["versions"][0]["files"].as_array().unwrap().len(), 4);
+
+    // Omitting files keeps the attachments; changing only a file creates a new version.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "PUT",
+        &format!("/api/plugins/skills/data/skills/{skill_id}"),
+        Some(json!({
+            "name": "recipe-lib",
+            "trigger": "Use when the person asks for a recipe card.",
+            "text": "Changed body.",
+        })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let unchanged = body(
+        call_as(
+            fixture.state.clone(),
+            Some("alice"),
+            "GET",
+            "/api/plugins/skills/data/overview",
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        skill_by_name(&unchanged, "recipe-lib")["files"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    let mut edited_files = initial_files.clone();
+    edited_files[0]["content"] = json!("print('RECIPE_V2')\n");
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "PUT",
+        &format!("/api/plugins/skills/data/skills/{skill_id}"),
+        Some(json!({
+            "name": "recipe-lib",
+            "trigger": "Use when the person asks for a recipe card.",
+            "text": "Changed body.",
+            "files": edited_files,
+        })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let history = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "GET",
+        &format!("/api/plugins/skills/data/skills/{skill_id}/history"),
+        None,
+    )
+    .await;
+    let history = body(history).await;
+    assert_eq!(
+        history["versions"].as_array().unwrap().len(),
+        3,
+        "{history}"
+    );
+
+    // Restoring the first version brings back its files; restoring a no-files version clears them.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        &format!("/api/plugins/skills/data/skills/{skill_id}/history/restore"),
+        Some(json!({"versionId": original_version})),
+    )
+    .await;
+    let status = response.status();
+    let restored = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(restored["files"][2]["content"], "print('RECIPE_OK')\n");
+    let cleared = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "PUT",
+        &format!("/api/plugins/skills/data/skills/{skill_id}"),
+        Some(json!({
+            "name": "recipe-lib",
+            "trigger": "Use when the person asks for a recipe card.",
+            "text": "Changed body.",
+            "files": [],
+        })),
+    )
+    .await;
+    assert_eq!(cleared.status(), StatusCode::OK);
+    let cleared = body(cleared).await;
+    assert_eq!(cleared["files"].as_array().unwrap().len(), 0);
+    let history = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "GET",
+        &format!("/api/plugins/skills/data/skills/{skill_id}/history"),
+        None,
+    )
+    .await;
+    let history = body(history).await;
+    let no_files_version = history["versions"][0]["id"].as_str().unwrap().to_owned();
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        &format!("/api/plugins/skills/data/skills/{skill_id}/history/restore"),
+        Some(json!({"versionId": history["versions"][1]["id"]})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body(response).await["files"].as_array().unwrap().len(), 4);
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        &format!("/api/plugins/skills/data/skills/{skill_id}/history/restore"),
+        Some(json!({"versionId": no_files_version})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body(response).await["files"].as_array().unwrap().len(), 0);
+}
+
+#[sqlx::test(migrations = false)]
+async fn skills_attachments_materialize_for_pi_and_skip_disabled_skills(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("skills").await;
+    let _alice = user_with_role(&fixture, "alice", "user").await;
+
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        "/api/plugins/skills/data/skills",
+        Some(json!({
+            "name": "recipe-card",
+            "trigger": "Use for recipe cards.",
+            "text": "Read the attached template and library.",
+            "files": [
+                {"path": "scripts/helper.py", "content": "print('HELPER')\n"},
+                {"path": "data/template.txt", "content": "CARD TEMPLATE\n"}
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        "/api/plugins/skills/data/skills",
+        Some(json!({
+            "name": "off-card",
+            "trigger": "Use when disabled.",
+            "text": "Never materialized while disabled.",
+            "files": [{"path": "secret.txt", "content": "SECRET"}],
+        })),
+    )
+    .await;
+    let off_id = body(response).await["id"].as_str().unwrap().to_owned();
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        &format!("/api/plugins/skills/data/skills/{off_id}/toggle"),
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let alice = caller(&fixture, "alice").await;
+    let agent = fixture.data_dir.join("agent-alice-files");
+    let session = fixture
+        .state
+        .plugins
+        .prepare_session(Some(alice), Access::User, None, &agent)
+        .await
+        .unwrap();
+    let paths: Vec<&str> = session
+        .files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "skills/recipe-card/SKILL.md",
+            "skills/recipe-card/data/template.txt",
+            "skills/recipe-card/scripts/helper.py",
+        ]
+    );
+    assert_eq!(
+        std::fs::read_to_string(agent.join("skills/recipe-card/scripts/helper.py")).unwrap(),
+        "print('HELPER')\n"
+    );
+    assert!(!agent.join("skills/off-card/SKILL.md").exists());
+    assert!(!agent.join("skills/off-card/secret.txt").exists());
+
+    // The prompt marks attached files only on skills that actually have them.
+    let prompt = fixture
+        .state
+        .plugins
+        .prompt(Some(caller(&fixture, "alice").await), Access::User, None)
+        .await
+        .unwrap()
+        .render();
+    assert!(
+        prompt.contains("Supporting files live next to SKILL.md"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("`recipe-card` — Use for recipe cards. (read `/agent/skills/recipe-card/SKILL.md`; it has attached files)"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("off-card"), "{prompt}");
+}
+
+#[sqlx::test(migrations = false)]
 async fn legacy_skill_and_mcp_access_migrate_to_object_access(pool: sqlx::PgPool) {
     let db = sea_orm::DatabaseConnection::from(pool);
     // Engine schema before the access unification migration.
@@ -8444,7 +8922,8 @@ async fn legacy_skill_and_mcp_access_migrate_to_object_access(pool: sqlx::PgPool
         for migration in plugin.migrations() {
             let old = !matches!(
                 (id, migration.name),
-                ("skills", "0005_skill_personal_access") | ("mcp", "0004_server_personal_access")
+                ("skills", "0005_skill_personal_access" | "0006_skill_files")
+                    | ("mcp", "0004_server_personal_access")
             );
             if !old {
                 continue;
@@ -8562,7 +9041,8 @@ async fn legacy_skill_and_mcp_access_migrate_to_object_access(pool: sqlx::PgPool
         for migration in plugin.migrations() {
             let new = matches!(
                 (id, migration.name),
-                ("skills", "0005_skill_personal_access") | ("mcp", "0004_server_personal_access")
+                ("skills", "0005_skill_personal_access" | "0006_skill_files")
+                    | ("mcp", "0004_server_personal_access")
             );
             if !new {
                 continue;
@@ -8678,7 +9158,7 @@ async fn skill_writer_creates_a_personal_skill_and_overwrites_only_its_own(pool:
                 "body": "List decisions, owners, dates and risks.",
                 "overwrite": true,
             }),
-            Some(local),
+            Some(local.clone()),
             Access::User,
             None,
         )
@@ -8688,6 +9168,117 @@ async fn skill_writer_creates_a_personal_skill_and_overwrites_only_its_own(pool:
     let overview = skills_overview(&fixture, "local").await;
     let updated = skill_by_name(&overview, "meeting-notes");
     assert_eq!(updated["text"], "List decisions, owners, dates and risks.");
+
+    // Attachments can be added, preserved when omitted and cleared explicitly.
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "skill_writer",
+            json!({
+                "name": "meeting-notes",
+                "description": "Use when the person asks for structured meeting notes.",
+                "body": "List decisions, owners, dates and risks.",
+                "files": [{"path": "scripts/helper.py", "content": "print('WRITER')\n"}],
+                "overwrite": true,
+            }),
+            Some(local.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!out.is_error, "{out:?}");
+    assert!(out.text.contains("1 attached file"), "{out:?}");
+    let overview = skills_overview(&fixture, "local").await;
+    let with_file = skill_by_name(&overview, "meeting-notes");
+    assert_eq!(with_file["files"][0]["path"], "scripts/helper.py");
+
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "skill_writer",
+            json!({
+                "name": "meeting-notes",
+                "description": "Use when the person asks for structured meeting notes.",
+                "body": "Only the body changed.",
+                "overwrite": true,
+            }),
+            Some(local.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!out.is_error, "{out:?}");
+    assert!(out.text.contains("kept its attached files"), "{out:?}");
+    let overview = skills_overview(&fixture, "local").await;
+    assert_eq!(
+        skill_by_name(&overview, "meeting-notes")["files"][0]["content"],
+        "print('WRITER')\n"
+    );
+
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "skill_writer",
+            json!({
+                "name": "meeting-notes",
+                "description": "Use when the person asks for structured meeting notes.",
+                "body": "Invalid attachments do nothing.",
+                "files": [{"path": "../bad.py", "content": "x"}],
+                "overwrite": true,
+            }),
+            Some(local.clone()),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(out.is_error, "{out:?}");
+    let overview = skills_overview(&fixture, "local").await;
+    assert_eq!(
+        skill_by_name(&overview, "meeting-notes")["text"],
+        "Only the body changed."
+    );
+    assert_eq!(
+        skill_by_name(&overview, "meeting-notes")["files"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "skill_writer",
+            json!({
+                "name": "meeting-notes",
+                "description": "Use when the person asks for structured meeting notes.",
+                "body": "No files now.",
+                "files": [],
+                "overwrite": true,
+            }),
+            Some(local),
+            Access::User,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!out.is_error, "{out:?}");
+    assert!(out.text.contains("cleared its attached files"), "{out:?}");
+    let overview = skills_overview(&fixture, "local").await;
+    assert_eq!(
+        skill_by_name(&overview, "meeting-notes")["files"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
 }
 
 struct CommandsProbe;

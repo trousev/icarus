@@ -766,5 +766,9 @@
   "pcs": "шт.",
   "s": "с",
   "Enter a whole number.": "Введите целое число.",
-  "{field} must be between {min} and {max} {unit}.": "{field}: значение должно быть от {min} до {max} {unit}"
+  "{field} must be between {min} and {max} {unit}.": "{field}: значение должно быть от {min} до {max} {unit}",
+  "Attached files": "Приложенные файлы",
+  "Add file": "Добавить файл",
+  "Remove file": "Убрать файл",
+  "File contents": "Содержимое файла"
 }

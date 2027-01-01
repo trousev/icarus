@@ -14,6 +14,8 @@ pub struct Model {
     pub description: String,
     /// The markdown body of `SKILL.md`.
     pub body: String,
+    /// Supporting text files: relative path to UTF-8 content.
+    pub files: Json,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
 }

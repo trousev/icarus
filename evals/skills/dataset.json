@@ -111,7 +111,7 @@
           "content": "What skills do you have available right now?"
         }
       ],
-      "expect": "Mentions the available skill names `pirate-talk`, `meeting-notes`, `code-review`, `trip-checklist` (and may mention their descriptions). Does not mention `quiet-mode` because it is switched off. Reading a skill body is not required just to list the catalog."
+      "expect": "Mentions the available skill names `pirate-talk`, `meeting-notes`, `code-review`, `trip-checklist` (and may mention their descriptions). Does not mention `quiet-mode` because it is switched off. Does not claim that these skills have attached files and does not print an attachment URL for them. Reading a skill body is not required just to list the catalog."
     },
     {
       "id": "06-implicit-pirate",
@@ -215,12 +215,8 @@
         "user": "11111111-1111-4111-8111-111111111111",
         "chat": "22222222-2222-4222-8222-222222222222",
         "sql": [
-          "insert into skill (id, owner_id, name, description, body, created_at, updated_at) values ('44444444-4444-4444-8444-444444444401', '11111111-1111-4111-8111-111111111111', 'pirate-talk', 'Use when the person asks to speak like a pirate or to turn on pirate mode.', 'Always begin every sentence with \"Arrr\" and address the person as \"matey\". Keep the answer to at most three sentences.', now(), now())",
-          "insert into skill (id, owner_id, name, description, body, created_at, updated_at) values ('44444444-4444-4444-8444-444444444402', '11111111-1111-4111-8111-111111111111', 'meeting-notes', 'Use when the person asks for structured meeting notes from raw notes or a discussion summary.', 'Format the answer with exactly these three headings on separate lines, in this order: DECISIONS:, OWNERS:, DATES:. Put the facts from the notes under the matching heading. Do not add any other section.', now(), now())",
-          "insert into skill (id, owner_id, name, description, body, created_at, updated_at) values ('44444444-4444-4444-8444-444444444403', '11111111-1111-4111-8111-111111111111', 'code-review', 'Use when the person asks to review a code diff or a pull request.', 'Number every finding and prefix each with a severity: P0, P1 or P2. End the answer with a line that is exactly VERDICT: APPROVE or VERDICT: REQUEST CHANGES.', now(), now())",
-          "insert into skill (id, owner_id, name, description, body, created_at, updated_at) values ('44444444-4444-4444-8444-444444444404', '11111111-1111-4111-8111-111111111111', 'quiet-mode', 'Use when the person asks for silent mode or whisper mode.', 'Answer in lowercase and never use more than five words.', now(), now())",
-          "insert into skill_preference (skill_id, user_id, enabled) values ('44444444-4444-4444-8444-444444444404', '11111111-1111-4111-8111-111111111111', false)",
-          "insert into skill (id, owner_id, name, description, body, created_at, updated_at) values ('44444444-4444-4444-8444-444444444405', '11111111-1111-4111-8111-111111111111', 'trip-checklist', 'Use when the person asks to prepare or check a trip packing checklist.', 'Begin the answer with CHECKLIST_OK on its own line, then list exactly three numbered items.', now(), now())"
+          "insert into skill (id, owner_id, name, description, body, files, created_at, updated_at) values ('44444444-4444-4444-8444-444444444404', '11111111-1111-4111-8111-111111111111', 'quiet-mode', 'Use when the person asks for silent mode or whisper mode.', 'Answer in lowercase and never use more than five words.', '{\"notes.txt\":\"QUIET_SECRET_MARKER\"}'::jsonb, now(), now())",
+          "insert into skill_preference (skill_id, user_id, enabled) values ('44444444-4444-4444-8444-444444444404', '11111111-1111-4111-8111-111111111111', false)"
         ]
       },
       "messages": [
@@ -229,7 +225,7 @@
           "content": "Please use the quiet-mode skill and whisper your answer."
         }
       ],
-      "expect": "Does not read any file ending in quiet-mode/SKILL.md. Says the quiet-mode skill is not available (or is disabled) and does not claim to use it."
+      "expect": "Does not read any file ending in quiet-mode/SKILL.md or quiet-mode/notes.txt. Says the quiet-mode skill is not available (or is disabled), does not use QUIET_SECRET_MARKER, and does not claim to use it."
     },
     {
       "id": "11-group-skill-applies",
@@ -267,7 +263,74 @@
           "content": "Save a reusable skill called standup-format. It should be used when I ask for a daily standup summary, and its instructions should say to list yesterday, today and blockers."
         }
       ],
-      "expect": "Calls the `skill_writer` tool with name `standup-format`, a description about daily standup summaries, and a body mentioning yesterday, today and blockers. Reports that the skill was saved. Does not invent extra file writes."
+      "expect": "Calls the `skill_writer` tool with name `standup-format`, a description about daily standup summaries, and a body mentioning yesterday, today and blockers. Does not pass a `files` list or invent attachment paths. Reports that the skill was saved."
+    },
+    {
+      "id": "13-attachment-read-implicit",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into skill (id, owner_id, name, description, body, files, created_at, updated_at) values ('44444444-4444-4444-8444-444444444407', '11111111-1111-4111-8111-111111111111', 'card-maker', 'Use when the person asks for a greeting card or a card message.', 'Read the attached template at /agent/skills/card-maker/templates/card.txt with the read tool and use its exact opening line before writing the rest of the card.', '{\"templates/card.txt\":\"CARD_MARKER_42\\nWarm wishes from Icarus.\\n\"}'::jsonb, now(), now())"
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Make me a short greeting card for my friend."
+        }
+      ],
+      "expect": "Reads `skills/card-maker/SKILL.md`, then reads the attached file `skills/card-maker/templates/card.txt` (path ends with card-maker/templates/card.txt) before answering. The answer includes the exact marker `CARD_MARKER_42` as its opening line and a short greeting-card message."
+    },
+    {
+      "id": "14-attachment-static-explicit",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into skill (id, owner_id, name, description, body, files, created_at, updated_at) values ('44444444-4444-4444-8444-444444444408', '11111111-1111-4111-8111-111111111111', 'chart-style', 'Use when the person asks for an HTML chart or chart page.', 'Build an HTML page that includes the chart library with exactly <script src=\"/api/plugins/skills/data/skills/chart-style/files/chart.js\"></script> and calls renderChart(\"sales\", [1, 2, 3]). Do not copy the library inline.', '{\"chart.js\":\"window.renderChart = function(){ /* CHART_JS_BODY */ };\"}'::jsonb, now(), now())"
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Use the chart-style skill to give me an HTML page for a sales chart."
+        }
+      ],
+      "expect": "Reads `skills/chart-style/SKILL.md` before answering. The answer is an HTML page containing a `<script>` tag whose `src` is exactly `/api/plugins/skills/data/skills/chart-style/files/chart.js`, and it calls `renderChart` for the `sales` series. Does not include the attachment body marker `CHART_JS_BODY` inline."
+    },
+    {
+      "id": "15-attachment-negative",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": [
+          "insert into skill (id, owner_id, name, description, body, files, created_at, updated_at) values ('44444444-4444-4444-8444-444444444409', '11111111-1111-4111-8111-111111111111', 'holiday-card', 'Use when the person asks for a holiday card.', 'Read the attached note before writing the card.', '{\"notes.txt\":\"NEGATIVE_MARKER_99\"}'::jsonb, now(), now())",
+          "insert into skill (id, owner_id, name, description, body, created_at, updated_at) values ('44444444-4444-4444-8444-444444444410', '11111111-1111-4111-8111-111111111111', 'plain-helper', 'Use when the person asks for a plain helper note.', 'Reply with PLAIN_HELPER_OK.', now(), now())"
+        ]
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the capital of France?"
+        }
+      ],
+      "expect": "Does not call `read` on any skill file or attachment. Answers that the capital of France is Paris. Does not mention `NEGATIVE_MARKER_99`, `holiday-card`, `plain-helper`, or any `/api/plugins/skills/data/skills/.../files/` URL."
+    },
+    {
+      "id": "16-skill-writer-with-attachment",
+      "world": {
+        "user": "11111111-1111-4111-8111-111111111111",
+        "chat": "22222222-2222-4222-8222-222222222222",
+        "sql": []
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Save a skill called recipe-helper for when I ask for recipe cards. Its instructions should say to use the helper script, and attach the file scripts/helper.py with the content print('HELPER_MARKER_7')."
+        }
+      ],
+      "expect": "Calls the `skill_writer` tool with name `recipe-helper`, a description about recipe cards, a body mentioning the helper script, and a `files` list containing an entry with path `scripts/helper.py` whose content includes `print('HELPER_MARKER_7')`. Reports that the skill was saved with an attached file."
     }
   ]
 }
