@@ -94,6 +94,7 @@ panic = "abort"
 # for dependencies, in both dev and test builds.
 [profile.dev]
 debug = 1
+split-debuginfo = "unpacked"
 
 [profile.dev.package."*"]
 debug = 0
@@ -105,6 +106,7 @@ debug = 1
 
 [profile.test]
 debug = 1
+split-debuginfo = "unpacked"
 
 [profile.test.package."*"]
 debug = 0

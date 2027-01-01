@@ -25,7 +25,8 @@ config.yaml
 
 # Rust
 /target/
-/crates/panel/dist/
+/crates/panel/dist/*
+!/crates/panel/dist/.gitkeep
 /crates/panel/target/
 
 # eval transcripts: generated, contain model answers, not committed

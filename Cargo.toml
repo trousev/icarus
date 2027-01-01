@@ -15,15 +15,19 @@ strip = true
 # Dev and test builds share one shape: our crates keep line tables for readable
 # backtraces, while dependencies carry no debuginfo. Without this, every test
 # binary links full DWARF for the whole dependency stack (hundreds of MB of
-# output and ~1.5 GB per rust-lld process).
+# output and ~1.5 GB per rust-lld process). Debug info goes into separate
+# unpacked files next to the binary so linking the ~145 MB test binaries does
+# not rewrite the DWARF sections every time.
 [profile.dev]
 debug = 1
+split-debuginfo = "unpacked"
 
 [profile.dev.package."*"]
 debug = 0
 
 [profile.test]
 debug = 1
+split-debuginfo = "unpacked"
 
 [profile.test.package."*"]
 debug = 0
