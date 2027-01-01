@@ -214,9 +214,10 @@ async fn health(State(state): State<AppState>) -> Response {
     (status, Json(health)).into_response()
 }
 
-/// The panel: `crates/panel/dist` is embedded at compile time.
+/// The panel: `crates/panel/dist` is embedded at compile time, or the checked-in stub when it is
+/// not built yet (`build.rs` chooses the folder).
 #[derive(rust_embed::RustEmbed)]
-#[folder = "../panel/dist"]
+#[folder = "$ICARUS_PANEL_DIST"]
 struct Assets;
 
 /// Anything missing from `dist` gets `index.html`; for `/api` and `/v1` a plain 404.
