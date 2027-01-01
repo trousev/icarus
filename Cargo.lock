@@ -1624,6 +1624,7 @@ dependencies = [
  "axum",
  "chrono",
  "icarus-plugin-api",
+ "mime_guess",
  "schemars",
  "sea-orm",
  "serde",

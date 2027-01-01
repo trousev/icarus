@@ -789,5 +789,9 @@
   "{role}: model": "{role}: модель",
   "{role}: thinking effort": "{role}: уровень размышлений",
   "{seconds} s": "{seconds} с",
-  "{total} total, {perUser} per user": "{total} всего, {perUser} на пользователя"
+  "{total} total, {perUser} per user": "{total} всего, {perUser} на пользователя",
+  "Attached files": "Приложенные файлы",
+  "Add file": "Добавить файл",
+  "Remove file": "Убрать файл",
+  "File contents": "Содержимое файла"
 }

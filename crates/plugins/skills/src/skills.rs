@@ -5,12 +5,16 @@
 //! switched on is a personal preference of each person who can see it; a missing preference row
 //! means switched on.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::Utc;
 use icarus_plugin_api::{Access, Call, ObjectRole, Result};
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect, Set, TransactionTrait,
+};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::entity::{
@@ -23,6 +27,20 @@ pub const OBJECT_KIND: &str = "skill";
 
 pub const NAME_LIMIT: usize = 64;
 pub const DESCRIPTION_LIMIT: usize = 1024;
+pub const FILE_LIMIT: usize = 32;
+pub const FILE_PATH_LIMIT: usize = 200;
+pub const FILE_BYTES_LIMIT: usize = 256 * 1024;
+pub const FILES_BYTES_LIMIT: usize = 1024 * 1024;
+
+/// One supporting file as the panel and the skill tool send it.
+#[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillFileInput {
+    /// Relative path inside the skill directory, for example `scripts/helper.py`.
+    pub path: String,
+    /// UTF-8 text content of the file.
+    pub content: String,
+}
 
 /// One skill the caller may see, with their role and personal switch.
 pub struct Visible {
@@ -107,7 +125,133 @@ pub fn validate_body(body: &str) -> Result<String> {
     Ok(value.to_owned())
 }
 
+/// A safe relative path inside one skill directory.
+pub fn validate_file_path(raw: &str) -> Result<String> {
+    let value = raw.trim();
+    if value.is_empty() {
+        anyhow::bail!("an attached file needs a path");
+    }
+    if value.len() > FILE_PATH_LIMIT {
+        anyhow::bail!("the file path is longer than {FILE_PATH_LIMIT} characters");
+    }
+    if value.starts_with('/') || value.ends_with('/') {
+        anyhow::bail!("a file path must be relative and must not end with a slash");
+    }
+    if value.contains('\\') || value.contains('\0') {
+        anyhow::bail!("a file path may not contain backslashes or NUL");
+    }
+    for segment in value.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            anyhow::bail!("a file path may not be empty or contain `.` or `..` segments");
+        }
+        if segment.eq_ignore_ascii_case("SKILL.md") {
+            anyhow::bail!("`SKILL.md` is reserved for the skill instructions");
+        }
+        if !segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            anyhow::bail!(
+                "file paths may contain only Latin letters, digits, `.`, `-`, `_` and `/`"
+            );
+        }
+    }
+    Ok(value.to_owned())
+}
+
+/// Validate a complete attachment set before anything is written.
+pub fn validate_files(files: &[SkillFileInput]) -> Result<Value> {
+    if files.len() > FILE_LIMIT {
+        anyhow::bail!("a skill may have at most {FILE_LIMIT} attached files");
+    }
+    let mut map = BTreeMap::new();
+    let mut total = 0usize;
+    for input in files {
+        let path = validate_file_path(&input.path)?;
+        if map.contains_key(&path) {
+            anyhow::bail!("the file path `{path}` is listed twice");
+        }
+        let bytes = input.content.len();
+        if bytes > FILE_BYTES_LIMIT {
+            anyhow::bail!(
+                "the file `{path}` is larger than {} KiB",
+                FILE_BYTES_LIMIT / 1024
+            );
+        }
+        total += bytes;
+        if total > FILES_BYTES_LIMIT {
+            anyhow::bail!(
+                "attached files are larger than the {} KiB total limit",
+                FILES_BYTES_LIMIT / 1024
+            );
+        }
+        map.insert(path, input.content.clone());
+    }
+    for left in map.keys() {
+        for right in map.keys() {
+            if left != right && right.starts_with(&format!("{left}/")) {
+                anyhow::bail!(
+                    "the file `{left}` conflicts with the directory needed for `{right}`"
+                );
+            }
+        }
+    }
+    let mut object = Map::new();
+    for (path, content) in map {
+        object.insert(path, Value::String(content));
+    }
+    Ok(Value::Object(object))
+}
+
+/// Re-validate files read from a stored row or a version snapshot.
+pub fn validate_stored_files(files: &Value) -> Result<Value> {
+    let map = files_map(files)?;
+    let inputs: Vec<SkillFileInput> = map
+        .into_iter()
+        .map(|(path, content)| SkillFileInput { path, content })
+        .collect();
+    validate_files(&inputs)
+}
+
+/// The stored file map, sorted by path.
+pub fn files_map(files: &Value) -> Result<BTreeMap<String, String>> {
+    let object = files
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("the skill files are not a JSON object"))?;
+    let mut map = BTreeMap::new();
+    for (path, value) in object {
+        let content = value
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("the skill file `{path}` is not text"))?;
+        map.insert(path.clone(), content.to_owned());
+    }
+    Ok(map)
+}
+
 // ---------------------------------------------------------------- the panel's shapes
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SkillFileView {
+    pub path: String,
+    pub content: String,
+}
+
+pub fn files_view(files: &Value) -> Vec<SkillFileView> {
+    let Some(object) = files.as_object() else {
+        return Vec::new();
+    };
+    let mut entries: Vec<SkillFileView> = object
+        .iter()
+        .filter_map(|(path, value)| {
+            value.as_str().map(|content| SkillFileView {
+                path: path.clone(),
+                content: content.to_owned(),
+            })
+        })
+        .collect();
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    entries
+}
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,6 +260,8 @@ pub struct SkillView {
     pub name: String,
     pub trigger: String,
     pub text: String,
+    #[serde(default)]
+    pub files: Vec<SkillFileView>,
     pub role: ObjectRole,
     pub enabled: bool,
     pub can_edit: bool,
@@ -129,6 +275,7 @@ pub fn view(entry: &Visible) -> SkillView {
         name: entry.row.name.clone(),
         trigger: entry.row.description.clone(),
         text: entry.row.body.clone(),
+        files: files_view(&entry.row.files),
         role: entry.role,
         enabled: entry.enabled,
         can_edit: entry.role.can_write(),
@@ -152,6 +299,9 @@ pub struct SkillWrite {
     pub trigger: String,
     #[serde(default)]
     pub text: String,
+    /// Omitted keeps the current files on an update; an empty list clears them.
+    #[serde(default)]
+    pub files: Option<Vec<SkillFileInput>>,
 }
 
 /// The normalized row values, before validation against the stored one.
@@ -159,6 +309,8 @@ pub struct Normalized {
     pub name: String,
     pub description: String,
     pub body: String,
+    /// `None` keeps the current files on an update (or uses none on a create).
+    pub files: Option<Value>,
 }
 
 pub fn normalize(write: &SkillWrite) -> Result<Normalized> {
@@ -166,6 +318,7 @@ pub fn normalize(write: &SkillWrite) -> Result<Normalized> {
         name: validate_name(&write.name)?,
         description: validate_description(&write.trigger)?,
         body: validate_body(&write.text)?,
+        files: write.files.as_deref().map(validate_files).transpose()?,
     })
 }
 
@@ -182,6 +335,7 @@ pub struct Snapshot {
     pub name: String,
     pub description: String,
     pub body: String,
+    pub files: Value,
 }
 
 impl Snapshot {
@@ -190,14 +344,16 @@ impl Snapshot {
             name: row.name.clone(),
             description: row.description.clone(),
             body: row.body.clone(),
+            files: row.files.clone(),
         }
     }
 
-    pub fn of_normalized(normalized: &Normalized) -> Self {
+    pub fn of_normalized(normalized: &Normalized, files: Value) -> Self {
         Self {
             name: normalized.name.clone(),
             description: normalized.description.clone(),
             body: normalized.body.clone(),
+            files,
         }
     }
 
@@ -206,13 +362,14 @@ impl Snapshot {
             name: row.name.clone(),
             description: row.description.clone(),
             body: row.body.clone(),
+            files: row.files.clone(),
         }
     }
 }
 
 /// Append a snapshot of the row after a change. The highest version is the current one.
-pub async fn record_version(
-    call: &Call,
+pub async fn record_version<C: ConnectionTrait>(
+    conn: &C,
     skill_id: Uuid,
     kind: &str,
     snapshot: &Snapshot,
@@ -221,7 +378,7 @@ pub async fn record_version(
     let version = skill_version::Entity::find()
         .filter(skill_version::Column::SkillId.eq(skill_id))
         .order_by_desc(skill_version::Column::Version)
-        .one(call.db.conn())
+        .one(conn)
         .await?
         .map_or(1, |row| row.version + 1);
     Ok(skill_version::ActiveModel {
@@ -232,33 +389,54 @@ pub async fn record_version(
         name: Set(snapshot.name.clone()),
         description: Set(snapshot.description.clone()),
         body: Set(snapshot.body.clone()),
+        files: Set(snapshot.files.clone()),
         author_id: Set(author_id),
         ..Default::default()
     }
-    .insert(call.db.conn())
+    .insert(conn)
     .await?)
 }
 
 pub async fn insert(call: &Call, normalized: Normalized) -> Result<skill::Model> {
     let now = Utc::now();
     let user = call.user_id()?;
+    let id = Uuid::new_v4();
+    let files = normalized
+        .files
+        .clone()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let txn = call.db.conn().begin().await?;
     let row = skill::ActiveModel {
-        id: Set(Uuid::new_v4()),
+        id: Set(id),
         owner_id: Set(user),
-        name: Set(normalized.name),
-        description: Set(normalized.description),
-        body: Set(normalized.body),
+        name: Set(normalized.name.clone()),
+        description: Set(normalized.description.clone()),
+        body: Set(normalized.body.clone()),
+        files: Set(files.clone()),
         created_at: Set(now),
         updated_at: Set(now),
-    };
-    let row = row.insert(call.db.conn()).await.map_err(|error| {
+    }
+    .insert(&txn)
+    .await
+    .map_err(|error| {
         anyhow::anyhow!(
             "{}",
             unique_error(&error).unwrap_or_else(|| error.to_string())
         )
     })?;
-    call.objects.own(OBJECT_KIND, row.id).await?;
-    record_version(call, row.id, "create", &Snapshot::of_row(&row), Some(user)).await?;
+    record_version(
+        &txn,
+        row.id,
+        "create",
+        &Snapshot::of_normalized(&normalized, files),
+        Some(user),
+    )
+    .await?;
+    txn.commit().await?;
+    if let Err(error) = call.objects.own(OBJECT_KIND, row.id).await {
+        let _ = Entity::delete_by_id(row.id).exec(call.db.conn()).await;
+        return Err(error);
+    }
     Ok(row)
 }
 
@@ -267,30 +445,36 @@ pub async fn update(
     row: &skill::Model,
     normalized: Normalized,
 ) -> Result<skill::Model> {
-    let before = Snapshot::of_row(row);
-    let after = Snapshot::of_normalized(&normalized);
+    let txn = call.db.conn().begin().await?;
+    let current = Entity::find_by_id(row.id)
+        .lock_exclusive()
+        .one(&txn)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("there is no such skill"))?;
+    let files = match normalized.files.clone() {
+        Some(files) => files,
+        None => current.files.clone(),
+    };
+    let before = Snapshot::of_row(&current);
+    let after = Snapshot::of_normalized(&normalized, files.clone());
     if before == after {
-        return Ok(row.clone());
+        txn.commit().await?;
+        return Ok(current);
     }
-    let mut active: skill::ActiveModel = row.clone().into();
-    active.name = Set(normalized.name);
-    active.description = Set(normalized.description);
-    active.body = Set(normalized.body);
+    let mut active: skill::ActiveModel = current.into();
+    active.name = Set(normalized.name.clone());
+    active.description = Set(normalized.description.clone());
+    active.body = Set(normalized.body.clone());
+    active.files = Set(files);
     active.updated_at = Set(Utc::now());
-    let row = active.update(call.db.conn()).await.map_err(|error| {
+    let row = active.update(&txn).await.map_err(|error| {
         anyhow::anyhow!(
             "{}",
             unique_error(&error).unwrap_or_else(|| error.to_string())
         )
     })?;
-    record_version(
-        call,
-        row.id,
-        "update",
-        &Snapshot::of_row(&row),
-        Some(call.user_id()?),
-    )
-    .await?;
+    record_version(&txn, row.id, "update", &after, Some(call.user_id()?)).await?;
+    txn.commit().await?;
     Ok(row)
 }
 
@@ -332,18 +516,33 @@ pub async fn restore(
     let name = validate_name(&version.name)?;
     let description = validate_description(&version.description)?;
     let body = validate_body(&version.body)?;
-    let mut active: skill::ActiveModel = row.clone().into();
+    let files = validate_stored_files(&version.files)?;
+    let snapshot = Snapshot {
+        name: name.clone(),
+        description: description.clone(),
+        body: body.clone(),
+        files: files.clone(),
+    };
+    let txn = call.db.conn().begin().await?;
+    let current = Entity::find_by_id(row.id)
+        .lock_exclusive()
+        .one(&txn)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("there is no such skill"))?;
+    let mut active: skill::ActiveModel = current.into();
     active.name = Set(name);
     active.description = Set(description);
     active.body = Set(body);
+    active.files = Set(files);
     active.updated_at = Set(Utc::now());
-    let row = active.update(call.db.conn()).await.map_err(|error| {
+    let row = active.update(&txn).await.map_err(|error| {
         anyhow::anyhow!(
             "{}",
             unique_error(&error).unwrap_or_else(|| error.to_string())
         )
     })?;
-    record_version(call, row.id, "restore", &Snapshot::of_row(&row), Some(user)).await?;
+    record_version(&txn, row.id, "restore", &snapshot, Some(user)).await?;
+    txn.commit().await?;
     Ok(row)
 }
 
@@ -373,20 +572,76 @@ pub fn skill_markdown(row: &skill::Model) -> String {
 }
 
 /// The skills this person may use and has personally switched on, as
-/// `skills/<name>/SKILL.md` files in the agent directory pi reads.
+/// `skills/<name>/SKILL.md` files and their attachments in the agent directory pi reads.
 pub async fn session_files(call: &Call) -> Result<Vec<icarus_plugin_api::SessionFile>> {
     if call.access < Access::User || call.user.is_none() {
         return Ok(Vec::new());
     }
     let rows = visible(call).await?;
-    Ok(rows
-        .into_iter()
-        .filter(|entry| entry.enabled)
-        .map(|entry| {
-            icarus_plugin_api::SessionFile::new(
-                format!("skills/{}/SKILL.md", entry.row.name),
-                skill_markdown(&entry.row),
-            )
-        })
-        .collect())
+    let mut files = Vec::new();
+    for entry in rows.into_iter().filter(|entry| entry.enabled) {
+        let name = &entry.row.name;
+        files.push(icarus_plugin_api::SessionFile::new(
+            format!("skills/{name}/SKILL.md"),
+            skill_markdown(&entry.row),
+        ));
+        for (path, content) in files_map(&entry.row.files)? {
+            let path = validate_file_path(&path)?;
+            files.push(icarus_plugin_api::SessionFile::new(
+                format!("skills/{name}/{path}"),
+                content,
+            ));
+        }
+    }
+    Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(path: &str, content: &str) -> SkillFileInput {
+        SkillFileInput {
+            path: path.to_owned(),
+            content: content.to_owned(),
+        }
+    }
+
+    #[test]
+    fn file_paths_are_safe_relative_paths() {
+        for good in ["scripts/helper.py", "styles/card.css", "a/b-c_d.js"] {
+            assert_eq!(validate_file_path(good).unwrap(), good);
+        }
+        for bad in [
+            "",
+            "/etc/passwd",
+            "scripts/",
+            "a//b",
+            "a/./b",
+            "a/../b",
+            "a\\b",
+            "SKILL.md",
+            "nested/skill.md",
+            "a b.js",
+        ] {
+            assert!(validate_file_path(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn file_sets_reject_duplicates_and_prefix_collisions() {
+        assert!(validate_files(&[input("scripts/a.py", "one")]).is_ok());
+        assert!(validate_files(&[input("a", "one"), input("a", "two")]).is_err());
+        assert!(validate_files(&[input("a", "one"), input("a/b", "two")]).is_err());
+        assert!(validate_files(&[input("a/b", "one"), input("a", "two")]).is_err());
+    }
+
+    #[test]
+    fn file_limits_apply() {
+        let many: Vec<_> = (0..=FILE_LIMIT)
+            .map(|index| input(&format!("f{index}.txt"), "x"))
+            .collect();
+        assert!(validate_files(&many).is_err());
+        assert!(validate_files(&[input("big.txt", &"x".repeat(FILE_BYTES_LIMIT + 1))]).is_err());
+    }
 }

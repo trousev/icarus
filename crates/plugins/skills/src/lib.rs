@@ -2,7 +2,9 @@
 //! access model and switched on or off personally by each person who can use them.
 //!
 //! pi loads the catalog from the agent directory and reads the body on demand, so the plugin
-//! writes each personally enabled skill as `skills/<name>/SKILL.md` for the session.
+//! writes each personally enabled skill as `skills/<name>/SKILL.md` plus its supporting files
+//! for the session. The same files are served as static API assets for links from skills and
+//! artifacts.
 
 pub mod entity;
 pub mod routes;
@@ -23,8 +25,8 @@ pub struct Skills;
 static MANIFEST: Manifest = Manifest {
     id: "skills",
     name: "Skills",
-    version: "0.3.0",
-    description: "Agent skills: reusable SKILL.md instructions shared with people and groups.",
+    version: "0.4.0",
+    description: "Agent skills: reusable SKILL.md instructions with attached files, shared with people and groups.",
     abi: ABI,
     requires: &[],
     capabilities: &[
@@ -76,6 +78,9 @@ select gen_random_uuid(), id, 1, 'create', name, description, body, target_kind,
        enabled, owner_id, updated_at
 from skill";
 
+const SKILL_FILES: &str = "alter table skill add column files jsonb not null default '{}'::jsonb;
+alter table skill_version add column files jsonb not null default '{}'::jsonb";
+
 const SKILL_PERSONAL_ACCESS: &str = "create table skill_preference (
     skill_id uuid not null references skill(id) on delete cascade,
     user_id uuid not null references app_user(id) on delete cascade,
@@ -106,7 +111,11 @@ struct WriteArgs {
     description: String,
     /// The markdown instructions: steps, constraints and the expected result.
     body: String,
-    /// Replace the description and body when the caller already owns a skill with this name.
+    /// Supporting text files to store with the skill, for example `scripts/helper.py`.
+    /// Omit to keep existing attachments when overwriting; pass an empty list to clear them.
+    #[serde(default)]
+    files: Option<Vec<skills::SkillFileInput>>,
+    /// Replace the description, body and files when the caller already owns a skill with this name.
     #[serde(default)]
     overwrite: bool,
 }
@@ -133,22 +142,41 @@ async fn write_skill(args: WriteArgs, call: Call) -> Result<ToolOut> {
         Ok(body) => body,
         Err(error) => return Ok(ToolOut::error(format!("{error:#}"))),
     };
+    let files = match &args.files {
+        Some(files) => match skills::validate_files(files) {
+            Ok(files) => Some(files),
+            Err(error) => return Ok(ToolOut::error(format!("{error:#}"))),
+        },
+        None => None,
+    };
     let existing = Entity::find()
         .filter(skill::Column::Name.eq(&name))
         .one(call.db.conn())
         .await?;
-    let row = match existing {
+    let (row, file_note) = match existing {
         Some(row) if args.overwrite && row.owner_id == user => {
-            skills::update(
+            let had_files = row.files.as_object().is_some_and(|files| !files.is_empty());
+            let replacing_files = files.is_some();
+            let row = skills::update(
                 &call,
                 &row,
                 skills::Normalized {
                     name: name.clone(),
                     description,
                     body,
+                    files,
                 },
             )
-            .await?
+            .await?;
+            let count = row.files.as_object().map_or(0, |map| map.len());
+            let note = match (replacing_files, count) {
+                (true, 0) if had_files => " and cleared its attached files".to_owned(),
+                (true, 0) => String::new(),
+                (true, count) => format!(" with {count} attached file(s)"),
+                (false, 0) => String::new(),
+                (false, _) => " and kept its attached files".to_owned(),
+            };
+            (row, note)
         }
         Some(row) if row.owner_id != user => {
             return Ok(ToolOut::error(format!(
@@ -161,19 +189,28 @@ async fn write_skill(args: WriteArgs, call: Call) -> Result<ToolOut> {
             )));
         }
         None => {
-            skills::insert(
+            let files = files.unwrap_or_else(|| serde_json::json!({}));
+            let row = skills::insert(
                 &call,
                 skills::Normalized {
                     name: name.clone(),
                     description,
                     body,
+                    files: Some(files),
                 },
             )
-            .await?
+            .await?;
+            let count = row.files.as_object().map_or(0, |map| map.len());
+            let note = if count == 0 {
+                String::new()
+            } else {
+                format!(" with {count} attached file(s)")
+            };
+            (row, note)
         }
     };
     Ok(ToolOut::text(format!(
-        "Saved the skill `{}` in the personal skills directory. It becomes available to Icarus in the next conversation; the current one keeps its skill catalog.",
+        "Saved the skill `{}`{file_note} in the personal skills directory. It becomes available to Icarus in the next conversation; the current one keeps its skill catalog.",
         row.name
     )))
 }
@@ -191,6 +228,7 @@ impl Plugin for Skills {
             Migration::new("0003_skill_target_index", INDEX_SKILL_TARGET),
             Migration::new("0004_skill_history", SKILL_HISTORY),
             Migration::new("0005_skill_personal_access", SKILL_PERSONAL_ACCESS),
+            Migration::new("0006_skill_files", SKILL_FILES),
         ]
     }
 
@@ -206,7 +244,7 @@ impl Plugin for Skills {
         vec![
             Tool::write(
                 "skill_writer",
-                "Create a classic Agent Skill (a SKILL.md with a name, a description of when to use it, and instructions). Use it when the person asks to save a reusable procedure as a skill.",
+                "Create a classic Agent Skill (a SKILL.md with a name, a description of when to use it, instructions, and optional attached text files such as scripts or styles). Use it when the person asks to save a reusable procedure as a skill.",
             )
             .min_access(Access::User)
             .schema(schema_of::<WriteArgs>())
@@ -230,11 +268,21 @@ impl Plugin for Skills {
             return Vec::new();
         }
         let mut text = String::from(
-            "Available skills — reusable instructions for recurring tasks. When the person's request matches a skill's trigger, open its file with the read tool before answering, then follow the instructions in it:\n",
+            "Available skills — reusable instructions for recurring tasks. When the person's request matches a skill's trigger, open its file with the read tool before answering, then follow the instructions in it. Supporting files live next to SKILL.md under `/agent/skills/<name>/`, and the API serves each one at `/api/plugins/skills/data/skills/` followed by the skill name, `/files/`, and the file's relative path:\n",
         );
         for entry in enabled {
+            let has_files = entry
+                .row
+                .files
+                .as_object()
+                .is_some_and(|files| !files.is_empty());
+            let files_note = if has_files {
+                "; it has attached files"
+            } else {
+                ""
+            };
             text.push_str(&format!(
-                "- `{}` — {} (read `/agent/skills/{}/SKILL.md`)\n",
+                "- `{}` — {} (read `/agent/skills/{}/SKILL.md`{files_note})\n",
                 entry.row.name, entry.row.description, entry.row.name
             ));
         }

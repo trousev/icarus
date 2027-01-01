@@ -6,7 +6,8 @@
 use axum::{
     Json, Router,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
     routing::{get, post, put},
 };
 use icarus_plugin_api::{Access, Call, ObjectRole, RouteError, RouteHost};
@@ -17,7 +18,7 @@ use uuid::Uuid;
 
 use crate::{
     entity::skill_version,
-    skills::{self, SkillView, SkillWrite, Visible},
+    skills::{self, SkillFileView, SkillView, SkillWrite, Visible},
 };
 
 fn bad(error: impl std::fmt::Display) -> RouteError {
@@ -135,6 +136,8 @@ struct VersionView {
     name: String,
     trigger: String,
     text: String,
+    #[serde(default)]
+    files: Vec<SkillFileView>,
     author: Option<String>,
     mine: bool,
     created_at: i64,
@@ -182,6 +185,7 @@ async fn history(
                 name: version.name,
                 trigger: version.description,
                 text: version.body,
+                files: skills::files_view(&version.files),
                 author,
                 mine,
                 created_at: version.created_at.timestamp_millis(),
@@ -232,6 +236,71 @@ async fn restore(
     })))
 }
 
+/// `GET /skills/{name}/files/{*path}`: the current attached file as a static API asset for
+/// skills and artifacts. Access follows the skill's object ACL; the personal prompt switch does
+/// not matter here.
+async fn file(
+    State(host): State<RouteHost>,
+    headers: HeaderMap,
+    Path((name, path)): Path<(String, String)>,
+) -> Result<Response, RouteError> {
+    let call = host.call("skills", &headers).await?;
+    call.require_page(Access::User)?;
+    let path =
+        skills::validate_file_path(&path).map_err(|_| RouteError::not_found("file not found"))?;
+    let rows = skills::visible(&call).await.map_err(internal)?;
+    let entry = rows
+        .into_iter()
+        .find(|entry| entry.row.name == name)
+        .ok_or_else(|| RouteError::not_found("file not found"))?;
+    let content = entry
+        .row
+        .files
+        .get(&path)
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| RouteError::not_found("file not found"))?;
+    let mime = mime_guess::from_path(&path)
+        .first_or_octet_stream()
+        .to_string();
+    let active = matches!(
+        mime.as_str(),
+        "text/html" | "application/xhtml+xml" | "image/svg+xml" | "application/xml" | "text/xml"
+    ) || path
+        .rsplit('.')
+        .next()
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|extension| {
+            matches!(extension.as_str(), "html" | "htm" | "xhtml" | "svg" | "xml")
+        });
+    let content_type = if mime.starts_with("text/") || mime == "application/json" {
+        format!("{mime}; charset=utf-8")
+    } else {
+        mime
+    };
+    let mut response = content.to_owned().into_response();
+    let response_headers = response.headers_mut();
+    response_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&content_type)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+    );
+    response_headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    if active {
+        response_headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'none'; sandbox"),
+        );
+    }
+    Ok(response)
+}
+
 pub fn router() -> Router<RouteHost> {
     Router::new()
         .route("/overview", get(overview))
@@ -240,4 +309,5 @@ pub fn router() -> Router<RouteHost> {
         .route("/skills/{id}/toggle", post(toggle))
         .route("/skills/{id}/history", get(history))
         .route("/skills/{id}/history/restore", post(restore))
+        .route("/skills/{name}/files/{*path}", get(file))
 }

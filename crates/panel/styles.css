@@ -7003,3 +7003,29 @@ body.mcp-auth-open { overflow: hidden; }
   .msg-file-card { padding: 9px 10px; gap: 10px; }
   .msg-file-action { width: 28px; height: 28px; }
 }
+
+/* ---------- skill attached files ---------- */
+.skills-editor { grid-template-columns: minmax(0, 1fr); }
+.skills-editor > * { min-width: 0; }
+.skills-editor .provider-actions { flex-wrap: wrap; }
+.skills-editor .persona-top-row,
+.skills-editor .settings-row { min-width: 0; }
+.skills-editor .field { width: 100%; max-width: 420px; }
+.skills-editor .skill-files-list { display: grid; gap: 14px; }
+.skill-file-row { display: grid; gap: 8px; }
+.skill-file-head { display: flex; align-items: center; gap: 8px; }
+.skill-file-head .field { flex: 1; min-width: 0; max-width: none; }
+.skill-file-add { justify-self: start; }
+.skills-editor .skill-textarea--file {
+  min-height: 120px;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.skill-file-add { height: 36px; padding: 0 16px; font-size: 13px; justify-self: start; }
+.skill-file-remove { height: 36px; padding: 0 14px; font-size: 12.5px; flex: none; }
+@media (max-width: 560px) {
+  .skill-file-head { flex-wrap: wrap; }
+  .skill-file-head .field { flex-basis: 100%; }
+
+}
