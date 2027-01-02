@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use icarus_plugin_api::{
-    ABI, Capability, Command, Extension, GET_TOOL_SCHEMA, GET_TOOLS, Job, Manifest, PageDef,
-    Plugin, SettingDef, Tool,
+    ABI, Capability, Command, Extension, GET_TOOL_SCHEMA, GET_TOOLS, Job, Manifest,
+    NetworkProvider, PageDef, Plugin, SettingDef, Tool,
 };
 
 /// One compiled plugin with every list the host needs, taken once at startup.
@@ -17,6 +17,7 @@ pub struct Registered {
     pub jobs: Vec<Job>,
     pub extensions: Vec<Extension>,
     pub settings: Vec<SettingDef>,
+    pub network_provider: Option<std::sync::Arc<dyn NetworkProvider>>,
 }
 
 impl Registered {
@@ -63,6 +64,7 @@ impl Registry {
                 jobs: Vec::new(),
                 extensions: Vec::new(),
                 settings: Vec::new(),
+                network_provider: None,
             });
         }
         for plugin in &mut registered {
@@ -73,6 +75,7 @@ impl Registry {
             plugin.jobs = plugin.plugin.jobs();
             plugin.extensions = plugin.plugin.extensions();
             plugin.settings = plugin.plugin.settings();
+            plugin.network_provider = plugin.plugin.network_provider();
             check_items(manifest, plugin)?;
         }
         let order = dependency_order(&registered, &ids)?;
@@ -154,6 +157,11 @@ fn check_items(manifest: &Manifest, plugin: &Registered) -> anyhow::Result<()> {
     }
     if plugin.plugin.api().is_some() && !manifest.has(Capability::PluginApi) {
         anyhow::bail!("plugin `{id}` publishes an API without the PluginApi capability");
+    }
+    if plugin.network_provider.is_some() && !manifest.has(Capability::NetworkProvider) {
+        anyhow::bail!(
+            "plugin `{id}` provides a network route without the NetworkProvider capability"
+        );
     }
     let schemas = plugin.plugin.migrations();
     if !schemas.is_empty() && !manifest.has(Capability::Schema) {

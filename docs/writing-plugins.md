@@ -130,6 +130,8 @@ working. The check covers:
 | anything from `Call.secrets()` | `Secrets` |
 | anything from `Call.user_secrets()` | `UserSecrets` |
 | anything from `Call.browser()` | `Browser` |
+| anything from `Call.network()` | `Network` |
+| `network_provider()` | `NetworkProvider` |
 | anything from `Call.file()` | `Files` |
 | `Call.objects` | `Objects` |
 | anything from `Call.delivery()` | `Delivery` |
@@ -143,6 +145,26 @@ whose part you did not declare is dropped with a warning.
 At startup the host also refuses duplicate plugin ids, tool names (global namespace — the model
 calls them by name), page ids, job names and extension file names, an `abi` other than `ABI`,
 and a `requires` naming a plugin that is not installed or forming a cycle.
+
+`Plugin::start(host)` runs when the plugin is enabled and at service start; `Plugin::stop()` runs
+when the administrator switches it off, before its routes and provider registration disappear.
+Use `stop` to cancel background work, close listeners and release resources; a later `start` in
+the same process sees any durable files the plugin kept.
+
+### Network, and tailnet hosts
+
+A plugin opens TCP connections through the host's network door instead of using
+`tokio::net::TcpStream` directly. Declare `Capability::Network` and call
+`call.network()?.connect(host, port)`; the returned `NetStream` implements tokio's
+`AsyncRead`/`AsyncWrite`, so TLS, IMAP and SMTP clients accept it like a normal stream. The host
+asks the enabled `NetworkProvider` plugins first and falls back to plain TCP. The `tailscale`
+plugin is such a provider: while it is enabled and connected to a tailnet, any plugin's
+`call.network()?.connect("mail.example.ts.net", 465)` or a tailnet IP reaches that host through
+the tailnet without the plugin depending on tailscale or naming it. When the tailscale plugin is
+off or not joined, the same call is ordinary TCP.
+
+Plugins must not open raw sockets themselves when they want this behaviour: a direct
+`tokio::net::TcpStream` uses the host's kernel network and never reaches a userspace tailnet node.
 
 ### Prompting the person in their channel
 

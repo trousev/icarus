@@ -55,6 +55,12 @@ pub enum Capability {
     Interactions,
     /// A browser driven on the chat owner's behalf by the service.
     Browser,
+    /// TCP connections through the host's network door (`Call::network`), which routes through
+    /// enabled providers such as tailscale before falling back to plain TCP.
+    Network,
+    /// Contributes a route to the host's network door (`Plugin::network_provider`): hosts this
+    /// plugin can reach are dialled through it by any plugin with `Network`.
+    NetworkProvider,
 }
 
 /// Which part of the system prompt a section is. Soul and tools are deliberately separate: a

@@ -67,6 +67,13 @@ pub fn pages() -> Vec<Page> {
             min_access: Access::User,
             view: || icarus_panel_plugin_context::page().into_any(),
         },
+        Page {
+            plugin: "tailscale",
+            id: "tailscale",
+            title: "Tailscale",
+            min_access: Access::Admin,
+            view: || icarus_panel_plugin_tailscale::page().into_any(),
+        },
     ]
 }
 

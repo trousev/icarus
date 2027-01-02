@@ -22,8 +22,8 @@ use icarus::{
     plugin_engine, repo,
 };
 use icarus_plugin_api::{
-    ABI, Access, Call, Capability, ChatRef, Command, CommandOut, Event, Manifest, Plugin,
-    ScopeKind, SettingDef, Tool, ToolOut, TranscriptionRequest, schema_of,
+    ABI, Access, Call, Capability, ChatRef, Command, CommandOut, Event, Manifest, NetStream,
+    NetworkProvider, Plugin, ScopeKind, SettingDef, Tool, ToolOut, TranscriptionRequest, schema_of,
 };
 use icarus_plugin_host::Host;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
@@ -3291,6 +3291,287 @@ async fn clock_follows_the_profile_timezone_and_its_format_setting(pool: sqlx::P
 }
 
 // ------------------------------------------------------------ pages
+
+// ------------------------------------------------------------ network door
+
+struct NetworkConsumer;
+
+static NETWORK_CONSUMER: Manifest = Manifest {
+    id: "network_consumer",
+    name: "Network consumer",
+    description: "Opens TCP streams through the host network door.",
+    version: "0.1.0",
+    abi: ABI,
+    requires: &[],
+    capabilities: &[Capability::Network],
+};
+
+#[icarus_plugin_api::async_trait]
+impl Plugin for NetworkConsumer {
+    fn manifest(&self) -> &'static Manifest {
+        &NETWORK_CONSUMER
+    }
+}
+
+struct NetworkClaimer {
+    port: u16,
+}
+
+static NETWORK_CLAIMER: Manifest = Manifest {
+    id: "network_claimer",
+    name: "Network claimer",
+    description: "Claims a made-up network host for the door test.",
+    version: "0.1.0",
+    abi: ABI,
+    requires: &[],
+    capabilities: &[Capability::NetworkProvider],
+};
+
+struct ClaimerProvider {
+    port: u16,
+}
+
+#[icarus_plugin_api::async_trait]
+impl NetworkProvider for ClaimerProvider {
+    async fn connect(&self, host: &str, port: u16) -> icarus_plugin_api::Result<Option<NetStream>> {
+        if host != "localhost" || port != 25 {
+            return Ok(None);
+        }
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", self.port)).await?;
+        Ok(Some(NetStream::new(stream)))
+    }
+}
+
+#[icarus_plugin_api::async_trait]
+impl Plugin for NetworkClaimer {
+    fn manifest(&self) -> &'static Manifest {
+        &NETWORK_CLAIMER
+    }
+
+    fn network_provider(&self) -> Option<std::sync::Arc<dyn NetworkProvider>> {
+        Some(std::sync::Arc::new(ClaimerProvider { port: self.port }))
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_plugin_network_door_uses_enabled_providers_then_plain_tcp(pool: sqlx::PgPool) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn echo() -> u16 {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4];
+                    if stream.read_exact(&mut buf).await.is_ok() {
+                        let _ = stream.write_all(&buf).await;
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    let claimed_port = echo().await;
+    let plain_port = echo().await;
+    let fixture = Fixture::with_plugins(
+        pool,
+        vec![
+            Box::new(NetworkClaimer { port: claimed_port }),
+            Box::new(NetworkConsumer),
+        ],
+    )
+    .await;
+    fixture.enable("network_consumer").await;
+    fixture.enable("network_claimer").await;
+    let user = repo::find_or_create_user(&fixture.db, "local", "local")
+        .await
+        .unwrap();
+    let call = fixture
+        .state
+        .plugins
+        .call(
+            "network_consumer",
+            Some(plugin_engine::caller(&user)),
+            Access::Admin,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // The enabled provider claims the host, so the stream reaches its listener.
+    let mut stream = call
+        .network()
+        .unwrap()
+        .connect("localhost", 25)
+        .await
+        .unwrap();
+    stream.write_all(b"ping").await.unwrap();
+    let mut buf = [0u8; 4];
+    stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"ping");
+
+    // A disabled provider is skipped: the next door call falls back to plain TCP and fails on the
+    // closed local port instead of reaching the claimer's listener.
+    fixture
+        .state
+        .plugins
+        .set_enabled("network_claimer", false, None)
+        .await
+        .unwrap();
+    let call = fixture
+        .state
+        .plugins
+        .call(
+            "network_consumer",
+            Some(plugin_engine::caller(&user)),
+            Access::Admin,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        call.network()
+            .unwrap()
+            .connect("localhost", 25)
+            .await
+            .is_err()
+    );
+
+    // An unclaimed host falls through to ordinary TCP.
+    let mut stream = call
+        .network()
+        .unwrap()
+        .connect("127.0.0.1", plain_port)
+        .await
+        .unwrap();
+    stream.write_all(b"pong").await.unwrap();
+    stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"pong");
+}
+
+#[sqlx::test(migrations = false)]
+async fn tailscale_page_is_administrator_only_and_starts_disconnected(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("tailscale").await;
+    user_with_role(&fixture, "alice", "user").await;
+    user_with_role(&fixture, "guest", "guest").await;
+
+    // The administrator's page list carries the admin-only page; a member does not see it.
+    let pages = call(fixture.state.clone(), "GET", "/api/plugin-pages", None).await;
+    assert_eq!(pages.status(), StatusCode::OK);
+    let pages = body(pages).await;
+    assert!(pages.as_array().unwrap().iter().any(|page| {
+        page["plugin"] == "tailscale" && page["id"] == "tailscale" && page["minAccess"] == "admin"
+    }));
+    let pages = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "GET",
+        "/api/plugin-pages",
+        None,
+    )
+    .await;
+    assert_eq!(pages.status(), StatusCode::OK);
+    let pages = body(pages).await;
+    assert!(
+        !pages
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|page| page["plugin"] == "tailscale")
+    );
+
+    // The administrator gets the idle snapshot without any node being started.
+    let status = call(
+        fixture.state.clone(),
+        "GET",
+        "/api/plugins/tailscale/data/status",
+        None,
+    )
+    .await;
+    assert_eq!(status.status(), StatusCode::OK);
+    let status = body(status).await;
+    assert_eq!(status["state"], "disconnected");
+    assert_eq!(status["hosts"], json!([]));
+    assert!(status.get("authUrl").is_none());
+
+    // A member and a guest are refused by the server, not just hidden from the page.
+    for who in ["alice", "guest"] {
+        let response = call_as(
+            fixture.state.clone(),
+            Some(who),
+            "GET",
+            "/api/plugins/tailscale/data/status",
+            None,
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "{who} reading status"
+        );
+        let response = call_as(
+            fixture.state.clone(),
+            Some(who),
+            "POST",
+            "/api/plugins/tailscale/data/connect",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{who} connecting");
+        let response = call_as(
+            fixture.state.clone(),
+            Some(who),
+            "POST",
+            "/api/plugins/tailscale/data/leave",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{who} leaving");
+    }
+
+    // Leaving while disconnected is harmless, answers the idle snapshot and forgets both markers.
+    let dir = fixture.data_dir.join("plugins/tailscale");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("keys.json"), b"{}").unwrap();
+    std::fs::write(dir.join("accepted"), b"joined\n").unwrap();
+    let left = call(
+        fixture.state.clone(),
+        "POST",
+        "/api/plugins/tailscale/data/leave",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(left.status(), StatusCode::OK);
+    assert_eq!(body(left).await["state"], "disconnected");
+    assert!(!dir.join("keys.json").exists());
+    assert!(!dir.join("accepted").exists());
+
+    // Switching the plugin off runs its stop hook and switching it on starts it again idle.
+    let off = call(
+        fixture.state.clone(),
+        "PATCH",
+        "/api/plugins/tailscale",
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(off.status(), StatusCode::OK);
+    let on = call(
+        fixture.state.clone(),
+        "PATCH",
+        "/api/plugins/tailscale",
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(on.status(), StatusCode::OK);
+}
 
 #[sqlx::test(migrations = false)]
 async fn a_plugin_page_declares_its_level_and_serves_its_own_data(pool: sqlx::PgPool) {

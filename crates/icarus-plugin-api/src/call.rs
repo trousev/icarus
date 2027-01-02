@@ -7,8 +7,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
-    Browser, ChatRef, Db, Delivery, Interactions, Model, Objects, Result, Secrets, Settings, Turns,
-    UserRef, UserSecrets,
+    Browser, ChatRef, Db, Delivery, Interactions, Model, Network, Objects, Result, Secrets,
+    Settings, Turns, UserRef, UserSecrets,
 };
 
 /// What a plugin gets per call: who is asking, what the chat is, and the doors it declared.
@@ -40,6 +40,8 @@ pub struct Call {
     pub user_secrets: Option<Arc<dyn UserSecrets>>,
     /// The browser door when the plugin declares `Browser`.
     pub browser: Option<Arc<dyn Browser>>,
+    /// The host's network door when the plugin declares `Network`.
+    pub network: Option<Arc<dyn Network>>,
     /// One-shot completions when it declares `Model`.
     pub model: Option<Arc<dyn Model>>,
     /// Scheduled-task turns when it declares `Turns`.
@@ -125,6 +127,12 @@ impl Call {
         self.browser
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("this plugin declares no Browser capability"))
+    }
+
+    pub fn network(&self) -> Result<&Arc<dyn Network>> {
+        self.network
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("this plugin declares no Network capability"))
     }
 
     pub fn model(&self) -> Result<&Arc<dyn Model>> {

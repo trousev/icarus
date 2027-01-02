@@ -17,6 +17,7 @@ pub mod interaction;
 pub mod manifest;
 pub mod migration;
 pub mod model;
+pub mod net;
 pub mod objects;
 pub mod plugin;
 pub mod prompt;
@@ -53,6 +54,7 @@ pub use interaction::{
 pub use manifest::{Capability, Manifest, PromptPart};
 pub use migration::Migration;
 pub use model::{Model, ModelRequest, Role, TranscriptionRequest};
+pub use net::{NetStream, Network, NetworkProvider};
 pub use objects::{
     ChatRef, FolderRef, GroupRef, ItemRef, MessageRef, Objects, Secrets, Turns, UserRef,
 };
