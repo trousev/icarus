@@ -38,8 +38,8 @@ forms, sharing one browser between people, captcha solving, right-side live vide
   joins the pi container's PID namespace (`--pid=container:<pi>`) only so kernel lifetime is tied to
   pi; the different uid, dropped capabilities and `no-new-privileges` prevent it from signalling or
   reading pi processes. The service also stops tracked browser containers on graceful shutdown and
-  on `browser_close`. Moli starts with `--lazy` (real geometry for clicks/typing); the PR 2
-  screencast flag is deliberately absent in PR 1. CDP is published only on a random `127.0.0.1`
+  on `browser_close`. Moli starts with `--realtime` (real geometry and updated layout for JS-rendered
+  result pages like DuckDuckGo); the PR 2 screencast flag is deliberately absent in PR 1. CDP is published only on a random `127.0.0.1`
   port for the short-lived container; no shared bridge address is exposed. Moli's default
   private-network policy blocks loopback/RFC1918/link-local targets; `browser_open` accepts
   http(s) URLs only.

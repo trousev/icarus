@@ -171,7 +171,7 @@ impl BrowserManager {
             "256",
             &self.image,
             "serve",
-            "--lazy",
+            "--realtime",
             "--port",
             CDP_PORT,
             "--host",
