@@ -9,8 +9,8 @@ use icarus_core::Access;
 use sea_orm::DatabaseConnection;
 
 use crate::{
-    Call, Command, Event, LocalFile, Manifest, Migration, Result, RouteHost, Section, SettingDef,
-    Tool, ToolCollection, ToolMode, ToolVisibility,
+    Call, Command, Event, LocalFile, Manifest, Migration, NetworkProvider, Result, RouteHost,
+    Section, SettingDef, Tool, ToolCollection, ToolMode, ToolVisibility,
 };
 
 /// A page in "AI capabilities". The markup is the panel crate's (D3); the service declares the id
@@ -290,6 +290,10 @@ pub trait HostApi: Send + Sync {
     /// after changing the plugin's schedule state; calling it before the job runner starts is
     /// safe because the runner reads the current due time when it starts.
     fn reschedule_job(&self, plugin: &'static str, job: &'static str) -> Result<()>;
+    /// The plugin's private directory (`data_dir/plugins/<id>`), for a plugin that needs it
+    /// before its first call (for example to reconnect a saved session at startup). Fails when
+    /// the plugin does not exist or does not declare `Files`.
+    fn plugin_dir(&self, plugin: &str) -> Result<std::path::PathBuf>;
     fn db(&self) -> &DatabaseConnection;
 }
 
@@ -308,12 +312,25 @@ pub trait Plugin: Send + Sync + 'static {
         None
     }
 
+    /// Needs `NetworkProvider`: routes the host's network door to hosts on this plugin's
+    /// network. Enabled providers are asked in registration order before plain TCP.
+    fn network_provider(&self) -> Option<Arc<dyn NetworkProvider>> {
+        None
+    }
+
     /// Runs once at startup, before the first turn, in dependency order. Needs no capability.
     /// The host is an `Arc`, so a plugin that calls another's API keeps a `Weak<dyn HostApi>`
     /// (`Arc::downgrade` here, `Weak::upgrade` per call) and asks again per call —
     /// `host.api("memory")`. Storing a strong `Arc` would create a Host↔plugin cycle and keep
     /// both alive.
     async fn start(&self, _host: Arc<dyn HostApi>) -> Result<()> {
+        Ok(())
+    }
+
+    /// Runs when the administrator switches the plugin off: stop background work, close
+    /// listeners and release resources. A later `start` may run in the same process and sees
+    /// any durable data the plugin left behind.
+    async fn stop(&self) -> Result<()> {
         Ok(())
     }
 

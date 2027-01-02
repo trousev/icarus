@@ -24,9 +24,10 @@ use chrono::{DateTime, Utc};
 use icarus_core::Access;
 use icarus_plugin_api::{
     Call, Capability, ChatRef, CommandOut, Db, Delivery, Event, Extension, GET_TOOL_SCHEMA,
-    GET_TOOLS, Interactions, Job, JobLog, JobSchedule, Manifest, Model, Prompt, PromptPart,
-    PromptReport, Result, RouteError, RouteHost, Secrets, Section, SessionFile, SettingDef,
-    Settings, Tool, ToolCollection, ToolInfo, ToolMode, ToolOut, Turns, UserRef, system_collection,
+    GET_TOOLS, Interactions, Job, JobLog, JobSchedule, Manifest, Model, NetStream, Network,
+    NetworkProvider, Prompt, PromptPart, PromptReport, Result, RouteError, RouteHost, Secrets,
+    Section, SessionFile, SettingDef, Settings, Tool, ToolCollection, ToolInfo, ToolMode, ToolOut,
+    Turns, UserRef, system_collection,
 };
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 use serde_json::{Value, json};
@@ -231,6 +232,13 @@ impl Host {
                     .await
                     .with_context(|| format!("starting plugin `{}`", plugin.id()))?;
             }
+            if !enabled && was_on {
+                plugin
+                    .plugin
+                    .stop()
+                    .await
+                    .with_context(|| format!("stopping plugin `{}`", plugin.id()))?;
+            }
             self.wake_plugin_jobs(plugin.id());
         }
         Ok(())
@@ -347,6 +355,16 @@ impl Host {
         {
             tokio::fs::create_dir_all(dir).await?;
         }
+        let network: Option<Arc<dyn Network>> = manifest.has(Capability::Network).then(|| {
+            let providers: Vec<Arc<dyn NetworkProvider>> = self
+                .registry
+                .plugins
+                .iter()
+                .filter(|registered| self.enabled(registered.id()))
+                .filter_map(|registered| registered.network_provider.clone())
+                .collect();
+            Arc::new(NetworkDoor { providers }) as Arc<dyn Network>
+        });
         let secrets: Option<Arc<dyn Secrets>> = manifest.has(Capability::Secrets).then(|| {
             Arc::new(SecretsDoor {
                 engine: self.engine.clone(),
@@ -402,6 +420,7 @@ impl Host {
             workspace,
             panel_url: self.engine.panel_url(),
             secrets,
+            network,
             model,
             turns,
             delivery,
@@ -1577,6 +1596,17 @@ impl icarus_plugin_api::HostApi for Host {
         Ok(())
     }
 
+    fn plugin_dir(&self, plugin: &str) -> Result<PathBuf> {
+        let registered = self
+            .registry
+            .by_id(plugin)
+            .ok_or_else(|| anyhow::anyhow!("there is no plugin `{plugin}`"))?;
+        if !registered.manifest().has(Capability::Files) {
+            anyhow::bail!("plugin `{plugin}` does not declare the Files capability");
+        }
+        Ok(self.engine.data_dir().join("plugins").join(plugin))
+    }
+
     fn db(&self) -> &DatabaseConnection {
         &self.db
     }
@@ -1869,6 +1899,26 @@ impl Host {
     }
 }
 
+/// The host's network door: enabled providers first, plain TCP last.
+struct NetworkDoor {
+    providers: Vec<Arc<dyn NetworkProvider>>,
+}
+
+#[async_trait::async_trait]
+impl Network for NetworkDoor {
+    async fn connect(&self, host: &str, port: u16) -> Result<NetStream> {
+        for provider in &self.providers {
+            if let Some(stream) = provider.connect(host, port).await? {
+                return Ok(stream);
+            }
+        }
+        let stream = tokio::net::TcpStream::connect((host, port))
+            .await
+            .map_err(|error| anyhow::anyhow!("could not connect to {host}:{port}: {error}"))?;
+        Ok(NetStream::new(stream))
+    }
+}
+
 fn capability_label(capability: Capability) -> String {
     match capability {
         Capability::Prompt(part) => format!(
@@ -1900,6 +1950,8 @@ fn capability_label(capability: Capability) -> String {
             Capability::Session => "session",
             Capability::Delivery => "delivery",
             Capability::Interactions => "interactions",
+            Capability::Network => "network",
+            Capability::NetworkProvider => "networkProvider",
             Capability::Prompt(_) => unreachable!(),
         }
         .to_owned(),

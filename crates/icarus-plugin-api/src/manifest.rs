@@ -50,6 +50,12 @@ pub enum Capability {
     Delivery,
     /// Prompts the person in the conversation's channel (a link button with a cancel action).
     Interactions,
+    /// TCP connections through the host's network door (`Call::network`), which routes through
+    /// enabled providers such as tailscale before falling back to plain TCP.
+    Network,
+    /// Contributes a route to the host's network door (`Plugin::network_provider`): hosts this
+    /// plugin can reach are dialled through it by any plugin with `Network`.
+    NetworkProvider,
 }
 
 /// Which part of the system prompt a section is. Soul and tools are deliberately separate: a

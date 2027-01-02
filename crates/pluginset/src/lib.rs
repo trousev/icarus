@@ -22,5 +22,6 @@ pub fn install() -> Vec<Box<dyn Plugin>> {
         Box::new(icarus_plugin_messaging::Messaging),
         Box::new(icarus_plugin_memory::Memory::new()),
         Box::new(icarus_plugin_recall::Recall::new()),
+        Box::new(icarus_plugin_tailscale::Tailscale::new()),
     ]
 }

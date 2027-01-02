@@ -46,8 +46,9 @@ providers and the panel shell.
 - **No plugin without evals**: `docs/evals.md` — a labelled dataset in
   `evals/<id>/` (10–20 conversations) and a green
   `./script/evals --plugin <id>`. Evals are local, not CI; a plugin is not ready until they pass.
-  Non-AI read-only inspector plugins (no prompt, tools, extension, model or settings; e.g.
-  `context`) are exempt and verified by exact-fidelity integration tests instead.
+  Non-AI plugins with no AI surface (no prompt, tools, extension, model or settings — e.g. the
+  read-only `context` inspector and infrastructure plugins such as `tailscale`) are exempt and
+  verified by integration and live tests instead.
 - The design and its decisions (D1–D17): `docs/plugins.md`.
 - The examples: `crates/plugins/*` (clock, titles, personas, websearch, memory, recall,
   artifact, context).

@@ -828,6 +828,7 @@ impl Surface {
             files: None,
             workspace: Some(world.workspace().to_path_buf()),
             panel_url: world.panel_url().map(str::to_owned),
+            network: None,
             secrets: if manifest.has(Capability::Secrets) {
                 Some(world.secrets())
             } else {

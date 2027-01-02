@@ -16,3 +16,4 @@ icarus-panel-plugin-memory = { path = "memory" }
 icarus-panel-plugin-mcp = { path = "mcp" }
 icarus-panel-plugin-skills = { path = "skills" }
 icarus-panel-plugin-context = { path = "context" }
+icarus-panel-plugin-tailscale = { path = "tailscale" }
