@@ -101,9 +101,10 @@ as GitHub issues and fixed, never rewritten into rules.
   `script/evals --plugin <id>`.
 - Evals are local, real-model and non-deterministic; they are not CI. The local agent runs them and
   records the result. Flaky failures must be rerun and reported honestly, not hidden.
-- **Exemption:** non-AI, read-only inspector plugins with no prompt, tools, extension, model or
-  settings (for example `context`) have no conversational behaviour to judge. They are verified by
-  exact-fidelity integration tests instead; do not create a fake dataset for them.
+- **Exemption:** non-AI plugins with no prompt, tools, extension, model or settings (for example
+  the read-only `context` inspector or the infrastructure `tailscale` plugin) have no
+  conversational behaviour to judge. They are verified by integration and live tests instead; do
+  not create a fake dataset for them.
 - Unit/integration tests prove wiring; evals prove the model does the right thing with the AI
   surface. Both are required where applicable.
 - Rules that must stay green when the host or a plugin changes: `cargo test -p icarus --test plugins`

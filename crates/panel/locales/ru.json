@@ -793,5 +793,18 @@
   "Attached files": "Приложенные файлы",
   "Add file": "Добавить файл",
   "Remove file": "Убрать файл",
-  "File contents": "Содержимое файла"
+  "File contents": "Содержимое файла",
+  "Tailscale": "Tailscale",
+  "Connect to tailnet": "Подключить к tailnet",
+  "Connecting…": "Подключение…",
+  "Confirm the device in Tailscale.": "Подтвердите устройство в Tailscale.",
+  "Open Tailscale": "Открыть Tailscale",
+  "Waiting for approval in Tailscale.": "Ожидаем подтверждения в Tailscale.",
+  "Leave tailnet": "Выйти из tailnet",
+  "Hosts": "Хосты",
+  "No other devices on this tailnet.": "Других устройств в этом tailnet нет.",
+  "Online": "В сети",
+  "Offline": "Не в сети",
+  "Tailscale is not connected.": "Tailscale не подключён.",
+  "Connect again": "Подключиться снова"
 }

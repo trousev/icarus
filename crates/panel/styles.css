@@ -7029,3 +7029,91 @@ body.mcp-auth-open { overflow: hidden; }
   .skill-file-head .field { flex-basis: 100%; }
 
 }
+
+/* ---------- plugins: tailscale ---------- */
+@media (max-width: 860px) {
+  .ts-page { padding-top: 36px; }
+}
+.ts-status {
+  margin: 0 0 14px;
+  font-family: var(--font-ui);
+  font-size: 14px;
+  color: var(--muted);
+}
+.ts-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 18px;
+}
+.ts-actions .btn-primary {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+}
+.ts-self {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin: 0 0 22px;
+}
+.ts-self-text {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  min-width: 0;
+}
+.ts-self-name {
+  font-family: var(--font-ui);
+  font-weight: 600;
+  font-size: 14px;
+}
+.ts-self-ip,
+.ts-host-ip,
+.ts-tailnet {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--muted);
+}
+.ts-hosts-head {
+  margin: 0 0 6px;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  color: var(--muted);
+}
+.ts-host {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 11px 4px;
+}
+.ts-host + .ts-host { border-top: 1px solid var(--border); }
+.ts-host-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-ui);
+  font-size: 14px;
+}
+.ts-host-ip { flex: none; margin-left: auto; }
+.ts-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+}
+.ts-dot--on { background: var(--ok); }
+.ts-dot--off { background: var(--border); }
+.ts-empty {
+  margin: 0;
+  font-family: var(--font-body);
+  font-size: 13.5px;
+  color: var(--muted);
+}

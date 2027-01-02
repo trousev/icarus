@@ -22,3 +22,4 @@ icarus-plugin-skills = { path = "../plugins/skills" }
 icarus-plugin-subagents = { path = "../plugins/subagents" }
 icarus-plugin-folders = { path = "../plugins/folders" }
 icarus-plugin-messaging = { path = "../plugins/messaging" }
+icarus-plugin-tailscale = { path = "../plugins/tailscale" }

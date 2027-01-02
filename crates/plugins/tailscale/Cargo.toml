@@ -1,0 +1,17 @@
+[package]
+name = "icarus-plugin-tailscale"
+description = "Tailscale: an embedded tailnet node other plugins use to reach tailnet hosts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+icarus-plugin-api = { path = "../../icarus-plugin-api" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tailscale = { package = "geiserx_tailscale", version = "=0.77.2", default-features = false }
+tokio = { version = "1", features = ["fs", "sync", "time"] }
+tracing = "0.1"
