@@ -6,7 +6,7 @@
 # The remote folder is reachable over SSH. If it has no .env, the script generates one with a
 # random database password, the host's Docker group id and the data paths. The script uploads
 # compose.production.yaml, creates the host data directories, backs up the running stack, pulls
-# the pinned service and pi images for ./script/version, updates ICARUS_VERSION in .env,
+# the pinned service, pi and Moli images for ./script/version, updates ICARUS_VERSION in .env,
 # recreates the compose stack and verifies the running service image and /api/health. A failed
 # update tries to restore the previous version; backups stay under <folder>/backups/<timestamp>/.
 set -euo pipefail
@@ -231,12 +231,15 @@ rollback() {
   exit 1
 }
 
-say "pulling ghcr.io/trousev/icarus:$VERSION and icarus-pi:$VERSION"
+say "pulling ghcr.io/trousev/icarus:$VERSION, icarus-pi:$VERSION and icarus-moli:$VERSION"
 if ! docker pull "ghcr.io/trousev/icarus:$VERSION"; then
   die "could not pull the service image; run ./script/release first and check docker login ghcr.io on the server"
 fi
 if ! docker pull "ghcr.io/trousev/icarus-pi:$VERSION"; then
   die "could not pull the pi image; run ./script/release first and check docker login ghcr.io on the server"
+fi
+if ! docker pull "ghcr.io/trousev/icarus-moli:$VERSION"; then
+  die "could not pull the Moli browser image; run ./script/release first and check docker login ghcr.io on the server"
 fi
 
 mv -f "$NEW" "$COMPOSE"
@@ -291,6 +294,10 @@ if [ "$image" != "ghcr.io/trousev/icarus:$VERSION" ]; then
 fi
 if ! docker image inspect "ghcr.io/trousev/icarus-pi:$VERSION" >/dev/null 2>&1; then
   warn "pi image ghcr.io/trousev/icarus-pi:$VERSION is missing on the server"
+  rollback
+fi
+if ! docker image inspect "ghcr.io/trousev/icarus-moli:$VERSION" >/dev/null 2>&1; then
+  warn "Moli image ghcr.io/trousev/icarus-moli:$VERSION is missing on the server"
   rollback
 fi
 

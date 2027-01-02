@@ -16,12 +16,13 @@
 #   mkdir -p "$ICARUS_DATA_PATH" "$ICARUS_CONFIG_PATH" "$ICARUS_PG_PATH"
 #   docker compose -f compose.production.yaml pull
 #   docker pull "ghcr.io/trousev/icarus-pi:$ICARUS_VERSION"
+#   docker pull "ghcr.io/trousev/icarus-moli:$ICARUS_VERSION"
 #   docker compose -f compose.production.yaml up -d --wait
 #
 # From a checkout the same update is run over SSH by `./script/deploy user@server:/path/to/folder`.
 #
-# The pi image is not a service here, so `docker compose pull` does not fetch it: the
-# explicit `docker pull` line above does. Both images carry the same product version.
+# The pi and Moli browser images are not services here, so `docker compose pull` does not fetch
+# them: the explicit `docker pull` lines above do. All three images carry the same product version.
 #
 # The host directories hold the installation (ICARUS_DATA_PATH: chats, sessions, `.secrets`),
 # the service config (ICARUS_CONFIG_PATH) and the database (ICARUS_PG_PATH). The data directory
@@ -64,8 +65,9 @@ services:
       ICARUS_DATA_DIR: ${ICARUS_DATA_PATH:-/srv/icarus/data}
       ICARUS_UID: ${ICARUS_UID:-1000}
       ICARUS_GID: ${ICARUS_GID:-1000}
-      # The same product version as the service image: one .env pin for both.
+      # The same product version as the service image: one .env pin for all images.
       ICARUS_PI_IMAGE: ghcr.io/trousev/icarus-pi:${ICARUS_VERSION:?}
+      ICARUS_BROWSER_IMAGE: ghcr.io/trousev/icarus-moli:${ICARUS_VERSION:?}
       ICARUS_ADDR: 0.0.0.0:8080
       ICARUS_CONFIG: /etc/icarus/config.yaml
       # Optional: when set, /v1 requires Authorization: Bearer <key>.

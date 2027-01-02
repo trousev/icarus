@@ -97,14 +97,15 @@ version, not the pi version, so it rolls together with the service:
 
 ```sh
 ./script/pi-image          # idempotent; --force rebuilds; prints the tag icarus-pi:<product version>
+./script/browser-image     # idempotent; --force rebuilds; prints the tag icarus-moli:<product version>
 ```
 
 To bump pi: change `pi.version`, set the same version in `docker/pi/package.json`, and regenerate
 `docker/pi/package-lock.json` (`npm install --package-lock-only` in `docker/pi`); `./script/lint` fails
 until the three agree.
 
-`./script/server` builds the image itself when it is missing and passes `ICARUS_PI_IMAGE` to the
-service. When Docker is unavailable or the image is missing, `POST /v1/chat/completions` answers 503
+`./script/server` builds both container images itself when they are missing and passes
+`ICARUS_PI_IMAGE` and `ICARUS_BROWSER_IMAGE` to the service. When Docker is unavailable or the image is missing, `POST /v1/chat/completions` answers 503
 (`pi_unavailable`) instead of starting pi on the host.
 
 API (`crates/icarus/src/openai.rs`):
@@ -144,6 +145,7 @@ Config besides `DATABASE_URL` and `ICARUS_ADDR`:
 | `ICARUS_DATA_VOLUME` | not set | the named volume `ICARUS_DATA_DIR` is a mount of; pi is started on the host daemon and needs the volume's host path |
 | `ICARUS_UID`, `ICARUS_GID` | `1000` | who the service and pi run as, and who owns the data |
 | `ICARUS_PI_IMAGE` | `icarus-pi:<product version>` | the pi image |
+| `ICARUS_BROWSER_IMAGE` | `icarus-moli:<product version>` | the Moli browser image |
 | `ICARUS_PI_ORPHANS` | `own` | `own` removes only this installation's pi containers; `all` removes every `icarus-pi-*` (only for an installation that owns the daemon) |
 | `ICARUS_API_KEY` | not set | when set, `/v1` requires `Authorization: Bearer` |
 | `ICARUS_CONFIG` | `config.yaml` | the YAML config of the service; `./script/server` substitutes `config.development.yaml` |
@@ -622,6 +624,7 @@ the production run does not come from it but from the Docker image — and in bo
 
 ```sh
 ./script/pi-image    # on a machine with the repository: builds icarus-pi:<product version>
+./script/browser-image # ... and icarus-moli:<product version>
 ./icarus
 ```
 
@@ -636,20 +639,23 @@ the fast public minimum (service, DB, version, revision); the admin-only `GET /a
 Settings → Service status show Docker, the pi image, containers, discrepancies, users and the last
 startup cleanup and watchdog tick.
 
-The pi image is tagged with the same product version (`icarus-pi:<version>`); `pi.version` is only the
-upstream pin inside it and is recorded in the image label `pro.trousev.icarus.pi.version`. Production
-pins the image explicitly, e.g. `ICARUS_PI_IMAGE=ghcr.io/trousev/icarus-pi:<version>`.
+The pi and Moli images are tagged with the same product version (`icarus-pi:<version>` and
+`icarus-moli:<version>`); `pi.version` and `docker/browser/VERSION` are only the upstream pins inside
+them and are recorded in their image labels. Production pins the images explicitly, e.g.
+`ICARUS_PI_IMAGE=ghcr.io/trousev/icarus-pi:<version>` and
+`ICARUS_BROWSER_IMAGE=ghcr.io/trousev/icarus-moli:<version>`.
 
 ## Production
 
-A tag `v<version>` starts `rust-release.yml`, which builds and pushes both images to GHCR:
+A tag `v<version>` starts `rust-release.yml`, which builds and pushes all three images to GHCR:
 
 | Image | Dockerfile | What it is |
 |---|---|---|
 | `ghcr.io/trousev/icarus:<version>` | `docker/service/Dockerfile` | the service with the panel embedded; carries the Docker CLI |
 | `ghcr.io/trousev/icarus-pi:<version>` | `docker/pi/Dockerfile` | pi from the lockfile; one container per conversation |
+| `ghcr.io/trousev/icarus-moli:<version>` | `docker/browser/Dockerfile` | Moli browser engine; one container per chat |
 
-Both are `linux/amd64`. Make the two GHCR packages public after the first release, or log the host in
+All are `linux/amd64`. Make the three GHCR packages public after the first release, or log the host in
 to `ghcr.io` with a read-only token; otherwise `docker pull` fails.
 
 ### Install
@@ -686,7 +692,7 @@ DOCKER_GID=<gid>            # getent group docker | cut -d: -f3
 # ICARUS_URL=https://icarus.example/  # optional: external panel address for links in chat
 ```
 
-`ICARUS_VERSION` pins both images: one number names the service and pi. The three path defaults
+`ICARUS_VERSION` pins all three images: one number names the service, pi and Moli. The three path defaults
 live in `/srv/icarus`; use any absolute host paths you want, for example on a larger disk.
 The data directory is mounted at the same absolute path inside the container so pi containers on
 the host daemon receive it directly. Create the directories before starting:
@@ -695,11 +701,13 @@ the host daemon receive it directly. Create the directories before starting:
 mkdir -p "${ICARUS_DATA_PATH:-/srv/icarus/data}" "${ICARUS_CONFIG_PATH:-/srv/icarus/config}" "${ICARUS_PG_PATH:-/srv/icarus/pg}"
 ```
 
-2. Pull both images and start. The pi image is not a compose service, so it is pulled explicitly:
+2. Pull all three images and start. The pi and Moli images are not compose services, so they are
+pulled explicitly:
 
 ```sh
 docker compose -f compose.production.yaml pull
 docker pull "ghcr.io/trousev/icarus-pi:$ICARUS_VERSION"
+docker pull "ghcr.io/trousev/icarus-moli:$ICARUS_VERSION"
 docker compose -f compose.production.yaml up -d --wait
 ```
 
@@ -731,6 +739,7 @@ Bump `ICARUS_VERSION` in `.env`, then pull and recreate:
 ```sh
 docker compose -f compose.production.yaml pull
 docker pull "ghcr.io/trousev/icarus-pi:$ICARUS_VERSION"
+docker pull "ghcr.io/trousev/icarus-moli:$ICARUS_VERSION"
 docker compose -f compose.production.yaml up -d --wait
 ```
 
@@ -753,9 +762,9 @@ and `ICARUS_URL` to the server's `.env`. If `.env` already exists, `ICARUS_VERSI
 `compose.production.yaml` from the checkout, creates the configured host directories, validates
 the stack with `docker compose config`, and backs up the running installation under
 `<folder>/backups/<timestamp>/` (`icarus.sql.gz`, `icarus-data.tgz`, `icarus-config.tgz`, the old
-`.env` and compose file). It then pulls both images for `./script/version`, updates
+`.env` and compose file). It then pulls the service, pi and Moli images for `./script/version`, updates
 `ICARUS_VERSION` in `.env`, runs `docker compose pull` and `up -d --wait`, and verifies the running
-service image, the pi image and `/api/health` with the expected version. If the update fails it
+service image, the pi and Moli images and `/api/health` with the expected version. If the update fails it
 restores the previous `.env` and compose file and tries `up -d --wait`; migrations are forward
 only, so a rollback across a destructive migration is still a restore from the backup above.
 The server needs Docker with the compose plugin and access to GHCR (run `docker login ghcr.io`

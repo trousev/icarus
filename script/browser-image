@@ -3,9 +3,10 @@
 #
 #   ./script/browser-image           # idempotent: does not rebuild an existing image
 #   ./script/browser-image --force   # rebuild
-#   ICARUS_BROWSER_IMAGE="$(./script/browser-image)"
+#   BROWSER_IMAGE="$(./script/browser-image)"
 #
-# The tag is icarus-moli:<Moli version>; the plugin's Config defaults to that tag.
+# The tag is icarus-moli:<product version>, like icarus-pi: the image rolls together with the
+# service. docker/browser/VERSION pins the upstream Moli release inside it.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -22,9 +23,10 @@ for arg in "$@"; do
   esac
 done
 
-VERSION="$(tr -d '[:space:]' <docker/browser/VERSION)"
-[ -n "$VERSION" ] || die 'docker/browser/VERSION is empty'
-IMAGE="icarus-moli:$VERSION"
+MOLI_VERSION="$(tr -d '[:space:]' <docker/browser/VERSION)"
+[ -n "$MOLI_VERSION" ] || die 'docker/browser/VERSION is empty'
+PRODUCT_VERSION="$("$ROOT/script/version")"
+IMAGE="icarus-moli:$PRODUCT_VERSION"
 
 command -v docker >/dev/null 2>&1 || die 'docker not found'
 docker info >/dev/null 2>&1 || die 'docker is not responding — start the daemon'
@@ -35,10 +37,11 @@ if [ "$FORCE" = 0 ] && docker image inspect "$IMAGE" >/dev/null 2>&1; then
   exit 0
 fi
 
-say "building $IMAGE (Moli $VERSION)"
+say "building $IMAGE (Moli $MOLI_VERSION)"
 docker build \
   --file docker/browser/Dockerfile \
-  --build-arg "MOLI_VERSION=$VERSION" \
+  --build-arg "MOLI_VERSION=$MOLI_VERSION" \
+  --build-arg "PRODUCT_VERSION=$PRODUCT_VERSION" \
   --tag "$IMAGE" \
   . >&2
 say "done: $IMAGE"
