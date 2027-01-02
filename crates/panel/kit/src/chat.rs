@@ -11,6 +11,7 @@ use wasm_bindgen::JsCast;
 
 use crate::alive::Alive;
 use crate::chat_api::{self, PersonaChoice, StreamEvent};
+use crate::credential::CredentialCard;
 use crate::i18n::{format_bytes, format_time, tr, trn, trp};
 use crate::icons::{
     AgentIcon, ArchiveIcon, AttachIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon,
@@ -3788,6 +3789,12 @@ pub fn Conversation(
                                     .then(|| {
                                         view! {
                                             <McpAuthCard
+                                                chat=Signal::derive(move || {
+                                                    chat_id.get().unwrap_or_default()
+                                                })
+                                                active=Signal::derive(move || working.get())
+                                            />
+                                            <CredentialCard
                                                 chat=Signal::derive(move || {
                                                     chat_id.get().unwrap_or_default()
                                                 })

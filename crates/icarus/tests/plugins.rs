@@ -10743,3 +10743,250 @@ async fn builtin_icarus_persona_is_default_locked_and_off_with_the_plugin(pool: 
     assert!(!off.render().contains("Edited base character."));
     assert!(!off.soul.iter().any(|section| section.source == "personas"));
 }
+
+// ---------------------------------------------------------------- browser credentials
+
+#[sqlx::test(migrations = false)]
+async fn browser_credential_prompt_saves_only_to_its_person(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("browser").await;
+    let alice_id = user_with_role(&fixture, "alice", "user").await;
+    let bob_id = user_with_role(&fixture, "bob", "user").await;
+    let alice_model = repo::find_user(&fixture.db, alice_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let alice = plugin_engine::caller(&alice_model);
+    let chat = new_chat(&fixture).await;
+    let chat_ref = icarus_plugin_api::ChatRef {
+        id: chat.id,
+        owner_id: alice_id,
+        title: None,
+        private: false,
+    };
+
+    // Wait for the panel card, then have the wrong person try to submit it.
+    let host = fixture.state.plugins.clone();
+    let caller_ref = alice.clone();
+    let task_chat = chat_ref.clone();
+    let pending_task = tokio::spawn(async move {
+        host.call_tool(
+            "browser_request_login",
+            json!({"service": "Tesco"}),
+            Some(caller_ref),
+            Access::User,
+            Some(task_chat),
+        )
+        .await
+    });
+    let mut found_id = None;
+    for _ in 0..200 {
+        let response = call_as(
+            fixture.state.clone(),
+            Some("alice"),
+            "GET",
+            &format!("/api/credentials/pending?chat={}", chat.id),
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let payload = body(response).await;
+        if payload.get("id").and_then(Value::as_str).is_some() {
+            assert_eq!(payload["service"], "tesco");
+            assert_eq!(payload["kind"], "login");
+            found_id = payload["id"].as_str().map(str::to_owned);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let id = found_id.expect("the credential card request is pending");
+
+    // Bob cannot see or submit Alice's prompt.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "GET",
+        &format!("/api/credentials/pending?chat={}", chat.id),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(body(response).await.is_null());
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "POST",
+        "/api/credentials/submit",
+        Some(json!({"id": id, "value": "stolen"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(!pending_task.is_finished());
+
+    // Alice submits; the tool returns only confirmation, never the value.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        "/api/credentials/submit",
+        Some(json!({"id": id, "value": "alice-secret-login"})),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        body(response).await
+    );
+    let out = pending_task.await.unwrap().unwrap();
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        out.text.contains("Saved the login for `tesco`"),
+        "{}",
+        out.text
+    );
+    assert!(!out.text.contains("alice-secret-login"));
+
+    // The value lands in Alice's own vault door, under the browser plugin and her owner id.
+    let stored = fixture
+        .state
+        .keys
+        .read(
+            Actor::Person(&alice_model),
+            Feature::plugin("browser"),
+            "tesco.login",
+            Owner::User(alice_id),
+            icarus::keys::Module::plugin("browser"),
+            "test read",
+        )
+        .await
+        .unwrap();
+    assert_eq!(stored.expose(), "alice-secret-login");
+    let bob_model = repo::find_user(&fixture.db, bob_id).await.unwrap().unwrap();
+    assert!(matches!(
+        fixture
+            .state
+            .keys
+            .read(
+                Actor::Person(&bob_model),
+                Feature::plugin("browser"),
+                "tesco.login",
+                Owner::User(alice_id),
+                icarus::keys::Module::plugin("browser"),
+                "test read",
+            )
+            .await,
+        Err(icarus::keys::Error::Forbidden)
+    ));
+
+    // Cancelling removes the prompt and resolves the waiting tool as cancelled.
+    let host = fixture.state.plugins.clone();
+    let caller_ref = alice.clone();
+    let task_chat = chat_ref.clone();
+    let pending_task = tokio::spawn(async move {
+        host.call_tool(
+            "browser_request_password",
+            json!({"service": "tesco"}),
+            Some(caller_ref),
+            Access::User,
+            Some(task_chat),
+        )
+        .await
+    });
+    let mut id = None;
+    for _ in 0..200 {
+        let response = call_as(
+            fixture.state.clone(),
+            Some("alice"),
+            "GET",
+            &format!("/api/credentials/pending?chat={}", chat.id),
+            None,
+        )
+        .await;
+        let payload = body(response).await;
+        if let Some(found) = payload.get("id").and_then(Value::as_str) {
+            id = Some(found.to_owned());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let id = id.expect("the password request is pending");
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        "/api/credentials/cancel",
+        Some(json!({"id": id})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let out = pending_task.await.unwrap().unwrap();
+    assert!(out.is_error);
+    assert!(out.text.contains("cancelled"), "{}", out.text);
+    // The cancelled password was not stored.
+    assert!(matches!(
+        fixture
+            .state
+            .keys
+            .read(
+                Actor::Person(&alice_model),
+                Feature::plugin("browser"),
+                "tesco.password",
+                Owner::User(alice_id),
+                icarus::keys::Module::plugin("browser"),
+                "test read",
+            )
+            .await,
+        Err(icarus::keys::Error::NotFound)
+    ));
+}
+
+#[sqlx::test(migrations = false)]
+async fn browser_tools_prompt_and_private_refusal(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("browser").await;
+    let chat = new_chat(&fixture).await;
+    let local = caller(&fixture, "local").await;
+    let prompt = fixture
+        .state
+        .plugins
+        .prompt(Some(local.clone()), Access::User, Some(chat_ref(&chat)))
+        .await
+        .unwrap();
+    let text = prompt.render();
+    for tool in [
+        "browser_open",
+        "browser_snapshot",
+        "browser_click",
+        "browser_type",
+        "browser_request_login",
+        "browser_request_password",
+        "browser_request_token",
+        "browser_request_2fa",
+        "browser_close",
+    ] {
+        assert!(text.contains(tool), "prompt misses {tool}: {text}");
+    }
+    assert!(text.contains("${service.field}"), "{text}");
+
+    let private = icarus_plugin_api::ChatRef {
+        id: chat.id,
+        owner_id: chat.owner_id,
+        title: None,
+        private: true,
+    };
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "browser_open",
+            json!({"url": "https://example.com"}),
+            Some(local),
+            Access::User,
+            Some(private),
+        )
+        .await
+        .unwrap();
+    assert!(out.is_error);
+    assert!(out.text.to_lowercase().contains("private"), "{}", out.text);
+}

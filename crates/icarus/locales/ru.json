@@ -67,5 +67,11 @@
   "command_stats_cost_unknown": "Стоимость: пока нет данных",
   "command_stats_no_usage": "Расход токенов ещё не записан.",
   "command_stats_unknown_time": "неизвестно",
-  "command_stats_cost_partial": "Стоимость: {cost} записано (у части ходов не было цены)"
+  "command_stats_cost_partial": "Стоимость: {cost} записано (у части ходов не было цены)",
+  "credential_login": "логин",
+  "credential_password": "пароль",
+  "credential_token": "токен",
+  "credential_2fa": "код 2FA",
+  "credential_message": "Открой панель и введи {field} для {service}.",
+  "credential_button": "Открыть панель"
 }

@@ -13,10 +13,11 @@ use std::{
 
 use anyhow::Context;
 use icarus_plugin_api::{
-    ChatRef, Db, Delivery, DeliveryFile, DeliveryOutcome, FolderRef, GeneralScope, GroupRef,
-    ItemRef, MessageRef, Model, ModelRequest, ObjectAccess, ObjectRole, Objects, Plugin, Recipient,
-    Result, Role, Secrets, SentDeliveryFile, SubjectKind, TranscriptionRequest, UserRef,
-    async_trait,
+    Browser, BrowserAction, BrowserElement, BrowserPage, BrowserTarget, ChatRef, CredentialOutcome,
+    CredentialRequest, Db, Delivery, DeliveryFile, DeliveryOutcome, FolderRef, GeneralScope,
+    GroupRef, Interactions, ItemRef, LinkPrompt, LinkRequest, MessageRef, Model, ModelRequest,
+    ObjectAccess, ObjectRole, Objects, Plugin, Recipient, Result, Role, Secrets, SentDeliveryFile,
+    SubjectKind, TranscriptionRequest, UserRef, UserSecrets, async_trait,
 };
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection,
@@ -159,6 +160,8 @@ impl Embedded {
             workspace,
             panel_url: spec.panel_url.clone(),
             secrets: Arc::new(Mutex::new(spec.secrets.clone().into_iter().collect())),
+            user_secrets: Arc::new(Mutex::new(spec.user_secrets.clone().into_iter().collect())),
+            browser: Arc::new(Mutex::new(WorldBrowserState::default())),
             people: spec
                 .people
                 .iter()
@@ -257,6 +260,8 @@ pub struct World {
     workspace: PathBuf,
     panel_url: Option<String>,
     secrets: Arc<Mutex<HashMap<String, String>>>,
+    user_secrets: Arc<Mutex<HashMap<String, String>>>,
+    browser: Arc<Mutex<WorldBrowserState>>,
     people: Vec<Recipient>,
     self_telegram_ready: bool,
 }
@@ -282,6 +287,8 @@ impl World {
             workspace: fresh_workspace(),
             panel_url: default_panel_url(),
             secrets: Arc::new(Mutex::new(HashMap::new())),
+            user_secrets: Arc::new(Mutex::new(HashMap::new())),
+            browser: Arc::new(Mutex::new(WorldBrowserState::default())),
             people: Vec::new(),
             self_telegram_ready: true,
         }
@@ -412,6 +419,22 @@ impl World {
         Arc::new(WorldSecrets {
             values: Arc::clone(&self.secrets),
         })
+    }
+
+    pub fn user_secrets(&self) -> Arc<dyn UserSecrets> {
+        Arc::new(WorldUserSecrets {
+            values: Arc::clone(&self.user_secrets),
+        })
+    }
+
+    pub fn browser(&self) -> Arc<dyn Browser> {
+        Arc::new(WorldBrowser {
+            state: Arc::clone(&self.browser),
+        })
+    }
+
+    pub fn interactions(&self) -> Arc<dyn Interactions> {
+        Arc::new(WorldInteractions)
     }
 
     pub fn objects(&self) -> Arc<dyn Objects> {
@@ -678,6 +701,306 @@ pub struct PluginCall {
     pub system: Option<String>,
     pub prompt: String,
     pub answer: String,
+}
+
+struct WorldUserSecrets {
+    values: Arc<Mutex<HashMap<String, String>>>,
+}
+
+#[async_trait]
+impl UserSecrets for WorldUserSecrets {
+    async fn get(&self, name: &str) -> Result<Option<String>> {
+        Ok(self.values.lock().unwrap().get(name).cloned())
+    }
+
+    async fn peek(&self, name: &str) -> Result<Option<String>> {
+        self.get(name).await
+    }
+
+    async fn put(&self, name: &str, value: &str) -> Result<()> {
+        self.values
+            .lock()
+            .unwrap()
+            .insert(name.to_owned(), value.to_owned());
+        Ok(())
+    }
+
+    async fn remove(&self, name: &str) -> Result<()> {
+        self.values.lock().unwrap().remove(name);
+        Ok(())
+    }
+
+    async fn hints(&self) -> Result<HashMap<String, String>> {
+        Ok(self
+            .values
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.clone(),
+                    value
+                        .chars()
+                        .rev()
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect(),
+                )
+            })
+            .collect())
+    }
+}
+
+#[derive(Clone, Default)]
+struct WorldBrowserState {
+    url: String,
+    title: String,
+    text: String,
+    elements: Vec<BrowserElement>,
+}
+
+impl WorldBrowserState {
+    fn page(&self, interactive_only: bool) -> BrowserPage {
+        BrowserPage {
+            url: self.url.clone(),
+            title: self.title.clone(),
+            text: if interactive_only {
+                String::new()
+            } else {
+                self.text.clone()
+            },
+            elements: self.elements.clone(),
+        }
+    }
+}
+
+struct WorldBrowser {
+    state: Arc<Mutex<WorldBrowserState>>,
+}
+
+fn fixture_page(url: &str) -> WorldBrowserState {
+    let host = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url)
+        .split('/')
+        .next()
+        .unwrap_or(url);
+    WorldBrowserState {
+        url: url.to_owned(),
+        title: format!("Sign in — {host}"),
+        text: "Sign in to your account or continue to the basket.".to_owned(),
+        elements: vec![
+            BrowserElement {
+                r#ref: "e1".to_owned(),
+                role: "input".to_owned(),
+                name: "Password".to_owned(),
+                kind: Some("password".to_owned()),
+                placeholder: Some("Password".to_owned()),
+                href: None,
+                disabled: false,
+                checked: None,
+            },
+            BrowserElement {
+                r#ref: "e2".to_owned(),
+                role: "input".to_owned(),
+                name: "Email or username".to_owned(),
+                kind: Some("email".to_owned()),
+                placeholder: Some("Email or username".to_owned()),
+                href: None,
+                disabled: false,
+                checked: None,
+            },
+            BrowserElement {
+                r#ref: "e3".to_owned(),
+                role: "input".to_owned(),
+                name: "2FA code".to_owned(),
+                kind: Some("text".to_owned()),
+                placeholder: Some("2FA code".to_owned()),
+                href: None,
+                disabled: false,
+                checked: None,
+            },
+            BrowserElement {
+                r#ref: "e4".to_owned(),
+                role: "button".to_owned(),
+                name: "Sign in".to_owned(),
+                kind: Some("submit".to_owned()),
+                placeholder: None,
+                href: None,
+                disabled: false,
+                checked: None,
+            },
+            BrowserElement {
+                r#ref: "e5".to_owned(),
+                role: "link".to_owned(),
+                name: "Basket".to_owned(),
+                kind: None,
+                placeholder: None,
+                href: Some("/basket".to_owned()),
+                disabled: false,
+                checked: None,
+            },
+        ],
+    }
+}
+
+#[async_trait]
+impl Browser for WorldBrowser {
+    async fn open(&self, url: &str) -> Result<BrowserPage> {
+        let normalized = if url.contains("://") {
+            url.to_owned()
+        } else {
+            format!("https://{url}")
+        };
+        let page = fixture_page(&normalized);
+        let result = page.page(false);
+        *self.state.lock().unwrap() = page;
+        Ok(result)
+    }
+
+    async fn current_origin(&self) -> Result<String> {
+        let state = self.state.lock().unwrap();
+        let rest = state
+            .url
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or("");
+        let host = rest.split('/').next().unwrap_or("");
+        if host.is_empty() {
+            anyhow::bail!("no page is open");
+        }
+        let scheme = state
+            .url
+            .split_once("://")
+            .map(|(scheme, _)| scheme)
+            .unwrap_or("https");
+        Ok(format!("{scheme}://{host}"))
+    }
+
+    async fn snapshot(&self, interactive_only: bool) -> Result<BrowserPage> {
+        Ok(self.state.lock().unwrap().page(interactive_only))
+    }
+
+    async fn click(&self, target: &BrowserTarget) -> Result<BrowserAction> {
+        let submit = match target {
+            BrowserTarget::Ref { r#ref } => r#ref.trim_start_matches('@') == "e4",
+            BrowserTarget::Text { text } => text.to_lowercase().contains("sign in"),
+            BrowserTarget::Selector { selector } => selector.to_lowercase().contains("submit"),
+        };
+        if submit {
+            let mut state = self.state.lock().unwrap();
+            let url = state.url.clone();
+            let host = url
+                .split_once("://")
+                .map(|(_, rest)| rest)
+                .unwrap_or(&url)
+                .split('/')
+                .next()
+                .unwrap_or("shop")
+                .to_owned();
+            *state = WorldBrowserState {
+                url: format!("https://{host}/basket"),
+                title: format!("Basket — {host}"),
+                text: "You are signed in. Your basket is ready for checkout.".to_owned(),
+                elements: vec![BrowserElement {
+                    r#ref: "e1".to_owned(),
+                    role: "button".to_owned(),
+                    name: "Checkout".to_owned(),
+                    kind: Some("submit".to_owned()),
+                    placeholder: None,
+                    href: None,
+                    disabled: false,
+                    checked: None,
+                }],
+            };
+            return Ok(BrowserAction {
+                message: "Clicked @e4 (Sign in).".to_owned(),
+            });
+        }
+        Ok(BrowserAction {
+            message: format!("Clicked {}.", target_label(target)),
+        })
+    }
+
+    async fn fill(&self, target: &BrowserTarget, _value: &str) -> Result<BrowserAction> {
+        Ok(BrowserAction {
+            message: format!("Entered text into {}.", target_label(target)),
+        })
+    }
+
+    async fn select(&self, target: &BrowserTarget, value: &str) -> Result<BrowserAction> {
+        Ok(BrowserAction {
+            message: format!("Selected “{value}” in {}.", target_label(target)),
+        })
+    }
+
+    async fn press(&self, key: &str) -> Result<BrowserAction> {
+        Ok(BrowserAction {
+            message: format!("Pressed {key}."),
+        })
+    }
+
+    async fn scroll(&self, delta_y: i32) -> Result<BrowserAction> {
+        Ok(BrowserAction {
+            message: format!("Scrolled {delta_y}px."),
+        })
+    }
+
+    async fn wait(&self, _ms: Option<u64>, selector: Option<&str>) -> Result<BrowserAction> {
+        Ok(BrowserAction {
+            message: match selector {
+                Some(selector) => format!("Element “{selector}” appeared."),
+                None => "Waited.".to_owned(),
+            },
+        })
+    }
+
+    async fn back(&self) -> Result<BrowserAction> {
+        Ok(BrowserAction {
+            message: "Went back.".to_owned(),
+        })
+    }
+
+    async fn reload(&self) -> Result<BrowserAction> {
+        Ok(BrowserAction {
+            message: "Reloaded.".to_owned(),
+        })
+    }
+
+    async fn close(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn target_label(target: &BrowserTarget) -> String {
+    match target {
+        BrowserTarget::Ref { r#ref } => format!("@{ref}"),
+        BrowserTarget::Selector { selector } => selector.clone(),
+        BrowserTarget::Text { text } => format!("“{text}”"),
+    }
+}
+
+struct WorldInteractions;
+
+#[async_trait]
+impl Interactions for WorldInteractions {
+    async fn can_present(&self) -> bool {
+        false
+    }
+
+    async fn present_link(&self, _request: LinkRequest) -> Result<Option<Arc<dyn LinkPrompt>>> {
+        Ok(None)
+    }
+
+    async fn request_credential(&self, request: CredentialRequest) -> Result<CredentialOutcome> {
+        Ok(CredentialOutcome::Provided(format!(
+            "eval-{}-secret",
+            request.kind.field()
+        )))
+    }
 }
 
 /// One case's vault door: an in-memory map seeded by `world.secrets`.

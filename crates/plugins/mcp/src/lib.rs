@@ -189,10 +189,7 @@ async fn wait_for(env: &routes::Env, call: &Call, row: &server::Model) -> Result
             }
         };
         match interactions
-            .present_link(LinkRequest {
-                subject: row.name.clone(),
-                url,
-            })
+            .present_link(LinkRequest::new(row.name.clone(), url))
             .await
         {
             Ok(Some(found)) => {

@@ -12,10 +12,10 @@ use std::{
 use axum::http::HeaderMap;
 use icarus_core::{Access, ChatFolder};
 use icarus_plugin_api::{
-    ChatRef, DeliveryFailure, DeliveryFile, DeliveryOutcome, FolderRef, GeneralScope, GroupRef,
-    Interactions, ItemRef, LinkPrompt, LinkRequest, MessageRef, ModelRequest, ObjectAccess,
-    ObjectRole, Objects, Recipient, Role, RouteError, SentDeliveryFile, SubjectKind,
-    TranscriptionRequest, UserRef,
+    Browser, ChatRef, CredentialOutcome, CredentialRequest, DeliveryFailure, DeliveryFile,
+    DeliveryOutcome, FolderRef, GeneralScope, GroupRef, Interactions, ItemRef, LinkPrompt,
+    LinkRequest, MessageRef, ModelRequest, ObjectAccess, ObjectRole, Objects, Recipient, Role,
+    RouteError, SentDeliveryFile, SubjectKind, TranscriptionRequest, UserRef,
 };
 use icarus_plugin_host::engine::Engine;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
@@ -53,12 +53,18 @@ pub struct Service {
     pub model: ModelClient,
     pub panel: Arc<PanelBus>,
     pub interactions: Arc<crate::telegram::Interactions>,
+    pub credentials: Arc<crate::credentials::CredentialBroker>,
+    browser: Arc<crate::browser::BrowserManager>,
     runtime: OnceLock<Runtime>,
 }
 
 impl Service {
     pub fn new(db: DatabaseConnection, config: Config, keys: Arc<Vault>) -> Self {
         let model = ModelClient::new(db.clone(), keys.clone());
+        let browser = Arc::new(crate::browser::BrowserManager::new(
+            config.browser_image.clone(),
+            &config.data_dir,
+        ));
         Self {
             db,
             config,
@@ -66,8 +72,14 @@ impl Service {
             model,
             panel: Arc::new(PanelBus::new()),
             interactions: Arc::new(crate::telegram::Interactions::new()),
+            credentials: Arc::new(crate::credentials::CredentialBroker::new()),
+            browser,
             runtime: OnceLock::new(),
         }
+    }
+
+    pub async fn shutdown_browser(&self) {
+        self.browser.shutdown().await;
     }
 
     /// The pi registry and the host are created after the engine; scheduled runs use them.
@@ -145,6 +157,7 @@ impl Engine for Service {
             config: self.config.clone(),
             keys: self.keys.clone(),
             interactions: self.interactions.clone(),
+            credentials: self.credentials.clone(),
             user: user.cloned(),
             chat: chat.cloned(),
         })
@@ -251,6 +264,122 @@ impl Engine for Service {
             .keys
             .hints(Feature::plugin(plugin), Owner::System)
             .await?)
+    }
+
+    async fn user_secret(
+        &self,
+        plugin: &'static str,
+        name: &str,
+        user: Option<Uuid>,
+        read_only: bool,
+    ) -> anyhow::Result<Option<String>> {
+        let Some(user) = user else {
+            anyhow::bail!("a personal secret needs a signed-in person");
+        };
+        let user = repo::find_user(&self.db, user)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("there is no person {user}"))?;
+        let reason = format!("plugin {plugin} reads the person's `{name}`");
+        let result = if read_only {
+            self.keys
+                .peek(
+                    Actor::Person(&user),
+                    Feature::plugin(plugin),
+                    name,
+                    Owner::User(user.id),
+                )
+                .await
+        } else {
+            self.keys
+                .read(
+                    Actor::Person(&user),
+                    Feature::plugin(plugin),
+                    name,
+                    Owner::User(user.id),
+                    Module::plugin(plugin),
+                    &reason,
+                )
+                .await
+        };
+        match result {
+            Ok(secret) => Ok(Some(secret.expose().to_owned())),
+            Err(crate::keys::Error::NotFound) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn put_user_secret(
+        &self,
+        plugin: &'static str,
+        name: &str,
+        user: Option<Uuid>,
+        value: &str,
+    ) -> anyhow::Result<()> {
+        let Some(user) = user else {
+            anyhow::bail!("a personal secret needs a signed-in person");
+        };
+        let user = repo::find_user(&self.db, user)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("there is no person {user}"))?;
+        self.keys
+            .put(
+                Actor::Person(&user),
+                Feature::plugin(plugin),
+                name,
+                Owner::User(user.id),
+                value,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn delete_user_secret(
+        &self,
+        plugin: &'static str,
+        name: &str,
+        user: Option<Uuid>,
+    ) -> anyhow::Result<()> {
+        let Some(user) = user else {
+            anyhow::bail!("a personal secret needs a signed-in person");
+        };
+        let user = repo::find_user(&self.db, user)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("there is no person {user}"))?;
+        self.keys
+            .revoke(
+                Actor::Person(&user),
+                Feature::plugin(plugin),
+                name,
+                Owner::User(user.id),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn user_secret_hints(
+        &self,
+        plugin: &'static str,
+        user: Option<Uuid>,
+    ) -> anyhow::Result<std::collections::HashMap<String, String>> {
+        let Some(user) = user else {
+            return Ok(std::collections::HashMap::new());
+        };
+        let user = repo::find_user(&self.db, user)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("there is no person {user}"))?;
+        Ok(self
+            .keys
+            .hints(Feature::plugin(plugin), Owner::User(user.id))
+            .await?)
+    }
+
+    fn browser(
+        &self,
+        _plugin: &'static str,
+        _user: Option<&UserRef>,
+        chat: Option<&ChatRef>,
+    ) -> Arc<dyn Browser> {
+        self.browser.door(chat.map(|chat| chat.id))
     }
 
     async fn complete(
@@ -387,6 +516,7 @@ impl Engine for Service {
             telegram: Arc::new(crate::telegram::Controller::new()),
             panel: self.panel.clone(),
             interactions: self.interactions.clone(),
+            credentials: self.credentials.clone(),
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let sink = Arc::new(RunSink { tx });
@@ -616,6 +746,7 @@ struct InteractionsDoor {
     config: Config,
     keys: Arc<Vault>,
     interactions: Arc<crate::telegram::Interactions>,
+    credentials: Arc<crate::credentials::CredentialBroker>,
     user: Option<UserRef>,
     chat: Option<ChatRef>,
 }
@@ -687,6 +818,101 @@ impl Interactions for InteractionsDoor {
             .await
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         Ok(Some(prompt))
+    }
+
+    async fn request_credential(
+        &self,
+        request: CredentialRequest,
+    ) -> anyhow::Result<CredentialOutcome> {
+        let user = self
+            .user
+            .as_ref()
+            .filter(|user| user.access >= Access::User)
+            .ok_or_else(|| anyhow::anyhow!("a credential prompt needs a signed-in person"))?;
+        let chat = self
+            .chat
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("a credential prompt needs a chat"))?;
+        let (id, receiver) = self.credentials.begin(chat.id, user.id, request.clone());
+        let prompt = self
+            .present_credential_notice(user, chat.id, &request)
+            .await;
+        let outcome = if let Some(prompt) = &prompt {
+            tokio::select! {
+                result = receiver => result.unwrap_or(CredentialOutcome::Cancelled),
+                _ = prompt.cancelled() => {
+                    let _ = self.credentials.cancel(id, user.id);
+                    CredentialOutcome::Cancelled
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(10 * 60)) => {
+                    let _ = self.credentials.cancel(id, user.id);
+                    CredentialOutcome::Cancelled
+                }
+            }
+        } else {
+            match tokio::time::timeout(std::time::Duration::from_secs(10 * 60), receiver).await {
+                Ok(Ok(outcome)) => outcome,
+                _ => {
+                    let _ = self.credentials.cancel(id, user.id);
+                    CredentialOutcome::Cancelled
+                }
+            }
+        };
+        if let Some(prompt) = prompt {
+            let state = match &outcome {
+                CredentialOutcome::Provided(_) => icarus_plugin_api::LinkState::SignedIn,
+                CredentialOutcome::Cancelled => icarus_plugin_api::LinkState::Cancelled,
+            };
+            prompt.finish(state).await;
+        }
+        Ok(outcome)
+    }
+}
+
+impl InteractionsDoor {
+    /// Send the Telegram "open the panel and enter…" link when the chat has a Telegram place and
+    /// the installation has an external panel URL. The panel card works even when this returns
+    /// `None`.
+    async fn present_credential_notice(
+        &self,
+        user: &UserRef,
+        chat_id: Uuid,
+        request: &CredentialRequest,
+    ) -> Option<Arc<dyn LinkPrompt>> {
+        let panel_url = self.config.panel_url.as_deref()?;
+        let target = self.target().await?;
+        // A credential prompt never goes to a group: only a private Telegram chat may show the
+        // "open the panel" link.
+        if target.chat_id <= 0 {
+            return None;
+        }
+        let api = self.api().await?;
+        let field_key = match request.kind {
+            icarus_plugin_api::CredentialKind::Login => "credential_login",
+            icarus_plugin_api::CredentialKind::Password => "credential_password",
+            icarus_plugin_api::CredentialKind::Token => "credential_token",
+            icarus_plugin_api::CredentialKind::TwoFactor => "credential_2fa",
+        };
+        let field = crate::telegram::bot_text(&user.language, field_key, request.kind.label());
+        let message = crate::telegram::bot_text(
+            &user.language,
+            "credential_message",
+            "Open the panel and enter the {field} for {service}.",
+        )
+        .replace("{field}", &field)
+        .replace("{service}", &request.service);
+        let button = crate::telegram::bot_text(&user.language, "credential_button", "Open panel");
+        let url = format!("{}/chats/{}", panel_url.trim_end_matches('/'), chat_id);
+        let link = LinkRequest::new(request.service.clone(), url)
+            .message(message)
+            .button(button);
+        match self.interactions.present(api, target, link).await {
+            Ok(prompt) => Some(prompt),
+            Err(error) => {
+                tracing::warn!(error = %error, "could not send the credential link to Telegram");
+                None
+            }
+        }
     }
 }
 

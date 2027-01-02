@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    engine::{DeliveryDoor, Engine, ModelDoor, SecretsDoor},
+    engine::{DeliveryDoor, Engine, ModelDoor, SecretsDoor, UserSecretsDoor},
     registry::{Registered, Registry},
 };
 
@@ -355,6 +355,19 @@ impl Host {
                 read_only,
             }) as Arc<dyn Secrets>
         });
+        let user_secrets: Option<Arc<dyn icarus_plugin_api::UserSecrets>> =
+            manifest.has(Capability::UserSecrets).then(|| {
+                Arc::new(UserSecretsDoor {
+                    engine: self.engine.clone(),
+                    plugin: manifest.id,
+                    user: user.as_ref().map(|user| user.id),
+                }) as Arc<dyn icarus_plugin_api::UserSecrets>
+            });
+        let browser: Option<Arc<dyn icarus_plugin_api::Browser>> =
+            manifest.has(Capability::Browser).then(|| {
+                self.engine
+                    .browser(manifest.id, user.as_ref(), chat.as_ref())
+            });
         let model: Option<Arc<dyn Model>> = manifest.has(Capability::Model).then(|| {
             Arc::new(ModelDoor {
                 engine: self.engine.clone(),
@@ -402,6 +415,8 @@ impl Host {
             workspace,
             panel_url: self.engine.panel_url(),
             secrets,
+            user_secrets,
+            browser,
             model,
             turns,
             delivery,
@@ -1885,6 +1900,7 @@ fn capability_label(capability: Capability) -> String {
             Capability::Turns => "turns",
             Capability::Files => "files",
             Capability::Secrets => "secrets",
+            Capability::UserSecrets => "userSecrets",
             Capability::Settings => "settings",
             Capability::Tools => "tools",
             Capability::Commands => "commands",
@@ -1900,6 +1916,7 @@ fn capability_label(capability: Capability) -> String {
             Capability::Session => "session",
             Capability::Delivery => "delivery",
             Capability::Interactions => "interactions",
+            Capability::Browser => "browser",
             Capability::Prompt(_) => unreachable!(),
         }
         .to_owned(),

@@ -6,6 +6,7 @@
 //! service: the host hands a plugin a [`Call`] and the call carries the plugin's own schema, the
 //! caller, the resolved settings and the few engine doors the plugin declared.
 
+pub mod browser;
 pub mod call;
 pub mod collection;
 pub mod command;
@@ -23,6 +24,7 @@ pub mod report;
 pub mod route;
 pub mod settings;
 pub mod tool;
+pub mod user_secrets;
 
 pub use async_trait::async_trait;
 pub use icarus_core::{
@@ -32,6 +34,7 @@ pub use icarus_core::{
 pub use schemars::{JsonSchema, schema_for};
 pub use serde_json::{Value, json};
 
+pub use browser::{Browser, BrowserAction, BrowserElement, BrowserPage, BrowserTarget};
 pub use call::Call;
 pub use collection::{
     GET_TOOL_SCHEMA, GET_TOOLS, SYSTEM_TOOLS_DESCRIPTION, ToolCollection, ToolVisibility,
@@ -43,7 +46,10 @@ pub use delivery::{
     Delivery, DeliveryFailure, DeliveryFile, DeliveryOutcome, Recipient, SentDeliveryFile,
 };
 pub use event::Event;
-pub use interaction::{Interactions, LinkPrompt, LinkRequest, LinkState};
+pub use interaction::{
+    CredentialKind, CredentialOutcome, CredentialRequest, Interactions, LinkPrompt, LinkRequest,
+    LinkState,
+};
 pub use manifest::{Capability, Manifest, PromptPart};
 pub use migration::Migration;
 pub use model::{Model, ModelRequest, Role, TranscriptionRequest};
@@ -59,6 +65,7 @@ pub use report::{
 pub use route::{RouteEnv, RouteError, RouteHost};
 pub use settings::{ScopeKind, SettingDef, SettingKind, Settings};
 pub use tool::{Tool, ToolMode, ToolOut, schema_of};
+pub use user_secrets::UserSecrets;
 
 /// A local file a plugin resolves for the panel or Telegram: the public name, the MIME type and
 /// the bytes. The service owns the HTTP headers, size checks and image/download policy.
@@ -72,6 +79,6 @@ pub struct LocalFile {
 /// The version of this contract. A plugin that declares another one is refused at startup:
 /// a compiled-in crate cannot be linked against a different API, but a stale `abi` in a manifest
 /// is still a mistake worth reporting.
-pub const ABI: u32 = 8;
+pub const ABI: u32 = 9;
 
 pub type Result<T, E = anyhow::Error> = std::result::Result<T, E>;

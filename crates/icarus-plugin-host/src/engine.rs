@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use axum::http::HeaderMap;
 use icarus_core::Access;
 use icarus_plugin_api::{
-    ChatRef, DeliveryFile, DeliveryOutcome, Interactions, ModelRequest, Objects, Recipient, Role,
-    RouteError, TranscriptionRequest, Turns, UserRef,
+    Browser, ChatRef, DeliveryFile, DeliveryOutcome, Interactions, ModelRequest, Objects,
+    Recipient, Role, RouteError, TranscriptionRequest, Turns, UserRef, UserSecrets,
 };
 use uuid::Uuid;
 
@@ -70,6 +70,44 @@ pub trait Engine: Send + Sync {
         &self,
         plugin: &'static str,
     ) -> anyhow::Result<std::collections::HashMap<String, String>>;
+
+    /// A person's own secret behind a plugin's door; audited with the plugin as the module.
+    async fn user_secret(
+        &self,
+        plugin: &'static str,
+        name: &str,
+        user: Option<Uuid>,
+        read_only: bool,
+    ) -> anyhow::Result<Option<String>>;
+
+    async fn put_user_secret(
+        &self,
+        plugin: &'static str,
+        name: &str,
+        user: Option<Uuid>,
+        value: &str,
+    ) -> anyhow::Result<()>;
+
+    async fn delete_user_secret(
+        &self,
+        plugin: &'static str,
+        name: &str,
+        user: Option<Uuid>,
+    ) -> anyhow::Result<()>;
+
+    async fn user_secret_hints(
+        &self,
+        plugin: &'static str,
+        user: Option<Uuid>,
+    ) -> anyhow::Result<std::collections::HashMap<String, String>>;
+
+    /// The browser runtime for the caller's chat.
+    fn browser(
+        &self,
+        plugin: &'static str,
+        user: Option<&UserRef>,
+        chat: Option<&ChatRef>,
+    ) -> Arc<dyn Browser>;
 
     /// One-shot completion by role: the engine owns the provider, the URL and the key.
     async fn complete(
@@ -173,6 +211,44 @@ impl icarus_plugin_api::Secrets for SecretsDoor {
 
     async fn hints(&self) -> anyhow::Result<std::collections::HashMap<String, String>> {
         self.engine.secret_hints(self.plugin).await
+    }
+}
+
+/// A `Call`'s personal vault door: the plugin id and the person are bound here.
+pub struct UserSecretsDoor {
+    pub engine: Arc<dyn Engine>,
+    pub plugin: &'static str,
+    pub user: Option<Uuid>,
+}
+
+#[async_trait]
+impl UserSecrets for UserSecretsDoor {
+    async fn get(&self, name: &str) -> anyhow::Result<Option<String>> {
+        self.engine
+            .user_secret(self.plugin, name, self.user, false)
+            .await
+    }
+
+    async fn peek(&self, name: &str) -> anyhow::Result<Option<String>> {
+        self.engine
+            .user_secret(self.plugin, name, self.user, true)
+            .await
+    }
+
+    async fn put(&self, name: &str, value: &str) -> anyhow::Result<()> {
+        self.engine
+            .put_user_secret(self.plugin, name, self.user, value)
+            .await
+    }
+
+    async fn remove(&self, name: &str) -> anyhow::Result<()> {
+        self.engine
+            .delete_user_secret(self.plugin, name, self.user)
+            .await
+    }
+
+    async fn hints(&self) -> anyhow::Result<std::collections::HashMap<String, String>> {
+        self.engine.user_secret_hints(self.plugin, self.user).await
     }
 }
 

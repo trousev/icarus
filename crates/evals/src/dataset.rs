@@ -83,6 +83,9 @@ pub struct WorldSpec {
     /// Values in the plugin's vault door before the conversation, keyed by vault name.
     #[serde(default)]
     pub secrets: BTreeMap<String, String>,
+    /// Values in the person's own vault door before the conversation, keyed by vault name.
+    #[serde(default)]
+    pub user_secrets: BTreeMap<String, String>,
     /// Collections with records to seed through the plugin's own tools before the conversation.
     #[serde(default)]
     pub collections: Vec<SeedCollection>,

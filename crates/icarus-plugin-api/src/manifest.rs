@@ -17,6 +17,8 @@ pub enum Capability {
     Files,
     /// Named doors in the vault, audited like every other key read.
     Secrets,
+    /// A person's own named secrets in the vault, scoped to that person and audited.
+    UserSecrets,
     /// Declared settings, install-, group- or person-scoped.
     Settings,
     /// A part of the system prompt.
@@ -48,8 +50,11 @@ pub enum Capability {
     Session,
     /// Direct Telegram messages to the caller or people who share a group with them.
     Delivery,
-    /// Prompts the person in the conversation's channel (a link button with a cancel action).
+    /// Prompts the person in the conversation's channel (a link button with a cancel action,
+    /// or a secure credential request in the panel).
     Interactions,
+    /// A browser driven on the chat owner's behalf by the service.
+    Browser,
 }
 
 /// Which part of the system prompt a section is. Soul and tools are deliberately separate: a

@@ -72,12 +72,18 @@ impl Interactions {
         request: LinkRequest,
     ) -> Result<Arc<dyn LinkPrompt>, TelegramError> {
         let key = format!("signin:{}", Uuid::new_v4().simple());
-        let text = signin_text(&target.language, "signin_required", SIGNIN_REQUIRED)
-            .replace("{subject}", &escape_html(&request.subject));
+        let text = match request.message {
+            Some(message) => escape_html(&message),
+            None => signin_text(&target.language, "signin_required", SIGNIN_REQUIRED)
+                .replace("{subject}", &escape_html(&request.subject)),
+        };
+        let button = request.button.unwrap_or_else(|| {
+            bot_text(&target.language, "signin_button", SIGNIN_BUTTON).to_owned()
+        });
         let markup = json!({
             "inline_keyboard": [[
                 {
-                    "text": bot_text(&target.language, "signin_button", SIGNIN_BUTTON),
+                    "text": button,
                     "url": request.url,
                 },
                 {
