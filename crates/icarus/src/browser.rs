@@ -6,7 +6,7 @@
 //! this service disappears; `--rm` removes the container when its processes exit.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -24,11 +24,13 @@ use futures_util::{SinkExt, StreamExt};
 const CDP_PORT: &str = "9222";
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct BrowserManager {
     image: String,
     tag: String,
     sessions: Mutex<HashMap<Uuid, Arc<Session>>>,
+    starting: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 struct Session {
@@ -52,6 +54,7 @@ impl BrowserManager {
             image: image.into(),
             tag: install_tag(data_dir),
             sessions: Mutex::new(HashMap::new()),
+            starting: Mutex::new(HashMap::new()),
         }
     }
 
@@ -92,6 +95,18 @@ impl BrowserManager {
     }
 
     async fn ensure(&self, chat_id: Uuid) -> anyhow::Result<Arc<Session>> {
+        // Serialize creation per chat: two concurrent tool calls must not race `docker rm/run`.
+        let lock = {
+            let mut map = self
+                .starting
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(
+                map.entry(chat_id)
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        let _starting = lock.lock().await;
         if let Some(session) = self.existing(chat_id) {
             let running = docker(&[
                 "ps",
@@ -222,9 +237,10 @@ impl Browser for BrowserDoor {
         let _guard = session.op.lock().await;
         let mut cdp = Cdp::connect(session.port).await?;
         cdp.call("Page.enable", json!({})).await?;
+        cdp.clear_events();
         cdp.call("Page.navigate", json!({"url": normalized}))
             .await?;
-        wait_ready(&mut cdp).await?;
+        wait_for_load(&mut cdp).await?;
         snapshot_with(&mut cdp).await
     }
 
@@ -376,8 +392,8 @@ impl Browser for BrowserDoor {
         up["type"] = json!("keyUp");
         cdp.call("Input.dispatchKeyEvent", up).await?;
         if matches!(key.to_lowercase().as_str(), "enter" | "return" | "tab") {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            wait_ready(&mut cdp).await?;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            wait_navigation_or_settle(&mut cdp, 600).await?;
         }
         Ok(BrowserAction {
             message: format!("Pressed {key}."),
@@ -438,9 +454,11 @@ impl Browser for BrowserDoor {
         let session = self.manager.ensure(self.chat()?).await?;
         let _guard = session.op.lock().await;
         let mut cdp = Cdp::connect(session.port).await?;
+        cdp.call("Page.enable", json!({})).await?;
+        cdp.clear_events();
         evaluate(&mut cdp, "history.back(); true").await?;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        wait_ready(&mut cdp).await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        wait_navigation_or_settle(&mut cdp, 1000).await?;
         Ok(BrowserAction {
             message: "Went back.".to_owned(),
         })
@@ -451,9 +469,9 @@ impl Browser for BrowserDoor {
         let _guard = session.op.lock().await;
         let mut cdp = Cdp::connect(session.port).await?;
         cdp.call("Page.enable", json!({})).await?;
+        cdp.clear_events();
         cdp.call("Page.reload", json!({})).await?;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        wait_ready(&mut cdp).await?;
+        wait_for_load(&mut cdp).await?;
         Ok(BrowserAction {
             message: "Reloaded.".to_owned(),
         })
@@ -547,21 +565,29 @@ struct Cdp {
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
     next_id: u64,
+    events: VecDeque<Value>,
 }
 
 impl Cdp {
     async fn connect(port: u16) -> anyhow::Result<Self> {
-        let client = reqwest::Client::new();
-        let list: Value = client
-            .get(format!("http://127.0.0.1:{port}/json/list"))
-            .send()
-            .await
-            .context("listing Moli CDP targets")?
-            .error_for_status()
-            .context("listing Moli CDP targets")?
-            .json()
-            .await
-            .context("reading Moli CDP targets")?;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .context("building the CDP HTTP client")?;
+        let list: Value = tokio::time::timeout(
+            Duration::from_secs(5),
+            client
+                .get(format!("http://127.0.0.1:{port}/json/list"))
+                .send(),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out listing Moli CDP targets"))?
+        .context("listing Moli CDP targets")?
+        .error_for_status()
+        .context("listing Moli CDP targets")?
+        .json()
+        .await
+        .context("reading Moli CDP targets")?;
         let ws_url = list
             .as_array()
             .and_then(|targets| {
@@ -581,42 +607,109 @@ impl Cdp {
         ws_url
             .set_port(Some(port))
             .map_err(|_| anyhow::anyhow!("invalid Moli CDP port"))?;
-        let (stream, _) = tokio_tungstenite::connect_async(ws_url.as_str())
-            .await
-            .context("connecting to Moli CDP")?;
-        Ok(Self { stream, next_id: 1 })
+        let (stream, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio_tungstenite::connect_async(ws_url.as_str()),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out connecting to Moli CDP"))?
+        .context("connecting to Moli CDP")?;
+        Ok(Self {
+            stream,
+            next_id: 1,
+            events: VecDeque::new(),
+        })
     }
 
     async fn call(&mut self, method: &str, params: Value) -> anyhow::Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
         let request = json!({"id": id, "method": method, "params": params});
-        self.stream
-            .send(Message::Text(request.to_string().into()))
-            .await
-            .context("sending a CDP command")?;
+        tokio::time::timeout(
+            COMMAND_TIMEOUT,
+            self.stream.send(Message::Text(request.to_string().into())),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out sending CDP {method}"))?
+        .context("sending a CDP command")?;
+        let deadline = tokio::time::Instant::now() + COMMAND_TIMEOUT;
         loop {
-            let message = self
-                .stream
-                .next()
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                bail!("timed out waiting for CDP {method}");
+            }
+            let message = tokio::time::timeout(left, self.stream.next())
                 .await
+                .map_err(|_| anyhow::anyhow!("timed out waiting for CDP {method}"))?
                 .ok_or_else(|| anyhow::anyhow!("the Moli CDP connection closed"))?
                 .context("reading a CDP reply")?;
             match message {
                 Message::Text(text) => {
                     let value: Value =
                         serde_json::from_str(&text).context("parsing a CDP reply")?;
-                    if value.get("id").and_then(Value::as_u64) != Some(id) {
-                        continue;
+                    if value.get("id").and_then(Value::as_u64) == Some(id) {
+                        if let Some(error) = value.get("error") {
+                            let message = error
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("CDP command failed");
+                            bail!("{message}");
+                        }
+                        return Ok(value.get("result").cloned().unwrap_or(Value::Null));
                     }
-                    if let Some(error) = value.get("error") {
-                        let message = error
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("CDP command failed");
-                        bail!("{message}");
+                    if value.get("method").is_some() {
+                        self.events.push_back(value);
+                        while self.events.len() > 64 {
+                            self.events.pop_front();
+                        }
                     }
-                    return Ok(value.get("result").cloned().unwrap_or(Value::Null));
+                }
+                Message::Ping(payload) => {
+                    let _ = self.stream.send(Message::Pong(payload)).await;
+                }
+                Message::Close(_) => bail!("the Moli CDP connection closed"),
+                _ => {}
+            }
+        }
+    }
+
+    fn clear_events(&mut self) {
+        self.events.clear();
+    }
+
+    async fn wait_event(&mut self, method: &str, wait: Duration) -> anyhow::Result<()> {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            if let Some(position) = self
+                .events
+                .iter()
+                .position(|event| event.get("method").and_then(Value::as_str) == Some(method))
+            {
+                self.events.remove(position);
+                return Ok(());
+            }
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                bail!("timed out waiting for {method}");
+            }
+            let message = tokio::time::timeout(left, self.stream.next())
+                .await
+                .map_err(|_| anyhow::anyhow!("timed out waiting for {method}"))?
+                .ok_or_else(|| anyhow::anyhow!("the Moli CDP connection closed"))?
+                .context("reading a CDP event")?;
+            match message {
+                Message::Text(text) => {
+                    let value: Value =
+                        serde_json::from_str(&text).context("parsing a CDP event")?;
+                    if value.get("method").and_then(Value::as_str) == Some(method) {
+                        return Ok(());
+                    }
+                    if value.get("method").is_some() {
+                        self.events.push_back(value);
+                        while self.events.len() > 64 {
+                            self.events.pop_front();
+                        }
+                    }
                 }
                 Message::Ping(payload) => {
                     let _ = self.stream.send(Message::Pong(payload)).await;
@@ -653,6 +746,23 @@ async fn evaluate(cdp: &mut Cdp, expression: &str) -> anyhow::Result<Value> {
         .and_then(|value| value.get("value"))
         .cloned()
         .unwrap_or(Value::Null))
+}
+
+async fn wait_for_load(cdp: &mut Cdp) -> anyhow::Result<()> {
+    cdp.wait_event("Page.loadEventFired", READY_TIMEOUT).await?;
+    wait_ready(cdp).await
+}
+
+/// A click or key press may or may not navigate: wait briefly for a load event, otherwise let
+/// the current document settle.
+async fn wait_navigation_or_settle(cdp: &mut Cdp, ms: u64) -> anyhow::Result<()> {
+    match cdp
+        .wait_event("Page.loadEventFired", Duration::from_millis(ms))
+        .await
+    {
+        Ok(()) => wait_ready(cdp).await,
+        Err(_) => wait_ready(cdp).await,
+    }
 }
 
 async fn wait_ready(cdp: &mut Cdp) -> anyhow::Result<()> {
@@ -782,6 +892,62 @@ async fn snapshot_with(cdp: &mut Cdp) -> anyhow::Result<BrowserPage> {
             })
             .collect(),
     })
+}
+
+pub fn refused(reason: &'static str) -> Arc<dyn Browser> {
+    Arc::new(RefusedBrowser(reason))
+}
+
+struct RefusedBrowser(&'static str);
+
+impl RefusedBrowser {
+    fn deny<T>(&self) -> anyhow::Result<T> {
+        bail!(self.0)
+    }
+}
+
+#[async_trait::async_trait]
+impl Browser for RefusedBrowser {
+    async fn open(&self, _url: &str) -> anyhow::Result<BrowserPage> {
+        self.deny()
+    }
+    async fn current_origin(&self) -> anyhow::Result<String> {
+        self.deny()
+    }
+    async fn snapshot(&self, _interactive_only: bool) -> anyhow::Result<BrowserPage> {
+        self.deny()
+    }
+    async fn click(&self, _target: &BrowserTarget) -> anyhow::Result<BrowserAction> {
+        self.deny()
+    }
+    async fn fill(&self, _target: &BrowserTarget, _value: &str) -> anyhow::Result<BrowserAction> {
+        self.deny()
+    }
+    async fn select(&self, _target: &BrowserTarget, _value: &str) -> anyhow::Result<BrowserAction> {
+        self.deny()
+    }
+    async fn press(&self, _key: &str) -> anyhow::Result<BrowserAction> {
+        self.deny()
+    }
+    async fn scroll(&self, _delta_y: i32) -> anyhow::Result<BrowserAction> {
+        self.deny()
+    }
+    async fn wait(
+        &self,
+        _ms: Option<u64>,
+        _selector: Option<&str>,
+    ) -> anyhow::Result<BrowserAction> {
+        self.deny()
+    }
+    async fn back(&self) -> anyhow::Result<BrowserAction> {
+        self.deny()
+    }
+    async fn reload(&self) -> anyhow::Result<BrowserAction> {
+        self.deny()
+    }
+    async fn close(&self) -> anyhow::Result<()> {
+        self.deny()
+    }
 }
 
 #[cfg(test)]

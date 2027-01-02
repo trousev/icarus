@@ -117,8 +117,10 @@ impl CredentialBroker {
 
     pub fn submit(&self, id: Uuid, user_id: Uuid, value: String) -> Result<(), String> {
         let pending = self.take(id, user_id)?;
-        let _ = pending.sender.send(CredentialOutcome::Provided(value));
-        Ok(())
+        pending
+            .sender
+            .send(CredentialOutcome::Provided(value))
+            .map_err(|_| "this request is no longer waiting".to_owned())
     }
 
     pub fn cancel(&self, id: Uuid, user_id: Uuid) -> Result<(), String> {

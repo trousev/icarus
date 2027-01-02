@@ -376,10 +376,20 @@ impl Engine for Service {
     fn browser(
         &self,
         _plugin: &'static str,
-        _user: Option<&UserRef>,
+        user: Option<&UserRef>,
         chat: Option<&ChatRef>,
     ) -> Arc<dyn Browser> {
-        self.browser.door(chat.map(|chat| chat.id))
+        match (user, chat) {
+            (Some(user), Some(chat)) if !chat.private && chat.owner_id == user.id => {
+                self.browser.door(Some(chat.id))
+            }
+            (_, Some(chat)) if chat.private => {
+                crate::browser::refused("the browser is unavailable in a private chat")
+            }
+            _ => crate::browser::refused(
+                "the browser works only in the person's own chat, not in a shared chat",
+            ),
+        }
     }
 
     async fn complete(
@@ -834,6 +844,23 @@ impl Interactions for InteractionsDoor {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("a credential prompt needs a chat"))?;
         let (id, receiver) = self.credentials.begin(chat.id, user.id, request.clone());
+        // If the tool future is dropped (turn stopped, pi died), remove the waiting prompt so it
+        // cannot resurface in a later turn and report success for nobody.
+        struct PendingGuard {
+            broker: Arc<crate::credentials::CredentialBroker>,
+            id: Uuid,
+            user: Uuid,
+        }
+        impl Drop for PendingGuard {
+            fn drop(&mut self) {
+                let _ = self.broker.cancel(self.id, self.user);
+            }
+        }
+        let _guard = PendingGuard {
+            broker: self.credentials.clone(),
+            id,
+            user: user.id,
+        };
         let prompt = self
             .present_credential_notice(user, chat.id, &request)
             .await;

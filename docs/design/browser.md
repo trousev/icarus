@@ -140,4 +140,8 @@ credential card in both themes.
   hardening keeps the browser uid separate from pi uid.
 - CDP is loopback-only on a random published port; the container is short-lived and unprivileged.
 - Origin binding protects saved credentials from prompt-injected cross-site typing; the exact
-  origin recorded at entry is enforced.
+  origin recorded at entry is enforced, and no host substring fallback exists. Action messages and
+  browser errors are redacted like page snapshots; browser state for a chat is cleared on close.
+- CDP is loopback-only and unauthenticated, accepted for the single-user deployment assumption;
+  CDP calls, connects and load waits are bounded by timeouts so a wedged browser releases the chat
+  lock instead of blocking forever.

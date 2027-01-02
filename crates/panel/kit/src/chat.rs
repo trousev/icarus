@@ -3794,14 +3794,12 @@ pub fn Conversation(
                                                 })
                                                 active=Signal::derive(move || working.get())
                                             />
-                                            <CredentialCard
-                                                chat=Signal::derive(move || {
-                                                    chat_id.get().unwrap_or_default()
-                                                })
-                                                active=Signal::derive(move || working.get())
-                                            />
                                         }
                                     })}
+                                <CredentialCard
+                                    chat=Signal::derive(move || chat_id.get().unwrap_or_default())
+                                    active=Signal::derive(move || working.get())
+                                />
                                 {move || {
                                     typing
                                         .get()

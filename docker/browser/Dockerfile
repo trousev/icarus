@@ -9,6 +9,8 @@ FROM debian:bookworm-slim
 
 ARG MOLI_VERSION=1.1.39
 ARG TARGETARCH=amd64
+ARG MOLI_SHA256_AMD64=3a19585c06b78500e67596b8ed3b81641347e33a4a13286c149c2d300c8795b3
+ARG MOLI_SHA256_ARM64=9ffcbc9ca4231b5d42af84deec0875626d57eb551432db663f1638a500757e20
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
@@ -17,13 +19,14 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 RUN case "$TARGETARCH" in \
-      amd64) ARCH=x86_64 ;; \
-      arm64) ARCH=aarch64 ;; \
+      amd64) ARCH=x86_64; SHA="$MOLI_SHA256_AMD64" ;; \
+      arm64) ARCH=aarch64; SHA="$MOLI_SHA256_ARM64" ;; \
       *) echo "unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
     esac \
  && curl -fsSL \
       "https://github.com/lexmount/moli/releases/download/v${MOLI_VERSION}/moli-${ARCH}-unknown-linux-gnu.tar.gz" \
       -o /tmp/moli.tar.gz \
+ && echo "${SHA}  /tmp/moli.tar.gz" | sha256sum -c - \
  && mkdir -p /opt/moli \
  && tar xzf /tmp/moli.tar.gz -C /opt/moli --strip-components=1 \
  && install -m 0755 /opt/moli/moli /usr/local/bin/moli \

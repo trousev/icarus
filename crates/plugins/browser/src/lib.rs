@@ -112,6 +112,15 @@ impl BrowserState {
             .and_then(|map| map.get(chat).cloned())
             .unwrap_or_default()
     }
+
+    fn clear_chat(&self, chat: &str) {
+        if let Ok(mut map) = self.used_secrets.lock() {
+            map.remove(chat);
+        }
+        if let Ok(mut map) = self.ephemeral.lock() {
+            map.retain(|(key_chat, _), _| key_chat != chat);
+        }
+    }
 }
 
 static MANIFEST: Manifest = Manifest {
@@ -259,24 +268,16 @@ fn access_error(call: &Call) -> Option<ToolOut> {
     None
 }
 
-fn origin_host(origin: &str) -> Option<String> {
-    let rest = origin.split_once("://").map(|(_, rest)| rest)?;
-    let host = rest.split('/').next()?.split(':').next()?.to_lowercase();
-    (!host.is_empty()).then_some(host)
-}
-
-/// Whether a credential for `service` may be typed into `current_origin`. A recorded origin is
-/// exact; older/imported secrets without one fall back to the service slug appearing in the host.
-fn origin_allows(service: &str, recorded: Option<&str>, current: &str) -> bool {
+/// Whether a credential may be typed into `current_origin`: it must match the origin recorded
+/// when the credential was entered. Credentials without a recorded origin are refused.
+fn origin_allows(recorded: Option<&str>, current: &str) -> bool {
     if current.is_empty() || current == "null" {
         return false;
     }
-    if let Some(recorded) = recorded {
-        return recorded.trim_end_matches('/') == current.trim_end_matches('/');
-    }
-    origin_host(current)
-        .map(|host| host.contains(service))
-        .unwrap_or(false)
+    let Some(recorded) = recorded else {
+        return false;
+    };
+    recorded.trim().trim_end_matches('/') == current.trim().trim_end_matches('/')
 }
 
 fn parse_target(
@@ -399,7 +400,7 @@ async fn resolve_placeholders(
                 "no saved {field} for `{service}`; call `{tool_name}` first"
             ));
         };
-        if !origin_allows(&service, recorded_origin.as_deref(), &current_origin) {
+        if !origin_allows(recorded_origin.as_deref(), &current_origin) {
             return Err(format!(
                 "refusing to type the saved {field} for `{service}` into {current_origin}: it belongs to another site"
             ));
@@ -475,8 +476,22 @@ fn format_page(state: &BrowserState, chat: &str, page: &BrowserPage, include_tex
     out
 }
 
-fn browser_error(error: anyhow::Error) -> ToolOut {
-    ToolOut::error(format!("The browser could not do that: {error:#}"))
+fn browser_error(state: &BrowserState, call: &Call, error: anyhow::Error) -> ToolOut {
+    let chat = BrowserState::chat_key(call);
+    let text = redact(
+        &format!("The browser could not do that: {error:#}"),
+        &state.secrets_for(&chat),
+    );
+    ToolOut::error(text)
+}
+
+fn action_out(
+    state: &BrowserState,
+    call: &Call,
+    action: icarus_plugin_api::BrowserAction,
+) -> ToolOut {
+    let chat = BrowserState::chat_key(call);
+    ToolOut::text(redact(&action.message, &state.secrets_for(&chat)))
 }
 
 async fn request_credential(
@@ -504,6 +519,11 @@ async fn request_credential(
             .ok()
             .filter(|origin| origin.starts_with("http://") || origin.starts_with("https://")),
         None => None,
+    };
+    let Some(origin) = origin else {
+        return Ok(ToolOut::error(
+            "Open the service's sign-in page first so the credential can be bound to its origin.",
+        ));
     };
     let outcome = match interactions
         .request_credential(CredentialRequest {
@@ -535,9 +555,8 @@ async fn request_credential(
                         "Could not save the credential: {error:#}"
                     )));
                 }
-                if let Some(origin) = origin.as_deref()
-                    && let Err(error) = secrets.put(&format!("{name}.origin"), origin).await
-                {
+                if let Err(error) = secrets.put(&format!("{name}.origin"), &origin).await {
+                    let _ = secrets.remove(&name).await;
                     return Ok(ToolOut::error(format!(
                         "Could not save the credential origin: {error:#}"
                     )));
@@ -548,7 +567,7 @@ async fn request_credential(
                 )))
             } else {
                 let chat = BrowserState::chat_key(&call);
-                state.put_ephemeral(&chat, &name, &value, origin.as_deref());
+                state.put_ephemeral(&chat, &name, &value, Some(&origin));
                 Ok(ToolOut::text(format!(
                     "Received the 2FA code for `{service}`. Use `${{{name}}}` in `browser_type` now; it is not saved."
                 )))
@@ -579,6 +598,13 @@ impl Plugin for Browser {
         let snapshot_state = Arc::clone(&state);
         let type_state = Arc::clone(&state);
         let select_state = Arc::clone(&state);
+        let click_state = Arc::clone(&state);
+        let press_state = Arc::clone(&state);
+        let scroll_state = Arc::clone(&state);
+        let wait_state = Arc::clone(&state);
+        let back_state = Arc::clone(&state);
+        let reload_state = Arc::clone(&state);
+        let close_state = Arc::clone(&state);
         let login_state = Arc::clone(&state);
         let password_state = Arc::clone(&state);
         let token_state = Arc::clone(&state);
@@ -606,7 +632,7 @@ impl Plugin for Browser {
                             &page,
                             true,
                         ))),
-                        Err(error) => Ok(browser_error(error)),
+                        Err(error) => Ok(browser_error(&state, &call, error)),
                     }
                 }
             }),
@@ -632,7 +658,7 @@ impl Plugin for Browser {
                             &page,
                             !args.interactive_only,
                         ))),
-                        Err(error) => Ok(browser_error(error)),
+                        Err(error) => Ok(browser_error(&state, &call, error)),
                     }
                 }
             }),
@@ -642,20 +668,23 @@ impl Plugin for Browser {
             )
             .min_access(Access::User)
             .schema(schema_of::<ClickArgs>())
-            .handle(|args: ClickArgs, call: Call| async move {
-                if let Some(error) = access_error(&call) {
-                    return Ok(error);
-                }
-                let target = match parse_target(args.target_ref, args.selector, args.text) {
-                    Ok(target) => target,
-                    Err(error) => return Ok(ToolOut::error(error)),
-                };
-                let Some(browser) = call.browser.as_ref() else {
-                    return Ok(ToolOut::error("this plugin has no browser runtime"));
-                };
-                match browser.click(&target).await {
-                    Ok(action) => Ok(ToolOut::text(action.message)),
-                    Err(error) => Ok(browser_error(error)),
+            .handle(move |args: ClickArgs, call: Call| {
+                let state = Arc::clone(&click_state);
+                async move {
+                    if let Some(error) = access_error(&call) {
+                        return Ok(error);
+                    }
+                    let target = match parse_target(args.target_ref, args.selector, args.text) {
+                        Ok(target) => target,
+                        Err(error) => return Ok(ToolOut::error(error)),
+                    };
+                    let Some(browser) = call.browser.as_ref() else {
+                        return Ok(ToolOut::error("this plugin has no browser runtime"));
+                    };
+                    match browser.click(&target).await {
+                        Ok(action) => Ok(action_out(&state, &call, action)),
+                        Err(error) => Ok(browser_error(&state, &call, error)),
+                    }
                 }
             }),
             Tool::write(
@@ -682,8 +711,8 @@ impl Plugin for Browser {
                         return Ok(ToolOut::error("this plugin has no browser runtime"));
                     };
                     match browser.fill(&target, &value).await {
-                        Ok(action) => Ok(ToolOut::text(action.message)),
-                        Err(error) => Ok(browser_error(error)),
+                        Ok(action) => Ok(action_out(&state, &call, action)),
+                        Err(error) => Ok(browser_error(&state, &call, error)),
                     }
                 }
             }),
@@ -711,8 +740,8 @@ impl Plugin for Browser {
                         return Ok(ToolOut::error("this plugin has no browser runtime"));
                     };
                     match browser.select(&target, &value).await {
-                        Ok(action) => Ok(ToolOut::text(action.message)),
-                        Err(error) => Ok(browser_error(error)),
+                        Ok(action) => Ok(action_out(&state, &call, action)),
+                        Err(error) => Ok(browser_error(&state, &call, error)),
                     }
                 }
             }),
@@ -722,16 +751,19 @@ impl Plugin for Browser {
             )
             .min_access(Access::User)
             .schema(schema_of::<PressArgs>())
-            .handle(|args: PressArgs, call: Call| async move {
-                if let Some(error) = access_error(&call) {
-                    return Ok(error);
-                }
-                let Some(browser) = call.browser.as_ref() else {
-                    return Ok(ToolOut::error("this plugin has no browser runtime"));
-                };
-                match browser.press(&args.key).await {
-                    Ok(action) => Ok(ToolOut::text(action.message)),
-                    Err(error) => Ok(browser_error(error)),
+            .handle(move |args: PressArgs, call: Call| {
+                let state = Arc::clone(&press_state);
+                async move {
+                    if let Some(error) = access_error(&call) {
+                        return Ok(error);
+                    }
+                    let Some(browser) = call.browser.as_ref() else {
+                        return Ok(ToolOut::error("this plugin has no browser runtime"));
+                    };
+                    match browser.press(&args.key).await {
+                        Ok(action) => Ok(action_out(&state, &call, action)),
+                        Err(error) => Ok(browser_error(&state, &call, error)),
+                    }
                 }
             }),
             Tool::write(
@@ -740,16 +772,19 @@ impl Plugin for Browser {
             )
             .min_access(Access::User)
             .schema(schema_of::<ScrollArgs>())
-            .handle(|args: ScrollArgs, call: Call| async move {
-                if let Some(error) = access_error(&call) {
-                    return Ok(error);
-                }
-                let Some(browser) = call.browser.as_ref() else {
-                    return Ok(ToolOut::error("this plugin has no browser runtime"));
-                };
-                match browser.scroll(args.delta_y).await {
-                    Ok(action) => Ok(ToolOut::text(action.message)),
-                    Err(error) => Ok(browser_error(error)),
+            .handle(move |args: ScrollArgs, call: Call| {
+                let state = Arc::clone(&scroll_state);
+                async move {
+                    if let Some(error) = access_error(&call) {
+                        return Ok(error);
+                    }
+                    let Some(browser) = call.browser.as_ref() else {
+                        return Ok(ToolOut::error("this plugin has no browser runtime"));
+                    };
+                    match browser.scroll(args.delta_y).await {
+                        Ok(action) => Ok(action_out(&state, &call, action)),
+                        Err(error) => Ok(browser_error(&state, &call, error)),
+                    }
                 }
             }),
             Tool::write(
@@ -758,16 +793,19 @@ impl Plugin for Browser {
             )
             .min_access(Access::User)
             .schema(schema_of::<WaitArgs>())
-            .handle(|args: WaitArgs, call: Call| async move {
-                if let Some(error) = access_error(&call) {
-                    return Ok(error);
-                }
-                let Some(browser) = call.browser.as_ref() else {
-                    return Ok(ToolOut::error("this plugin has no browser runtime"));
-                };
-                match browser.wait(args.ms, args.selector.as_deref()).await {
-                    Ok(action) => Ok(ToolOut::text(action.message)),
-                    Err(error) => Ok(browser_error(error)),
+            .handle(move |args: WaitArgs, call: Call| {
+                let state = Arc::clone(&wait_state);
+                async move {
+                    if let Some(error) = access_error(&call) {
+                        return Ok(error);
+                    }
+                    let Some(browser) = call.browser.as_ref() else {
+                        return Ok(ToolOut::error("this plugin has no browser runtime"));
+                    };
+                    match browser.wait(args.ms, args.selector.as_deref()).await {
+                        Ok(action) => Ok(action_out(&state, &call, action)),
+                        Err(error) => Ok(browser_error(&state, &call, error)),
+                    }
                 }
             }),
             Tool::write(
@@ -775,16 +813,19 @@ impl Plugin for Browser {
                 "Go back to the previous page in the chat's browser.",
             )
             .min_access(Access::User)
-            .handle(|_args: serde_json::Value, call: Call| async move {
-                if let Some(error) = access_error(&call) {
-                    return Ok(error);
-                }
-                let Some(browser) = call.browser.as_ref() else {
-                    return Ok(ToolOut::error("this plugin has no browser runtime"));
-                };
-                match browser.back().await {
-                    Ok(action) => Ok(ToolOut::text(action.message)),
-                    Err(error) => Ok(browser_error(error)),
+            .handle(move |_args: serde_json::Value, call: Call| {
+                let state = Arc::clone(&back_state);
+                async move {
+                    if let Some(error) = access_error(&call) {
+                        return Ok(error);
+                    }
+                    let Some(browser) = call.browser.as_ref() else {
+                        return Ok(ToolOut::error("this plugin has no browser runtime"));
+                    };
+                    match browser.back().await {
+                        Ok(action) => Ok(action_out(&state, &call, action)),
+                        Err(error) => Ok(browser_error(&state, &call, error)),
+                    }
                 }
             }),
             Tool::write(
@@ -792,16 +833,19 @@ impl Plugin for Browser {
                 "Reload the current page in the chat's browser.",
             )
             .min_access(Access::User)
-            .handle(|_args: serde_json::Value, call: Call| async move {
-                if let Some(error) = access_error(&call) {
-                    return Ok(error);
-                }
-                let Some(browser) = call.browser.as_ref() else {
-                    return Ok(ToolOut::error("this plugin has no browser runtime"));
-                };
-                match browser.reload().await {
-                    Ok(action) => Ok(ToolOut::text(action.message)),
-                    Err(error) => Ok(browser_error(error)),
+            .handle(move |_args: serde_json::Value, call: Call| {
+                let state = Arc::clone(&reload_state);
+                async move {
+                    if let Some(error) = access_error(&call) {
+                        return Ok(error);
+                    }
+                    let Some(browser) = call.browser.as_ref() else {
+                        return Ok(ToolOut::error("this plugin has no browser runtime"));
+                    };
+                    match browser.reload().await {
+                        Ok(action) => Ok(action_out(&state, &call, action)),
+                        Err(error) => Ok(browser_error(&state, &call, error)),
+                    }
                 }
             }),
             Tool::write(
@@ -809,16 +853,20 @@ impl Plugin for Browser {
                 "Close the chat's browser container when the task is finished or the person asks to stop.",
             )
             .min_access(Access::User)
-            .handle(|_args: serde_json::Value, call: Call| async move {
-                if let Some(error) = access_error(&call) {
-                    return Ok(error);
-                }
-                let Some(browser) = call.browser.as_ref() else {
-                    return Ok(ToolOut::error("this plugin has no browser runtime"));
-                };
-                match browser.close().await {
-                    Ok(()) => Ok(ToolOut::text("Browser closed.")),
-                    Err(error) => Ok(browser_error(error)),
+            .handle(move |_args: serde_json::Value, call: Call| {
+                let state = Arc::clone(&close_state);
+                async move {
+                    if let Some(error) = access_error(&call) {
+                        return Ok(error);
+                    }
+                    state.clear_chat(&BrowserState::chat_key(&call));
+                    let Some(browser) = call.browser.as_ref() else {
+                        return Ok(ToolOut::error("this plugin has no browser runtime"));
+                    };
+                    match browser.close().await {
+                        Ok(()) => Ok(ToolOut::text("Browser closed.")),
+                        Err(error) => Ok(browser_error(&state, &call, error)),
+                    }
                 }
             }),
             Tool::write(
@@ -903,18 +951,20 @@ mod tests {
     #[test]
     fn credentials_are_bound_to_their_origin() {
         assert!(origin_allows(
-            "tesco",
             Some("https://www.tesco.com"),
             "https://www.tesco.com"
         ));
         assert!(!origin_allows(
-            "tesco",
             Some("https://www.tesco.com"),
             "https://evil.example"
         ));
-        assert!(origin_allows("tesco", None, "https://www.tesco.com"));
-        assert!(!origin_allows("tesco", None, "https://evil.example"));
-        assert!(!origin_allows("tesco", None, "null"));
+        assert!(!origin_allows(
+            Some("https://www.tesco.com"),
+            "https://tesco.evil.com"
+        ));
+        assert!(!origin_allows(None, "https://www.tesco.com"));
+        assert!(!origin_allows(None, "https://evil.example"));
+        assert!(!origin_allows(Some("https://www.tesco.com"), "null"));
     }
 
     #[test]
