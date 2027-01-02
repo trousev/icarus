@@ -44,6 +44,7 @@ pub struct BrowserManager {
 
 struct Session {
     container: String,
+    host: String,
     port: u16,
     op: tokio::sync::Mutex<()>,
     frames: tokio::sync::broadcast::Sender<BrowserFrame>,
@@ -183,56 +184,81 @@ impl BrowserManager {
         let _ = docker(&["rm", "-f", &container]).await;
         let pid = format!("container:{pi}");
         let label = format!("pro.trousev.icarus.chat={chat_id}");
-        let outcome = docker(&[
-            "run",
-            "-d",
-            "--rm",
-            "--name",
-            &container,
-            "--label",
-            &label,
-            "--pid",
-            &pid,
-            "--cap-drop",
-            "ALL",
-            "--security-opt",
-            "no-new-privileges",
-            "--user",
-            "65532:65532",
-            "--read-only",
-            "--tmpfs",
-            "/tmp:rw,nosuid,nodev,size=128m,mode=1777",
-            "--tmpfs",
-            "/dev/shm:size=64m",
-            "--publish",
-            "127.0.0.1::9222",
-            "--memory",
-            "512m",
-            "--pids-limit",
-            "256",
-            &self.image,
-            "serve",
-            "--realtime",
-            "--screencast-interval-ms",
-            "500",
-            "--port",
-            CDP_PORT,
-            "--host",
-            "0.0.0.0",
-        ])
-        .await;
-        if let Err(error) = outcome {
+        // The service may run on the host (local server) or inside a container (production).
+        // A published loopback port is unreachable from another container, so when we detect a
+        // Docker network of our own container, put the browser on that same network and reach it
+        // by container name; on the host keep the random loopback port.
+        let network = service_network().await;
+        let mut args: Vec<String> = vec![
+            "run".into(),
+            "-d".into(),
+            "--rm".into(),
+            "--name".into(),
+            container.clone(),
+            "--label".into(),
+            label,
+            "--pid".into(),
+            pid,
+            "--cap-drop".into(),
+            "ALL".into(),
+            "--security-opt".into(),
+            "no-new-privileges".into(),
+            "--user".into(),
+            "65532:65532".into(),
+            "--read-only".into(),
+            "--tmpfs".into(),
+            "/tmp:rw,nosuid,nodev,size=128m,mode=1777".into(),
+            "--tmpfs".into(),
+            "/dev/shm:size=64m".into(),
+        ];
+        if let Some(network) = &network {
+            args.push("--network".into());
+            args.push(network.clone());
+        } else {
+            args.push("--publish".into());
+            args.push("127.0.0.1::9222".into());
+        }
+        args.extend(
+            ["--memory", "512m", "--pids-limit", "256"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+        args.push(self.image.clone());
+        args.extend(
+            [
+                "serve",
+                "--realtime",
+                "--screencast-interval-ms",
+                "500",
+                "--port",
+                CDP_PORT,
+                "--host",
+                "0.0.0.0",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
+        if let Err(error) = docker(&args).await {
             let _ = docker(&["rm", "-f", &container]).await;
             return Err(error).context("starting the Moli browser container");
         }
-        let port = match published_port(&container).await {
-            Ok(port) => port,
-            Err(error) => {
-                let _ = docker(&["rm", "-f", &container]).await;
-                return Err(error);
-            }
+        let (host, port) = match network {
+            Some(_) => match container_ip(&container).await {
+                Ok(ip) => (ip, CDP_PORT.parse::<u16>().unwrap_or(9222)),
+                Err(error) => {
+                    let _ = docker(&["rm", "-f", &container]).await;
+                    return Err(error);
+                }
+            },
+            None => match published_port(&container).await {
+                Ok(port) => ("127.0.0.1".to_owned(), port),
+                Err(error) => {
+                    let _ = docker(&["rm", "-f", &container]).await;
+                    return Err(error);
+                }
+            },
         };
-        if let Err(error) = wait_cdp(port).await {
+        if let Err(error) = wait_cdp(&host, port).await {
             let _ = docker(&["rm", "-f", &container]).await;
             return Err(error);
         }
@@ -242,6 +268,7 @@ impl BrowserManager {
         let last_frame = Arc::new(Mutex::new(None));
         let session = Arc::new(Session {
             container,
+            host: host.clone(),
             port,
             op: tokio::sync::Mutex::new(()),
             frames: frames.clone(),
@@ -249,7 +276,9 @@ impl BrowserManager {
             stop,
             alive: Arc::clone(&alive),
         });
-        tokio::spawn(screencast_loop(port, frames, last_frame, stop_rx, alive));
+        tokio::spawn(screencast_loop(
+            host, port, frames, last_frame, stop_rx, alive,
+        ));
         self.sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -287,7 +316,7 @@ impl Browser for BrowserDoor {
         }
         let session = self.manager.ensure(self.chat()?).await?;
         let _guard = session.op.lock().await;
-        let mut cdp = Cdp::connect(session.port).await?;
+        let mut cdp = Cdp::connect(&session.host, session.port).await?;
         cdp.call("Page.enable", json!({})).await?;
         cdp.clear_events();
         cdp.call("Page.navigate", json!({"url": normalized}))
@@ -303,7 +332,7 @@ impl Browser for BrowserDoor {
             .existing(chat)
             .ok_or_else(|| anyhow::anyhow!("no browser session is open"))?;
         let _guard = session.op.lock().await;
-        let mut cdp = Cdp::connect(session.port).await?;
+        let mut cdp = Cdp::connect(&session.host, session.port).await?;
         let value = evaluate(&mut cdp, "location.origin").await?;
         Ok(value.as_str().unwrap_or("null").to_owned())
     }
@@ -311,7 +340,7 @@ impl Browser for BrowserDoor {
     async fn snapshot(&self, interactive_only: bool) -> anyhow::Result<BrowserPage> {
         let session = self.manager.ensure(self.chat()?).await?;
         let _guard = session.op.lock().await;
-        let mut cdp = Cdp::connect(session.port).await?;
+        let mut cdp = Cdp::connect(&session.host, session.port).await?;
         let mut page = snapshot_with(&mut cdp).await?;
         if interactive_only {
             page.text.clear();
@@ -322,7 +351,7 @@ impl Browser for BrowserDoor {
     async fn click(&self, target: &BrowserTarget) -> anyhow::Result<BrowserAction> {
         let session = self.manager.ensure(self.chat()?).await?;
         let _guard = session.op.lock().await;
-        let mut cdp = Cdp::connect(session.port).await?;
+        let mut cdp = Cdp::connect(&session.host, session.port).await?;
         let script = format!(
             r#"(function(t){{
                 const find=()=>{{
@@ -359,7 +388,7 @@ impl Browser for BrowserDoor {
     async fn fill(&self, target: &BrowserTarget, value: &str) -> anyhow::Result<BrowserAction> {
         let session = self.manager.ensure(self.chat()?).await?;
         let _guard = session.op.lock().await;
-        let mut cdp = Cdp::connect(session.port).await?;
+        let mut cdp = Cdp::connect(&session.host, session.port).await?;
         let script = format!(
             r#"(function(t,v){{
                 let el=null;
@@ -416,7 +445,7 @@ impl Browser for BrowserDoor {
     async fn press(&self, key: &str) -> anyhow::Result<BrowserAction> {
         let session = self.manager.ensure(self.chat()?).await?;
         let _guard = session.op.lock().await;
-        let mut cdp = Cdp::connect(session.port).await?;
+        let mut cdp = Cdp::connect(&session.host, session.port).await?;
         let key = key.trim();
         if key.is_empty() {
             bail!("a key is required");
@@ -455,7 +484,7 @@ impl Browser for BrowserDoor {
     async fn scroll(&self, delta_y: i32) -> anyhow::Result<BrowserAction> {
         let session = self.manager.ensure(self.chat()?).await?;
         let _guard = session.op.lock().await;
-        let mut cdp = Cdp::connect(session.port).await?;
+        let mut cdp = Cdp::connect(&session.host, session.port).await?;
         let script = format!(
             "(()=>{{window.scrollBy(0,{delta_y});return {{y:Math.round(window.scrollY),h:document.documentElement.scrollHeight}};}})()"
         );
@@ -473,7 +502,7 @@ impl Browser for BrowserDoor {
         if let Some(selector) = selector.map(str::trim).filter(|value| !value.is_empty()) {
             let deadline =
                 tokio::time::Instant::now() + Duration::from_millis(ms.unwrap_or(5000).min(30000));
-            let mut cdp = Cdp::connect(session.port).await?;
+            let mut cdp = Cdp::connect(&session.host, session.port).await?;
             let script = format!(
                 "({}).querySelector({}) !== null",
                 "document",
@@ -505,7 +534,7 @@ impl Browser for BrowserDoor {
     async fn back(&self) -> anyhow::Result<BrowserAction> {
         let session = self.manager.ensure(self.chat()?).await?;
         let _guard = session.op.lock().await;
-        let mut cdp = Cdp::connect(session.port).await?;
+        let mut cdp = Cdp::connect(&session.host, session.port).await?;
         cdp.call("Page.enable", json!({})).await?;
         cdp.clear_events();
         evaluate(&mut cdp, "history.back(); true").await?;
@@ -519,7 +548,7 @@ impl Browser for BrowserDoor {
     async fn reload(&self) -> anyhow::Result<BrowserAction> {
         let session = self.manager.ensure(self.chat()?).await?;
         let _guard = session.op.lock().await;
-        let mut cdp = Cdp::connect(session.port).await?;
+        let mut cdp = Cdp::connect(&session.host, session.port).await?;
         cdp.call("Page.enable", json!({})).await?;
         cdp.clear_events();
         cdp.call("Page.reload", json!({})).await?;
@@ -561,6 +590,23 @@ async fn pi_container(chat_id: Uuid) -> anyhow::Result<String> {
         })
 }
 
+/// Moli CDP rejects a non-IP `Host` header, so on a shared Docker network we address the browser
+/// container by its IP literal rather than by container name.
+async fn container_ip(container: &str) -> anyhow::Result<String> {
+    let output = docker(&[
+        "inspect",
+        "-f",
+        "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}",
+        container,
+    ])
+    .await?;
+    output
+        .split_whitespace()
+        .next()
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("the browser container has no network address"))
+}
+
 async fn published_port(container: &str) -> anyhow::Result<u16> {
     let output = docker(&["port", container, &format!("{CDP_PORT}/tcp")]).await?;
     let line = output
@@ -576,10 +622,13 @@ async fn published_port(container: &str) -> anyhow::Result<u16> {
     Ok(port)
 }
 
-async fn wait_cdp(port: u16) -> anyhow::Result<()> {
-    let client = reqwest::Client::new();
+async fn wait_cdp(host: &str, port: u16) -> anyhow::Result<()> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .context("building the CDP HTTP client")?;
     let deadline = tokio::time::Instant::now() + START_TIMEOUT;
-    let url = format!("http://127.0.0.1:{port}/json/version");
+    let url = format!("http://{host}:{port}/json/version");
     loop {
         if let Ok(response) = client.get(&url).send().await
             && response.status().is_success()
@@ -593,7 +642,7 @@ async fn wait_cdp(port: u16) -> anyhow::Result<()> {
     }
 }
 
-async fn docker(args: &[&str]) -> anyhow::Result<String> {
+async fn docker<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> anyhow::Result<String> {
     let output = Command::new("docker")
         .args(args)
         .output()
@@ -607,21 +656,45 @@ async fn docker(args: &[&str]) -> anyhow::Result<String> {
         } else {
             stderr.trim()
         };
-        bail!("docker {}: {detail}", args.first().copied().unwrap_or(""));
+        let first = args
+            .first()
+            .map(|arg| arg.as_ref().to_string_lossy().into_owned())
+            .unwrap_or_default();
+        bail!("docker {first}: {detail}");
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-async fn page_ws_url(port: u16) -> anyhow::Result<url::Url> {
+/// The Docker network of the service's own container, when the service runs in a container on a
+/// user-defined network. On the host (or with host networking) there is none and we publish a
+/// loopback port instead.
+async fn service_network() -> Option<String> {
+    if !std::path::Path::new("/.dockerenv").exists() {
+        return None;
+    }
+    let hostname = std::env::var("HOSTNAME").ok()?;
+    let output = docker(&[
+        "inspect",
+        "-f",
+        "{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}",
+        &hostname,
+    ])
+    .await
+    .ok()?;
+    output
+        .split_whitespace()
+        .find(|network| *network != "host" && *network != "none")
+        .map(str::to_owned)
+}
+
+async fn page_ws_url(host: &str, port: u16) -> anyhow::Result<url::Url> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .context("building the CDP HTTP client")?;
     let list: Value = tokio::time::timeout(
         Duration::from_secs(5),
-        client
-            .get(format!("http://127.0.0.1:{port}/json/list"))
-            .send(),
+        client.get(format!("http://{host}:{port}/json/list")).send(),
     )
     .await
     .map_err(|_| anyhow::anyhow!("timed out listing Moli CDP targets"))?
@@ -641,11 +714,12 @@ async fn page_ws_url(port: u16) -> anyhow::Result<url::Url> {
                 .and_then(Value::as_str)
         })
         .ok_or_else(|| anyhow::anyhow!("Moli has no page target"))?;
-    // Moli binds 0.0.0.0 inside the container and reports that address in its CDP URLs;
-    // the published port lives on 127.0.0.1 on the host.
+    // Moli binds 0.0.0.0 inside the container and reports that address in its CDP URLs; rewrite
+    // it to the reachable host (the container name on a shared Docker network, or 127.0.0.1 on
+    // the host's published port).
     let mut ws_url = url::Url::parse(ws_url).context("parsing the Moli CDP URL")?;
     ws_url
-        .set_host(Some("127.0.0.1"))
+        .set_host(Some(host))
         .map_err(|_| anyhow::anyhow!("invalid Moli CDP host"))?;
     ws_url
         .set_port(Some(port))
@@ -656,6 +730,7 @@ async fn page_ws_url(port: u16) -> anyhow::Result<url::Url> {
 /// Keep a CDP connection open for `Page.startScreencast`, broadcasting JPEG frames to viewers
 /// and acknowledging each frame so Moli keeps emitting. Reconnects while the session is alive.
 async fn screencast_loop(
+    host: String,
     port: u16,
     frames: tokio::sync::broadcast::Sender<BrowserFrame>,
     last_frame: Arc<Mutex<Option<BrowserFrame>>>,
@@ -668,7 +743,7 @@ async fn screencast_loop(
             break;
         }
         let connected = tokio::time::timeout(Duration::from_secs(5), async {
-            let url = page_ws_url(port).await?;
+            let url = page_ws_url(&host, port).await?;
             tokio_tungstenite::connect_async(url.as_str())
                 .await
                 .context("connecting to Moli CDP")
@@ -762,8 +837,8 @@ struct Cdp {
 }
 
 impl Cdp {
-    async fn connect(port: u16) -> anyhow::Result<Self> {
-        let ws_url = page_ws_url(port).await?;
+    async fn connect(host: &str, port: u16) -> anyhow::Result<Self> {
+        let ws_url = page_ws_url(host, port).await?;
         let (stream, _) = tokio::time::timeout(
             Duration::from_secs(5),
             tokio_tungstenite::connect_async(ws_url.as_str()),
