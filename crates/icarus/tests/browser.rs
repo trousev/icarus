@@ -73,6 +73,26 @@ async fn moli_browser_opens_clicks_and_dies_with_pi() {
     let after = browser.snapshot(false).await.expect("snapshot");
     assert_ne!(after.url, page.url, "{after:?}");
 
+    // The live viewer gets JPEG screencast frames from the same session.
+    let mut frames = None;
+    for _ in 0..30 {
+        if let Some((_, receiver)) = manager.subscribe(chat) {
+            frames = Some(receiver);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let mut frames = frames.expect("the live screencast did not start");
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(8), frames.recv())
+        .await
+        .expect("no screencast frame within 8s")
+        .expect("screencast channel closed");
+    assert!(
+        frame.jpeg.starts_with("/9j/"),
+        "frame is not JPEG base64: {:.40}",
+        frame.jpeg
+    );
+
     // Killing the pi container must kill the browser container through the shared PID namespace.
     docker(&["rm", "-f", &pi]).await;
     let mut gone = false;

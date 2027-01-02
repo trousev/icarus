@@ -810,5 +810,10 @@
   "Online": "В сети",
   "Offline": "Не в сети",
   "Tailscale is not connected.": "Tailscale не подключён.",
-  "Connect again": "Подключиться снова"
+  "Connect again": "Подключиться снова",
+  "Browser view": "Браузер",
+  "Close browser view": "Закрыть браузер",
+  "Resize browser panel": "Изменить ширину панели браузера",
+  "Waiting for the browser…": "Ожидаем браузер…",
+  "Live browser": "Браузер в реальном времени"
 }

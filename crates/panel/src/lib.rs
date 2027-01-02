@@ -1,6 +1,7 @@
 mod admin;
 mod api;
 mod app;
+mod browser_live;
 mod bulletin;
 mod files;
 mod folder_menu;

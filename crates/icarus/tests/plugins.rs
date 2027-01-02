@@ -11217,7 +11217,7 @@ async fn browser_tools_prompt_private_shared_and_origin_requirement(pool: sqlx::
         .call_tool(
             "browser_request_login",
             json!({"service": "tesco"}),
-            Some(local),
+            Some(local.clone()),
             Access::User,
             Some(chat_ref(&chat)),
         )
@@ -11229,4 +11229,34 @@ async fn browser_tools_prompt_private_shared_and_origin_requirement(pool: sqlx::
         "{}",
         out.text
     );
+
+    // The live viewer is owner-only and inactive until a browser session exists.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("local"),
+        "GET",
+        &format!("/api/browser/status?chat={}", chat.id),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body(response).await["active"], false);
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "GET",
+        &format!("/api/browser/status?chat={}", chat.id),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = call_as(
+        fixture.state.clone(),
+        Some("local"),
+        "GET",
+        &format!("/api/browser/live?chat={}", chat.id),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }

@@ -1235,6 +1235,65 @@ body.panel-resizing .app { transition: none; }
   flex-direction: column;
 }
 
+/* ---------- live browser panel ---------- */
+.browser-open-btn { position: absolute; top: 8px; right: 60px; z-index: 2; }
+.browser-panel {
+  position: relative;
+  flex: none;
+  width: var(--panel-w, clamp(320px, 40vw, 760px));
+  max-width: max(280px, calc(100% - var(--panel-reserve)));
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--border);
+  background: var(--surface);
+}
+.browser-close {
+  position: absolute;
+  top: 8px;
+  right: 16px;
+  z-index: 3;
+  width: 30px;
+  height: 30px;
+  border-color: var(--floating-border);
+  border-radius: 999px;
+  background: var(--floating-bg);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  color: var(--ink);
+  box-shadow: var(--shadow-soft);
+  transition: background .16s var(--ease), border-color .16s var(--ease), transform .12s var(--ease);
+}
+.browser-close:hover {
+  background: var(--floating-bg-hover);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+}
+.browser-close svg { width: 16px; height: 16px; }
+.browser-live {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  padding: 48px 12px 12px;
+  overflow: hidden;
+}
+.browser-frame {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  border-radius: 16px;
+  background: var(--surface-strong);
+}
+.browser-note {
+  margin: 0;
+  font-family: var(--font-body);
+  font-size: 14px;
+  color: var(--muted);
+}
+
 /* ---------- workspace files panel ---------- */
 .files-open-btn { position: absolute; top: 8px; right: 16px; z-index: 2; }
 .files-panel {
@@ -1485,8 +1544,10 @@ body.panel-resizing .app { transition: none; }
 
 @media (max-width: 1100px) {
   .panel-resizer.is-files,
+  .panel-resizer.is-browser,
   .panel-resizer.is-discuss { display: none; }
-  .files-panel {
+  .files-panel,
+  .browser-panel {
     max-width: none;
     position: fixed;
     top: 0;

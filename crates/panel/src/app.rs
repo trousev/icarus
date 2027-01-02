@@ -6,6 +6,7 @@ use std::{
     rc::Rc,
 };
 
+use crate::browser_live::BrowserLive;
 use gloo_timers::future::TimeoutFuture;
 use icarus_core::{Access, ChatFolder, ChatSummary, Profile};
 use icarus_panel_kit::chat::{ChatMenu, ChatRow, Conversation};
@@ -2473,6 +2474,10 @@ pub fn App() -> impl IntoView {
                                         on_created=Callback::new(move |id: String| {
                                             navigate(&route::chat_path(&id))
                                         })
+                                    />
+                                    <BrowserLive
+                                        chat=Signal::derive(move || active_id.get().unwrap_or_default())
+                                        visible=Signal::derive(move || is_chat.get())
                                     />
                                     <WorkspaceFiles
                                         open=files_open

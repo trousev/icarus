@@ -219,6 +219,7 @@ async fn a_real_pi_container_gets_the_prompt_and_calls_a_plugin_tool(pool: sqlx:
         panel: Arc::new(icarus::panel_events::PanelBus::new()),
         interactions: engine.interactions.clone(),
         credentials: engine.credentials.clone(),
+        browser: engine.browser_manager(),
     };
     // The bridge socket the containers have mounted.
     let bridge = tokio::net::UnixListener::bind(&socket).unwrap();

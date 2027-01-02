@@ -12,6 +12,7 @@ pub mod access_api;
 pub mod admin_api;
 pub mod api_error;
 pub mod browser;
+pub mod browser_live;
 pub mod channel;
 pub mod chat_api;
 pub mod commands;
@@ -136,6 +137,7 @@ impl App {
             panel: engine.panel.clone(),
             interactions: engine.interactions.clone(),
             credentials: engine.credentials.clone(),
+            browser: engine.browser_manager(),
         };
         // A provider saved before its catalog was stored gets one refresh at boot.
         providers_api::spawn_refresh(state.clone());
