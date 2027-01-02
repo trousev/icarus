@@ -15,7 +15,9 @@ Impersonation follows the engine rule: every handler sees the target, so an admi
 impersonating a person acts as that person with their browser and vault. An administrator not
 impersonating anyone cannot see another person's browser or use their credentials through the
 plugin. The Moli image is engine configuration (`ICARUS_BROWSER_IMAGE`, default
-`icarus-moli:1.1.39` built by `./script/browser-image`), not a plugin setting.
+`icarus-moli:<product version>` built by `./script/browser-image`), not a plugin setting. It rolls
+with the product version like the pi image: the release/deploy workflows build and push it to GHCR
+and `script/deploy` pulls it alongside the service and pi images.
 
 Non-goals for this PR: panel control of the browser, file upload/download flows through browser
 forms, sharing one browser between people, captcha solving, right-side live video/screencast.
@@ -147,7 +149,8 @@ credential card in both themes.
 ## Risks
 
 - Moli is younger than Chromium; real-site compatibility must be checked on Tesco before PR 2.
-- Browser container image needs network access at build time (`./script/browser-image`).
+- Browser container image is built for the product version in CI and `./script/browser-image`
+  (which needs network access for the pinned Moli release).
 - Docker `--pid=container:` kill behaviour is verified by a real-Docker test rather than assumed;
   hardening keeps the browser uid separate from pi uid.
 - CDP is loopback-only on a random published port; the container is short-lived and unprivileged.

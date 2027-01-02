@@ -139,7 +139,7 @@ impl Config {
             pi_image: env::var("ICARUS_PI_IMAGE")
                 .unwrap_or_else(|_| format!("icarus-pi:{}", env!("ICARUS_VERSION"))),
             browser_image: env::var("ICARUS_BROWSER_IMAGE")
-                .unwrap_or_else(|_| "icarus-moli:1.1.39".to_owned()),
+                .unwrap_or_else(|_| format!("icarus-moli:{}", env!("ICARUS_VERSION"))),
             pi_orphans_own: match env::var("ICARUS_PI_ORPHANS") {
                 Ok(mode) if mode.trim() == "all" => false,
                 Ok(mode) if mode.trim() == "own" || mode.trim().is_empty() => true,

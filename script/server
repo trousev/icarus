@@ -225,6 +225,7 @@ fi
 # ICARUS_PI_API_KEY is the general override; without a key pi cannot call the provider,
 # so we warn honestly instead of failing.
 PI_IMAGE="$(./script/pi-image)"
+BROWSER_IMAGE="$(./script/browser-image)"
 PROVIDER="${ICARUS_PI_PROVIDER:-deepinfra}"
 case "$PROVIDER" in
 deepinfra) DEFAULT_KEY_ENV=DEEPINFRA_API_KEY ;;
@@ -258,6 +259,7 @@ SERVICE_ENV=(
   "ICARUS_ADDR=127.0.0.1:$API_PORT"
   "ICARUS_DATA_DIR=$ICARUS_DATA_DIR"
   "ICARUS_PI_IMAGE=$PI_IMAGE"
+  "ICARUS_BROWSER_IMAGE=$BROWSER_IMAGE"
   "ICARUS_CONFIG=$ICARUS_CONFIG"
   "ICARUS_PI_ORPHANS=${ICARUS_PI_ORPHANS:-own}"
 )
@@ -298,6 +300,7 @@ else
   say "db:      embedded, $ICARUS_DATA_DIR/pg"
 fi
 say "pi:      $PI_IMAGE (docker)"
+say "browser: $BROWSER_IMAGE (docker)"
 say "data:    $ICARUS_DATA_DIR"
 say "config:  $ICARUS_CONFIG"
 say 'Ctrl+C — stop everything'
