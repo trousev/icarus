@@ -177,6 +177,7 @@ async fn a_real_pi_container_gets_the_prompt_and_calls_a_plugin_tool(pool: sqlx:
         uid: std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&data_dir).unwrap()),
         gid: std::os::unix::fs::MetadataExt::gid(&std::fs::metadata(&data_dir).unwrap()),
         pi_image: image(),
+        browser_image: "icarus-moli:test".to_owned(),
         // Only this installation's containers: the test's own, never another one's.
         pi_orphans_own: true,
         api_key: None,
@@ -217,6 +218,7 @@ async fn a_real_pi_container_gets_the_prompt_and_calls_a_plugin_tool(pool: sqlx:
         telegram: Arc::new(icarus::telegram::Controller::new()),
         panel: Arc::new(icarus::panel_events::PanelBus::new()),
         interactions: engine.interactions.clone(),
+        credentials: engine.credentials.clone(),
     };
     // The bridge socket the containers have mounted.
     let bridge = tokio::net::UnixListener::bind(&socket).unwrap();

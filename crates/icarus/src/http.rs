@@ -17,9 +17,9 @@ use tower_http::compression::CompressionLayer;
 use icarus_plugin_host::Host;
 
 use crate::{
-    access_api, admin_api, chat_api, config::Config, diagnostics, impersonation, keys::Vault,
-    local_files, maintenance_api, openai, panel_events::PanelBus, pi::Pi, plugins_api, profile_api,
-    providers_api, service_settings_api, transcription_api, workspace_files,
+    access_api, admin_api, chat_api, config::Config, credentials, diagnostics, impersonation,
+    keys::Vault, local_files, maintenance_api, openai, panel_events::PanelBus, pi::Pi, plugins_api,
+    profile_api, providers_api, service_settings_api, transcription_api, workspace_files,
 };
 
 #[derive(Clone)]
@@ -32,6 +32,7 @@ pub struct AppState {
     pub telegram: Arc<crate::telegram::Controller>,
     pub panel: Arc<PanelBus>,
     pub interactions: Arc<crate::telegram::Interactions>,
+    pub credentials: Arc<crate::credentials::CredentialBroker>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -193,6 +194,9 @@ fn api(state: AppState) -> Router {
             get(plugins_api::settings).put(plugins_api::write_setting),
         )
         .route("/api/prompt/preview", get(plugins_api::preview))
+        .route("/api/credentials/pending", get(credentials::pending))
+        .route("/api/credentials/submit", post(credentials::submit))
+        .route("/api/credentials/cancel", post(credentials::cancel))
         .route("/v1/models", get(openai::models))
         .route("/v1/chat/completions", post(openai::chat_completions))
         .merge(panel)

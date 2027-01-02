@@ -834,6 +834,16 @@ impl Surface {
             } else {
                 None
             },
+            user_secrets: if manifest.has(Capability::UserSecrets) {
+                Some(world.user_secrets())
+            } else {
+                None
+            },
+            browser: if manifest.has(Capability::Browser) {
+                Some(world.browser())
+            } else {
+                None
+            },
             model: if manifest.has(Capability::Model) {
                 world.model()
             } else {
@@ -845,7 +855,11 @@ impl Surface {
             } else {
                 None
             },
-            interactions: None,
+            interactions: if manifest.has(Capability::Interactions) {
+                Some(world.interactions())
+            } else {
+                None
+            },
             read_only: false,
             private,
         }

@@ -35,6 +35,8 @@ pub struct Config {
     pub gid: u32,
     /// The pi image. Built by `./script/pi-image`, tagged `icarus-pi:<product version>`.
     pub pi_image: String,
+    /// The Moli image used by the browser plugin. Built by `./script/browser-image`.
+    pub browser_image: String,
     /// Whether cleanup touches only this installation's pi containers (`icarus-pi-<tag>-…`)
     /// instead of every `icarus-pi-*`. On by default: a daemon can host another installation
     /// (another data directory or port), and a watchdog must never remove its live containers.
@@ -136,6 +138,8 @@ impl Config {
             gid: number("ICARUS_GID", 1000)?,
             pi_image: env::var("ICARUS_PI_IMAGE")
                 .unwrap_or_else(|_| format!("icarus-pi:{}", env!("ICARUS_VERSION"))),
+            browser_image: env::var("ICARUS_BROWSER_IMAGE")
+                .unwrap_or_else(|_| "icarus-moli:1.1.39".to_owned()),
             pi_orphans_own: match env::var("ICARUS_PI_ORPHANS") {
                 Ok(mode) if mode.trim() == "all" => false,
                 Ok(mode) if mode.trim() == "own" || mode.trim().is_empty() => true,

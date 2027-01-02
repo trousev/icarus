@@ -128,6 +128,8 @@ working. The check covers:
 | `api()` | `PluginApi` |
 | anything from `Call.model()` | `Model` |
 | anything from `Call.secrets()` | `Secrets` |
+| anything from `Call.user_secrets()` | `UserSecrets` |
+| anything from `Call.browser()` | `Browser` |
 | anything from `Call.network()` | `Network` |
 | `network_provider()` | `NetworkProvider` |
 | anything from `Call.file()` | `Files` |
@@ -135,7 +137,7 @@ working. The check covers:
 | anything from `Call.delivery()` | `Delivery` |
 | `event()` | `Events` |
 | `local_file()` | `LocalFiles` |
-| `Call.interactions` | `Interactions` |
+| `Call.interactions` | `Interactions` (link prompts and secure credential prompts) |
 
 `Call` already gives you only the doors you declared: an undeclared door is `None`, and a section
 whose part you did not declare is dropped with a warning.

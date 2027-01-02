@@ -1443,7 +1443,7 @@ fn short_error(error: &str) -> String {
     clean.chars().take(300).collect()
 }
 
-fn bot_text(language: &str, key: &str, default: &str) -> String {
+pub(crate) fn bot_text(language: &str, key: &str, default: &str) -> String {
     if language != "ru" {
         return default.to_owned();
     }

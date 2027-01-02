@@ -7,6 +7,7 @@
 pub mod alive;
 pub mod chat;
 pub mod chat_api;
+pub mod credential;
 pub mod http;
 pub mod i18n;
 pub mod icons;

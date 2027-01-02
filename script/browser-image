@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Builds the Moli browser image used by the browser plugin and prints its tag.
+#
+#   ./script/browser-image           # idempotent: does not rebuild an existing image
+#   ./script/browser-image --force   # rebuild
+#   ICARUS_BROWSER_IMAGE="$(./script/browser-image)"
+#
+# The tag is icarus-moli:<Moli version>; the plugin's Config defaults to that tag.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+say() { printf '\033[1m==>\033[0m %s\n' "$*" >&2; }
+die() { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
+
+FORCE=0
+for arg in "$@"; do
+  case "$arg" in
+  --force) FORCE=1 ;;
+  *) die "unknown argument: $arg (--force is the only one)" ;;
+  esac
+done
+
+VERSION="$(tr -d '[:space:]' <docker/browser/VERSION)"
+[ -n "$VERSION" ] || die 'docker/browser/VERSION is empty'
+IMAGE="icarus-moli:$VERSION"
+
+command -v docker >/dev/null 2>&1 || die 'docker not found'
+docker info >/dev/null 2>&1 || die 'docker is not responding — start the daemon'
+
+if [ "$FORCE" = 0 ] && docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  say "image $IMAGE already exists"
+  printf '%s\n' "$IMAGE"
+  exit 0
+fi
+
+say "building $IMAGE (Moli $VERSION)"
+docker build \
+  --file docker/browser/Dockerfile \
+  --build-arg "MOLI_VERSION=$VERSION" \
+  --tag "$IMAGE" \
+  . >&2
+say "done: $IMAGE"
+printf '%s\n' "$IMAGE"

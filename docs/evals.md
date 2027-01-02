@@ -208,6 +208,10 @@ there.
   name. The door is in memory and supports `get`, `put`, `remove` and `hints`, so a plugin that
   reads or clears secrets gets the same calls it makes in the service; integration tests remain
   the place to assert the persisted state.
+- `user_secrets` — the same for the calling person's own vault door (`UserSecrets`), used by the
+  browser cases to seed saved logins and passwords. The eval world also adds a deterministic
+  fixture browser page and a credential interaction that auto-provides a value, so browser flows
+  run without Docker; integration and Docker tests cover the real runtime.
 - `people` — the other people the caller may message directly, each with `id`, `display_name`
   and `telegram_ready` (default `true`). This is a pre-filtered engine fixture for the `Delivery`
   door: the harness trusts the list and does not recompute shared groups, so the engine's

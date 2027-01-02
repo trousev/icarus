@@ -4737,6 +4737,36 @@ body.lightbox-open { overflow: hidden; }
 .mcp-inline-editor .provider-editor { margin: 0; }
 .provider-status.is-ok { color: color-mix(in srgb, var(--ok) 82%, var(--ink)); font-weight: 600; }
 
+/* ---------- secure credential card (chat) ---------- */
+.credential-card-input {
+  width: 100%;
+  height: 44px;
+  padding: 0 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 14px;
+}
+.credential-card-input:focus { outline: none; border-color: var(--ink); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ink) 10%, transparent); }
+.credential-card-input:disabled { opacity: .6; }
+.credential-card .mcp-auth-btn:disabled {
+  background: color-mix(in srgb, var(--accent) 32%, var(--surface));
+  color: color-mix(in srgb, var(--accent-ink) 55%, var(--muted));
+}
+.credential-card-error {
+  font-family: var(--font-ui);
+  font-size: 13px;
+  color: #b23a1f;
+}
+.credential-card .mcp-auth-card-actions { flex-wrap: wrap; }
+@media (max-width: 560px) {
+  .credential-card .mcp-auth-card-actions { flex-direction: column; align-items: stretch; }
+  .credential-card .mcp-auth-card-actions .mcp-auth-btn,
+  .credential-card .mcp-auth-card-actions .btn-ghost { width: 100%; justify-content: center; }
+}
+
 /* ---------- MCP OAuth (chat) ---------- */
 body.mcp-auth-open { overflow: hidden; }
 .mcp-auth-card {

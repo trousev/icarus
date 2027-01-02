@@ -11024,3 +11024,209 @@ async fn builtin_icarus_persona_is_default_locked_and_off_with_the_plugin(pool: 
     assert!(!off.render().contains("Edited base character."));
     assert!(!off.soul.iter().any(|section| section.source == "personas"));
 }
+
+// ---------------------------------------------------------------- browser credentials
+
+#[sqlx::test(migrations = false)]
+async fn browser_credential_broker_enforces_person_and_cancel(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("browser").await;
+    let alice_id = user_with_role(&fixture, "alice", "user").await;
+    let bob_id = user_with_role(&fixture, "bob", "user").await;
+    let _ = bob_id;
+    let chat = new_chat(&fixture).await;
+    let request = icarus_plugin_api::CredentialRequest {
+        service: "tesco".to_owned(),
+        kind: icarus_plugin_api::CredentialKind::Login,
+    };
+    let (id, receiver) = fixture
+        .state
+        .credentials
+        .begin(chat.id, alice_id, request.clone());
+
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "GET",
+        &format!("/api/credentials/pending?chat={}", chat.id),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let pending = body(response).await;
+    assert_eq!(pending["id"], id.to_string());
+    assert_eq!(pending["service"], "tesco");
+    assert_eq!(pending["kind"], "login");
+
+    // Bob cannot see or submit Alice's prompt.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "GET",
+        &format!("/api/credentials/pending?chat={}", chat.id),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(body(response).await.is_null());
+    let response = call_as(
+        fixture.state.clone(),
+        Some("bob"),
+        "POST",
+        "/api/credentials/submit",
+        Some(json!({"id": id, "value": "stolen"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // Alice submits; the HTTP response carries no value and the waiting call receives it.
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        "/api/credentials/submit",
+        Some(json!({"id": id, "value": "alice-secret-login"})),
+    )
+    .await;
+    let status = response.status();
+    let payload = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert!(!payload.to_string().contains("alice-secret-login"));
+    match receiver.await.unwrap() {
+        icarus_plugin_api::CredentialOutcome::Provided(value) => {
+            assert_eq!(value, "alice-secret-login");
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+
+    // Submitting after the waiting receiver is gone is an error, not a silent success.
+    let (id, receiver) = fixture
+        .state
+        .credentials
+        .begin(chat.id, alice_id, request.clone());
+    drop(receiver);
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        "/api/credentials/submit",
+        Some(json!({"id": id, "value": "orphan"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // Cancelling resolves the waiting call as cancelled and removes the prompt.
+    let (id, receiver) = fixture.state.credentials.begin(chat.id, alice_id, request);
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "POST",
+        "/api/credentials/cancel",
+        Some(json!({"id": id})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(matches!(
+        receiver.await.unwrap(),
+        icarus_plugin_api::CredentialOutcome::Cancelled
+    ));
+    let response = call_as(
+        fixture.state.clone(),
+        Some("alice"),
+        "GET",
+        &format!("/api/credentials/pending?chat={}", chat.id),
+        None,
+    )
+    .await;
+    assert!(body(response).await.is_null());
+}
+
+#[sqlx::test(migrations = false)]
+async fn browser_tools_prompt_private_shared_and_origin_requirement(pool: sqlx::PgPool) {
+    let fixture = Fixture::new(pool).await;
+    fixture.enable("browser").await;
+    let bob_id = user_with_role(&fixture, "bob", "user").await;
+    let bob_model = repo::find_user(&fixture.db, bob_id).await.unwrap().unwrap();
+    let bob = plugin_engine::caller(&bob_model);
+    let chat = new_chat(&fixture).await;
+    let local = caller(&fixture, "local").await;
+    let prompt = fixture
+        .state
+        .plugins
+        .prompt(Some(local.clone()), Access::User, Some(chat_ref(&chat)))
+        .await
+        .unwrap();
+    let text = prompt.render();
+    for tool in [
+        "browser_open",
+        "browser_snapshot",
+        "browser_click",
+        "browser_type",
+        "browser_request_login",
+        "browser_request_password",
+        "browser_request_token",
+        "browser_request_2fa",
+        "browser_close",
+    ] {
+        assert!(text.contains(tool), "prompt misses {tool}: {text}");
+    }
+    assert!(text.contains("${service.field}"), "{text}");
+
+    let private = icarus_plugin_api::ChatRef {
+        id: chat.id,
+        owner_id: chat.owner_id,
+        title: None,
+        private: true,
+    };
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "browser_open",
+            json!({"url": "https://example.com"}),
+            Some(local.clone()),
+            Access::User,
+            Some(private),
+        )
+        .await
+        .unwrap();
+    assert!(out.is_error);
+    assert!(out.text.to_lowercase().contains("private"), "{}", out.text);
+
+    // A chat shared with Bob cannot drive the owner's browser.
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "browser_open",
+            json!({"url": "https://example.com"}),
+            Some(bob),
+            Access::User,
+            Some(chat_ref(&chat)),
+        )
+        .await
+        .unwrap();
+    assert!(out.is_error);
+    assert!(out.text.contains("own chat"), "{}", out.text);
+
+    // Requesting a credential without an open page is refused before prompting: there is no
+    // origin to bind it to.
+    let out = fixture
+        .state
+        .plugins
+        .call_tool(
+            "browser_request_login",
+            json!({"service": "tesco"}),
+            Some(local),
+            Access::User,
+            Some(chat_ref(&chat)),
+        )
+        .await
+        .unwrap();
+    assert!(out.is_error);
+    assert!(
+        out.text.contains("Open the service's sign-in page first"),
+        "{}",
+        out.text
+    );
+}

@@ -11,11 +11,13 @@ pub mod access;
 pub mod access_api;
 pub mod admin_api;
 pub mod api_error;
+pub mod browser;
 pub mod channel;
 pub mod chat_api;
 pub mod commands;
 pub mod config;
 pub mod container;
+pub mod credentials;
 pub mod db;
 pub mod diagnostics;
 pub mod entity;
@@ -133,6 +135,7 @@ impl App {
             telegram: telegram.clone(),
             panel: engine.panel.clone(),
             interactions: engine.interactions.clone(),
+            credentials: engine.credentials.clone(),
         };
         // A provider saved before its catalog was stored gets one refresh at boot.
         providers_api::spawn_refresh(state.clone());
@@ -157,6 +160,7 @@ impl App {
         if let Err(error) = pi.shutdown(&self.db).await {
             tracing::error!(error = %error, "pi container shutdown");
         }
+        engine.shutdown_browser().await;
         // The embedded postmaster outlives this process otherwise, and the next start would find
         // the cluster locked by a server nobody serves.
         if let Some(embedded) = &self.embedded {
