@@ -7,7 +7,10 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -26,6 +29,12 @@ const START_TIMEOUT: Duration = Duration::from_secs(10);
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// One JPEG frame from the live CDP screencast, base64-encoded for an SSE `data:` payload.
+#[derive(Clone, Debug)]
+pub struct BrowserFrame {
+    pub jpeg: String,
+}
+
 pub struct BrowserManager {
     image: String,
     tag: String,
@@ -37,6 +46,10 @@ struct Session {
     container: String,
     port: u16,
     op: tokio::sync::Mutex<()>,
+    frames: tokio::sync::broadcast::Sender<BrowserFrame>,
+    last_frame: Arc<Mutex<Option<BrowserFrame>>>,
+    stop: tokio::sync::watch::Sender<bool>,
+    alive: Arc<AtomicBool>,
 }
 
 fn install_tag(data_dir: &std::path::Path) -> String {
@@ -77,6 +90,7 @@ impl BrowserManager {
                 .collect()
         };
         for (chat_id, session) in sessions {
+            let _ = session.stop.send(true);
             if let Err(error) = docker(&["rm", "-f", &session.container]).await {
                 tracing::warn!(container = %session.container, error = %error, "could not remove browser container");
             }
@@ -125,6 +139,32 @@ impl BrowserManager {
         self.start(chat_id).await
     }
 
+    /// Whether this chat has a live browser session with a working screencast.
+    pub fn live(&self, chat_id: Uuid) -> bool {
+        self.existing(chat_id)
+            .is_some_and(|session| session.alive.load(Ordering::Relaxed))
+    }
+
+    /// Subscribe to live frames of the chat's browser; `None` when no browser is open.
+    pub fn subscribe(
+        &self,
+        chat_id: Uuid,
+    ) -> Option<(
+        Option<BrowserFrame>,
+        tokio::sync::broadcast::Receiver<BrowserFrame>,
+    )> {
+        let session = self.existing(chat_id)?;
+        if !session.alive.load(Ordering::Relaxed) {
+            return None;
+        }
+        let last = session
+            .last_frame
+            .lock()
+            .ok()
+            .and_then(|frame| frame.clone());
+        Some((last, session.frames.subscribe()))
+    }
+
     async fn remove_session(&self, chat_id: Uuid) {
         let session = self
             .sessions
@@ -132,6 +172,7 @@ impl BrowserManager {
             .ok()
             .and_then(|mut map| map.remove(&chat_id));
         if let Some(session) = session {
+            let _ = session.stop.send(true);
             let _ = docker(&["rm", "-f", &session.container]).await;
         }
     }
@@ -172,6 +213,8 @@ impl BrowserManager {
             &self.image,
             "serve",
             "--realtime",
+            "--screencast-interval-ms",
+            "500",
             "--port",
             CDP_PORT,
             "--host",
@@ -193,11 +236,20 @@ impl BrowserManager {
             let _ = docker(&["rm", "-f", &container]).await;
             return Err(error);
         }
+        let (frames, _) = tokio::sync::broadcast::channel(8);
+        let (stop, stop_rx) = tokio::sync::watch::channel(false);
+        let alive = Arc::new(AtomicBool::new(false));
+        let last_frame = Arc::new(Mutex::new(None));
         let session = Arc::new(Session {
             container,
             port,
             op: tokio::sync::Mutex::new(()),
+            frames: frames.clone(),
+            last_frame: Arc::clone(&last_frame),
+            stop,
+            alive: Arc::clone(&alive),
         });
+        tokio::spawn(screencast_loop(port, frames, last_frame, stop_rx, alive));
         self.sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -560,6 +612,147 @@ async fn docker(args: &[&str]) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+async fn page_ws_url(port: u16) -> anyhow::Result<url::Url> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .context("building the CDP HTTP client")?;
+    let list: Value = tokio::time::timeout(
+        Duration::from_secs(5),
+        client
+            .get(format!("http://127.0.0.1:{port}/json/list"))
+            .send(),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out listing Moli CDP targets"))?
+    .context("listing Moli CDP targets")?
+    .error_for_status()
+    .context("listing Moli CDP targets")?
+    .json()
+    .await
+    .context("reading Moli CDP targets")?;
+    let ws_url = list
+        .as_array()
+        .and_then(|targets| {
+            targets
+                .iter()
+                .find(|target| target.get("type").and_then(Value::as_str) == Some("page"))
+                .and_then(|target| target.get("webSocketDebuggerUrl"))
+                .and_then(Value::as_str)
+        })
+        .ok_or_else(|| anyhow::anyhow!("Moli has no page target"))?;
+    // Moli binds 0.0.0.0 inside the container and reports that address in its CDP URLs;
+    // the published port lives on 127.0.0.1 on the host.
+    let mut ws_url = url::Url::parse(ws_url).context("parsing the Moli CDP URL")?;
+    ws_url
+        .set_host(Some("127.0.0.1"))
+        .map_err(|_| anyhow::anyhow!("invalid Moli CDP host"))?;
+    ws_url
+        .set_port(Some(port))
+        .map_err(|_| anyhow::anyhow!("invalid Moli CDP port"))?;
+    Ok(ws_url)
+}
+
+/// Keep a CDP connection open for `Page.startScreencast`, broadcasting JPEG frames to viewers
+/// and acknowledging each frame so Moli keeps emitting. Reconnects while the session is alive.
+async fn screencast_loop(
+    port: u16,
+    frames: tokio::sync::broadcast::Sender<BrowserFrame>,
+    last_frame: Arc<Mutex<Option<BrowserFrame>>>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    alive: Arc<AtomicBool>,
+) {
+    let mut next_id = 1u64;
+    loop {
+        if *stop.borrow() {
+            break;
+        }
+        let connected = tokio::time::timeout(Duration::from_secs(5), async {
+            let url = page_ws_url(port).await?;
+            tokio_tungstenite::connect_async(url.as_str())
+                .await
+                .context("connecting to Moli CDP")
+        })
+        .await;
+        let Ok(Ok((mut stream, _))) = connected else {
+            alive.store(false, Ordering::Relaxed);
+            tokio::select! {
+                _ = stop.changed() => break,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
+            }
+        };
+        alive.store(true, Ordering::Relaxed);
+        let enable_id = next_id;
+        next_id += 1;
+        let start_id = next_id;
+        next_id += 1;
+        let enable = json!({"id": enable_id, "method": "Page.enable", "params": {}});
+        let start = json!({
+            "id": start_id,
+            "method": "Page.startScreencast",
+            "params": {"format": "jpeg", "quality": 60, "maxWidth": 1280, "maxHeight": 800, "everyNthFrame": 1}
+        });
+        let sent = stream
+            .send(Message::Text(enable.to_string().into()))
+            .await
+            .is_ok()
+            && stream
+                .send(Message::Text(start.to_string().into()))
+                .await
+                .is_ok();
+        if !sent {
+            alive.store(false, Ordering::Relaxed);
+            tokio::select! {
+                _ = stop.changed() => break,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
+            }
+        }
+        loop {
+            tokio::select! {
+                _ = stop.changed() => {
+                    alive.store(false, Ordering::Relaxed);
+                    return;
+                }
+                message = stream.next() => {
+                    let Some(message) = message else { break; };
+                    match message {
+                        Ok(Message::Text(text)) => {
+                            let Ok(value) = serde_json::from_str::<Value>(&text) else { continue; };
+                            if value.get("method").and_then(Value::as_str) == Some("Page.screencastFrame") {
+                                let Some(params) = value.get("params") else { continue; };
+                                if let Some(data) = params.get("data").and_then(Value::as_str) {
+                                    let frame = BrowserFrame { jpeg: data.to_owned() };
+                                    if let Ok(mut cached) = last_frame.lock() {
+                                        *cached = Some(frame.clone());
+                                    }
+                                    let _ = frames.send(frame);
+                                }
+                                if let Some(session_id) = params.get("sessionId") {
+                                    let ack_id = next_id;
+                                    next_id += 1;
+                                    let ack = json!({"id": ack_id, "method": "Page.screencastFrameAck", "params": {"sessionId": session_id}});
+                                    let _ = stream.send(Message::Text(ack.to_string().into())).await;
+                                }
+                            }
+                        }
+                        Ok(Message::Ping(payload)) => {
+                            let _ = stream.send(Message::Pong(payload)).await;
+                        }
+                        Ok(Message::Close(_)) | Err(_) => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        alive.store(false, Ordering::Relaxed);
+        tokio::select! {
+            _ = stop.changed() => break,
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+    }
+    alive.store(false, Ordering::Relaxed);
+}
+
 struct Cdp {
     stream: tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -570,43 +763,7 @@ struct Cdp {
 
 impl Cdp {
     async fn connect(port: u16) -> anyhow::Result<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .context("building the CDP HTTP client")?;
-        let list: Value = tokio::time::timeout(
-            Duration::from_secs(5),
-            client
-                .get(format!("http://127.0.0.1:{port}/json/list"))
-                .send(),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("timed out listing Moli CDP targets"))?
-        .context("listing Moli CDP targets")?
-        .error_for_status()
-        .context("listing Moli CDP targets")?
-        .json()
-        .await
-        .context("reading Moli CDP targets")?;
-        let ws_url = list
-            .as_array()
-            .and_then(|targets| {
-                targets
-                    .iter()
-                    .find(|target| target.get("type").and_then(Value::as_str) == Some("page"))
-                    .and_then(|target| target.get("webSocketDebuggerUrl"))
-                    .and_then(Value::as_str)
-            })
-            .ok_or_else(|| anyhow::anyhow!("Moli has no page target"))?;
-        // Moli binds 0.0.0.0 inside the container and reports that address in its CDP URLs;
-        // the published port lives on 127.0.0.1 on the host.
-        let mut ws_url = url::Url::parse(ws_url).context("parsing the Moli CDP URL")?;
-        ws_url
-            .set_host(Some("127.0.0.1"))
-            .map_err(|_| anyhow::anyhow!("invalid Moli CDP host"))?;
-        ws_url
-            .set_port(Some(port))
-            .map_err(|_| anyhow::anyhow!("invalid Moli CDP port"))?;
+        let ws_url = page_ws_url(port).await?;
         let (stream, _) = tokio::time::timeout(
             Duration::from_secs(5),
             tokio_tungstenite::connect_async(ws_url.as_str()),

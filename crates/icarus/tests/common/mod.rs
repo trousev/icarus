@@ -301,6 +301,7 @@ impl Fixture {
                 panel: engine.panel.clone(),
                 interactions: engine.interactions.clone(),
                 credentials: engine.credentials.clone(),
+                browser: engine.browser_manager(),
             },
             db,
             data_dir,

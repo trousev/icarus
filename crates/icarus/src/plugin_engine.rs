@@ -82,6 +82,10 @@ impl Service {
         self.browser.shutdown().await;
     }
 
+    pub fn browser_manager(&self) -> Arc<crate::browser::BrowserManager> {
+        self.browser.clone()
+    }
+
     /// The pi registry and the host are created after the engine; scheduled runs use them.
     pub fn attach_runtime(&self, pi: &Arc<Pi>, host: Weak<icarus_plugin_host::Host>) {
         let _ = self.runtime.set(Runtime {
@@ -527,6 +531,7 @@ impl Engine for Service {
             panel: self.panel.clone(),
             interactions: self.interactions.clone(),
             credentials: self.credentials.clone(),
+            browser: self.browser.clone(),
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let sink = Arc::new(RunSink { tx });

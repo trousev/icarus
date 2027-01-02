@@ -66,6 +66,18 @@ forms, sharing one browser between people, captcha solving, right-side live vide
   show a distinct policy error instead of the generic retry message. At 375 px the title wraps and
   the actions stack with the primary action first.
 
+## Live viewer (PR 2)
+
+The chat gains a read-only right-side panel (`BrowserLive`, `crates/panel/src/browser_live.rs`) that
+appears while the chat has a live browser session: `GET /api/browser/status?chat=…` polls once a
+second, then `GET /api/browser/live?chat=…` streams Moli `Page.startScreencast` JPEG frames over
+SSE. The owner can close it (a globe button reopens it) and resize it like the files panel; below
+1100 px it becomes the same fixed right overlay. The last frame is cached in the session so a
+viewer connecting after the page settled still sees the page immediately; frames are acknowledged
+with `Page.screencastFrameAck`. Both endpoints require `user` access and the chat owner, and answer
+404 for a shared, private or inactive chat. The panel is a viewer only — no click, type or
+navigation controls. Moli runs with `--realtime --screencast-interval-ms 500` in PR 2.
+
 ## Telegram behaviour
 
 When the tool waits and the chat is linked to a **private** Telegram chat (group chats are
