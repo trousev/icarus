@@ -76,6 +76,51 @@ fn capabilities_path(role: &str, pages: &[PluginPageLink]) -> Option<String> {
         .map(|page| plugin_page_path(&page.plugin, &page.id))
 }
 
+/// The pages the service lists that this panel bundle does not know how to render. A non-empty
+/// result means the open tab still runs an older bundle than the service, usually because a new
+/// plugin page was deployed while the tab stayed open. The signature is stable for one set of
+/// pages, so a tab reloads at most once per new page and never loops when the page stays unknown.
+fn unknown_page_signature(pages: &[PluginPageLink]) -> Option<String> {
+    let mut unknown: Vec<String> = pages
+        .iter()
+        .filter(|page| icarus_panel_plugins::page(&page.plugin, &page.id).is_none())
+        .map(|page| format!("{}/{}", page.plugin, page.id))
+        .collect();
+    if unknown.is_empty() {
+        return None;
+    }
+    unknown.sort();
+    Some(unknown.join(","))
+}
+
+const STALE_PANEL_KEY: &str = "icarus-panel-stale";
+
+/// Reload the panel once for a set of unknown server pages so the browser fetches the current
+/// bundle. Session storage remembers the attempt across the reload; without storage there is no
+/// safe way to stop a reload loop, so the caller keeps the old page and filters dead nav entries.
+fn reload_stale_panel(signature: &str) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Some(storage) = window.session_storage().ok().flatten() else {
+        return;
+    };
+    if storage.get_item(STALE_PANEL_KEY).ok().flatten().as_deref() == Some(signature) {
+        return;
+    }
+    if storage.set_item(STALE_PANEL_KEY, signature).is_ok() {
+        let _ = window.location().reload();
+    }
+}
+
+fn clear_stale_panel_mark() {
+    if let Some(storage) =
+        web_sys::window().and_then(|window| window.session_storage().ok().flatten())
+    {
+        let _ = storage.remove_item(STALE_PANEL_KEY);
+    }
+}
+
 /// The signed-in person's username for the account button and menu. While the profile is
 /// still loading, or if the server gave no name, fall back to the generic label.
 fn account_label(profile: Option<&Profile>) -> String {
@@ -773,6 +818,10 @@ pub fn App() -> impl IntoView {
         }
         leptos::task::spawn_local(async move {
             if let Ok(list) = api::list_plugin_pages().await {
+                match unknown_page_signature(&list) {
+                    Some(signature) => reload_stale_panel(&signature),
+                    None => clear_stale_panel_mark(),
+                }
                 plugin_pages.set(list);
             }
         });
@@ -1686,7 +1735,14 @@ pub fn App() -> impl IntoView {
                                             })
                                     }}
                                     {move || {
-                                        let pages = plugin_pages.get();
+                                        let pages: Vec<PluginPageLink> = plugin_pages
+                                            .get()
+                                            .into_iter()
+                                            .filter(|page| {
+                                                icarus_panel_plugins::page(&page.plugin, &page.id)
+                                                    .is_some()
+                                            })
+                                            .collect();
                                         (!pages.is_empty())
                                             .then(|| {
                                                 view! {
@@ -2617,6 +2673,21 @@ mod tests {
         assert_eq!(
             capabilities_path("user", &pages).as_deref(),
             Some("/plugins/personas/personas")
+        );
+    }
+
+    #[test]
+    fn unknown_plugin_pages_mark_an_older_panel_bundle() {
+        let known = vec![page("personas", "personas"), page("tailscale", "tailscale")];
+        assert_eq!(unknown_page_signature(&known), None);
+        let stale = vec![
+            page("tailscale", "tailscale"),
+            page("future", "future"),
+            page("alpha", "first"),
+        ];
+        assert_eq!(
+            unknown_page_signature(&stale).as_deref(),
+            Some("alpha/first,future/future")
         );
     }
 
